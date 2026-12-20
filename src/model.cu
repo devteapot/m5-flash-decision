@@ -1225,7 +1225,9 @@ public:
         // --- Muon on the 2D projection matrices (q/k/v/out, gate/up/down) ---
         // The Newton-Schulz orthogonalized update is scale-invariant w.r.t.
         // the gradient, so Muon uses a much larger lr than AdamW.
-        const float muon_lr = 0.02f;
+        // lr_muon=0.02 oscillated at a loss plateau (~2.2) after a fast start;
+        // 0.005 keeps per-element updates near AdamW's rate in whitened directions.
+        const float muon_lr = 0.005f;
         const float muon_momentum = 0.95f;
         for (int l = 0; l < L; l++) {
             muon_step_matrix(d_params_ + off_q_[l],    d_grads_ + off_q_[l],
