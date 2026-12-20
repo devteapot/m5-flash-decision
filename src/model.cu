@@ -498,6 +498,103 @@ __global__ void scale_kernel(float* x, int n, float scale) {
 }
 
 // ---------------------------------------------------------------------------
+// Muon optimizer kernels (MomentUm Orthogonalized by Newton-Schulz)
+// ---------------------------------------------------------------------------
+
+// Momentum buffer update: B[i] = momentum * B[i] + G[i]
+__global__ void muon_momentum_kernel(float* B, const float* G, int n, float momentum) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    B[i] = momentum * B[i] + G[i];
+}
+
+// Sum of squares of a buffer (single-block reduction): out[0] = sum_i x[i]^2
+__global__ void ns_sumsq_kernel(const float* x, float* out, int n) {
+    __shared__ float s[256];
+    float sum = 0.0f;
+    for (int i = threadIdx.x; i < n; i += blockDim.x) sum += x[i] * x[i];
+    s[threadIdx.x] = sum;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) s[threadIdx.x] += s[threadIdx.x + stride];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) out[0] = s[0];
+}
+
+// X = B / (||B||_F + 1e-7), written into W with the smaller side first.
+// B is (R, C) row-major. If transposed (R > C), W = X^T stored row-major as
+// (C, R), i.e. W[u,v] = B[v,u] with idx = u*R + v. Otherwise W keeps B's layout.
+__global__ void muon_normalize_kernel(const float* B, float* W, const float* norm_sq,
+                                      int R, int C, bool transposed) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int n = R * C;
+    if (idx >= n) return;
+    float denom = sqrtf(norm_sq[0]) + 1e-7f;
+    if (transposed) {
+        int u = idx / R, v = idx % R;  // W is (C, R): idx = u * R + v
+        W[idx] = B[v * C + u] / denom;
+    } else {
+        W[idx] = B[idx] / denom;
+    }
+}
+
+// A[r,r] = W[r,c] @ W[r,c]^T, i.e. A[i,j] = sum_k W[i,k] * W[j,k].
+__global__ void ns_gram_kernel(const float* W, float* A, int r, int c) {
+    __shared__ float SA[TILE][TILE];
+    __shared__ float SB[TILE][TILE];
+    int i = blockIdx.y * TILE + threadIdx.y;  // row of A
+    int j = blockIdx.x * TILE + threadIdx.x;  // col of A
+    float sum = 0.0f;
+    for (int t = 0; t < (c + TILE - 1) / TILE; t++) {
+        int kk = t * TILE + threadIdx.x;
+        SA[threadIdx.y][threadIdx.x] = (i < r && kk < c) ? W[i * c + kk] : 0.0f;
+        int kk2 = t * TILE + threadIdx.y;
+        SB[threadIdx.x][threadIdx.y] = (j < r && kk2 < c) ? W[j * c + kk2] : 0.0f;
+        __syncthreads();
+        for (int m = 0; m < TILE; m++) {
+            sum += SA[threadIdx.y][m] * SB[threadIdx.x][m];
+        }
+        __syncthreads();
+    }
+    if (i < r && j < r) A[i * r + j] = sum;
+}
+
+// Bm[i] = b * A[i] + c * A2[i]
+__global__ void ns_combine_kernel(const float* A, const float* A2, float* Bm,
+                                  int n, float b, float c) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    Bm[i] = b * A[i] + c * A2[i];
+}
+
+// Wnext[i] = a * W[i] + T[i]
+__global__ void ns_update_kernel(const float* W, const float* T, float* Wnext,
+                                 int n, float a) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    Wnext[i] = a * W[i] + T[i];
+}
+
+// P[R,C] -= lr_factor * X, where X is the orthogonalized matrix held in W
+// with the smaller side first. If transposed (R > C), W = X^T stored as
+// (C, R), so X[i,j] = W[j,i] with W idx = j*R + i. Otherwise X = W directly.
+__global__ void muon_apply_kernel(float* P, const float* W, int R, int C,
+                                  bool transposed, float lr_factor) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    int n = R * C;
+    if (idx >= n) return;
+    float x;
+    if (transposed) {
+        int i = idx / C, j = idx % C;  // P is (R, C): idx = i * C + j
+        x = W[j * R + i];
+    } else {
+        x = W[idx];
+    }
+    P[idx] -= lr_factor * x;
+}
+
+// ---------------------------------------------------------------------------
 // CUDA Model implementation
 // ---------------------------------------------------------------------------
 
@@ -509,6 +606,15 @@ public:
     float* d_m_ = nullptr;
     float* d_v_ = nullptr;
     int adam_step_ = 0;
+
+    // Muon / Newton-Schulz scratch buffers (sized in allocate_buffers)
+    float* d_ns_w1_ = nullptr;
+    float* d_ns_w2_ = nullptr;
+    float* d_ns_t_ = nullptr;
+    float* d_ns_a_ = nullptr;
+    float* d_ns_a2_ = nullptr;
+    float* d_ns_b_ = nullptr;
+    float* d_ns_norm_ = nullptr;
 
     // Parameter offsets (host-side, same layout as CPU)
     int off_tok_emb_, off_pos_emb_;
@@ -548,6 +654,9 @@ public:
     void free_all() {
         auto free_buf = [](float*& p) { if (p) { cudaFree(p); p = nullptr; } };
         free_buf(d_params_); free_buf(d_grads_); free_buf(d_m_); free_buf(d_v_);
+        free_buf(d_ns_w1_); free_buf(d_ns_w2_); free_buf(d_ns_t_);
+        free_buf(d_ns_a_); free_buf(d_ns_a2_); free_buf(d_ns_b_);
+        free_buf(d_ns_norm_);
         free_buf(d_embed_); free_buf(d_x_); free_buf(d_ln1_); free_buf(d_q_);
         free_buf(d_k_); free_buf(d_v_act_); free_buf(d_scores_); free_buf(d_probs_);
         free_buf(d_attn_out_); free_buf(d_proj_); free_buf(d_xmid_); free_buf(d_ln2_);
@@ -718,6 +827,19 @@ public:
             CUDA_CHECK(cudaMalloc(&d_saved_x_in_[l], (size_t)bt * d * sizeof(float)));
             CUDA_CHECK(cudaMalloc(&d_saved_x_mid_[l], (size_t)bt * d * sizeof(float)));
         }
+
+        // Muon / Newton-Schulz scratch buffers, sized for the largest 2D
+        // matrix (q/k/v/out: d x d, gate/up: d x ff, down: ff x d).
+        // NS works on (r, c) with r <= c, so r*r buffers need max_r^2 floats.
+        int max_rc = std::max(d * d, std::max(d * ff, ff * d));
+        int max_r = std::max(d, std::min(d, ff));  // largest smaller side
+        allocate_buffer(d_ns_w1_, max_rc);
+        allocate_buffer(d_ns_w2_, max_rc);
+        allocate_buffer(d_ns_t_, max_rc);
+        allocate_buffer(d_ns_a_, max_r * max_r);
+        allocate_buffer(d_ns_a2_, max_r * max_r);
+        allocate_buffer(d_ns_b_, max_r * max_r);
+        allocate_buffer(d_ns_norm_, 1);
     }
 
     void zero_grad() override {
@@ -1048,14 +1170,96 @@ public:
         return forward(tokens, mask, lens, batch, seq_len, false);
     }
 
+    // Muon update for one 2D matrix stored row-major as (R, C).
+    // P: params, G: grads, B: momentum buffer (device pointers, R*C floats).
+    //   B = momentum * B + G
+    //   X = B / (||B||_F + 1e-7), orthogonalized by 5 Newton-Schulz quintic
+    //   iterations (working on the smaller side; transposed when R > C)
+    //   P -= lr_muon * sqrt(max(1, R/C)) * X
+    // No Adam-style bias correction and no weight decay on Muon params.
+    void muon_step_matrix(float* P, float* G, float* B, int R, int C,
+                          float lr_muon, float momentum) {
+        const float NS_A = 3.4445f, NS_B = -4.7750f, NS_C = 2.0315f;
+        const int NS_STEPS = 5;
+        const int n = R * C;
+        const bool transposed = (R > C);  // orthogonalize the smaller side
+        const int r = transposed ? C : R;
+        const int c = transposed ? R : C;
+        dim3 block(TILE, TILE);
+        dim3 grid_rr((r + TILE - 1) / TILE, (r + TILE - 1) / TILE);
+        dim3 grid_rc((c + TILE - 1) / TILE, (r + TILE - 1) / TILE);
+
+        // 1. Momentum: B = momentum * B + G
+        muon_momentum_kernel<<<(n + 255) / 256, 256>>>(B, G, n, momentum);
+        // 2. ||B||_F^2
+        ns_sumsq_kernel<<<1, 256>>>(B, d_ns_norm_, n);
+        // 3. X = B / (||B||_F + 1e-7) into W (transposed when R > C)
+        muon_normalize_kernel<<<(n + 255) / 256, 256>>>(B, d_ns_w1_, d_ns_norm_,
+                                                         R, C, transposed);
+        // 4. Newton-Schulz quintic iterations (ping-pong between W buffers)
+        float* Wcur = d_ns_w1_;
+        float* Wnext = d_ns_w2_;
+        for (int it = 0; it < NS_STEPS; it++) {
+            ns_gram_kernel<<<grid_rr, block>>>(Wcur, d_ns_a_, r, c);  // A = W @ W^T
+            matmul_kernel<<<grid_rr, block>>>(d_ns_a_, d_ns_a_, d_ns_a2_, r, r, r);  // A2 = A @ A
+            ns_combine_kernel<<<(r * r + 255) / 256, 256>>>(d_ns_a_, d_ns_a2_, d_ns_b_,
+                                                             r * r, NS_B, NS_C);  // Bm = b*A + c*A2
+            matmul_kernel<<<grid_rc, block>>>(d_ns_b_, Wcur, d_ns_t_, r, r, c);  // T = Bm @ W
+            ns_update_kernel<<<(r * c + 255) / 256, 256>>>(Wcur, d_ns_t_, Wnext,
+                                                            r * c, NS_A);  // Wnext = a*W + T
+            float* tmp = Wcur; Wcur = Wnext; Wnext = tmp;
+        }
+        // 5. P -= lr_muon * sqrt(max(1, R/C)) * X (transposed back if needed)
+        const float shape = std::sqrt(std::max(1.0f, (float)R / (float)C));
+        muon_apply_kernel<<<(n + 255) / 256, 256>>>(P, Wcur, R, C, transposed,
+                                                    lr_muon * shape);
+    }
+
     void step(float lr) override {
         adam_step_++;
         const float beta1 = 0.9f, beta2 = 0.95f, eps = 1e-8f, wd = 0.1f;
         float bc1 = 1.0f - std::pow(beta1, adam_step_);
         float bc2 = 1.0f - std::pow(beta2, adam_step_);
-        int n = num_params;
-        adamw_kernel<<<(n + 255) / 256, 256>>>(d_params_, d_grads_, d_m_, d_v_, n,
-                                                lr, beta1, beta2, eps, wd, bc1, bc2);
+        int d = config.d_model, ff = config.d_ff, L = config.n_layers;
+
+        // --- Muon on the 2D projection matrices (q/k/v/out, gate/up/down) ---
+        // The Newton-Schulz orthogonalized update is scale-invariant w.r.t.
+        // the gradient, so Muon uses a much larger lr than AdamW.
+        const float muon_lr = 0.02f;
+        const float muon_momentum = 0.95f;
+        for (int l = 0; l < L; l++) {
+            muon_step_matrix(d_params_ + off_q_[l],    d_grads_ + off_q_[l],
+                             d_m_ + off_q_[l],    d,  d,  muon_lr, muon_momentum);
+            muon_step_matrix(d_params_ + off_k_[l],    d_grads_ + off_k_[l],
+                             d_m_ + off_k_[l],    d,  d,  muon_lr, muon_momentum);
+            muon_step_matrix(d_params_ + off_v_[l],    d_grads_ + off_v_[l],
+                             d_m_ + off_v_[l],    d,  d,  muon_lr, muon_momentum);
+            muon_step_matrix(d_params_ + off_out_[l],  d_grads_ + off_out_[l],
+                             d_m_ + off_out_[l],  d,  d,  muon_lr, muon_momentum);
+            muon_step_matrix(d_params_ + off_gate_[l], d_grads_ + off_gate_[l],
+                             d_m_ + off_gate_[l], d,  ff, muon_lr, muon_momentum);
+            muon_step_matrix(d_params_ + off_up_[l],   d_grads_ + off_up_[l],
+                             d_m_ + off_up_[l],   d,  ff, muon_lr, muon_momentum);
+            muon_step_matrix(d_params_ + off_down_[l], d_grads_ + off_down_[l],
+                             d_m_ + off_down_[l], ff, d,  muon_lr, muon_momentum);
+        }
+
+        // --- AdamW on everything else (tok_emb, pos_emb, RMSNorm weights, lm_head) ---
+        // Launched per contiguous non-Muon segment so Adam state (d_m_/d_v_)
+        // slots of Muon params are left untouched (d_m_ holds Muon momentum).
+        auto adamw_seg = [&](int off, int n) {
+            if (n <= 0) return;
+            adamw_kernel<<<(n + 255) / 256, 256>>>(d_params_ + off, d_grads_ + off,
+                                                   d_m_ + off, d_v_ + off, n,
+                                                   lr, beta1, beta2, eps, wd, bc1, bc2);
+        };
+        adamw_seg(0, off_ln1_[0]);  // tok_emb + pos_emb (contiguous from 0)
+        for (int l = 0; l < L; l++) {
+            adamw_seg(off_ln1_[l], d);  // ln1 weight
+            adamw_seg(off_ln2_[l], d);  // ln2 weight
+        }
+        adamw_seg(off_ln_final_, num_params - off_ln_final_);  // ln_final + lm_head
+
         CUDA_CHECK(cudaDeviceSynchronize());
     }
 
