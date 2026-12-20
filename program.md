@@ -1,43 +1,66 @@
 # autoresearch: m5-flash-decision
 
-Autonomous research loop for a SOTA decision model written in plain CUDA and C++.
+Autonomous research loop for a Jev-style decision model written in plain CUDA and C++.
 No PyTorch. No frameworks. Custom kernels, custom training loop, custom inference.
 
 ## What this repo is
 
-A decision model (causal transformer over observation-action sequences) trained
-from scratch on a synthetic gridworld task. The entire stack is C++ and CUDA:
-data loading, model forward/backward, optimizer, evaluation, and inference.
+A decision model that takes an unstructured state, a structured question, and an
+ordered list of K options, and outputs a calibrated probability distribution over
+the options in one forward pass. The model is a bidirectional transformer encoder.
+The hidden state at the [DECIDE] token feeds a linear head that emits K_MAX logits.
+Masking logits beyond the example's K and applying softmax give the output
+distribution.
+
+Training data is a synthetic decision task with an exact Bayes posterior as the
+target. Each example has K options with latent quality scores. Observed attributes
+are noisy signals of those scores. The target distribution is the exact posterior
+over which option has the highest latent score, computed by quadrature in
+prepare.py. Calibration is therefore measurable against ground truth.
+
+The entire stack is C++ and CUDA: data loading, model forward and backward,
+optimizer, evaluation, and inference.
 
 The repo follows the karpathy/autoresearch pattern. One file is editable.
 Everything else is fixed infrastructure.
+
+The gridworld target is history. The current target is defined by
+docs/implementation-spec.md, which is the authoritative interface contract. Read
+it before touching code. Design rationale is in docs/pivot-jev-style.md.
 
 ## File roles
 
 | File | Role | Editable |
 |------|------|----------|
-| `prepare.py` | Data prep, dataset generation, metric definition | NO |
+| `prepare.py` | Data prep, dataset generation, target computation | NO |
 | `src/model.cu` | Model architecture, CUDA kernels, optimizer | YES |
 | `src/model.h` | Model config struct and interface | NO |
 | `src/train.cpp` | Training loop driver, eval, metric output | NO |
 | `src/infer.cpp` | Inference driver (load weights, run forward) | NO |
-| `src/common.h` | Tensor utilities, random, timing | NO |
+| `src/common.h` | Tensor utilities, dataset loader, random, timing | NO |
 | `CMakeLists.txt` | Build configuration | NO |
-| `modal_run.py` | Run build+train on Modal GPU | NO |
-| `colab_run.py` | Run build+train on Colab GPU | NO |
+| `modal_run.py` | Run build and train on Modal GPU | NO |
+| `colab_run.py` | Run build and train on Colab GPU | NO |
+| `pool/pool.py` | File-based GPU job queue | NO |
 | `program.md` | These instructions | human edits |
+| `results-jev.tsv` | Experiment log for the current target | NO (gitignored) |
+| `results.tsv` | Gridworld experiment history. Do not add rows. | NO |
 
 ## Setup (one time, before the loop)
 
-1. Agree on a run tag with the human (e.g. `mar5`). Branch `autoresearch/<tag>` must not exist.
+1. Agree on a run tag with the human (such as `mar5`). Branch `autoresearch/<tag>` must not exist.
 2. Create the branch: `git checkout -b autoresearch/<tag>`.
-3. Read all in-scope files for full context.
-4. Verify data exists: `data/train.bin`, `data/val.bin`, `data/meta.json`.
-   If missing, run `python3 prepare.py` (CPU only, takes ~1 min).
+3. Read all in-scope files for full context. Read docs/implementation-spec.md first.
+4. Verify data exists: `data/meta.json`, `data/vocab.json`, and the files
+   `tokens.bin`, `len.bin`, `target.bin`, `k.bin`, `outcome.bin` under each of
+   the prefixes `train_`, `val_`, and `cal_` (for example
+   `data/train_tokens.bin` and `data/cal_outcome.bin`).
+   If missing, run `python3 prepare.py` (CPU only).
 5. Verify the build works: `python3 modal_run.py --build-only`
    (or `python3 colab_run.py --build-only` if Modal is unavailable).
-6. Initialize `results.tsv` with the header row:
-   `commit	val_action_ce	val_all_ce	acc	memory_gb	status	description`
+6. Initialize `results-jev.tsv` with the header row:
+   `commit	val_nll	val_brier	val_kl	val_acc	val_ece	latency_ms	steps	status	description`
+   Keep the gridworld `results.tsv` as history. Do not add rows to it.
 7. Confirm setup with the human, then begin the loop.
 
 ## The experiment loop
@@ -45,122 +68,205 @@ Everything else is fixed infrastructure.
 LOOP FOREVER:
 
 1. Check git state: `git log --oneline -3` and `git status`.
-2. Read `results.tsv` to see what has been tried and what worked.
+2. Read `results-jev.tsv` to see what has been tried and what worked.
 3. Edit `src/model.cu` with an experimental idea. This is the ONLY file you edit.
 4. Commit: `git add src/model.cu && git commit -m "<short description>"`.
 5. Run the experiment on GPU:
    `python3 modal_run.py > run.log 2>&1`
-   (or `python3 colab_run.py > run.log 2>&1`)
-6. Read results: `grep -E "^(val_action_ce|val_all_ce|acc|peak_vram_mb|training_seconds):" run.log`
+   (or `python3 colab_run.py > run.log 2>&1`, or submit through
+   `python3 pool/pool.py submit --worktree . --desc "text"`).
+6. Read results: `grep -E "^(val_nll|val_brier|val_kl|val_acc|val_ece|latency_ms):" run.log`
 7. If the grep is empty, the run crashed. `tail -n 40 run.log` for the error.
    Fix dumb bugs (typos, missing includes, wrong dims) and re-run.
    If the idea is fundamentally broken, log `crash` and revert.
-8. Log to `results.tsv` (tab-separated, do NOT commit this file):
-   - commit (7 chars), val_action_ce, val_all_ce, acc, memory_gb, status, description
-9. If val_action_cimproved (lower), keep the commit. The branch advances.
-10. If val_action_ce is equal or worse, `git reset --hard HEAD~1` to revert.
+8. Run the same commit with at least 3 paired seeds. Use 10 seeds when
+   comparing close variants. See the evaluation protocol below.
+9. Log to `results-jev.tsv` (tab-separated, do NOT commit this file):
+   commit (7 chars), val_nll, val_brier, val_kl, val_acc, val_ece, latency_ms,
+   steps, status, description. Status is one of keep, discard, crash,
+   diagnostic. The description must include the seeds, the config, and the
+   GPU model. For multi-seed runs, report the mean and standard deviation
+   across seeds.
+10. If val_nll improved (lower), keep the commit. The branch advances.
+11. If val_nll is equal or worse, `git reset --hard HEAD~1` to revert.
+
+## Evaluation protocol
+
+- Deterministic kernels are a PREREQUISITE. Two identical runs with the same
+  seed must produce bit-identical val_nll. If they do not, run
+  compute-sanitizer racecheck and fix the kernels before trusting any
+  comparison.
+- Every experiment uses at least 3 paired seeds. Use 10 seeds when comparing
+  close variants.
+- Single-run deltas below 0.05 NLL are noise. Do not keep or discard based on
+  one run.
+- Pass `--seed` to the training script through the runner. If the runner has
+  no seed passthrough, record the gap in docs/interface-changes.md instead of
+  silently running a single seed.
+- Log the seed, config, commit, and GPU model per run in the description
+  column.
 
 ## Rules
 
 **You CAN:**
 - Modify `src/model.cu`. Everything in it is fair game: architecture, kernels,
   optimizer, hyperparameters, attention pattern, normalization, activations,
-  attention pattern, model dimensions, batch size, learning rate, etc.
+  model dimensions, batch size, and learning rate.
 - Add new CUDA kernels inside `src/model.cu`.
 - Change the model config struct values in `src/model.cu` (the struct is
   defined in `src/model.h` but you can change the defaults used in `src/model.cu`).
 
 **You CANNOT:**
 - Modify `prepare.py`, `src/model.h`, `src/train.cpp`, `src/infer.cpp`,
-  `src/common.h`, `CMakeLists.txt`, `modal_run.py`, `colab_run.py`.
+  `src/common.h`, `CMakeLists.txt`, `modal_run.py`, `colab_run.py`,
+  `pool/pool.py`.
 - Install new packages or add dependencies.
-- Modify the evaluation harness or the metric definition.
+- Modify the evaluation script or the metric definitions.
 - Change the dataset or the data format.
+- Silently diverge from docs/implementation-spec.md. If you need an interface
+  change, record it in docs/interface-changes.md.
 
-**The goal: get the lowest val_action_ce, and improve all metrics.**
+**The goal: get the lowest val_nll, and improve all metrics.**
 
-`val_action_ce` is the primary metric: cross-entropy on action tokens, measured
-on a held-out validation set. Lower is better. It directly measures decision
-quality: how well the model predicts expert actions given observation history.
+`val_nll` is the primary metric. It is the soft-target cross-entropy between
+the model distribution and the exact Bayes posterior on the held-out
+validation split. Lower is better. It measures how well the model distribution
+matches the calibrated ground truth.
 
-`val_all_ce` (cross-entropy on all tokens) and `acc` (action prediction
-accuracy) are secondary metrics. A change is kept only if it improves
-val_action_ce without materially regressing val_all_ce or acc. Record all
-three metrics in results.tsv for every run.
+All runs record these secondary metrics in results-jev.tsv:
+
+- `val_brier`: mean sum over k of (p_k - target_k)^2 on val. Lower is better.
+- `val_kl`: mean KL(target || p_model) on val. Lower is better.
+- `val_acc`: fraction of val examples where the argmax of the model
+  distribution equals the argmax of the target. Higher is better.
+- `val_ece`: equal-mass-binned expected calibration error against the sampled
+  outcomes in `val_outcome.bin`. Lower is better.
+- `latency_ms`: mean milliseconds for a batch-1 forward pass over 100
+  iterations. Lower is better. Target below 50 ms.
+
+A change is kept only if it improves val_nll without materially regressing
+val_brier, val_kl, val_acc, or val_ece.
 
 **Fixed time budget: 300 seconds of training** (wall clock, excluding build
 and data loading). Every experiment trains for exactly 300 seconds regardless
 of model size or architecture. This makes results directly comparable.
 
 **VRAM** is a soft constraint. Modest increases are acceptable for meaningful
-gains. Do not blow up memory dramatically.
+gains. Do not increase memory use dramatically.
 
 **Simplicity criterion.** All else equal, simpler is better. A 0.001 improvement
 that adds 50 lines of hacky CUDA is probably not worth it. A 0.001 improvement
-from deleting code is definitely worth it. An improvement of ~0 with much
+from deleting code is definitely worth it. An improvement near zero with much
 simpler code is worth keeping.
 
-**Timeout.** Each run should take ~5 minutes of training plus ~2-3 minutes of
-build and data loading. If a run exceeds 15 minutes total, kill it and treat
-it as a failure.
+**Timeout.** Each run should take about 5 minutes of training plus 2 to 3
+minutes of build and data loading. If a run exceeds 15 minutes total, kill it
+and treat it as a failure.
 
-**Crashes.** If a run crashes (OOM, bug, etc.): if it is a dumb bug (typo,
-missing include, wrong dimension), fix it and re-run. If the idea itself is
-broken, log `crash` in the TSV, revert, and move on.
+**Crashes.** If a run crashes with an OOM or a bug, check the cause. If it is a
+dumb bug (typo, missing include, wrong dimension), fix it and re-run. If the
+idea itself is broken, log `crash` in the TSV, revert, and move on.
 
 **NEVER STOP.** Once the loop begins, do NOT pause to ask the human if you
-should continue. Do NOT ask "should I keep going?". The human expects you to
-run indefinitely until manually stopped. If you run out of ideas, think harder:
-re-read the in-scope files, try combining previous near-misses, try radical
-architectural changes, optimize kernels, change the optimizer.
+should continue. Do NOT ask the human whether to keep going. The human expects
+you to run indefinitely until manually stopped. If you run out of ideas, think
+harder: re-read the in-scope files, try combining previous near-misses, try
+radical architectural changes, optimize kernels, change the optimizer.
 
 ## Idea queue (things to try, in rough priority order)
 
-Baseline first: run the unmodified `src/model.cu` to establish the baseline
-val_action_ce. Then try:
+### Phase 0: deterministic reductions (prerequisite, do first)
 
-### Architecture
-- Replace learned positional embeddings with RoPE (rotary position embeddings).
-- Replace RMSNorm with LayerNorm, or vice versa. Try pre-norm vs post-norm.
-- Try SwiGLU vs GeLU vs ReLU vs SiLU in the MLP.
-- Try grouped-query attention (GQA): fewer KV heads than Q heads.
-- Try sliding window attention (local + global layers).
-- Try value residual connections (ResFormer-style value embeddings).
-- Try deeper/narrower vs shallower/wider. Change d_model, n_layers, n_heads.
-- Try tying the LM head weight with the token embedding.
-- Try adding a reward-conditioning token (Decision Transformer style).
+The gridworld stack showed about 40% run-to-run variance from atomicAdd
+ordering. No comparison is trustworthy until this is fixed.
 
-### Optimizer
-- Replace AdamW with Muon (Newton-Schulz orthogonalized momentum) for the
-  hidden matrices, keep AdamW for embeddings and norms.
-- Try different learning rates, warmup schedules, cosine decay.
-- Try gradient clipping at different thresholds.
-- Try different weight decay values, or decoupled vs coupled.
+- Replace every atomicAdd accumulation in the backward kernels (RMSNorm weight
+  grad, embedding backward, attention backward for keys and values, loss
+  accumulators) with a deterministic fixed-order reduction. Use per-block
+  shared-memory partials plus a fixed-order cross-block reduce, or
+  single-block-per-row designs.
+- Zero-init the grad buffers every step. Verify all paths.
+- Verify bit-identical repeated runs with the same seed before any other
+  experiment.
 
-### Kernels (performance = more steps in the same 300s = lower loss)
-- Fuse RMSNorm + residual into one kernel.
-- Fuse the QKV projection into a single matmul.
+### Baseline
+
+Run the unmodified post-pivot `src/model.cu` to establish the baseline val_nll
+and latency_ms. Record the seed, config, and GPU model.
+
+### Architecture sweeps
+
+- Sweep d_model, n_layers, n_heads, and d_ff. Try deeper narrow models and
+  shallower wide models.
+- Sweep the alternating attention pattern. The starting point is full attention
+  every 3rd layer and a sliding window of 128 elsewhere. Try full attention
+  every 2nd layer, every 4th layer, and window sizes 64 and 256.
+- Sweep the RoPE base. The default is 10000. Try 5000 and 50000.
+- Readout variants: [DECIDE] position readout (current), mean pool over the
+  option token positions, last-token readout.
+- Encoding probe: compare listwise encoding (options jointly in one sequence,
+  current) with independent per-option encoding. Independent per-option
+  scoring can violate independence from irrelevant alternatives (IIA), where a
+  decoy option changes the relative probabilities of the other options.
+- Compare pre-RMSNorm with post-norm. Compare SwiGLU with GeLU in the MLP.
+- Try grouped-query attention: fewer KV heads than Q heads.
+- Try value residual connections: each layer's value vector also feeds the
+  residual stream.
+
+### Calibration methods
+
+The cal split (5,000 examples, seed 456) exists for this work. Use it.
+
+- Temperature scaling: fit a single T >= 1 on the cal split and apply it to
+  the val logits. Try per-question-type temperatures.
+- Try the Brier auxiliary loss during training (flag-gated, default off).
+- Try a calibration loss during training, such as an ECE-style auxiliary term
+  on the sampled outcomes.
+- Try conformal prediction on the cal split.
+- Try prior correction: adjust the logits by the empirical option-index
+  frequency in the train split.
+
+### Latency work (target: latency_ms below 50)
+
 - Write a flash-attention-style kernel (tiled, online softmax) to replace the
   materialize-then-softmax attention.
-- Use tensor cores (WMMA/MMA instructions) for the matmuls.
-- Fuse SwiGLU (gate * up + silu) into one kernel.
+- Use tensor cores (WMMA/MMA instructions) for the matmuls. On gridworld, FP16
+  gave 2.56x throughput but fed overfitting. Retest on this task with soft
+  targets and strong weight decay.
+- Fuse the QKV projection into a single matmul. Fuse RMSNorm plus residual
+  into one kernel. Fuse SwiGLU into one kernel.
+- Try FP16/BF16 activations with FP32 master weights.
 - Overlap data loading with compute (double buffering).
-- Try FP16/BF16 for activations (keep FP32 master weights).
+- Optimize the batch-1 shape directly. The latency_ms metric measures a
+  batch-1 forward pass.
 
-### Training
-- Try different batch sizes (larger batch = fewer steps but more stable).
-- Try gradient accumulation.
-- Try different sequence lengths.
-- Try curriculum: start with short episodes, increase length.
+### Optimizer and training
+
+The starting constants come from gridworld: Muon+AdamW hybrid, muon_lr 0.0025,
+Muon-matrices weight decay 0.5, AdamW lr 3e-4 with weight decay 0.1. Retune
+them on this task.
+
+- Sweep muon_lr and weight decay. On gridworld, strong weight decay was the
+  first win and overfitting was the core problem. Regularization is the
+  expected winning direction here too.
+- Dropout hurt badly on gridworld. Retest only in combination with other
+  regularization.
+- Warmup plus cosine decay undertrained on gridworld in the fixed 300 second
+  budget. Prefer constant or short-warmup schedules.
+- Sweep the batch size and try gradient accumulation.
+- Try gradient clipping at different thresholds.
 
 ## Output format
 
 The training script prints this at the end:
 
 ```
-val_action_ce:    1.234567
-val_all_ce:       0.987654
-acc:              0.456789
+val_nll:          0.123456
+val_brier:        0.012345
+val_kl:           0.001234
+val_acc:          0.876543
+val_ece:          0.012345
+latency_ms:       12.3
 training_seconds: 300.2
 total_seconds:    312.5
 peak_vram_mb:     1234.5
@@ -168,7 +274,7 @@ num_steps:        1234
 num_params_M:     12.3
 ```
 
-Extract the key metric with:
+Extract the key metrics with:
 ```
-grep "^val_action_ce:" run.log
+grep -E "^(val_nll|val_brier|val_kl|val_acc|val_ece|latency_ms):" run.log
 ```
