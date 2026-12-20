@@ -27,7 +27,11 @@
 // CUDA kernels — forward pass
 // ---------------------------------------------------------------------------
 
-// Embedding: out[i,d] = tok_emb[token[i],d] + pos_emb[pos[i],d]
+// Embedding: out[i,d] = tok_emb[token[i],d]
+// ALiBi experiment: learned absolute position embeddings are dropped; position
+// information is injected via the fixed ALiBi attention bias in
+// attn_scores_kernel instead. pos_emb param is kept in the signature/layout
+// (unused) so parameter offsets and init RNG sequence stay identical.
 __global__ void embed_forward_kernel(const uint8_t* tokens, const int32_t* lens,
                                      const float* tok_emb, const float* pos_emb,
                                      float* out, int B, int T, int d) {
@@ -41,7 +45,7 @@ __global__ void embed_forward_kernel(const uint8_t* tokens, const int32_t* lens,
         return;
     }
     int tok = tokens[idx];
-    out[idx * d + i] = tok_emb[tok * d + i] + pos_emb[t * d + i];
+    out[idx * d + i] = tok_emb[tok * d + i];
 }
 
 // RMSNorm: y[r,i] = x[r,i] / rms(x[r,:]) * w[i]
@@ -98,7 +102,12 @@ __global__ void matmul_kernel(const float* A, const float* B, float* C,
 }
 
 // Attention scores: scores[b,h,t1,t2] = q[b,t1,h,:] @ k[b,t2,h,:]^T / sqrt(dh)
-// With causal mask (t2 > t1 → -inf) and padding mask (t >= len → -inf)
+//   - slope_h * (t1 - t2)   [ALiBi bias]
+// With causal mask (t2 > t1 → -inf) and padding mask (t >= len → -inf).
+// ALiBi: fixed per-head linear penalty on key distance (t2 <= t1 in the valid
+// branch). slope_h = 2^(-8*(h+1)/H); for H=4: 0.25, 0.0625, 0.015625,
+// 0.00390625. The bias is a constant (no parameters, independent of q/k), so
+// the backward pass needs no changes.
 __global__ void attn_scores_kernel(const float* q, const float* k, float* scores,
                                     const int32_t* lens, int B, int T, int H, int dh) {
     int t2 = blockIdx.x * blockDim.x + threadIdx.x;
@@ -118,7 +127,8 @@ __global__ void attn_scores_kernel(const float* q, const float* k, float* scores
     for (int i = 0; i < dh; i++) {
         sum += q[(b * T + t1) * d + h * dh + i] * k[(b * T + t2) * d + h * dh + i];
     }
-    s[t1 * T + t2] = sum / sqrtf((float)dh);
+    float slope = powf(2.0f, -8.0f * (float)(h + 1) / (float)H);
+    s[t1 * T + t2] = sum / sqrtf((float)dh) - slope * (float)(t1 - t2);
 }
 
 // Causal softmax over rows of scores[bh, T, T] → probs[bh, T, T]
@@ -455,7 +465,9 @@ __global__ void attn_backward_kernel(const float* probs, const float* q, const f
     }
 }
 
-// Embedding backward: scatter-add gradients into tok_emb and pos_emb.
+// Embedding backward: scatter-add gradients into tok_emb.
+// ALiBi experiment: pos_emb is unused in the forward pass, so it receives no
+// gradient here (d_pos_emb param kept in signature, unused).
 __global__ void embed_backward_kernel(const uint8_t* tokens, const int32_t* lens,
                                        const float* dx, float* d_tok_emb, float* d_pos_emb,
                                        int B, int T, int d) {
@@ -468,7 +480,6 @@ __global__ void embed_backward_kernel(const uint8_t* tokens, const int32_t* lens
     int tok = tokens[idx];
     float g = dx[idx * d + i];
     atomicAdd(&d_tok_emb[tok * d + i], g);
-    atomicAdd(&d_pos_emb[t * d + i], g);
 }
 
 // AdamW optimizer step.
