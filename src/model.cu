@@ -1050,7 +1050,7 @@ public:
 
     void step(float lr) override {
         adam_step_++;
-        const float beta1 = 0.9f, beta2 = 0.95f, eps = 1e-8f, wd = 0.1f;
+        const float beta1 = 0.9f, beta2 = 0.95f, eps = 1e-8f, wd = 0.5f;  // experiment: stronger weight decay (overfitting fix)
         float bc1 = 1.0f - std::pow(beta1, adam_step_);
         float bc2 = 1.0f - std::pow(beta2, adam_step_);
         int n = num_params;
