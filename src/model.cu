@@ -74,15 +74,21 @@ __global__ void rmsnorm_forward_kernel(const float* x, const float* w, float* y,
     }
 }
 
-// QK-norm forward (parameter-free): normalize each row of length dh to unit RMS.
-//   y[r,i] = x[r,i] / sqrt(mean(x[r,:]^2) + 1e-6)
+// QK-norm forward with learnable per-channel scale: normalize each row of
+// length dh to unit RMS, then multiply by a learned scale vector.
+//   y[r,i] = x[r,i] * rstd * scale[h*dh + i],  rstd = 1/sqrt(mean(x[r,:]^2)+1e-6)
 // Applied to the q,k buffers, where each (b,t,h) head slice is a contiguous row
-// of dh floats (d = H*dh, so row r = (b*T+t)*H + h starts at offset r*dh).
-__global__ void qk_norm_forward_kernel(const float* x, float* y, int rows, int dh) {
+// of dh floats (d = H*dh, so row r = (b*T+t)*H + h starts at offset r*dh, and
+// h = r % H). scale is a [d_model] vector per layer (per q and per k), indexed
+// by the global channel h*dh+i; initialized to 1.0 so this matches the
+// parameter-free variant at step 0.
+__global__ void qk_norm_forward_kernel(const float* x, const float* scale, float* y,
+                                       int rows, int dh, int H) {
     int r = blockIdx.x;
     if (r >= rows) return;
     const float* xr = &x[r * dh];
     float* yr = &y[r * dh];
+    const float* sr = &scale[(r % H) * dh];
     float ss = 0.0f;
     for (int i = threadIdx.x; i < dh; i += blockDim.x) {
         ss += xr[i] * xr[i];
@@ -96,7 +102,7 @@ __global__ void qk_norm_forward_kernel(const float* x, float* y, int rows, int d
     }
     float rstd = rsqrtf(ss_shared[0] / dh + 1e-6f);
     for (int i = threadIdx.x; i < dh; i += blockDim.x) {
-        yr[i] = xr[i] * rstd;
+        yr[i] = xr[i] * rstd * sr[i];
     }
 }
 
@@ -330,24 +336,30 @@ __global__ void rmsnorm_backward_kernel(const float* x, const float* w, const fl
     }
 }
 
-// QK-norm backward (parameter-free RMSNorm backward, no weight term).
-// Converts gradients w.r.t. the NORMALIZED row (dy) into gradients w.r.t. the
-// RAW row (x, saved from forward):
-//   dx[r,i] = rstd * (dy[r,i] - x[r,i] * rstd^2/dh * sum_j(dy[r,j]*x[r,j]))
-//   rstd = 1/sqrt(mean(x[r,:]^2) + 1e-6)
-// Same math as rmsnorm_backward_kernel with w == 1 and no dw output.
-__global__ void qk_norm_backward_kernel(const float* x, const float* dy, float* dx,
-                                        int rows, int dh) {
+// QK-norm backward with learnable per-channel scale.
+// Forward was y[r,i] = x[r,i] * rstd * s[h*dh+i] with s the learned scale and
+// rstd = 1/sqrt(mean(x[r,:]^2) + 1e-6). Converts gradients w.r.t. the
+// NORMALIZED+scaled row (dy) into gradients w.r.t. the RAW row (x, saved from
+// forward) and accumulates gradients for the scale itself:
+//   dx[r,i]      = rstd * dy[r,i] * s[i] - x[r,i] * rstd^3/dh * sum_j(dy[r,j]*s[j]*x[r,j])
+//   d_scale[ch] += sum over rows of dy[r,i] * x[r,i] * rstd   (atomicAdd)
+// Same weighted math as rmsnorm_backward_kernel with w -> s and d -> dh, plus
+// per-head channel indexing (row r belongs to head h = r % H).
+__global__ void qk_norm_backward_kernel(const float* x, const float* scale,
+                                        const float* dy, float* dx, float* d_scale,
+                                        int rows, int dh, int H) {
     int r = blockIdx.x;
     if (r >= rows) return;
     const float* xr = &x[r * dh];
     const float* dyr = &dy[r * dh];
     float* dxr = &dx[r * dh];
+    const float* sr = &scale[(r % H) * dh];
+    float* dsr = &d_scale[(r % H) * dh];
     float ss = 0.0f;
     float dot = 0.0f;
     for (int i = threadIdx.x; i < dh; i += blockDim.x) {
         ss += xr[i] * xr[i];
-        dot += dyr[i] * xr[i];
+        dot += dyr[i] * sr[i] * xr[i];
     }
     __shared__ float ss_shared[256];
     __shared__ float dot_shared[256];
@@ -364,7 +376,8 @@ __global__ void qk_norm_backward_kernel(const float* x, const float* dy, float* 
     float rstd = rsqrtf(ss_shared[0] / dh + 1e-6f);
     float coeff = rstd * rstd * rstd / dh * dot_shared[0];
     for (int i = threadIdx.x; i < dh; i += blockDim.x) {
-        dxr[i] = rstd * dyr[i] - coeff * xr[i];
+        dxr[i] = rstd * dyr[i] * sr[i] - coeff * xr[i];
+        atomicAdd(&dsr[i], dyr[i] * xr[i] * rstd);
     }
 }
 
@@ -579,6 +592,9 @@ public:
     std::vector<int> off_ln1_, off_q_, off_k_, off_v_, off_out_;
     std::vector<int> off_ln2_, off_gate_, off_up_, off_down_;
     int off_ln_final_, off_lm_head_;
+    // Learnable QK-norm scale offsets: one [d_model] vector per layer for q
+    // and one for k, laid out after all cfg.num_params() parameters.
+    std::vector<int> off_qkscale_q_, off_qkscale_k_;
 
     // Activation buffers (device)
     int max_bt_ = 0;
@@ -653,7 +669,6 @@ public:
 
     void init(const ModelConfig& cfg, uint64_t seed) override {
         config = cfg;
-        num_params = cfg.num_params();
         int d = cfg.d_model, ff = cfg.d_ff, V = cfg.vocab_size;
         int T = cfg.max_seq_len, L = cfg.n_layers;
 
@@ -677,6 +692,18 @@ public:
         }
         off_ln_final_ = off; off += d;
         off_lm_head_ = off; off += d * V;
+
+        // New learnable QK-norm scale parameters, appended after the standard
+        // layout. ModelConfig::num_params() does not know about these, so we
+        // extend the offsets and set num_params ourselves. zero_grad/step/
+        // save/load all derive from num_params and these offsets, so they
+        // cover the new vectors automatically.
+        off_qkscale_q_.resize(L); off_qkscale_k_.resize(L);
+        for (int l = 0; l < L; l++) {
+            off_qkscale_q_[l] = off; off += d;
+            off_qkscale_k_[l] = off; off += d;
+        }
+        num_params = off;  // cfg.num_params() + 2 * L * d
 
         // Initialize parameters on host, then copy to device
         std::vector<float> host_params(num_params);
@@ -703,6 +730,15 @@ public:
         }
         for (int i = 0; i < d; i++) host_params[off_ln_final_ + i] = 1.0f;
         for (int i = 0; i < d * V; i++) host_params[off_lm_head_ + i] = rng.next_normal() * emb_std;
+        // QK-norm scales init to 1.0 (no RNG draws, so every other parameter
+        // keeps the exact same value as the parameter-free variant and the
+        // step-0 forward pass is identical to it).
+        for (int l = 0; l < L; l++) {
+            for (int i = 0; i < d; i++) {
+                host_params[off_qkscale_q_[l] + i] = 1.0f;
+                host_params[off_qkscale_k_[l] + i] = 1.0f;
+            }
+        }
 
         allocate_buffer(d_params_, num_params);
         allocate_buffer(d_grads_, num_params);
@@ -856,8 +892,9 @@ public:
             matmul_kernel<<<grid_matmul, block_matmul>>>(d_ln1_, d_params_ + off_k_[l], d_k_, bt, d, d);
             matmul_kernel<<<grid_matmul, block_matmul>>>(d_ln1_, d_params_ + off_v_[l], d_v_act_, bt, d, d);
 
-            // QK-norm (parameter-free): save raw q,k for backward, then
-            // normalize each (b,t,h) row to unit RMS into d_qn_/d_kn_.
+            // QK-norm (learnable per-channel scale, init 1.0): save raw q,k
+            // for backward, then normalize each (b,t,h) row to unit RMS and
+            // apply the learned scale into d_qn_/d_kn_.
             if (need_backward) {
                 CUDA_CHECK(cudaMemcpy(d_q_raw_, d_q_, bt * d * sizeof(float),
                                       cudaMemcpyDeviceToDevice));
@@ -867,8 +904,10 @@ public:
             int qk_rows = bt * H;  // one row per (b,t,h), each dh floats contiguous
             dim3 grid_qk(qk_rows);
             dim3 block_qk(256);
-            qk_norm_forward_kernel<<<grid_qk, block_qk>>>(d_q_, d_qn_, qk_rows, dh);
-            qk_norm_forward_kernel<<<grid_qk, block_qk>>>(d_k_, d_kn_, qk_rows, dh);
+            qk_norm_forward_kernel<<<grid_qk, block_qk>>>(
+                d_q_, d_params_ + off_qkscale_q_[l], d_qn_, qk_rows, dh, H);
+            qk_norm_forward_kernel<<<grid_qk, block_qk>>>(
+                d_k_, d_params_ + off_qkscale_k_[l], d_kn_, qk_rows, dh, H);
 
             // Attention scores (computed on the normalized q,k)
             dim3 block_scores(16, 16);
@@ -1088,15 +1127,18 @@ public:
                 d_probs_, d_qn_, d_kn_, d_v_act_, d_g_attn_out_,
                 d_g_q_, d_g_k_, d_g_v_, d_lens_, B, T, H, dh);
 
-            // QK-norm backward: convert gradients w.r.t. normalized q,k into
-            // gradients w.r.t. the raw q,k (saved in d_q_raw_/d_k_raw_).
+            // QK-norm backward: convert gradients w.r.t. normalized+scaled
+            // q,k into gradients w.r.t. the raw q,k (saved in d_q_raw_/
+            // d_k_raw_) and accumulate scale gradients into d_grads_.
             int qk_rows = bt * H;
             dim3 grid_qk_bwd(qk_rows);
             dim3 block_qk_bwd(256);
             qk_norm_backward_kernel<<<grid_qk_bwd, block_qk_bwd>>>(
-                d_q_raw_, d_g_q_, d_g_q_raw_, qk_rows, dh);
+                d_q_raw_, d_params_ + off_qkscale_q_[l], d_g_q_, d_g_q_raw_,
+                d_grads_ + off_qkscale_q_[l], qk_rows, dh, H);
             qk_norm_backward_kernel<<<grid_qk_bwd, block_qk_bwd>>>(
-                d_k_raw_, d_g_k_, d_g_k_raw_, qk_rows, dh);
+                d_k_raw_, d_params_ + off_qkscale_k_[l], d_g_k_, d_g_k_raw_,
+                d_grads_ + off_qkscale_k_[l], qk_rows, dh, H);
 
             // d_ln1 = d_q_raw @ q_proj^T + d_k_raw @ k_proj^T + d_v @ v_proj^T
             matmul_backward_a_kernel<<<grid_mba_d, block_matmul>>>(d_g_q_raw_,
