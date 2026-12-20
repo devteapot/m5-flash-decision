@@ -87,7 +87,9 @@ def run_experiment(command: str, files_blob: bytes, want_checkpoint: bool) -> in
             with open(ckpt, "rb") as f:
                 data = f.read()
             print("CHECKPOINT_B64_START", flush=True)
-            print(base64.b64encode(data).decode(), flush=True)
+            b64 = base64.b64encode(data).decode()
+        for i in range(0, len(b64), 100):
+            print(b64[i:i+100], flush=True)
             print("CHECKPOINT_B64_END", flush=True)
 
     return result.returncode

@@ -22,3 +22,7 @@ a111885	2.221281	2.237582	0.173891	1.0	diagnostic	FP16 tensor-core WMMA matmuls 
 558c718	1.552471	1.925677	0.331269	1.0	discard	wd 1.5 sweep (too strong; wd 1.0 is AdamW optimum)
 842953a	1.555773	2.011758	0.309598	1.0	discard	wd 2.0 sweep (too strong)
 33239a5	0.756381	0.958540	0.715170	1.0	keep	Muon lr0.005 + decoupled wd 0.5 on Muon matrices via pool — NEW BEST, optimizer+regularization combo
+4840faa	0.455288	0.589670	0.819401	1.0	keep	muon_lr 0.0025 via pool — NEW BEST (lower Muon lr + wd0.5); wall-clock variance caveat: re-confirm
+f4c00f8	0.586245	0.763738	0.778122	1.0	keep	Muon-matrices wd 1.0 via pool — beats wd0.5 cell (0.7564); sweep direction: stronger Muon wd helps
+e025361	1.532087	1.880515	0.346749	1.0	discard	muon_lr 0.01 (too high; 0.005 and 0.0025 are the live range)
+dfa5d9a	0.628903	0.820897	0.742518	1.0	diagnostic	re-confirm run of Muon+wd0.5 winner on Modal direct (3007 steps vs 2850): 0.6289 vs 0.7564 — wall-clock step variance ~15 percent; leaderboard needs step-count awareness
