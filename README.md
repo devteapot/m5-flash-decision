@@ -1,20 +1,38 @@
 # m5-flash-decision
 
-This repo runs an autonomous research loop for a decision-model transformer. A decision model is a causal transformer over observation and action sequences. The model is written from scratch in plain CUDA and C++, with no deep-learning framework. It trains on a synthetic gridworld task. The goal is to predict expert actions from observation history. The loop follows the karpathy/autoresearch pattern.
+This repo runs an autonomous research loop for a Jev-style decision model. The
+model takes an unstructured state, a structured question, and an ordered list of
+K options, and returns a calibrated probability distribution over the options in
+one forward pass. It is written from scratch in plain CUDA and C++, with no
+deep-learning framework. It trains on a synthetic decision task where the exact
+Bayes posterior over the options is the training target, so calibration is
+measurable against ground truth. The loop follows the karpathy/autoresearch
+pattern.
 
 ## How the loop works
 
-`program.md` holds the instructions for the research agent. `src/model.cu` is the only file the agent edits. `prepare.py`, `src/train.cpp`, and `src/infer.cpp` are fixed infrastructure.
+`program.md` holds the instructions for the research agent. `src/model.cu` is
+the only file the agent edits. `prepare.py`, `src/train.cpp`, and
+`src/infer.cpp` are fixed infrastructure.
 
 Each experiment follows the same steps:
 
 1. The agent edits `src/model.cu` and commits the change.
-2. A rented GPU from Modal or Colab trains the model for a fixed budget of 300 seconds.
-3. The training script prints metrics. The key metric is `val_action_ce`, cross-entropy on action tokens over a held-out validation set. Lower is better.
-4. The agent appends a row to `results.tsv`.
-5. The commit stays if `val_action_ce` improved. If not, the agent reverts it with `git reset --hard HEAD~1`.
+2. A rented GPU from Modal or Colab trains the model for a fixed budget of 300
+   seconds.
+3. The training script prints metrics. The primary metric is `val_nll`, the
+   soft-target cross-entropy between the model distribution and the exact Bayes
+   posterior on a held-out validation split. Lower is better.
+4. The agent appends a row to `results-jev.tsv`.
+5. The commit stays if `val_nll` improved. If not, the agent reverts it with
+   `git reset --hard HEAD~1`.
 
-`val_all_ce` and `acc` are secondary metrics. They add context but do not drive keep or revert decisions. The fixed budget makes results comparable across model sizes. Faster kernels fit more training steps into the same 300 seconds.
+`val_brier`, `val_kl`, `val_acc`, `val_ece`, and `latency_ms` are secondary
+metrics. A change is kept only if it improves `val_nll` without materially
+regressing them. The fixed budget makes results comparable across model sizes.
+Faster kernels fit more training steps into the same 300 seconds. Every
+experiment runs at least 3 paired seeds, because single-run deltas below 0.05
+NLL are noise.
 
 ## Files
 
@@ -23,32 +41,74 @@ Only `src/model.cu` changes during the loop. Every other file is fixed.
 | File | Role |
 | --- | --- |
 | `program.md` | Instructions for the research agent |
-| `prepare.py` | Dataset generation and metric definition |
+| `docs/implementation-spec.md` | Authoritative interface contract for the current target |
+| `docs/pivot-jev-style.md` | Design rationale for the pivot |
+| `prepare.py` | Dataset generation and target computation |
 | `src/model.cu` | Model architecture, CUDA kernels, optimizer |
-| `src/model_cpu.cpp` | CPU reference model with the same interface |
 | `src/model.h` | Model config struct and interface |
 | `src/train.cpp` | Training loop driver, eval, metric output |
 | `src/infer.cpp` | Inference driver, loads weights and runs forward |
-| `src/common.h` | Tensor utilities, random, timing |
+| `src/common.h` | Tensor utilities, dataset loader, random, timing |
+| `src/model_cpu.cpp` | CPU reference model. Gridworld-specific. The port to the current target is unresolved |
 | `CMakeLists.txt` | Build config. Uses CUDA when nvcc exists, else the CPU reference |
 | `modal_run.py` | Build and train on a Modal GPU |
 | `colab_run.py` | Build and train on a Colab GPU |
-| `results.tsv` | Experiment log, one row per run. Gitignored |
+| `pool/pool.py` | File-based GPU job queue |
+| `results-jev.tsv` | Experiment log for the current target, one row per run. Gitignored |
+| `results.tsv` | Gridworld experiment history. Frozen |
+
+## The model
+
+The model is a bidirectional transformer encoder. Each example is a single
+token sequence: `[CLS] state [SEP] question [SEP] option 1 [SEP] ... option K
+[DECIDE] [PAD]`. All positions attend to all positions within the valid length.
+Position encoding is RoPE. Attention alternates by layer. Every 3rd layer uses
+full attention, and the others use a sliding window of 128. The hidden state at
+the [DECIDE] position feeds a linear head that emits K_MAX logits. Logits beyond
+the example's K are masked, and softmax over the K options gives the output
+distribution. The options are encoded listwise, jointly in one sequence, not as
+independent per-option passes.
 
 ## The dataset
 
-`prepare.py` generates the dataset. The task is a partially observable gridworld. An agent crosses an 8x8 grid with random walls. It starts at a random cell and moves to a random goal. The expert policy takes the shortest path, found by breadth-first search. Each episode becomes a token sequence of observation and action tokens.
+`prepare.py` generates the dataset. Each example is a synthetic decision
+problem. K options (2 to 8) each have a latent quality score drawn from
+Uniform(0,1). Each option emits 2 to 4 observed attributes. Each observed value
+is the latent score plus Gaussian noise, with sigma between 0.05 and 0.5 per
+example. The state text describes the situation and lists the per-option
+attributes. The question text asks for the best option. The target is the exact
+Bayes posterior over which option has the highest latent score, computed by
+numerical quadrature. prepare.py also stores the argmax label and one sampled
+outcome per example for the calibration metrics.
 
-Each timestep takes 6 tokens: `[agent_x, agent_y, goal_x, goal_y, walls_bitmap, action]`. Coordinates run from 0 to 7. The walls bitmap holds 4 bits, one per direction. A set bit means a wall or the grid edge lies in that direction. Action tokens carry an offset of 128, so they stay apart from observation bytes. The four actions are up, right, down, and left, with ids 0 to 3. A sequence starts with BOS=255, ends with EOS=254, and pads to 256 tokens with PAD=253. The vocab size is 256. The split is 20,000 train episodes and 2,000 validation episodes.
+Files in `data/`: `vocab.json` (token to id mapping), `train_tokens.bin` and
+`val_tokens.bin` (uint16 little-endian token ids as flat arrays),
+`train_len.bin` and `val_len.bin` (int32 valid sequence lengths),
+`train_target.bin` and `val_target.bin` (float32 target distributions,
+row-padded to K_MAX = 8), `train_k.bin` and `val_k.bin` (int32 option counts),
+`train_outcome.bin` and `val_outcome.bin` (int32 sampled outcomes), and
+`meta.json` (vocab size, sequence length, split sizes, special token ids,
+generator seed). The same files exist with a `cal_` prefix for the calibration
+split. Sequences pad to 256 tokens. The splits are 50,000 train examples (seed
+42), 5,000 validation examples (seed 123), and 5,000 calibration examples (seed
+456). The calibration split is held out for temperature scaling and conformal
+work.
 
 ## Quick start
 
 Run these from the repo root.
 
-Generate the dataset. It runs on CPU and takes about a minute. Skip this step if `data/` already exists.
+Generate the dataset. The generator runs on CPU and writes `data/`. Skip this
+step if `data/` already exists.
 
 ```bash
 python3 prepare.py
+```
+
+Verify the build on a Modal GPU without training:
+
+```bash
+python3 modal_run.py --build-only
 ```
 
 Train on a Modal GPU:
@@ -63,13 +123,21 @@ Or train on a Colab GPU:
 python3 colab_run.py --gpu T4
 ```
 
-Smoke test on local CPU. CMake falls back to `src/model_cpu.cpp` when nvcc is absent:
+Or submit a run to the local GPU pool:
 
 ```bash
-cmake -B build && cmake --build build -j8 && ./build/train --data data --time-budget 60 --d-model 64 --n-layers 2 --d-ff 256 --n-heads 4 --seq-len 128 --batch-size 8
+python3 pool/pool.py submit --worktree . --desc "baseline"
 ```
 
-The smoke test writes `checkpoint.bin` in the repo root. Git ignores it.
+A short smoke run uses a reduced time budget:
+
+```bash
+python3 modal_run.py --gpu T4 --time-budget 60
+```
+
+A local CPU smoke test needs a CPU reference implementation of the current
+architecture. That port is unresolved, so use the GPU build check and the short
+smoke run above for verification until it lands.
 
 ## Requirements
 
@@ -79,13 +147,23 @@ You need these tools on the machine that launches runs:
 - cmake 3.18 or newer.
 - A C++17 compiler.
 
-For Colab, authenticate once with `colab --auth=adc new -s setup`. You do not need a local GPU. GPU runs happen on Modal or Colab.
+For Colab, authenticate once with `colab --auth=adc new -s setup`. You do not
+need a local GPU. GPU runs happen on Modal or Colab.
 
 ## Current status
 
-Some parts are verified. Others are not.
+The repo is mid-pivot from the gridworld target to the Jev-style decision
+target. The interface contract is `docs/implementation-spec.md`.
 
-- The CPU reference stack in `src/model_cpu.cpp` is verified. The smoke test above reaches `val_action_ce` 1.30 and `acc` 0.48 after 60 seconds on this machine.
-- The CUDA model in `src/model.cu` is not verified. It was written fast and has never compiled. Fixes are in progress.
-- `modal_run.py` and `colab_run.py` are untested. `colab_run.py` does not yet pass `--auth=adc` to the colab CLI.
-- The dataset in `data/` is already generated.
+- The gridworld stack is verified history. The best gridworld run reached
+  `val_action_ce` 0.3225 and `acc` 0.8777. See `results.tsv` for the full log.
+- The dataset generator, model, and training driver for the current target are
+  defined by the spec. Verification runs through GPU jobs in the pool after
+  integration.
+- The CPU reference in `src/model_cpu.cpp` is gridworld-specific. A CPU path
+  for the current architecture is unresolved.
+- `results-jev.tsv` starts with the header row only. The first baseline run of
+  the current target has not happened yet.
+- `modal_run.py` and `colab_run.py` do not yet pass a `--seed` argument through
+  to the training script. The multi-seed evaluation protocol needs this. See
+  `docs/interface-changes.md`.
