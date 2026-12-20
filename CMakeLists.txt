@@ -23,19 +23,23 @@ if(CMAKE_CUDA_COMPILER)
     add_executable(train src/train.cpp)
     target_link_libraries(train PRIVATE model_impl)
 
-    add_executable(infer src/infer.cpp)
-    target_link_libraries(infer PRIVATE model_impl)
+    # infer.cpp is gridworld-v1 only; excluded from the Jev build (IC-3)
+    # add_executable(infer src/infer.cpp)
+    # target_link_libraries(infer PRIVATE model_impl)
 else()
     message(STATUS "CUDA not found, building CPU reference implementation")
 
+    # model_cpu.cpp is gridworld-v1 only; no CPU model for Jev yet (IC-3)
+    message(WARNING "CPU build has no Jev model implementation; GPU required")
     add_library(model_impl STATIC src/model_cpu.cpp)
     target_compile_options(model_impl PRIVATE -O2)
 
     add_executable(train src/train.cpp)
     target_link_libraries(train PRIVATE model_impl)
 
-    add_executable(infer src/infer.cpp)
-    target_link_libraries(infer PRIVATE model_impl)
+    # infer.cpp is gridworld-v1 only; excluded from the Jev build (IC-3)
+    # add_executable(infer src/infer.cpp)
+    # target_link_libraries(infer PRIVATE model_impl)
 endif()
 
 target_include_directories(train PRIVATE src)
