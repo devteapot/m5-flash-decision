@@ -43,4 +43,4 @@ else()
 endif()
 
 target_include_directories(train PRIVATE src)
-target_include_directories(infer PRIVATE src)
+# target_include_directories(infer PRIVATE src)  # infer excluded (IC-3)
