@@ -174,6 +174,10 @@ def worker_loop(worker_id, provider, stop_flag):
                 with open(os.path.join(DONE, job["id"] + ".json"), "w") as f:
                     json.dump({**job, "worker": worker_id, "error": str(e),
                                "finished": time.time()}, f, indent=2)
+            try:
+                os.remove(dst)  # claim consumed; done/ holds the record
+            except OSError:
+                pass
             break  # rescan queue from the top after each job
         if not claimed_one:
             stop_flag.wait(5.0)
