@@ -1,18 +1,18 @@
 commit	val_action_ce	val_all_ce	acc	memory_gb	status	description
-c198ffd	1.096553	1.289953	0.572239	1.0	keep	baseline d_model=128 n_layers=4 d_ff=512 lr=3e-4 on Colab T4
-288fbf2	1.288166	1.858345	0.485552	1.0	discard	2x learning rate (destabilized training)
-0da8b17	1.305360	1.694471	0.464912	1.9	discard	bigger model 6.5M params (only 626 steps in budget, undertrained)
-132651d	1.593068	2.017181	0.352941	0.7	discard	smaller model 0.31M params (10249 steps but underfit)
-e86c3af	1.144145	1.371658	0.571723	1.0	discard	warmup200+cosine LR schedule (undertrains in fixed 300s budget)
-950126b	1.156140	1.295538	0.545408	1.0	discard	parallel softmax kernels (no step gain: matmuls are the bottleneck)
-10c9e16	2.206528	2.142131	0.279154	1.0	discard	ALiBi positions (diverged; task needs absolute position signal)
-c4185d2	1.456672	1.607197	0.398276	1.0	discard	batch-size 32 via pool on Modal (1745 steps, fewer steps did not pay off)
-2567855	1.407366	1.846803	0.438596	1.0	discard	parameter-free QK-norm (caps logit scale; learnable-scale variant untested)
-9dab7ee	1.325251	1.607197	0.455108	1.0	discard	lr 4e-4 probe via pool on Modal (baseline code; 3e-4 remains best)
-9dab7ee	1.146311	1.371658	0.547988	1.0	discard	lr 2e-4 probe via pool on Modal (baseline code; 3e-4 remains best)
-4cb15c0	1.489419	1.863855	0.329205	1.0	discard	learnable-scale QK-norm via pool (QK-norm direction now conclusively dead)
-9753c6f	1.090768	1.289953	0.578431	1.0	diagnostic	150s budget probe (1684 steps): converges by ~1700 steps, 300s slightly overfits — speedups wont help, regularization may
-9753c6f	2.162679	2.142131	0.269866	1.0	diagnostic	600s budget probe (6965 steps): severe overfitting — core problem is overfitting not speed; regularization is the winning direction
-fc4a7ac	2.052850	1.863855	0.299278	1.0	discard	Muon optimizer lr_muon=0.02 via pool (overfits faster; retry should combine with strong wd)
-93cdb27	1.423527	1.607197	0.426213	1.0	discard	weight decay 0.5 via pool (too strong; wd 0.1 baseline better)
-ad22dc4	1.385144	1.556796	0.462332	1.0	discard	Muon fix lr_muon=0.005 via pool (smooth but falls behind; Muon matrices had zero wd)
+9239d38	1.096553	1.289953	0.572239	1.0	keep	baseline d_model=128 n_layers=4 d_ff=512 lr=3e-4 on Colab T4
+288fbf2*	1.288166	1.858345	0.485552	1.0	discard	2x learning rate (destabilized training) [*pre-rewrite hash: commit was discarded via git reset before history rewrite]
+0da8b17*	1.305360	1.694471	0.464912	1.9	discard	bigger model 6.5M params (only 626 steps in budget, undertrained) [*pre-rewrite hash: commit was discarded via git reset before history rewrite]
+132651d*	1.593068	2.017181	0.352941	0.7	discard	smaller model 0.31M params (10249 steps but underfit) [*pre-rewrite hash: commit was discarded via git reset before history rewrite]
+498156c	1.144145	1.371658	0.571723	1.0	discard	warmup200+cosine LR schedule (undertrains in fixed 300s budget)
+3bc9121	1.156140	1.295538	0.545408	1.0	discard	parallel softmax kernels (no step gain: matmuls are the bottleneck)
+6d26c60	2.206528	2.142131	0.279154	1.0	discard	ALiBi positions (diverged; task needs absolute position signal)
+1c7195f	1.456672	1.607197	0.398276	1.0	discard	batch-size 32 via pool on Modal (1745 steps, fewer steps did not pay off)
+38c7c10	1.407366	1.846803	0.438596	1.0	discard	parameter-free QK-norm (caps logit scale; learnable-scale variant untested)
+126d6d2	1.325251	1.607197	0.455108	1.0	discard	lr 4e-4 probe via pool on Modal (baseline code; 3e-4 remains best)
+126d6d2	1.146311	1.371658	0.547988	1.0	discard	lr 2e-4 probe via pool on Modal (baseline code; 3e-4 remains best)
+b8e3c37	1.489419	1.863855	0.329205	1.0	discard	learnable-scale QK-norm via pool (QK-norm direction now conclusively dead)
+28a769a	1.090768	1.289953	0.578431	1.0	diagnostic	150s budget probe (1684 steps): converges by ~1700 steps, 300s slightly overfits — speedups wont help, regularization may
+28a769a	2.162679	2.142131	0.269866	1.0	diagnostic	600s budget probe (6965 steps): severe overfitting — core problem is overfitting not speed; regularization is the winning direction
+85d305d	2.052850	1.863855	0.299278	1.0	discard	Muon optimizer lr_muon=0.02 via pool (overfits faster; retry should combine with strong wd)
+2d1ebd4	1.423527	1.607197	0.426213	1.0	discard	weight decay 0.5 via pool (too strong; wd 0.1 baseline better)
+42c6442	1.385144	1.556796	0.462332	1.0	discard	Muon fix lr_muon=0.005 via pool (smooth but falls behind; Muon matrices had zero wd)

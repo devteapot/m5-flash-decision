@@ -13,3 +13,4 @@ pool/done/
 pool/logs/
 pool/daemon.log
 pool/daemon.pid
+.agents/skills/modal/references/
