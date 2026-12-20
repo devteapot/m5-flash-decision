@@ -8,7 +8,23 @@ Usage:
     python3 modal_run.py --gpu H100           # use a specific GPU
     python3 modal_run.py --time-budget 600    # custom time budget
     python3 modal_run.py --infer              # run inference instead of training
-    python3 modal_run.py --keep               # save checkpoint.bin locally
+    python3 modal_run.py --keep               # also download checkpoint.bin locally
+    python3 modal_run.py --max-steps 50       # short run (checkpoint still saved)
+    python3 modal_run.py --fetch-checkpoint ./checkpoint.bin   # download only
+    python3 modal_run.py --fetch-checkpoint ./ckpt.bin --remote-path RUN_TAG/checkpoint.bin
+
+Checkpoint transfer (ckpt/volume branch):
+    Every training run writes checkpoint.bin into the Modal Volume
+    "m5-checkpoints" (override with --volume) under <run_tag>/checkpoint.bin
+    and latest/checkpoint.bin, plus a meta.json sidecar with size+sha256.
+    The remote prints CHECKPOINT_VOLUME_{PATH,SIZE,SHA256} lines.
+    --keep additionally downloads the checkpoint to ./checkpoint.bin locally
+    and verifies size+sha256 against the remote-reported values.
+    --fetch-checkpoint <local-path> downloads from the volume without training.
+
+    This replaces the old base64-through-logs streaming, which truncated
+    files (the END marker was printed inside the chunk loop, so only the
+    first 100 b64 chars = 75 bytes were ever decoded).
 
 How it works: generates a small self-contained Modal app in a temp file.
 The app's local entrypoint reads the repo files from disk, gzip+pickles them,
@@ -39,6 +55,9 @@ SEND_FILES = [
     "src/infer.cpp",
 ]
 
+DEFAULT_VOLUME = "m5-checkpoints"
+VOLUME_MOUNT = "/mnt/checkpoints"
+
 APP_TEMPLATE = r'''
 import os
 import subprocess
@@ -53,14 +72,20 @@ cuda_image = (
     .apt_install("build-essential", "cmake")
 )
 
+volume = modal.Volume.from_name(__VOLUME_NAME__, create_if_missing=True)
+
 REPO_ROOT = __REPO_ROOT__
 COMMAND = __COMMAND__
 WANT_CHECKPOINT = __WANT_CHECKPOINT__
+SAVE_TO_VOLUME = __SAVE_TO_VOLUME__
+RUN_TAG = __RUN_TAG__
+VOLUME_MOUNT = __VOLUME_MOUNT__
 
 
-@app.function(image=cuda_image, gpu=__GPU__, timeout=3600, cpu=8.0, memory=32768)
-def run_experiment(command: str, files_blob: bytes, want_checkpoint: bool) -> int:
-    import base64
+@app.function(image=cuda_image, gpu=__GPU__, timeout=3600, cpu=8.0, memory=32768,
+              volumes={VOLUME_MOUNT: volume})
+def run_experiment(command: str, files_blob: bytes, want_checkpoint: bool,
+                   save_to_volume: bool, run_tag: str) -> int:
     import gzip
     import pickle
 
@@ -81,16 +106,39 @@ def run_experiment(command: str, files_blob: bytes, want_checkpoint: bool) -> in
     result = subprocess.run(["bash", "-c", command], cwd=workdir)
     print(f"[modal] remote exit code: {result.returncode}", flush=True)
 
-    if want_checkpoint:
+    if save_to_volume:
         ckpt = os.path.join(workdir, "checkpoint.bin")
         if os.path.exists(ckpt):
+            import hashlib
+            import json
+            import shutil
+            import time
+
             with open(ckpt, "rb") as f:
                 data = f.read()
-            print("CHECKPOINT_B64_START", flush=True)
-            b64 = base64.b64encode(data).decode()
-        for i in range(0, len(b64), 100):
-            print(b64[i:i+100], flush=True)
-            print("CHECKPOINT_B64_END", flush=True)
+            size = len(data)
+            sha = hashlib.sha256(data).hexdigest()
+            meta = {
+                "run_tag": run_tag,
+                "size": size,
+                "sha256": sha,
+                "command": command,
+                "finished_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            # Write to a per-run directory and to latest/ (overwritten each run).
+            for sub in (run_tag, "latest"):
+                dest_dir = os.path.join(VOLUME_MOUNT, sub)
+                os.makedirs(dest_dir, exist_ok=True)
+                shutil.copyfile(ckpt, os.path.join(dest_dir, "checkpoint.bin"))
+                with open(os.path.join(dest_dir, "meta.json"), "w") as f:
+                    json.dump(meta, f, indent=2)
+            volume.commit()
+            print(f"CHECKPOINT_VOLUME_PATH={run_tag}/checkpoint.bin", flush=True)
+            print(f"CHECKPOINT_VOLUME_SIZE={size}", flush=True)
+            print(f"CHECKPOINT_VOLUME_SHA256={sha}", flush=True)
+        else:
+            print("CHECKPOINT_VOLUME_ERROR=checkpoint.bin not found in workdir",
+                  flush=True)
 
     return result.returncode
 
@@ -115,7 +163,7 @@ def main():
     print(f"[modal] shipping {len(files)} files "
           f"({sum(len(v) for v in files.values()) / 1e6:.1f} MB raw)", flush=True)
     blob = gzip.compress(pickle.dumps(files))
-    code = run_experiment.remote(COMMAND, blob, WANT_CHECKPOINT)
+    code = run_experiment.remote(COMMAND, blob, WANT_CHECKPOINT, SAVE_TO_VOLUME, RUN_TAG)
     print(f"REMOTE_EXIT_CODE={code}", flush=True)
     if isinstance(code, int) and code != 0:
         sys.exit(code)
@@ -144,6 +192,105 @@ def build_command(args) -> str:
     return build + " && " + train
 
 
+def _find_downloaded_file(tmpdir: str, basename: str):
+    """Locate a downloaded file inside tmpdir (modal volume get may nest dirs)."""
+    matches = []
+    for root, _dirs, files in os.walk(tmpdir):
+        for fn in files:
+            if fn == basename:
+                matches.append(os.path.join(root, fn))
+    if matches:
+        return matches[0]
+    all_files = []
+    for root, _dirs, files in os.walk(tmpdir):
+        for fn in files:
+            all_files.append(os.path.join(root, fn))
+    return all_files[0] if all_files else None
+
+
+def fetch_from_volume(volume_name: str, remote_path: str, local_path: str,
+                      expect_size: int = None, expect_sha256: str = None) -> bool:
+    """Download remote_path from a Modal Volume to local_path via the modal CLI.
+
+    Verifies the downloaded file's size and sha256 against the sidecar
+    meta.json in the volume (when present) and against expect_* values
+    (when given). Returns True iff all available checks pass.
+    """
+    import hashlib
+    import json
+    import shutil
+
+    basename = os.path.basename(remote_path.rstrip("/"))
+    tmpdir = tempfile.mkdtemp(prefix="m5-ckpt-fetch-")
+    meta_tmpdir = tempfile.mkdtemp(prefix="m5-ckpt-meta-")
+    try:
+        proc = subprocess.run(
+            ["modal", "volume", "get", volume_name, remote_path, tmpdir],
+            capture_output=True, text=True)
+        if proc.returncode != 0:
+            print(f"error: modal volume get failed for {remote_path}:\n"
+                  f"{proc.stdout}{proc.stderr}", file=sys.stderr)
+            return False
+        src = _find_downloaded_file(tmpdir, basename)
+        if src is None:
+            print(f"error: download produced no file for {remote_path}",
+                  file=sys.stderr)
+            return False
+
+        # Best-effort sidecar meta.json from the same remote directory.
+        remote_dir = os.path.dirname(remote_path.rstrip("/"))
+        sidecar = f"{remote_dir}/meta.json" if remote_dir else "meta.json"
+        meta = None
+        mproc = subprocess.run(
+            ["modal", "volume", "get", volume_name, sidecar, meta_tmpdir],
+            capture_output=True, text=True)
+        if mproc.returncode == 0:
+            msrc = _find_downloaded_file(meta_tmpdir, "meta.json")
+            if msrc:
+                try:
+                    with open(msrc) as f:
+                        meta = json.load(f)
+                except (OSError, json.JSONDecodeError):
+                    meta = None
+
+        dest_dir = os.path.dirname(os.path.abspath(local_path))
+        os.makedirs(dest_dir, exist_ok=True)
+        shutil.copyfile(src, local_path)
+
+        with open(local_path, "rb") as f:
+            data = f.read()
+        size = len(data)
+        sha = hashlib.sha256(data).hexdigest()
+
+        ok = True
+        print(f"downloaded {remote_path} -> {local_path}")
+        print(f"local  size={size} sha256={sha}")
+        if meta:
+            print(f"remote size={meta.get('size')} sha256={meta.get('sha256')}"
+                  f" (sidecar meta.json, run_tag={meta.get('run_tag')})")
+            if meta.get("size") is not None and meta["size"] != size:
+                print("SIZE MISMATCH vs sidecar meta.json", file=sys.stderr)
+                ok = False
+            if meta.get("sha256") and meta["sha256"] != sha:
+                print("SHA256 MISMATCH vs sidecar meta.json", file=sys.stderr)
+                ok = False
+        if expect_size is not None:
+            print(f"remote size={expect_size} (reported by training run)")
+            if expect_size != size:
+                print("SIZE MISMATCH vs training-run report", file=sys.stderr)
+                ok = False
+        if expect_sha256:
+            if expect_sha256 != sha:
+                print("SHA256 MISMATCH vs training-run report", file=sys.stderr)
+                ok = False
+        if ok:
+            print(f"VERIFY OK: {local_path} ({size} bytes, sha256={sha})")
+        return ok
+    finally:
+        shutil.rmtree(tmpdir, ignore_errors=True)
+        shutil.rmtree(meta_tmpdir, ignore_errors=True)
+
+
 def main():
     parser = argparse.ArgumentParser(description="Run m5-flash-decision on Modal GPU")
     parser.add_argument("--gpu", default="T4", help="GPU type (T4, L4, A100, H100)")
@@ -161,16 +308,42 @@ def main():
     parser.add_argument("--max-steps", type=int, default=0)
     parser.add_argument("--train-args", default="")
     parser.add_argument("--eval-every", type=int, default=50, help="Print train metrics every N steps")
-    parser.add_argument("--keep", action="store_true", help="Keep checkpoint locally")
+    parser.add_argument("--keep", action="store_true",
+                        help="Download checkpoint.bin locally after the run (via Modal Volume)")
+    parser.add_argument("--volume", default=DEFAULT_VOLUME,
+                        help=f"Modal Volume for checkpoints (default {DEFAULT_VOLUME})")
+    parser.add_argument("--no-volume-save", action="store_true",
+                        help="Do not write the checkpoint to the Modal Volume")
+    parser.add_argument("--fetch-checkpoint", metavar="LOCAL_PATH", default=None,
+                        help="Skip training; download a checkpoint from the volume to LOCAL_PATH")
+    parser.add_argument("--remote-path", default="latest/checkpoint.bin",
+                        help="Path inside the volume for --fetch-checkpoint "
+                             "(default latest/checkpoint.bin)")
     args = parser.parse_args()
 
+    # Standalone fetch mode: no build, no GPU run.
+    if args.fetch_checkpoint:
+        ok = fetch_from_volume(args.volume, args.remote_path, args.fetch_checkpoint)
+        sys.exit(0 if ok else 1)
+
     command = build_command(args)
+
+    import time
+    import uuid
+    run_tag = (time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+               + "-" + uuid.uuid4().hex[:6])
+    save_to_volume = (not args.build_only) and (not args.infer) \
+        and (not args.no_volume_save)
 
     app_source = (APP_TEMPLATE
                   .replace("__REPO_ROOT__", repr(REPO_ROOT))
                   .replace("__COMMAND__", repr(command))
                   .replace("__GPU__", repr(args.gpu))
                   .replace("__WANT_CHECKPOINT__", repr(bool(args.keep)))
+                  .replace("__SAVE_TO_VOLUME__", repr(bool(save_to_volume)))
+                  .replace("__RUN_TAG__", repr(run_tag))
+                  .replace("__VOLUME_NAME__", repr(args.volume))
+                  .replace("__VOLUME_MOUNT__", repr(VOLUME_MOUNT))
                   .replace("__SEND_FILES__", repr(SEND_FILES)))
 
     with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
@@ -180,6 +353,9 @@ def main():
     try:
         print(f"GPU: {args.gpu}")
         print(f"command: {command}")
+        print(f"run_tag: {run_tag}")
+        print(f"checkpoint volume: {args.volume} "
+              f"({'saving to volume' if save_to_volume else 'volume save disabled'})")
         print("running on Modal (first run builds the CUDA image, may take a few minutes)...")
 
         # Tee modal's output: stream live to our stdout while capturing a copy.
@@ -199,16 +375,27 @@ def main():
         proc.wait()
         output = "".join(captured)
 
-        if args.keep and "CHECKPOINT_B64_START" in output:
-            import base64
-            lines = output.split("\n")
-            start = lines.index("CHECKPOINT_B64_START")
-            end = lines.index("CHECKPOINT_B64_END")
-            b64_data = "".join(l.strip() for l in lines[start + 1:end])
-            ckpt_path = os.path.join(REPO_ROOT, "checkpoint.bin")
-            with open(ckpt_path, "wb") as f:
-                f.write(base64.b64decode(b64_data))
-            print(f"saved checkpoint to {ckpt_path}")
+        if args.keep:
+            vol_path = vol_size = vol_sha = None
+            for line in output.splitlines():
+                line = line.strip()
+                if line.startswith("CHECKPOINT_VOLUME_PATH="):
+                    vol_path = line.split("=", 1)[1]
+                elif line.startswith("CHECKPOINT_VOLUME_SIZE="):
+                    vol_size = int(line.split("=", 1)[1])
+                elif line.startswith("CHECKPOINT_VOLUME_SHA256="):
+                    vol_sha = line.split("=", 1)[1]
+            if vol_path:
+                ckpt_path = os.path.join(REPO_ROOT, "checkpoint.bin")
+                ok = fetch_from_volume(args.volume, vol_path, ckpt_path,
+                                       expect_size=vol_size, expect_sha256=vol_sha)
+                if not ok:
+                    print("warning: checkpoint downloaded but verification FAILED",
+                          file=sys.stderr)
+                    sys.exit(1)
+            else:
+                print("warning: --keep requested but no CHECKPOINT_VOLUME_PATH "
+                      "in run output (training may have failed)", file=sys.stderr)
 
         sys.exit(proc.returncode)
     finally:
