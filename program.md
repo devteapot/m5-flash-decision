@@ -69,6 +69,9 @@ LOOP FOREVER:
 
 1. Check git state: `git log --oneline -3` and `git status`.
 2. Read `results-jev.tsv` to see what has been tried and what worked.
+   Read `docs/reflections.md` — the manager's durable feedback from previous
+   waves. Do not repeat experiments already marked discard or inconclusive
+   there unless the reflection says to retest.
 3. Edit `src/model.cu` with an experimental idea. This is the ONLY file you edit.
 4. Commit: `git add src/model.cu && git commit -m "<short description>"`.
 5. Run the experiment on GPU:
@@ -89,6 +92,11 @@ LOOP FOREVER:
    across seeds.
 10. If val_nll improved (lower), keep the commit. The branch advances.
 11. If val_nll is equal or worse, `git reset --hard HEAD~1` to revert.
+12. After each wave integrates (manager only): load the `reflect` skill
+    (`.agents/skills/reflect/SKILL.md`), mine the wave for durable learnings,
+    append Accepted/Rejected/Backlog to `docs/reflections.md`, and apply the
+    accepted edits to this file and the skills before spawning the next wave.
+    The manager gives the feedback and approves its own edits — no user wait.
 
 ## Evaluation protocol
 
@@ -148,8 +156,15 @@ A change is kept only if it improves val_nll without materially regressing
 val_brier, val_kl, val_acc, or val_ece.
 
 **Fixed time budget: 300 seconds of training** (wall clock, excluding build
-and data loading). Every experiment trains for exactly 300 seconds regardless
-of model size or architecture. This makes results directly comparable.
+and data loading) for experiments that do NOT change model size. Same-size
+experiments stay directly comparable at 300 s.
+
+**Size-changing experiments (d_model, n_layers, d_ff, n_heads) run to EQUAL
+STEPS, not equal wall-clock.** Submit with `--max-steps 2387` (baseline step
+count) and a scaled `--time-budget` (1500 s or more) so the step count is
+actually reached. A run that hits its wall-clock budget below the baseline
+step count is logged `inconclusive`, never `discard` — its val_nll is not
+comparable. (Wave-1 reflection 1: d_model 384 reached only 273 steps in 300 s.)
 
 **VRAM** is a soft constraint. Modest increases are acceptable for meaningful
 gains. Do not increase memory use dramatically.
@@ -175,7 +190,7 @@ radical architectural changes, optimize kernels, change the optimizer.
 
 ## Idea queue (things to try, in rough priority order)
 
-### Phase 0: deterministic reductions (prerequisite, do first)
+### Phase 0: deterministic reductions (DONE — verified bit-identical repeated runs, see results-jev.tsv diagnostic row)
 
 The gridworld stack showed about 40% run-to-run variance from atomicAdd
 ordering. No comparison is trustworthy until this is fixed.
@@ -189,15 +204,19 @@ ordering. No comparison is trustworthy until this is fixed.
 - Verify bit-identical repeated runs with the same seed before any other
   experiment.
 
-### Baseline
-
-Run the unmodified post-pivot `src/model.cu` to establish the baseline val_nll
-and latency_ms. Record the seed, config, and GPU model.
+### Baseline (DONE — commit 22fcf82: val_nll 0.8257, acc 0.813, ece 0.0236, 1.54 ms, 2387 steps)
 
 ### Architecture sweeps
 
+Wave-1 results (see docs/reflections.md): d_model 384/n_layers 8 (inconclusive,
+budget-capped, rerun at equal steps pending), full-attention every 2nd layer
+(discard), RoPE base 50000 (discard), mean-pool readout (discard), d_ff 1536
+(inconclusive, budget-capped). Width/depth increases are DEPRIORITIZED — prefer
+constant-size tweaks.
+
 - Sweep d_model, n_layers, n_heads, and d_ff. Try deeper narrow models and
-  shallower wide models.
+  shallower wide models. REMEMBER: size changes need equal-steps budgets
+  (see Rules).
 - Sweep the alternating attention pattern. The starting point is full attention
   every 3rd layer and a sliding window of 128 elsewhere. Try full attention
   every 2nd layer, every 4th layer, and window sizes 64 and 256.
@@ -216,9 +235,13 @@ and latency_ms. Record the seed, config, and GPU model.
 ### Calibration methods
 
 The cal split (5,000 examples, seed 456) exists for this work. Use it.
+HIGH PRIORITY (wave-1 reflection 2): calibration wins via architecture changes
+get discarded by the all-metrics rule (RoPE 50000 improved ECE but lost NLL) —
+prefer post-hoc methods on the cal split that do not touch the architecture.
 
 - Temperature scaling: fit a single T >= 1 on the cal split and apply it to
-  the val logits. Try per-question-type temperatures.
+  the val logits. Try per-question-type temperatures. (Needs a train.cpp or
+  eval-side flag — record the interface change in docs/interface-changes.md.)
 - Try the Brier auxiliary loss during training (flag-gated, default off).
 - Try a calibration loss during training, such as an ECE-style auxiliary term
   on the sampled outcomes.
