@@ -13,7 +13,8 @@ Usage:
   python3 pool/pool.py stop                       # stop the daemon
 
 Job options: --provider any|colab|modal, --gpu T4, --time-budget 300,
-             --extra "--batch-size 32" (extra args passed to the runner)
+             --extra "--batch-size 32" (extra args passed to the runner;
+             e.g. --extra "--seed 7" for paired-seed protocol)
 
 Results land in pool/done/<id>.json with parsed metrics; full logs in
 pool/logs/<id>.log. Queue state lives in pool/{queue,claimed,done}.

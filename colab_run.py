@@ -182,6 +182,7 @@ def main():
     parser.add_argument("--n-layers", type=int, default=4)
     parser.add_argument("--d-ff", type=int, default=512)
     parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--session", default="m5-train", help="Colab session name")
     parser.add_argument("--keep-session", action="store_true",
                         help="Don't stop the session after the run")
@@ -206,7 +207,7 @@ def main():
             f"--batch-size {args.batch_size} --seq-len {args.seq_len} "
             f"--d-model {args.d_model} --n-heads {args.n_heads} "
             f"--n-layers {args.n_layers} --d-ff {args.d_ff} "
-            f"--lr {args.lr} --output checkpoint.bin"
+            f"--lr {args.lr} --seed {args.seed} --output checkpoint.bin"
         )
 
     tmpdir = tempfile.mkdtemp(prefix="colab_run_")
