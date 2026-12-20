@@ -26,3 +26,7 @@ a111885	2.221281	2.237582	0.173891	1.0	diagnostic	FP16 tensor-core WMMA matmuls 
 f4c00f8	0.586245	0.763738	0.778122	1.0	keep	Muon-matrices wd 1.0 via pool — beats wd0.5 cell (0.7564); sweep direction: stronger Muon wd helps
 e025361	1.532087	1.880515	0.346749	1.0	discard	muon_lr 0.01 (too high; 0.005 and 0.0025 are the live range)
 dfa5d9a	0.628903	0.820897	0.742518	1.0	diagnostic	re-confirm run of Muon+wd0.5 winner on Modal direct (3007 steps vs 2850): 0.6289 vs 0.7564 — wall-clock step variance ~15 percent; leaderboard needs step-count awareness
+36c0ac1	0.322459	0.589670	0.877709	1.0	history	muon_lr 0.00125 (gridworld stack-validation; PIVOTED to Jev-style target)
+3177739	0.419539	0.763738	0.826109	1.0	history	Muon-wd 1.5 (gridworld history; pivot)
+4840faa	0.656815	0.589670	0.761610	1.0	diagnostic	RE-CONFIRM same code as 0.4553 run: 0.6568 — atomicAdd nondeterminism gives ~40 percent run variance; single-run deltas under ~0.2 are noise
+872b40b	0.431697	0.820897	0.833849	1.0	diagnostic	modal direct re-run of muon_lr 0.0025 (checkpoint run2); checkpoint b64 capture still broken (75 bytes) — defer, pivot in progress
