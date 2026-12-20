@@ -16,3 +16,9 @@ b8e3c37	1.489419	1.863855	0.329205	1.0	discard	learnable-scale QK-norm via pool 
 85d305d	2.052850	1.863855	0.299278	1.0	discard	Muon optimizer lr_muon=0.02 via pool (overfits faster; retry should combine with strong wd)
 2d1ebd4	1.423527	1.607197	0.426213	1.0	discard	weight decay 0.5 via pool (too strong; wd 0.1 baseline better)
 42c6442	1.385144	1.556796	0.462332	1.0	discard	Muon fix lr_muon=0.005 via pool (smooth but falls behind; Muon matrices had zero wd)
+6529371	0.875614	0.931195	0.660991	1.0	keep	weight decay 1.0 via pool on Modal — FIRST WIN, all metrics beat baseline (regularization hypothesis confirmed)
+350f0e3	1.966719	2.142131	0.306502	1.0	discard	dropout 0.1 (attn probs + MLP hidden) via pool — hurts badly on this task
+a111885	2.221281	2.237582	0.173891	1.0	diagnostic	FP16 tensor-core WMMA matmuls via pool on Colab: 8556 steps (2.56x throughput, kernel WORKS) but overfits — speed feeds overfitting; park for combo with strong wd
+558c718	1.552471	1.925677	0.331269	1.0	discard	wd 1.5 sweep (too strong; wd 1.0 is AdamW optimum)
+842953a	1.555773	2.011758	0.309598	1.0	discard	wd 2.0 sweep (too strong)
+33239a5	0.756381	0.958540	0.715170	1.0	keep	Muon lr0.005 + decoupled wd 0.5 on Muon matrices via pool — NEW BEST, optimizer+regularization combo
