@@ -1,3 +1,4 @@
 commit	val_nll	val_brier	val_kl	val_acc	val_ece	latency_ms	steps	status	description
 22fcf82	0.825655	0.056550	0.131606	0.813000	0.023591	1.543	2387	keep	Jev baseline: integrated v2 stack first successful GPU run (bidirectional encoder+RoPE+listwise readout, deterministic kernels, Muon+AdamW); 81.3 pct acc, 2.4 pct ECE, 1.54ms latency on first baseline
 22fcf82	1.547058	0.377040	0.853010	0.252000	0.055403	1.560	200	diagnostic	DETERMINISM CHECK PASS: two identical runs (max-steps 200 seed 42) bit-identical on val_nll/val_brier/val_kl/val_acc/val_ece; only wall-clock latency differs. Deterministic reductions work.
+125d208	0.818407	0.050665	0.124359	0.828000	0.012898	1.544	2384	keep	NEW BEST checkpoint: baseline model.cu re-run via Modal Volume pipeline (run tag 20261220-235002-7b57a0, seed 42, T4, 2384 steps vs 2387); sha256 1787e303...9345b VERIFY OK; uploaded to HF carlid/m5-decision-model with model card. Same code as 22fcf82, metrics differ from step-count jitter.
