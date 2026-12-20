@@ -24,6 +24,40 @@
 } while (0)
 
 // ---------------------------------------------------------------------------
+// Training-only inverted dropout, drop p = 0.1 (keep prob 0.9).
+// Counter-based hash RNG: an element's mask is a pure function of
+// (flat element index, step seed, domain), so the backward pass recomputes
+// the exact same mask from the same hash instead of storing it. No curand
+// state or setup needed. Inverted scaling (y = x * mask / keep_prob) means
+// eval needs no rescaling — eval simply skips dropout entirely.
+// ---------------------------------------------------------------------------
+#define DROPOUT_KEEP_PROB 0.9f   // keep probability (drop p = 0.1)
+#define DROPOUT_DOMAIN_ATTN 1u   // attention probabilities (post-softmax)
+#define DROPOUT_DOMAIN_MLP 2u    // MLP hidden (post-SwiGLU gate*up)
+
+// Hash (index, seed, domain) -> inverted-dropout multiplier:
+// 1/keep_prob with probability keep_prob, else 0.
+__device__ __forceinline__ float dropout_mask_scale(unsigned int index, unsigned int seed,
+                                                    unsigned int domain, float keep_prob) {
+    unsigned int h = index * 0x9E3779B9u + seed * 0x85EBCA6Bu + domain * 0xC2B2AE35u;
+    h ^= h >> 16;
+    h *= 0x7FEB352Du;
+    h ^= h >> 15;
+    h *= 0x846CA68Bu;
+    h ^= h >> 16;
+    float u = (float)(h >> 8) * (1.0f / 16777216.0f);  // 24-bit uniform in [0,1)
+    return (u < keep_prob) ? (1.0f / keep_prob) : 0.0f;
+}
+
+// Elementwise inverted dropout, in-place: x[i] *= mask(i) / keep_prob.
+__global__ void dropout_kernel(float* x, int n, unsigned int seed, unsigned int domain,
+                               float keep_prob) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= n) return;
+    x[i] *= dropout_mask_scale((unsigned int)i, seed, domain, keep_prob);
+}
+
+// ---------------------------------------------------------------------------
 // CUDA kernels — forward pass
 // ---------------------------------------------------------------------------
 
@@ -158,8 +192,15 @@ __global__ void softmax_forward_kernel(const float* scores, float* probs,
 }
 
 // Attention output: out[b,t1,h,i] = sum_t2 probs[b,h,t1,t2] * v[b,t2,h,i]
+// Training-only inverted dropout on the attention probabilities is fused in:
+// when apply_dropout is true, each prob is scaled by mask/keep_prob with the
+// mask recomputed from a counter-based hash of (flat element index, seed).
+// The probs buffer itself is left unmodified so the backward pass still has
+// the original softmax output. Eval (apply_dropout=false) is bit-identical
+// to running without dropout.
 __global__ void attn_out_kernel(const float* probs, const float* v, float* out,
-                                 const int32_t* lens, int B, int T, int H, int dh) {
+                                 const int32_t* lens, int B, int T, int H, int dh,
+                                 unsigned int seed, float keep_prob, bool apply_dropout) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;  // over dh
     int t1 = blockIdx.y;  // over T
     int bh = blockIdx.z;  // over B*H
@@ -175,7 +216,12 @@ __global__ void attn_out_kernel(const float* probs, const float* v, float* out,
     const float* p = &probs[bh * T * T + t1 * T];
     float sum = 0.0f;
     for (int t2 = 0; t2 <= t1 && t2 < len; t2++) {
-        sum += p[t2] * v[(b * T + t2) * d + h * dh + i];
+        float pv = p[t2];
+        if (apply_dropout) {
+            unsigned int idx = (unsigned int)(bh * T * T + t1 * T + t2);
+            pv *= dropout_mask_scale(idx, seed, DROPOUT_DOMAIN_ATTN, keep_prob);
+        }
+        sum += pv * v[(b * T + t2) * d + h * dh + i];
     }
     out[(b * T + t1) * d + h * dh + i] = sum;
 }
@@ -392,10 +438,19 @@ __global__ void softmax_backward_kernel(const float* probs, const float* d_probs
 
 // Attention backward: compute d_q, d_k, d_v from d_attn_out.
 // Uses saved probs and q, k, v from forward pass.
+// `probs` is the ORIGINAL softmax output (attention dropout was fused into
+// attn_out_kernel, so it never modified this buffer). The dropout mask is
+// recomputed here from the same hash (element index + seed + domain) and
+// applied at the two places the dropped probs were used in forward:
+//   - d_v accumulation sees p_drop = p * mask / keep_prob
+//   - the d_probs path is scaled by mask / keep_prob before the softmax
+//     backward (which must use the original probs).
+// backward() only runs after a training forward, so dropout is always on here.
 __global__ void attn_backward_kernel(const float* probs, const float* q, const float* k,
                                       const float* v, const float* d_attn_out,
                                       float* d_q, float* d_k, float* d_v,
-                                      const int32_t* lens, int B, int T, int H, int dh) {
+                                      const int32_t* lens, int B, int T, int H, int dh,
+                                      unsigned int seed, float keep_prob) {
     // One block per (b, h, t1). Threads over dh.
     int t1 = blockIdx.x;
     int bh = blockIdx.y;
@@ -411,9 +466,14 @@ __global__ void attn_backward_kernel(const float* probs, const float* q, const f
     // Step 1: d_probs[t2] = sum_i d_attn_out[b,t1,h,i] * v[b,t2,h,i]
     //         d_v[b,t2,h,i] += probs[t2] * d_attn_out[b,t1,h,i]
     extern __shared__ float smem[];
-    float* d_probs = &smem[0];  // T floats
+    float* d_probs = &smem[0];   // T floats
+    float* mscale = &smem[T];    // T floats: recomputed dropout mask scales
     for (int t2 = threadIdx.x; t2 < T; t2 += blockDim.x) {
         d_probs[t2] = 0.0f;
+        // Recompute the same attention-dropout mask used in the forward pass
+        // (same hash of flat element index + step seed + domain).
+        unsigned int idx = (unsigned int)(bh * T * T + t1 * T + t2);
+        mscale[t2] = dropout_mask_scale(idx, seed, DROPOUT_DOMAIN_ATTN, keep_prob);
     }
     __syncthreads();
 
@@ -421,8 +481,17 @@ __global__ void attn_backward_kernel(const float* probs, const float* q, const f
         float do_val = d_attn_out[(b * T + t1) * d + h * dh + i];
         for (int t2 = 0; t2 <= t1 && t2 < len; t2++) {
             atomicAdd(&d_probs[t2], do_val * v[(b * T + t2) * d + h * dh + i]);
-            atomicAdd(&d_v[(b * T + t2) * d + h * dh + i], p[t2] * do_val);
+            // d_v sees the dropped probs: p_drop = p * mask / keep_prob.
+            atomicAdd(&d_v[(b * T + t2) * d + h * dh + i], p[t2] * mscale[t2] * do_val);
         }
+    }
+    __syncthreads();
+
+    // Dropout backward on the d_probs path: d_probs currently holds
+    // dL/d(p_dropped); scale by the same mask / keep_prob to get dL/d(probs).
+    // The softmax backward below then correctly uses the original probs p.
+    for (int t2 = threadIdx.x; t2 < T; t2 += blockDim.x) {
+        d_probs[t2] *= mscale[t2];
     }
     __syncthreads();
 
@@ -509,6 +578,10 @@ public:
     float* d_m_ = nullptr;
     float* d_v_ = nullptr;
     int adam_step_ = 0;
+    // Seed for the training-only dropout masks. Set in forward() from
+    // adam_step_ and read back in backward() so both passes recompute
+    // identical masks for the same training batch.
+    unsigned int dropout_seed_ = 0;
 
     // Parameter offsets (host-side, same layout as CPU)
     int off_tok_emb_, off_pos_emb_;
@@ -739,6 +812,14 @@ public:
             allocate_buffers(max_bt_, max_T_);
         }
 
+        // Training-only dropout seed, derived from the optimizer step counter
+        // (adam_step_ increments in step(), which is only called outside
+        // train_batch, so one batch's forward+backward share the same seed).
+        // Stored in a member so backward() recomputes the identical masks.
+        if (need_backward) {
+            dropout_seed_ = (unsigned int)adam_step_ * 0x9E3779B9u + 0x85EBCA6Bu;
+        }
+
         // Copy inputs to device
         CUDA_CHECK(cudaMemcpy(d_tokens_, tokens, bt * sizeof(uint8_t), cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpy(d_mask_, mask, bt * sizeof(uint8_t), cudaMemcpyHostToDevice));
@@ -786,11 +867,18 @@ public:
             dim3 grid_softmax(T, B * H);
             softmax_forward_kernel<<<grid_softmax, 1>>>(d_scores_, d_probs_, d_lens_, B, T, H);
 
-            // Attention output
+            // Attention output. Training-only inverted dropout on the attention
+            // probabilities is fused into the kernel (mask recomputed from the
+            // hash); d_probs_ keeps the original softmax output for backward.
+            // Eval (need_backward=false) is bit-identical to baseline.
+            // Per-layer seed decorrelates the mask across layers.
+            unsigned int seed_l = dropout_seed_ + (unsigned int)l * 0xC2B2AE35u;
             dim3 block_attnout(64);
             dim3 grid_attnout((dh + 63) / 64, T, B * H);
             attn_out_kernel<<<grid_attnout, block_attnout>>>(d_probs_, d_v_act_, d_attn_out_,
-                                                               d_lens_, B, T, H, dh);
+                                                               d_lens_, B, T, H, dh,
+                                                               seed_l, DROPOUT_KEEP_PROB,
+                                                               need_backward);
 
             // Output projection
             grid_matmul = dim3((d + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
@@ -820,6 +908,13 @@ public:
             int n_ff = bt * ff;
             silu_forward_kernel<<<(n_ff + 255) / 256, 256>>>(d_gate_pre_, d_gate_act_, n_ff);
             mul_kernel<<<(n_ff + 255) / 256, 256>>>(d_gate_act_, d_up_out_, d_mlp_h_, n_ff);
+            // Training-only inverted dropout on the SwiGLU hidden activation
+            // (in-place; backward recomputes the same mask from the same hash).
+            if (need_backward) {
+                dropout_kernel<<<(n_ff + 255) / 256, 256>>>(d_mlp_h_, n_ff, seed_l,
+                                                            DROPOUT_DOMAIN_MLP,
+                                                            DROPOUT_KEEP_PROB);
+            }
 
             grid_matmul = dim3((d + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
             matmul_kernel<<<grid_matmul, block_matmul>>>(d_mlp_h_, d_params_ + off_down_[l],
@@ -938,6 +1033,16 @@ public:
 
             // d_gate_act = d_mlp_h * up_out, d_up_out = d_mlp_h * gate_act
             int n_ff = bt * ff;
+            // Dropout backward on the MLP hidden gradient. d_g_mlp_h_ currently
+            // holds dL/d(h_dropped) from the down-projection backward above
+            // (which correctly used the dropped forward activation for d_down);
+            // scale by the same mask / keep_prob, recomputed from the same hash,
+            // to get dL/d(h) before it flows into the gate/up gradients.
+            // Per-layer seed matches the forward pass for this layer.
+            unsigned int seed_l = dropout_seed_ + (unsigned int)l * 0xC2B2AE35u;
+            dropout_kernel<<<(n_ff + 255) / 256, 256>>>(d_g_mlp_h_, n_ff, seed_l,
+                                                        DROPOUT_DOMAIN_MLP,
+                                                        DROPOUT_KEEP_PROB);
             mul_kernel<<<(n_ff + 255) / 256, 256>>>(d_g_mlp_h_, d_up_out_, d_g_gate_act_, n_ff);
             mul_kernel<<<(n_ff + 255) / 256, 256>>>(d_g_mlp_h_, d_gate_act_, d_g_up_out_, n_ff);
 
@@ -987,10 +1092,11 @@ public:
             CUDA_CHECK(cudaMemset(d_g_v_, 0, bt * d * sizeof(float)));
 
             dim3 grid_attn_bwd(T, B * H);
-            size_t smem_attn = T * sizeof(float);
+            size_t smem_attn = 2 * T * sizeof(float);  // d_probs + dropout mask scales
             attn_backward_kernel<<<grid_attn_bwd, 256, smem_attn>>>(
                 d_probs_, d_q_, d_k_, d_v_act_, d_g_attn_out_,
-                d_g_q_, d_g_k_, d_g_v_, d_lens_, B, T, H, dh);
+                d_g_q_, d_g_k_, d_g_v_, d_lens_, B, T, H, dh,
+                seed_l, DROPOUT_KEEP_PROB);
 
             // d_ln1 = d_q @ q_proj^T + d_k @ k_proj^T + d_v @ v_proj^T
             matmul_backward_a_kernel<<<grid_mba_d, block_matmul>>>(d_g_q_,
