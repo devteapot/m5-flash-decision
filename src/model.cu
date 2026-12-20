@@ -74,6 +74,32 @@ __global__ void rmsnorm_forward_kernel(const float* x, const float* w, float* y,
     }
 }
 
+// QK-norm forward (parameter-free): normalize each row of length dh to unit RMS.
+//   y[r,i] = x[r,i] / sqrt(mean(x[r,:]^2) + 1e-6)
+// Applied to the q,k buffers, where each (b,t,h) head slice is a contiguous row
+// of dh floats (d = H*dh, so row r = (b*T+t)*H + h starts at offset r*dh).
+__global__ void qk_norm_forward_kernel(const float* x, float* y, int rows, int dh) {
+    int r = blockIdx.x;
+    if (r >= rows) return;
+    const float* xr = &x[r * dh];
+    float* yr = &y[r * dh];
+    float ss = 0.0f;
+    for (int i = threadIdx.x; i < dh; i += blockDim.x) {
+        ss += xr[i] * xr[i];
+    }
+    __shared__ float ss_shared[256];
+    ss_shared[threadIdx.x] = ss;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s) ss_shared[threadIdx.x] += ss_shared[threadIdx.x + s];
+        __syncthreads();
+    }
+    float rstd = rsqrtf(ss_shared[0] / dh + 1e-6f);
+    for (int i = threadIdx.x; i < dh; i += blockDim.x) {
+        yr[i] = xr[i] * rstd;
+    }
+}
+
 // Matmul: C[m,n] = A[m,k] @ B[k,n]. Simple tiled version.
 #define TILE 16
 __global__ void matmul_kernel(const float* A, const float* B, float* C,
@@ -304,6 +330,44 @@ __global__ void rmsnorm_backward_kernel(const float* x, const float* w, const fl
     }
 }
 
+// QK-norm backward (parameter-free RMSNorm backward, no weight term).
+// Converts gradients w.r.t. the NORMALIZED row (dy) into gradients w.r.t. the
+// RAW row (x, saved from forward):
+//   dx[r,i] = rstd * (dy[r,i] - x[r,i] * rstd^2/dh * sum_j(dy[r,j]*x[r,j]))
+//   rstd = 1/sqrt(mean(x[r,:]^2) + 1e-6)
+// Same math as rmsnorm_backward_kernel with w == 1 and no dw output.
+__global__ void qk_norm_backward_kernel(const float* x, const float* dy, float* dx,
+                                        int rows, int dh) {
+    int r = blockIdx.x;
+    if (r >= rows) return;
+    const float* xr = &x[r * dh];
+    const float* dyr = &dy[r * dh];
+    float* dxr = &dx[r * dh];
+    float ss = 0.0f;
+    float dot = 0.0f;
+    for (int i = threadIdx.x; i < dh; i += blockDim.x) {
+        ss += xr[i] * xr[i];
+        dot += dyr[i] * xr[i];
+    }
+    __shared__ float ss_shared[256];
+    __shared__ float dot_shared[256];
+    ss_shared[threadIdx.x] = ss;
+    dot_shared[threadIdx.x] = dot;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s) {
+            ss_shared[threadIdx.x] += ss_shared[threadIdx.x + s];
+            dot_shared[threadIdx.x] += dot_shared[threadIdx.x + s];
+        }
+        __syncthreads();
+    }
+    float rstd = rsqrtf(ss_shared[0] / dh + 1e-6f);
+    float coeff = rstd * rstd * rstd / dh * dot_shared[0];
+    for (int i = threadIdx.x; i < dh; i += blockDim.x) {
+        dxr[i] = rstd * dyr[i] - coeff * xr[i];
+    }
+}
+
 // Matmul backward A: dA[m,k] = dC[m,n] @ B[k,n]^T
 __global__ void matmul_backward_a_kernel(const float* dC, const float* B, float* dA,
                                           int m, int k, int n) {
@@ -523,6 +587,11 @@ public:
     float *d_scores_ = nullptr, *d_probs_ = nullptr, *d_attn_out_ = nullptr, *d_proj_ = nullptr, *d_xmid_ = nullptr, *d_ln2_ = nullptr;
     float *d_gate_pre_ = nullptr, *d_gate_act_ = nullptr, *d_up_out_ = nullptr, *d_mlp_h_ = nullptr, *d_mlp_out_ = nullptr, *d_xout_ = nullptr;
     float *d_lnfinal_ = nullptr, *d_logits_ = nullptr, *d_dlogits_ = nullptr;
+    // QK-norm buffers: normalized q,k (forward), saved raw q,k (for backward),
+    // and gradients w.r.t. raw q,k (output of qk_norm_backward_kernel).
+    float *d_qn_ = nullptr, *d_kn_ = nullptr;
+    float *d_q_raw_ = nullptr, *d_k_raw_ = nullptr;
+    float *d_g_q_raw_ = nullptr, *d_g_k_raw_ = nullptr;
     float *d_g_embed_ = nullptr, *d_g_ln1_ = nullptr, *d_g_q_ = nullptr, *d_g_k_ = nullptr, *d_g_v_ = nullptr, *d_g_scores_ = nullptr, *d_g_probs_ = nullptr;
     float *d_g_attn_out_ = nullptr, *d_g_proj_ = nullptr, *d_g_xmid_ = nullptr, *d_g_ln2_ = nullptr, *d_g_gate_pre_ = nullptr;
     float *d_g_gate_act_ = nullptr, *d_g_up_out_ = nullptr, *d_g_mlp_h_ = nullptr, *d_g_mlp_out_ = nullptr, *d_g_xout_ = nullptr, *d_g_lnfinal_ = nullptr;
@@ -554,6 +623,9 @@ public:
         free_buf(d_gate_pre_); free_buf(d_gate_act_); free_buf(d_up_out_);
         free_buf(d_mlp_h_); free_buf(d_mlp_out_); free_buf(d_xout_); free_buf(d_lnfinal_);
         free_buf(d_logits_); free_buf(d_dlogits_);
+        free_buf(d_qn_); free_buf(d_kn_);
+        free_buf(d_q_raw_); free_buf(d_k_raw_);
+        free_buf(d_g_q_raw_); free_buf(d_g_k_raw_);
         free_buf(d_g_embed_); free_buf(d_g_ln1_); free_buf(d_g_q_); free_buf(d_g_k_);
         free_buf(d_g_v_); free_buf(d_g_scores_); free_buf(d_g_probs_);
         free_buf(d_g_attn_out_); free_buf(d_g_proj_); free_buf(d_g_xmid_);
@@ -686,6 +758,14 @@ public:
         allocate_buffer(d_logits_, (size_t)bt * V);
         allocate_buffer(d_dlogits_, (size_t)bt * V);
 
+        // QK-norm buffers (same size as q,k: bt * d)
+        allocate_buffer(d_qn_, bt * d);
+        allocate_buffer(d_kn_, bt * d);
+        allocate_buffer(d_q_raw_, bt * d);
+        allocate_buffer(d_k_raw_, bt * d);
+        allocate_buffer(d_g_q_raw_, bt * d);
+        allocate_buffer(d_g_k_raw_, bt * d);
+
         allocate_buffer(d_g_embed_, bt * d);
         allocate_buffer(d_g_ln1_, bt * d);
         allocate_buffer(d_g_q_, bt * d);
@@ -776,10 +856,24 @@ public:
             matmul_kernel<<<grid_matmul, block_matmul>>>(d_ln1_, d_params_ + off_k_[l], d_k_, bt, d, d);
             matmul_kernel<<<grid_matmul, block_matmul>>>(d_ln1_, d_params_ + off_v_[l], d_v_act_, bt, d, d);
 
-            // Attention scores
+            // QK-norm (parameter-free): save raw q,k for backward, then
+            // normalize each (b,t,h) row to unit RMS into d_qn_/d_kn_.
+            if (need_backward) {
+                CUDA_CHECK(cudaMemcpy(d_q_raw_, d_q_, bt * d * sizeof(float),
+                                      cudaMemcpyDeviceToDevice));
+                CUDA_CHECK(cudaMemcpy(d_k_raw_, d_k_, bt * d * sizeof(float),
+                                      cudaMemcpyDeviceToDevice));
+            }
+            int qk_rows = bt * H;  // one row per (b,t,h), each dh floats contiguous
+            dim3 grid_qk(qk_rows);
+            dim3 block_qk(256);
+            qk_norm_forward_kernel<<<grid_qk, block_qk>>>(d_q_, d_qn_, qk_rows, dh);
+            qk_norm_forward_kernel<<<grid_qk, block_qk>>>(d_k_, d_kn_, qk_rows, dh);
+
+            // Attention scores (computed on the normalized q,k)
             dim3 block_scores(16, 16);
             dim3 grid_scores((T + 15) / 16, (T + 15) / 16, B * H);
-            attn_scores_kernel<<<grid_scores, block_scores>>>(d_q_, d_k_, d_scores_,
+            attn_scores_kernel<<<grid_scores, block_scores>>>(d_qn_, d_kn_, d_scores_,
                                                                 d_lens_, B, T, H, dh);
 
             // Softmax
@@ -988,15 +1082,27 @@ public:
 
             dim3 grid_attn_bwd(T, B * H);
             size_t smem_attn = T * sizeof(float);
+            // q,k passed here are the NORMALIZED q,k, so d_g_q_/d_g_k_ come out
+            // as gradients w.r.t. the normalized q,k.
             attn_backward_kernel<<<grid_attn_bwd, 256, smem_attn>>>(
-                d_probs_, d_q_, d_k_, d_v_act_, d_g_attn_out_,
+                d_probs_, d_qn_, d_kn_, d_v_act_, d_g_attn_out_,
                 d_g_q_, d_g_k_, d_g_v_, d_lens_, B, T, H, dh);
 
-            // d_ln1 = d_q @ q_proj^T + d_k @ k_proj^T + d_v @ v_proj^T
-            matmul_backward_a_kernel<<<grid_mba_d, block_matmul>>>(d_g_q_,
+            // QK-norm backward: convert gradients w.r.t. normalized q,k into
+            // gradients w.r.t. the raw q,k (saved in d_q_raw_/d_k_raw_).
+            int qk_rows = bt * H;
+            dim3 grid_qk_bwd(qk_rows);
+            dim3 block_qk_bwd(256);
+            qk_norm_backward_kernel<<<grid_qk_bwd, block_qk_bwd>>>(
+                d_q_raw_, d_g_q_, d_g_q_raw_, qk_rows, dh);
+            qk_norm_backward_kernel<<<grid_qk_bwd, block_qk_bwd>>>(
+                d_k_raw_, d_g_k_, d_g_k_raw_, qk_rows, dh);
+
+            // d_ln1 = d_q_raw @ q_proj^T + d_k_raw @ k_proj^T + d_v @ v_proj^T
+            matmul_backward_a_kernel<<<grid_mba_d, block_matmul>>>(d_g_q_raw_,
                                                                      d_params_ + off_q_[l],
                                                                      d_g_ln1_, bt, d, d);
-            matmul_backward_a_kernel<<<grid_mba_d, block_matmul>>>(d_g_k_,
+            matmul_backward_a_kernel<<<grid_mba_d, block_matmul>>>(d_g_k_raw_,
                                                                      d_params_ + off_k_[l],
                                                                      d_g_ln1_b_, bt, d, d);
             add_kernel<<<(n_elements + 255) / 256, 256>>>(d_g_ln1_, d_g_ln1_b_, d_g_ln1_, n_elements);
@@ -1005,10 +1111,10 @@ public:
                                                                      d_g_ln1_b_, bt, d, d);
             add_kernel<<<(n_elements + 255) / 256, 256>>>(d_g_ln1_, d_g_ln1_b_, d_g_ln1_, n_elements);
 
-            // d_q_proj = ln1^T @ d_q, etc.
-            matmul_backward_b_kernel<<<grid_mbb_down, block_matmul>>>(d_ln1_, d_g_q_,
+            // d_q_proj = ln1^T @ d_q_raw, etc.
+            matmul_backward_b_kernel<<<grid_mbb_down, block_matmul>>>(d_ln1_, d_g_q_raw_,
                                                                         d_grads_ + off_q_[l], bt, d, d);
-            matmul_backward_b_kernel<<<grid_mbb_down, block_matmul>>>(d_ln1_, d_g_k_,
+            matmul_backward_b_kernel<<<grid_mbb_down, block_matmul>>>(d_ln1_, d_g_k_raw_,
                                                                         d_grads_ + off_k_[l], bt, d, d);
             matmul_backward_b_kernel<<<grid_mbb_down, block_matmul>>>(d_ln1_, d_g_v_,
                                                                         d_grads_ + off_v_[l], bt, d, d);
