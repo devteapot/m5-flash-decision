@@ -1,2 +1,3 @@
 commit	val_nll	val_brier	val_kl	val_acc	val_ece	latency_ms	steps	status	description
 22fcf82	0.825655	0.056550	0.131606	0.813000	0.023591	1.543	2387	keep	Jev baseline: integrated v2 stack first successful GPU run (bidirectional encoder+RoPE+listwise readout, deterministic kernels, Muon+AdamW); 81.3 pct acc, 2.4 pct ECE, 1.54ms latency on first baseline
+22fcf82	1.547058	0.377040	0.853010	0.252000	0.055403	1.560	200	diagnostic	DETERMINISM CHECK PASS: two identical runs (max-steps 200 seed 42) bit-identical on val_nll/val_brier/val_kl/val_acc/val_ece; only wall-clock latency differs. Deterministic reductions work.
