@@ -7,3 +7,9 @@ __pycache__/
 *.pyc
 .nohup.out
 nohup.out
+pool/queue/
+pool/claimed/
+pool/done/
+pool/logs/
+pool/daemon.log
+pool/daemon.pid

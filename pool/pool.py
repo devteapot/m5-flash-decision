@@ -1,0 +1,278 @@
+#!/usr/bin/env python3
+"""
+pool.py — job queue pool for the m5-flash-decision research swarm.
+
+A file-based queue feeds worker slots: one Colab worker (account allows a
+single concurrent T4) and N Modal workers (Modal scales horizontally).
+Experiments submit once and run on whichever slot frees up first.
+
+Usage:
+  python3 pool/pool.py submit --worktree PATH --desc "text" [options]
+  python3 pool/pool.py daemon --modal-slots 2     # start workers (background)
+  python3 pool/pool.py status                     # queue / claimed / done
+  python3 pool/pool.py stop                       # stop the daemon
+
+Job options: --provider any|colab|modal, --gpu T4, --time-budget 300,
+             --extra "--batch-size 32" (extra args passed to the runner)
+
+Results land in pool/done/<id>.json with parsed metrics; full logs in
+pool/logs/<id>.log. Queue state lives in pool/{queue,claimed,done}.
+"""
+
+import argparse
+import json
+import os
+import re
+import subprocess
+import sys
+import threading
+import time
+import uuid
+
+POOL_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)))
+QUEUE = os.path.join(POOL_DIR, "queue")
+CLAIMED = os.path.join(POOL_DIR, "claimed")
+DONE = os.path.join(POOL_DIR, "done")
+LOGS = os.path.join(POOL_DIR, "logs")
+DAEMON_PID = os.path.join(POOL_DIR, "daemon.pid")
+
+for d in (QUEUE, CLAIMED, DONE, LOGS):
+    os.makedirs(d, exist_ok=True)
+
+METRIC_RES = {
+    "val_action_ce": re.compile(r"^val_action_ce:\s+([\d.]+)", re.M),
+    "val_all_ce": re.compile(r"^val_all_ce:\s+([\d.]+)", re.M),
+    "acc": re.compile(r"^acc:\s+([\d.]+)", re.M),
+    "num_steps": re.compile(r"^num_steps:\s+(\d+)", re.M),
+    "peak_vram_mb": re.compile(r"^peak_vram_mb:\s+([\d.]+)", re.M),
+}
+
+
+def log(msg):
+    line = f"[{time.strftime('%H:%M:%S')}] {msg}"
+    print(line, flush=True)
+    with open(os.path.join(POOL_DIR, "daemon.log"), "a") as f:
+        f.write(line + "\n")
+
+
+def submit(args):
+    job = {
+        "id": uuid.uuid4().hex[:8],
+        "worktree": os.path.abspath(args.worktree),
+        "provider": args.provider,
+        "gpu": args.gpu,
+        "time_budget": args.time_budget,
+        "extra": args.extra,
+        "desc": args.desc,
+        "submitted": time.time(),
+    }
+    path = os.path.join(QUEUE, job["id"] + ".json")
+    with open(path, "w") as f:
+        json.dump(job, f, indent=2)
+    print(f"submitted job {job['id']}: {job['desc']} ({job['provider']})")
+
+
+def parse_metrics(log_path):
+    try:
+        with open(log_path, errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return {}
+    out = {}
+    for key, rx in METRIC_RES.items():
+        m = rx.search(text)
+        if m:
+            out[key] = float(m.group(1)) if "." in m.group(1) else int(m.group(1))
+    m = re.search(r"REMOTE_EXIT_CODE=(\d+)", text) or re.search(r"REMOTE EXIT: (\d+)", text)
+    out["exit_code"] = int(m.group(1)) if m else None
+    return out
+
+
+def run_job(job, worker_id):
+    """Execute one job to completion. Returns the result dict."""
+    jid = job["id"]
+    log_path = os.path.join(LOGS, jid + ".log")
+    wt = job["worktree"]
+    provider = job["provider"]
+    log(f"[{worker_id}] job {jid} start: {job['desc']} on {provider}")
+
+    try:
+        commit = subprocess.run(
+            ["git", "-C", wt, "rev-parse", "--short", "HEAD"],
+            capture_output=True, text=True, timeout=15).stdout.strip()
+    except Exception:
+        commit = "unknown"
+
+    extra = (" " + job["extra"]) if job.get("extra") else ""
+    if provider == "colab":
+        # Colab allows one concurrent T4 account-wide; serialize with agent-driven
+        # runs through the same flock lock the swarm uses.
+        cmd = (f"flock /tmp/m5-gpu-lock -c \"cd {wt} && python3 colab_run.py "
+               f"--gpu {job['gpu']} --session pool-{jid} "
+               f"--time-budget {job['time_budget']}{extra} > {log_path} 2>&1\"")
+    else:
+        cmd = (f"cd {wt} && python3 modal_run.py --gpu {job['gpu']} "
+               f"--time-budget {job['time_budget']}{extra} "
+               f"> {log_path} 2>&1")
+
+    t0 = time.time()
+    rc = subprocess.run(["bash", "-c", cmd]).returncode
+    elapsed = time.time() - t0
+
+    result = {
+        **job,
+        "worker": worker_id,
+        "commit": commit,
+        "elapsed_sec": round(elapsed, 1),
+        "local_exit": rc,
+        "log": log_path,
+        "finished": time.time(),
+        "metrics": parse_metrics(log_path),
+    }
+    with open(os.path.join(DONE, jid + ".json"), "w") as f:
+        json.dump(result, f, indent=2)
+    m = result["metrics"]
+    log(f"[{worker_id}] job {jid} done in {elapsed:.0f}s: "
+        f"val_action_ce={m.get('val_action_ce')} acc={m.get('acc')} "
+        f"steps={m.get('num_steps')} exit={m.get('exit_code')}")
+    return result
+
+
+def worker_loop(worker_id, provider, stop_flag):
+    """Claim and run jobs until stopped. provider 'any' takes everything."""
+    my_claimed = os.path.join(CLAIMED, worker_id)
+    os.makedirs(my_claimed, exist_ok=True)
+    while not stop_flag.is_set():
+        claimed_one = False
+        for fname in sorted(os.listdir(QUEUE)):
+            if stop_flag.is_set():
+                break
+            if not fname.endswith(".json"):
+                continue
+            src = os.path.join(QUEUE, fname)
+            try:
+                with open(src) as f:
+                    job = json.load(f)
+            except (OSError, json.JSONDecodeError):
+                continue
+            want = job.get("provider", "any")
+            if want != "any" and want != provider:
+                continue
+            if provider == "any" and want == "any":
+                pass
+            # atomic claim
+            dst = os.path.join(my_claimed, fname)
+            try:
+                os.rename(src, dst)
+            except OSError:
+                continue  # another worker got it first
+            claimed_one = True
+            try:
+                run_job(job, worker_id)
+            except Exception as e:
+                log(f"[{worker_id}] job {job['id']} FAILED: {e}")
+                with open(os.path.join(DONE, job["id"] + ".json"), "w") as f:
+                    json.dump({**job, "worker": worker_id, "error": str(e),
+                               "finished": time.time()}, f, indent=2)
+            break  # rescan queue from the top after each job
+        if not claimed_one:
+            stop_flag.wait(5.0)
+
+
+def cmd_daemon(args):
+    with open(DAEMON_PID, "w") as f:
+        f.write(str(os.getpid()))
+    # requeue stale claims from a previous daemon life
+    for worker in os.listdir(CLAIMED):
+        wdir = os.path.join(CLAIMED, worker)
+        if not os.path.isdir(wdir):
+            continue
+        for fname in os.listdir(wdir):
+            os.rename(os.path.join(wdir, fname), os.path.join(QUEUE, fname))
+            log(f"requeued stale job {fname}")
+
+    stop_flag = threading.Event()
+    threads = []
+    t = threading.Thread(target=worker_loop, args=("colab-1", "colab", stop_flag), daemon=True)
+    t.start(); threads.append(t)
+    log("colab worker started (1 slot)")
+    for i in range(args.modal_slots):
+        t = threading.Thread(target=worker_loop, args=(f"modal-{i+1}", "modal", stop_flag), daemon=True)
+        t.start(); threads.append(t)
+    log(f"modal workers started ({args.modal_slots} slots)")
+    log(f"pool daemon running (pid {os.getpid()})")
+    try:
+        while True:
+            time.sleep(1)
+    except KeyboardInterrupt:
+        stop_flag.set()
+
+
+def cmd_status(_args):
+    def show(d, label):
+        files = sorted(f for f in os.listdir(d) if f.endswith(".json"))
+        print(f"{label} ({len(files)}):")
+        for fname in files:
+            path = os.path.join(d, fname)
+            if d == DONE:
+                with open(path) as f:
+                    r = json.load(f)
+                m = r.get("metrics", {})
+                print(f"  {r['id']} [{r.get('worker','?')}] {r.get('desc','')[:60]} "
+                      f"-> val_action_ce={m.get('val_action_ce')} acc={m.get('acc')} "
+                      f"steps={m.get('num_steps')} commit={r.get('commit','?')}")
+            else:
+                with open(path) as f:
+                    j = json.load(f)
+                print(f"  {j['id']} [{j.get('provider','any')}] {j.get('desc','')[:70]}")
+        if not files:
+            print("  (empty)")
+    show(QUEUE, "QUEUE")
+    for worker in sorted(os.listdir(CLAIMED)):
+        wdir = os.path.join(CLAIMED, worker)
+        if os.path.isdir(wdir):
+            show(wdir, f"CLAIMED by {worker}")
+    show(DONE, "DONE")
+
+
+def cmd_stop(_args):
+    try:
+        with open(DAEMON_PID) as f:
+            pid = int(f.read().strip())
+        os.kill(pid, 15)
+        print(f"stopped daemon pid {pid}")
+        os.remove(DAEMON_PID)
+    except (OSError, ValueError) as e:
+        print(f"no running daemon: {e}")
+
+
+def main():
+    p = argparse.ArgumentParser(description=__doc__,
+                                 formatter_class=argparse.RawDescriptionHelpFormatter)
+    sub = p.add_subparsers(dest="cmd", required=True)
+
+    s = sub.add_parser("submit")
+    s.add_argument("--worktree", required=True)
+    s.add_argument("--desc", required=True)
+    s.add_argument("--provider", default="any", choices=["any", "colab", "modal"])
+    s.add_argument("--gpu", default="T4")
+    s.add_argument("--time-budget", type=float, default=300.0)
+    s.add_argument("--extra", default="")
+    s.set_defaults(fn=submit)
+
+    d = sub.add_parser("daemon")
+    d.add_argument("--modal-slots", type=int, default=2)
+    d.set_defaults(fn=cmd_daemon)
+
+    st = sub.add_parser("status")
+    st.set_defaults(fn=cmd_status)
+
+    sp = sub.add_parser("stop")
+    sp.set_defaults(fn=cmd_stop)
+
+    args = p.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()
