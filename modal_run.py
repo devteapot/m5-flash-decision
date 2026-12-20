@@ -138,6 +138,8 @@ def build_command(args) -> str:
              f"--d-model {args.d_model} --n-heads {args.n_heads} "
              f"--n-layers {args.n_layers} --d-ff {args.d_ff} "
              f"--lr {args.lr} --seed {args.seed} --eval-every {args.eval_every} "
+                        + (f"--max-steps {args.max_steps} " if args.max_steps > 0 else "")
+                        + args.train_args + " "
              f"--output checkpoint.bin")
     return build + " && " + train
 
@@ -156,6 +158,8 @@ def main():
     parser.add_argument("--d-ff", type=int, default=512)
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--max-steps", type=int, default=0)
+    parser.add_argument("--train-args", default="")
     parser.add_argument("--eval-every", type=int, default=50, help="Print train metrics every N steps")
     parser.add_argument("--keep", action="store_true", help="Keep checkpoint locally")
     args = parser.parse_args()

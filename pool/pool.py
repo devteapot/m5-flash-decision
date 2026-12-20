@@ -41,9 +41,15 @@ for d in (QUEUE, CLAIMED, DONE, LOGS):
     os.makedirs(d, exist_ok=True)
 
 METRIC_RES = {
+    "val_nll": re.compile(r"^val_nll:\s+([\d.]+)", re.M),
+    "val_brier": re.compile(r"^val_brier:\s+([\d.]+)", re.M),
+    "val_kl": re.compile(r"^val_kl:\s+([\d.]+)", re.M),
+    "val_ece": re.compile(r"^val_ece:\s+([\d.]+)", re.M),
+    "latency_ms": re.compile(r"^latency_ms:\s+([\d.]+)", re.M),
     "val_action_ce": re.compile(r"^val_action_ce:\s+([\d.]+)", re.M),
     "val_all_ce": re.compile(r"^val_all_ce:\s+([\d.]+)", re.M),
     "acc": re.compile(r"^acc:\s+([\d.]+)", re.M),
+    "val_acc": re.compile(r"^val_acc:\s+([\d.]+)", re.M),
     "num_steps": re.compile(r"^num_steps:\s+(\d+)", re.M),
     "peak_vram_mb": re.compile(r"^peak_vram_mb:\s+([\d.]+)", re.M),
 }
