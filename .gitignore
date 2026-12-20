@@ -1,0 +1,9 @@
+build/
+data/
+checkpoint.bin
+results.tsv
+run.log
+__pycache__/
+*.pyc
+.nohup.out
+nohup.out
