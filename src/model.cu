@@ -1053,9 +1053,24 @@ public:
         const float beta1 = 0.9f, beta2 = 0.95f, eps = 1e-8f, wd = 0.1f;
         float bc1 = 1.0f - std::pow(beta1, adam_step_);
         float bc2 = 1.0f - std::pow(beta2, adam_step_);
+
+        // LR schedule: linear warmup over 200 steps, then cosine decay to 10%
+        // of peak by step ~3400 (baseline completes ~3345 steps in 300s).
+        const int warmup_steps = 200;
+        const int total_steps = 3400;
+        float warmup_scale = 1.0f;
+        if (adam_step_ <= warmup_steps) {
+            warmup_scale = (float)adam_step_ / (float)warmup_steps;
+        }
+        float progress = (float)(adam_step_ - warmup_steps) / (float)(total_steps - warmup_steps);
+        if (progress < 0.0f) progress = 0.0f;
+        if (progress > 1.0f) progress = 1.0f;
+        float cosine_scale = 0.1f + 0.9f * 0.5f * (1.0f + std::cos(3.14159265f * progress));
+        float effective_lr = lr * warmup_scale * cosine_scale;
+
         int n = num_params;
         adamw_kernel<<<(n + 255) / 256, 256>>>(d_params_, d_grads_, d_m_, d_v_, n,
-                                                lr, beta1, beta2, eps, wd, bc1, bc2);
+                                                effective_lr, beta1, beta2, eps, wd, bc1, bc2);
         CUDA_CHECK(cudaDeviceSynchronize());
     }
 
