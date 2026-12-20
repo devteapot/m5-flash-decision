@@ -121,7 +121,41 @@ __global__ void attn_scores_kernel(const float* q, const float* k, float* scores
     s[t1 * T + t2] = sum / sqrtf((float)dh);
 }
 
+// ---------------------------------------------------------------------------
+// Block-wide reduction helpers: shared-memory tree reduction with the result
+// broadcast to all threads. All threads in the block must call collectively;
+// blockDim.x must be a power of two and <= the scratch array size (256).
+// Same pattern as rmsnorm_forward_kernel / attn_backward_kernel.
+// ---------------------------------------------------------------------------
+__device__ __forceinline__ float block_reduce_max_bcast(float val, float* scratch) {
+    scratch[threadIdx.x] = val;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s)
+            scratch[threadIdx.x] = fmaxf(scratch[threadIdx.x], scratch[threadIdx.x + s]);
+        __syncthreads();
+    }
+    return scratch[0];
+}
+
+__device__ __forceinline__ float block_reduce_sum_bcast(float val, float* scratch) {
+    scratch[threadIdx.x] = val;
+    __syncthreads();
+    for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+        if (threadIdx.x < s)
+            scratch[threadIdx.x] += scratch[threadIdx.x + s];
+        __syncthreads();
+    }
+    return scratch[0];
+}
+
 // Causal softmax over rows of scores[bh, T, T] → probs[bh, T, T]
+// One thread block per row (t1, bh); threads cooperate via block-wide
+// reductions instead of a single thread looping over all T columns.
+// Math is identical to the original kernel: causal mask (t2 > t1 → 0),
+// padding mask (t2 >= len → 0), padded query rows (t1 >= len → all zeros,
+// scores never read), max over valid positions only, expf(s - max), and
+// normalization by the reciprocal 1/sum applied only when sum > 0.
 __global__ void softmax_forward_kernel(const float* scores, float* probs,
                                         const int32_t* lens, int B, int T, int H) {
     int t1 = blockIdx.x;
@@ -129,31 +163,51 @@ __global__ void softmax_forward_kernel(const float* scores, float* probs,
     if (t1 >= T || bh >= B * H) return;
     int b = bh / H;
     int len = lens[b];
-    const float* s = &scores[bh * T * T + t1 * T];
-    float* p = &probs[bh * T * T + t1 * T];
+    const float* s = &scores[(size_t)bh * T * T + (size_t)t1 * T];
+    float* p = &probs[(size_t)bh * T * T + (size_t)t1 * T];
+    // Padded query row: all-zero probs. Block-uniform branch taken before any
+    // __syncthreads, so the early return is safe.
     if (t1 >= len) {
-        for (int t2 = 0; t2 < T; t2++) p[t2] = 0.0f;
+        for (int t2 = threadIdx.x; t2 < T; t2 += blockDim.x) p[t2] = 0.0f;
         return;
     }
-    // Find max (only over valid causal positions)
+    // Cache the score row in shared memory (one coalesced global read). The
+    // exp values overwrite it in place in pass 2: each element is owned by
+    // exactly one thread (stride loop), and the reductions' __syncthreads
+    // separate the passes, so the in-place update is race-free.
+    extern __shared__ float row[];  // T floats
+    for (int t2 = threadIdx.x; t2 < T; t2 += blockDim.x) row[t2] = s[t2];
+    __syncthreads();
+
+    __shared__ float red_max[256];
+    __shared__ float red_sum[256];
+
+    // Pass 1: row max over valid causal positions. fmaxf is order-independent,
+    // so the tree reduction yields the same max as the sequential loop.
     float maxv = -INFINITY;
-    for (int t2 = 0; t2 <= t1 && t2 < len; t2++) {
-        maxv = fmaxf(maxv, s[t2]);
+    for (int t2 = threadIdx.x; t2 < T; t2 += blockDim.x) {
+        if (t2 <= t1 && t2 < len) maxv = fmaxf(maxv, row[t2]);
     }
-    // Exp and sum
+    maxv = block_reduce_max_bcast(maxv, red_max);
+
+    // Pass 2: exp(s - max) at valid positions, 0 elsewhere; accumulate sum.
     float sum = 0.0f;
-    for (int t2 = 0; t2 < T; t2++) {
-        if (t2 > t1 || t2 >= len) {
-            p[t2] = 0.0f;
-        } else {
-            p[t2] = expf(s[t2] - maxv);
-            sum += p[t2];
+    for (int t2 = threadIdx.x; t2 < T; t2 += blockDim.x) {
+        float e = 0.0f;
+        if (t2 <= t1 && t2 < len) {
+            e = expf(row[t2] - maxv);
+            sum += e;
         }
+        row[t2] = e;
     }
-    // Normalize
+    sum = block_reduce_sum_bcast(sum, red_sum);
+
+    // Pass 3: normalize by reciprocal sum (only when sum > 0, as original).
     if (sum > 0.0f) {
         float inv = 1.0f / sum;
-        for (int t2 = 0; t2 < T; t2++) p[t2] *= inv;
+        for (int t2 = threadIdx.x; t2 < T; t2 += blockDim.x) p[t2] = row[t2] * inv;
+    } else {
+        for (int t2 = threadIdx.x; t2 < T; t2 += blockDim.x) p[t2] = row[t2];
     }
 }
 
@@ -365,6 +419,11 @@ __global__ void silu_backward_kernel(const float* x, const float* dy, float* dx,
 }
 
 // Softmax backward: d_scores = probs * (d_probs - sum(d_probs * probs))
+// One thread block per row (t1, bh) with a block-wide dot-product reduction.
+// NOTE: not currently launched — the training backward pass fuses softmax
+// backward into attn_backward_kernel (already block-parallel) — but kept
+// correct and parallel for standalone use. Math identical to the original
+// single-thread-per-row version.
 __global__ void softmax_backward_kernel(const float* probs, const float* d_probs,
                                          float* d_scores, const int32_t* lens,
                                          int B, int T, int H) {
@@ -373,15 +432,17 @@ __global__ void softmax_backward_kernel(const float* probs, const float* d_probs
     if (t1 >= T || bh >= B * H) return;
     int b = bh / H;
     int len = lens[b];
-    if (t1 >= len) return;
-    const float* p = &probs[bh * T * T + t1 * T];
-    const float* dp = &d_probs[bh * T * T + t1 * T];
-    float* ds = &d_scores[bh * T * T + t1 * T];
+    if (t1 >= len) return;  // block-uniform branch, before any __syncthreads
+    const float* p = &probs[(size_t)bh * T * T + (size_t)t1 * T];
+    const float* dp = &d_probs[(size_t)bh * T * T + (size_t)t1 * T];
+    float* ds = &d_scores[(size_t)bh * T * T + (size_t)t1 * T];
+    __shared__ float red_dot[256];
     float dot = 0.0f;
-    for (int t2 = 0; t2 <= t1 && t2 < len; t2++) {
-        dot += dp[t2] * p[t2];
+    for (int t2 = threadIdx.x; t2 < T; t2 += blockDim.x) {
+        if (t2 <= t1 && t2 < len) dot += dp[t2] * p[t2];
     }
-    for (int t2 = 0; t2 < T; t2++) {
+    dot = block_reduce_sum_bcast(dot, red_dot);
+    for (int t2 = threadIdx.x; t2 < T; t2 += blockDim.x) {
         if (t2 > t1 || t2 >= len) {
             ds[t2] = 0.0f;
         } else {
@@ -782,9 +843,14 @@ public:
             attn_scores_kernel<<<grid_scores, block_scores>>>(d_q_, d_k_, d_scores_,
                                                                 d_lens_, B, T, H, dh);
 
-            // Softmax
+            // Softmax: one 128-thread block per row (t1, bh) with block-wide
+            // reductions (previously: one thread per row looping over all T).
             dim3 grid_softmax(T, B * H);
-            softmax_forward_kernel<<<grid_softmax, 1>>>(d_scores_, d_probs_, d_lens_, B, T, H);
+            dim3 block_softmax(128);
+            size_t smem_softmax = (size_t)T * sizeof(float);
+            softmax_forward_kernel<<<grid_softmax, block_softmax, smem_softmax>>>(
+                d_scores_, d_probs_, d_lens_, B, T, H);
+            CUDA_CHECK(cudaGetLastError());
 
             // Attention output
             dim3 block_attnout(64);
