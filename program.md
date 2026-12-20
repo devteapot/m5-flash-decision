@@ -77,14 +77,16 @@ LOOP FOREVER:
 - Modify the evaluation harness or the metric definition.
 - Change the dataset or the data format.
 
-**The goal: get the lowest val_action_ce.**
+**The goal: get the lowest val_action_ce, and improve all metrics.**
 
-`val_action_ce` is the cross-entropy loss on action tokens only, measured on a
-held-out validation set. Lower is better. It directly measures decision quality:
-how well the model predicts expert actions given observation history.
+`val_action_ce` is the primary metric: cross-entropy on action tokens, measured
+on a held-out validation set. Lower is better. It directly measures decision
+quality: how well the model predicts expert actions given observation history.
 
 `val_all_ce` (cross-entropy on all tokens) and `acc` (action prediction
-accuracy) are secondary metrics, reported for context.
+accuracy) are secondary metrics. A change is kept only if it improves
+val_action_ce without materially regressing val_all_ce or acc. Record all
+three metrics in results.tsv for every run.
 
 **Fixed time budget: 300 seconds of training** (wall clock, excluding build
 and data loading). Every experiment trains for exactly 300 seconds regardless
