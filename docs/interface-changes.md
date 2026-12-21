@@ -313,3 +313,13 @@ checkpoint arithmetic (+512 B = +128 floats). The same misphrasing
 appears in the v4 commit message and the 23:46:51Z broadcast; this
 correction supersedes those phrasings. No ruling change: loop14c
 PAUSED, promotion UNVALIDATED pending user decision, NO FIRE.
+### Notation correction to the v4 numstat correction (2026-12-21 23:50:31Z, append-only; reviewer-caught)
+
+One-line notation correction (b96d25b NOT rewritten): src/model_cpu.cpp
+raw git numstat is 0<TAB>690 = **+0/-690** (zero insertions, 690
+deletions; file deletion independently confirmed by diff-summary
+"delete mode 100644"). The "0/+690" phrasing at line 305 above (and in
+the 23:49:41Z broadcast) is superseded by "+0/-690"; the meaning
+(pure deletion) is unchanged. Notation error originated in an ambiguous
+reviewer message and was repeated by lead; both owned append-only here.
+No other discrepancy in the reviewer targeted check. No ruling change.
