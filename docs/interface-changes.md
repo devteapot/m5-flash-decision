@@ -116,3 +116,15 @@ Every new entry names:
 - Publication state and external-claim restrictions.
 
 Do not record a candidate as landed from agent activity alone.
+
+## IC-15: lean13a attribute-wise sufficient-statistic readout promoted to rig/main (2026-12-21)
+
+- **Owner:** lead (merge call per pre-reg 80cd063 §6). **Worktree:** wt/lead. **Base:** 14466e1. **Status:** LANDED (internal rig/main only; no external claim).
+- **Change:** merge lean13a/treat a8eee29 (merge commit 14f1f34): src/model.cu +246/-11 (attribute-wise sufficient-statistic mean-pool readout in head fwd/bwd kernels) + tools/verify_gemA_detection.py +148 (offline detection verifier). Merge-base f547fc9; main-line drift since REF = 849596b v1-compat removal only (3+/2-, disjoint region ~line 935 vs readout regions lines 74-550).
+- **Evidence:** screen PASS ledger L153 (pre-reg 80cd063, analyzer 124dab2, 3-instrument agreement: lead count-check + analyzer + reviewer GO 23:17:27Z on recorded waiver); all 4 gated metrics favorable on all 3 fresh seeds (mean nll -0.032563, brier -0.013555, kl -0.032563, acc +0.071000; ECE diagnostic). Reviewer diff-GO 19:18:46Z board-archive:54 (blob d5351767, determinism + mask bounds audited).
+- **Equivalence class / proof:** promoted combo = tested TREAT a8eee29 + main-line v1-compat removal (849596b); post-merge diff vs a8eee29 = ONLY that removal (3+/2-); readout regions byte-identical to tested TREAT; merge-tree clean pre-merge.
+- **Artifacts:** merge commit 14f1f34; post-merge model.cu blob fc8d49ef2748d5b133099e33c6bc9179f3b3e42f (was 7170bb5); offline verify_gemA_detection.py re-run on merged tree: TOTAL BAD 0 / 60,000 examples (train 50k, val 5k, cal 5k), "DETECTION PERFECT".
+- **Reviewer:** diff-GO 19:18:46Z (board-archive:54) + merge GO 23:17:27Z; scope question answered 23:23:27Z (df0f9a4 = protocol chain only; this merge = code promotion).
+- **Process record:** deviation 4aea7c0 + waiver 15ef187 + L152 cited in merge message; screen NOT strict-pre-reg certification.
+- **Validity/revocation:** revert = git revert 14f1f34 (clean, docs/tools unaffected). No CUDA build available on lead host (no nvcc) - kernel compile verification deferred to next GPU run; offline detection logic verified.
+- **Publication:** internal rig/main only; external release requires user approval + strict external gates per program.md. Treatment refs/worktrees (lean13a/treat, m5-lean13a-treat/ref) remain pinned pending seat re-verification.
