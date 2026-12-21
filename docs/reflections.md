@@ -296,3 +296,39 @@ Backlog:
    default-off bit-identical) if MixUp is retried at other layers/alphas.
 - IIA probe infrastructure decision still open (prepare.py layout or
    train.cpp metric access).
+
+## Budget scaling confirmed (2026-12-21, manager: main agent) — FIRST KEEPER
+
+Accepted:
+
+1. Budget scaling is PAIRED-CONFIRMED at 1200 s: seed42 nll 0.7857, seed123
+   nll 0.7721 -> paired mean 0.7789 vs 300 s paired mean 0.8296 = -0.051
+   nll, every metric better on both seeds. This is the first keeper of the
+   session (23 prior experiments, 0 keepers) and it is a BUDGET change, not
+   a model.cu change. Curve (seed42): 300s=0.8257, 600s=0.7900,
+   1200s=0.7857, 2400s=0.7759 — still descending at 2400 s, no overfitting
+   turn (soft exact-posterior targets regularize; gridworld overfitting does
+   not reproduce on this task).
+2. BAYES FLOOR computed from val targets: E[H(target)] = 0.694048 nats.
+   nll = floor + mean KL(target||model) exactly (verified: 0.775915 -
+   0.694048 = 0.081867 = val_kl). SOTA on this task = driving val_kl -> 0.
+   Headroom closed so far: 0.132 (300 s) -> 0.082 (2400 s). Remaining
+   headroom is large; longer budgets and re-tested axes at convergence are
+   the path.
+3. Runner timeout raised 3600->7200 s (modal_run.py, manager
+   infrastructure change, pushed) to allow 4800 s probes. 4800 s seed42 and
+   2400 s seed123 probes in flight to pick the canonical budget.
+
+Rejected:
+
+- Adopting 1200 s as canonical immediately — rejected: 2400 s is better on
+   seed 42 and its seed-123 pair is in flight; pick the canonical budget
+   with paired evidence at each candidate.
+
+Backlog:
+
+- Wave 4 (after canonical budget adopted): re-test top dead axes at
+   convergence — d_model 384/L8 (was NLL parity under-trained), window 256,
+   GQA, muon_lr retune (LR interacts with budget length).
+- Update program.md fixed-budget rule + equal-steps reference step count
+   once the canonical budget is adopted; fetch best checkpoint to HF.
