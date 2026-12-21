@@ -10,6 +10,12 @@ agents, and never push. They report only.
 - `reviewer-metrics`: metrics/data/protocol correctness (`src/train.cpp`
   metric computation, data format handling, eval protocol adherence,
   results-jev.tsv vs pool/done JSON consistency, pool job labeling).
+- `reviewer-perf`: performance/optimizations — training throughput (the
+  project's quality lever: more steps per wall-clock bought -0.05 nll),
+  memory efficiency, serving latency, build pipeline. Proposals land in
+  `reviews/perf-findings.md` with evidence, expected impact, and determinism
+  impact (bit-identity is a hard constraint); the manager promotes the
+  promising ones into program.md's idea queue.
 
 Findings land in `reviews/*-findings.md` (gitignored working notes).
 CRITICAL findings (anything that invalidates measured results: wrong
