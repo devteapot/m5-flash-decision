@@ -433,3 +433,39 @@ Backlog:
    binding metric, apply --fit-temperature post-hoc on the cal split.
 - loop8 nested its worktrees inside the main repo dir
    (m5-flash-decision/m5-loop8*) — hygiene: move or gitignore.
+
+## muon_lr 0.00125 PAIRED-CONFIRMED (2026-12-21, manager: main agent) — second keeper
+
+Accepted:
+
+1. muon_lr 0.0025 -> 0.00125 at 38400 steps: paired mean nll 0.7222 vs
+   canonical 0.7595 = **-0.0372** (seed42 -0.0308, seed123 -0.0437 — outside
+   the ~0.03 seed-noise band, same direction both seeds), ALL FIVE metrics
+   improve on both seeds and paired means (brier -0.0168, kl -0.0372,
+   acc +0.0483, ece -0.0140). Paired mean leaves only 0.0282 nats above the
+   0.694048 Bayes floor. LR x budget interaction confirmed from both
+   directions (at 2387 steps 0.00125 was +0.0084 worse; at 38400 it is
+   -0.037 better). Merge decision waits for the GQA+muon_lr combo pair
+   (jobs c7f23ec3/c2cd1499) — main already carries GQA, so merging muon_lr
+   onto it IS the combo; the in-flight jobs verify the interaction.
+2. LR bracket at convergence complete: 0.005 -> 0.8159 (dead), 0.0025 ->
+   0.7437, 0.00125 -> 0.7129 (seed42, monotonic down). Backlog: probe
+   0.000625 on the combo base; retune AdamW lr and Muon wd at the new LR.
+3. PROCESS HAZARD (loop7 report): pool.py labels jobs by `git rev-parse
+   HEAD` but modal_run.py ships working-tree file content — a job can be
+   labeled with a different commit than the code it ran (loop7 verified one
+   case three ways). -> Rule: commit the intended code as HEAD BEFORE
+   submitting; manager jobs (combo, datascale) already comply. Document in
+   pool README backlog.
+
+Rejected:
+
+- Merging muon_lr before the combo pair lands — rejected: main carries GQA,
+   so the merge IS the combo; verify the interaction first (in flight).
+
+Backlog:
+
+- Wave 5 on the combo base: muon_lr 0.000625, AdamW lr retune, Muon wd
+   re-bracket at the new LR, 3rd paired seed for GQA (loop8 recommendation).
+- pool README: document the HEAD-label vs shipped-content hazard + the
+   commit-before-submit rule.
