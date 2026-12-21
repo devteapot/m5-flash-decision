@@ -37,7 +37,7 @@ Every builder reads:
 - `swarm/active-roles.json`.
 - The skills named in the assigned task.
 
-Metric work reads `docs/research/analytic-ece-protocol.md` (the metric spec). Lead owns internal adoption decisions for promotion gates.
+Metric work reads `docs/research/analytic-ece-protocol.md` (the metric spec). Hash-pinned protocol revisions change only via their own change control (e.g. rev4 + independent review); program.md cannot amend them.
 
 Interface work also reads active `docs/interface-changes.md`. Historical entries live in `docs/archive/interface-changes-through-ic13.md`.
 
@@ -100,7 +100,7 @@ Legacy fixed-draw ECE remains unchanged for frozen evidence and as a diagnostic.
 
 `docs/research/analytic-ece-protocol.md` defines `analytic_expected_hit_ece_v1`. Revision 3 has SHA-256 `c67af85957d90d5c480213b182bdb03bb3e0c6b40a519a928fd30882c1bb3aa5`.
 
-Independent synthetic reproduction is DONE (reviewer GO on cert d94e70c: 41/41 tests, 23/23 fixtures bit-identical vs a from-scratch implementation, cert sha256 0fcb6d29...). It is not adopted for promotion gates yet: a real-model validation on actual training outputs is still required, and lead owns the internal adoption decision. Until then `analytic_expected_hit_ece_v1` is diagnostic-only.
+Independent synthetic reproduction is DONE (reviewer GO on cert d94e70c: 41/41 tests, 23/23 fixtures bit-identical vs a from-scratch implementation, cert sha256 0fcb6d29...). `analytic_expected_hit_ece_v1` remains diagnostic-only under frozen rev3: its section-1B blinded independent validation is not achievable by the current 6-seat team, and adoption would require rev4 + independent review per the protocol's own change control. Lead owns the composition of internal promotion gates, which are val_nll, brier, kl, accuracy.
 
 Legacy fixed-draw ECE is diagnostic-only and is NOT a promotion gate: the exact oracle fails it (oracle-gate rule). Internal promotion gates are val_nll, brier, kl, accuracy.
 
