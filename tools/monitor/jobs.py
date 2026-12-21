@@ -19,9 +19,11 @@ Notes on semantics (verified against pool logs + reviews/ALERTS.md):
     birth time, so queue wait is NOT counted as job elapsed.
 
 Auto-refreshes in place every 5 s. Ctrl-C (or SIGTERM) exits cleanly.
-Usage: tools/monitor/jobs.py   (from anywhere; repo root is derived)
+Usage: tools/monitor/jobs.py [--once] [--refresh S] [--width C] [--height R]
+       (from anywhere; repo root is derived, M5_MONITOR_REPO overrides it for tests)
 """
 
+import argparse
 import json
 import os
 import re
@@ -31,8 +33,13 @@ import sys
 import time
 from datetime import datetime, timezone
 
+import monitor_kit as kit
+from monitor_kit import Block, KEEP, P_FOOTER, P_NORMAL, Line
+
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
-REPO = os.path.abspath(os.path.join(SCRIPT_DIR, "..", ".."))
+# Test/pty hook; normal dashboard use derives the repo from this file.
+REPO = os.environ.get("M5_MONITOR_REPO") or os.path.abspath(
+    os.path.join(SCRIPT_DIR, "..", ".."))
 POOL = os.path.join(REPO, "pool")
 CLAIMED = os.path.join(POOL, "claimed")
 QUEUE = os.path.join(POOL, "queue")
@@ -144,13 +151,13 @@ def parse_job_log(log_path):
     return info
 
 
-def load_claimed():
+def load_claimed(claimed_dir=CLAIMED):
     """Return [(worker, job_dict), ...] for every claimed job, sorted."""
     out = []
-    if not os.path.isdir(CLAIMED):
+    if not os.path.isdir(claimed_dir):
         return out
-    for worker in sorted(os.listdir(CLAIMED)):
-        wdir = os.path.join(CLAIMED, worker)
+    for worker in sorted(os.listdir(claimed_dir)):
+        wdir = os.path.join(claimed_dir, worker)
         if not os.path.isdir(wdir):
             continue
         for fname in sorted(os.listdir(wdir)):
@@ -172,39 +179,56 @@ def trunc(s, n):
     return s if len(s) <= n else s[: max(0, n - 1)] + "…"
 
 
-def build_frame(width):
-    now = datetime.now().astimezone()
-    now_s = time.time()
-    lines = []
+def build_frame(width, color_on=True, now=None, height=None, refresh=REFRESH, repo=REPO):
+    """Build one bounded frame, with an explicit narrow layout below 80 cols.
 
-    title = f"{BOLD}{CYAN}=== M5 POOL — ACTIVE JOB PROGRESS ==={RESET}"
-    stamp = f"{DIM}{now.strftime('%Y-%m-%d %H:%M:%S %Z')} (refresh {REFRESH}s){RESET}"
-    lines.append(f"{title} {stamp}")
-    lines.append(f"{DIM}{'─' * min(width, 78)}{RESET}")
-
-    claimed = load_claimed()
+    The wide layout retains the original single-row active-job table.  At
+    narrow pane widths each active job uses two KEEP rows (identity/progress
+    and timing/preemptions), plus an optional lower-priority description row;
+    no fixed-width table is allowed to wrap in the terminal.
+    """
+    now = time.time() if now is None else now
+    pool = os.path.join(repo, "pool")
+    claimed_dir = os.path.join(pool, "claimed")
+    queue_dir = os.path.join(pool, "queue")
+    logs_dir = os.path.join(pool, "logs")
+    claimed = load_claimed(claimed_dir)
     try:
-        q_count = len([f for f in os.listdir(QUEUE) if f.endswith(".json")])
+        q_count = len([f for f in os.listdir(queue_dir) if f.endswith(".json")])
     except OSError:
         q_count = 0
 
-    # Fixed columns; DESC takes the remaining width. Widths below are the
-    # VISIBLE widths (ANSI codes are added around already-padded plain text).
+    narrow = width < 80
+    title_text = ("=== M5 ACTIVE JOBS ===" if narrow else
+                  "=== M5 POOL — ACTIVE JOB PROGRESS ===")
+    blocks = [Block(KEEP, [kit.title(title_text, now, refresh, color_on)])]
+    blocks.append(Block(P_FOOTER, [kit.hr(width)], []))
+
+    # Fixed columns in the original wide table; DESC takes the remainder.
     header_plain = (f"{'JOB':8s} {'WORKER':7s} {'STEP/MAX':13s} {'%':>5s} "
                     f"{'TRAIN':>7s} {'ELAPSED':>7s} {'PROJ':>7s} {'PRE':>3s}  DESC")
-    fixed_w = len(header_plain) - len("DESC")  # visible width before DESC text
-    lines.append(f"{BOLD}{header_plain}{RESET}")
+    fixed_w = len(header_plain) - len("DESC")
+    if narrow:
+        blocks.append(Block(P_NORMAL, [
+            Line().add(f"{'JOB':8s} {'WORKER':7s} {'STEP/MAX':13s} {'%':>5s} STATE", BOLD),
+            Line().add("  TRAIN   ELAPSED     PROJ PRE", DIM),
+        ], [
+            Line().add(f"{'JOB':8s} {'WORKER':7s} {'STEP/MAX':13s} {'%':>5s} STATE", BOLD),
+        ]))
+    else:
+        blocks.append(Block(P_NORMAL, [Line().add(header_plain, BOLD)],
+                            [Line().add(header_plain, BOLD)]))
 
     if not claimed:
-        lines.append(f"{DIM}(no claimed jobs — all workers idle){RESET}")
+        blocks.append(Block(KEEP, [Line().add("(no claimed jobs — all workers idle)", DIM)]))
     else:
         workers_busy = set()
         for worker, job in claimed:
             workers_busy.add(worker)
             jid = str(job.get("id", "?"))
-            desc = str(job.get("desc", ""))
+            desc = str(job.get("desc", "") or "")
             extra = str(job.get("extra", "") or "")
-            log_path = os.path.join(LOGS, jid + ".log")
+            log_path = os.path.join(logs_dir, jid + ".log")
             info = parse_job_log(log_path)
 
             max_steps = DEFAULT_MAX_STEPS
@@ -215,22 +239,18 @@ def build_frame(width):
                 max_steps = info["max_steps_cmd"]
 
             start = job_start_epoch(log_path, job)
-            wall = (now_s - start) if start else None
-
+            wall = (now - start) if start else None
             state_plain = ""
-            state_colored = ""
             if not info["exists"]:
-                state_plain, state_colored = "[no log yet] ", f"{YELLOW}[no log yet]{RESET} "
+                state_plain = "[no log]"
                 step_s, pct_plain, train_s, proj_plain = "-", "-", "-", "-"
                 pre_plain = "0"
             elif info["step"] is None:
-                state_plain = "[build] "
-                state_colored = f"{YELLOW}[build]{RESET} "
+                state_plain = "[build]"
                 step_s, pct_plain, train_s, proj_plain = f"-/{max_steps}", "-", "-", "-"
                 pre_plain = str(info["preemptions"])
             elif info["restarting"]:
-                state_plain = "[restart] "
-                state_colored = f"{RED}[restart]{RESET} "
+                state_plain = "[restart]"
                 step_s, pct_plain, train_s, proj_plain = f"0/{max_steps}", "0.0%", "-", "-"
                 pre_plain = str(info["preemptions"])
             else:
@@ -243,62 +263,126 @@ def build_frame(width):
                 train_s = fmt_dur(train)
                 proj_plain = fmt_dur(proj) + ("*" if info["preemptions"] else "")
                 pre_plain = str(info["preemptions"])
-
-            # Pad the PLAIN text first, then wrap in color, so ANSI codes
-            # never disturb visible column alignment.
-            pct_field = f"{pct_plain:>5s}"
-            if pct_plain.endswith("%") and float(pct_plain.rstrip("%")) >= 90.0:
-                pct_field = f"{GREEN}{pct_field}{RESET}"
-            pre_field = f"{pre_plain:>3s}"
-            if pre_plain not in ("0", "-"):
-                pre_field = f"{RED}{pre_field}{RESET}"
             elapsed_s = fmt_dur(wall)
 
-            desc_w = width - fixed_w - len(state_plain) - 1
-            short = trunc(desc, max(0, desc_w))
-            row = (f"{jid:8.8s} {worker:7.7s} {step_s:13.13s} {pct_field} "
-                   f"{train_s:>7.7s} {elapsed_s:>7.7s} {proj_plain:>7.7s} {pre_field}  "
-                   f"{state_colored}{short}")
-            lines.append(row)
+            if narrow:
+                # Every original active-row value remains visible: identity,
+                # step/max, %, train, elapsed, projected total and preemptions.
+                first = Line().add(f"{jid:8.8s} {worker:7.7s} {step_s:13.13s} ")
+                first.add(f"{pct_plain:>5.5s}", GREEN if pct_plain.endswith("%") and
+                          float(pct_plain.rstrip("%")) >= 90.0 else None)
+                if state_plain:
+                    first.add(" " + state_plain, YELLOW if state_plain != "[restart]" else RED)
+                second = Line().add(
+                    f"  train {train_s:>7.7s} elapsed {elapsed_s:>7.7s} "
+                    f"proj {proj_plain:>7.7s} pre ", DIM)
+                second.add(f"{pre_plain:>3.3s}", RED if pre_plain not in ("0", "-") else None)
+                full = [first, second]
+                if desc:
+                    full.append(Line().add("  desc: ", DIM).add(
+                        kit.trunc(desc, max(0, width - 8)), DIM))
+                blocks.append(Block(KEEP, full, [first, second]))
+            else:
+                # Pad plain text before adding color so ANSI never disturbs
+                # the original wide table's alignment.
+                row = Line().add(f"{jid:8.8s} {worker:7.7s} {step_s:13.13s} ")
+                row.add(f"{pct_plain:>5.5s} ", GREEN if pct_plain.endswith("%") and
+                        float(pct_plain.rstrip("%")) >= 90.0 else None)
+                row.add(f"{train_s:>7.7s} {elapsed_s:>7.7s} {proj_plain:>7.7s} ")
+                row.add(f"{pre_plain:>3.3s}  ", RED if pre_plain not in ("0", "-") else None)
+                if state_plain:
+                    row.add(state_plain + " ", YELLOW if state_plain != "[restart]" else RED)
+                desc_w = max(0, width - fixed_w - len(state_plain) - 1)
+                row.add(kit.trunc(desc, desc_w), DIM)
+                blocks.append(Block(KEEP, [row], [row]))
 
         idle = []
-        if os.path.isdir(CLAIMED):
-            for worker in sorted(os.listdir(CLAIMED)):
-                if os.path.isdir(os.path.join(CLAIMED, worker)) and worker not in workers_busy:
+        if os.path.isdir(claimed_dir):
+            for worker in sorted(os.listdir(claimed_dir)):
+                if (os.path.isdir(os.path.join(claimed_dir, worker))
+                        and worker not in workers_busy):
                     idle.append(worker)
-        lines.append("")
-        foot = (f"{DIM}queue: {q_count} waiting · active: {len(claimed)}"
-                f" · idle workers: {', '.join(idle) if idle else 'none'}{RESET}")
-        lines.append(foot)
+        foot = Line().add(f"queue: {q_count} waiting · active: {len(claimed)}", DIM)
+        foot.add(f" · idle workers: {', '.join(idle) if idle else 'none'}", DIM)
+        compact_foot = Line().add(f"queue: {q_count} · active: {len(claimed)}", DIM)
+        blocks.append(Block(P_NORMAL, [Line(), foot], [compact_foot]))
 
-    lines.append(f"{DIM}TRAIN/PROJ = current attempt (a preemption restarts from step 0); "
-                 f"PROJ = pace × max_steps{RESET}")
-    lines.append(f"{DIM}* = preemptions so far · ELAPSED = wall since job start "
-                 f"(incl. build + stalls){RESET}")
-    lines.append(f"{DIM}read-only monitor · repo: {REPO} · Ctrl-C to exit{RESET}")
-    return "\n".join(lines)
+    blocks.append(Block(P_FOOTER, [
+        Line().add("TRAIN/PROJ = current attempt (a preemption restarts from step 0); "
+                   "PROJ = pace × max_steps", DIM),
+        Line().add("* = preemptions so far · ELAPSED = wall since job start "
+                   "(incl. build + stalls)", DIM),
+        Line().add(f"read-only monitor · repo: {repo} · Ctrl-C to exit", DIM),
+    ], []))
+    return "\n".join(kit.fit_blocks(blocks, width, color_on, height))
 
 
-def main():
+def parse_args(argv=None):
+    p = argparse.ArgumentParser(
+        description="Active-job progress monitor for the m5 pool (read-only).",
+        formatter_class=argparse.ArgumentDefaultsHelpFormatter)
+    p.add_argument("--once", action="store_true", help="print one frame and exit")
+    p.add_argument("--refresh", type=float, default=REFRESH, metavar="SECONDS",
+                   help="auto-refresh interval")
+    p.add_argument("--width", type=int, default=None, metavar="COLUMNS",
+                   help="override terminal width (default: detected, clamped 40–140)")
+    p.add_argument("--height", type=int, default=None, metavar="ROWS",
+                   help="compact output to ROWS rows; 0 = full output")
+    args = p.parse_args(argv)
+    if args.refresh <= 0:
+        p.error("--refresh must be > 0")
+    if args.width is not None and args.width < 40:
+        p.error("--width must be >= 40")
+    if args.height is not None and args.height < 0:
+        p.error("--height must be >= 0 (0 = full output)")
+    return args
+
+
+# Keep the same writer semantics as the shared monitors, while retaining a
+# module-level name for focused tests and callers.
+write_frame = kit.write_frame
+
+
+def main(argv=None):
+    args = parse_args(argv)
+
     def _term(_sig, _frm):
         raise KeyboardInterrupt
     signal.signal(signal.SIGTERM, _term)
+    color_on = sys.stdout.isatty()
+
+    def cur_width():
+        if args.width is not None:
+            return args.width
+        try:
+            return max(40, min(shutil.get_terminal_size((100, 30)).columns, 140))
+        except Exception:
+            return 100
+
+    def cur_height():
+        if args.height is not None:
+            return args.height if args.height > 0 else None
+        if not color_on:
+            return None
+        try:
+            return shutil.get_terminal_size((100, 30)).lines
+        except Exception:
+            return None
 
     try:
-        size = shutil.get_terminal_size((100, 30))
-        width = max(80, min(size.columns, 140))
-    except Exception:
-        width = 100
-    try:
         while True:
-            sys.stdout.write(CLR + build_frame(width) + "\n")
-            sys.stdout.flush()
-            time.sleep(REFRESH)
+            frame = build_frame(cur_width(), color_on, refresh=args.refresh,
+                                height=cur_height())
+            if args.once:
+                write_frame(sys.stdout, frame, color_on, once=True)
+                return 0
+            write_frame(sys.stdout, frame, color_on, once=False)
+            time.sleep(args.refresh)
     except KeyboardInterrupt:
-        sys.stdout.write(f"\n{DIM}jobs monitor stopped{RESET}\n")
+        sys.stdout.write(f"\n{DIM if color_on else ''}jobs monitor stopped"
+                         f"{RESET if color_on else ''}\n")
         sys.stdout.flush()
         return 0
-    return 0
 
 
 if __name__ == "__main__":

@@ -148,8 +148,11 @@ def build_frame(width, color_on, now=None, height=None, refresh=REFRESH, repo=RE
     rows = load_rows(tsv)
 
     blocks = []
-    blocks.append(Block(KEEP, [kit.title("=== M5 EXPERIMENT LEDGER — results-jev.tsv ===",
-                                        now, refresh, color_on,
+    # Keep the timestamp and row count visible in narrow quadrants; the long
+    # results-jev.tsv subtitle is retained on wide frames.
+    ledger_title = ("=== M5 LEDGER ===" if width < 80 else
+                    "=== M5 EXPERIMENT LEDGER — results-jev.tsv ===")
+    blocks.append(Block(KEEP, [kit.title(ledger_title, now, refresh, color_on,
                                         extra=f" · {len(rows)} rows")]))
     blocks.append(Block(P_FOOTER, [kit.hr(width)], []))
 

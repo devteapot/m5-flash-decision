@@ -7,7 +7,8 @@ behind the swarm.sh compatibility wrapper; owned by obs-dashboard.
 
 Shows: branch, worktree count, disk usage (parsed as used/total + percent so
 the values stay visible at narrow widths — the raw device path is not shown),
-reviewer findings totals, and the 3 most recent commits.
+reviewer findings totals, and recent commits (3 by default, more when pane
+height leaves useful rows available).
 
 Height-aware compact rendering via monitor_kit: auto-detects the pane height
 on a TTY and compacts to fit (--height ROWS forces it, --height 0 = full
@@ -96,7 +97,14 @@ def build_frame(width, color_on, now=None, height=None, refresh=REFRESH, repo=RE
     wt_count = len(wt_lines)
     disk_compact, disk_full = _disk_usage()
     total, recent = _findings_counts(repo, now)
-    commits = [l for l in _git(repo, "log", "--oneline", "-3").splitlines() if l.strip()]
+    # Three commits are the legacy full default.  When a pane reports its
+    # height, use otherwise-empty rows for more real history (bounded to 50
+    # commits); short panes still collapse this lower-priority block first.
+    commit_limit = 3
+    if height is not None and height > 0:
+        commit_limit = max(3, min(50, height - 10))
+    commits = [l for l in _git(repo, "log", "--oneline", f"-{commit_limit}").splitlines()
+               if l.strip()]
 
     blocks = []
     blocks.append(Block(KEEP, [kit.title("=== M5 SWARM VITALS ===", now, refresh, color_on)]))
@@ -122,7 +130,7 @@ def build_frame(width, color_on, now=None, height=None, refresh=REFRESH, repo=RE
 
     # Recent commits — P_LOW (old commits collapse first)
     if commits:
-        full_c = [Line().add("recent commits (git log --oneline -3):", DIM)]
+        full_c = [Line().add(f"recent commits (git log --oneline -{commit_limit}):", DIM)]
         full_c += [Line().add("  " + kit.trunc(c, max(20, width - 4)), DIM) for c in commits]
         ln = Line().add("latest commit: ", DIM)
         suffix = f"  ({len(commits) - 1} older collapsed)" if len(commits) > 1 else ""

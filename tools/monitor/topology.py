@@ -38,9 +38,12 @@ files never crash the panel — they render as "-".
 Height-aware compact rendering: when the frame would exceed the available
 rows (--height ROWS; default = detected terminal height on a TTY, unlimited
 when piped; --height 0 disables compaction), nonessential blocks are
-collapsed or dropped lowest-priority-first until the frame fits. NEVER
-dropped: the top chain, census staleness, every running agent, the live
-queue/workers, unclassified and state-conflict warnings, and a short legend.
+collapsed or dropped lowest-priority-first until the frame fits, then useful
+detail is restored into spare rows. Width and height are re-detected every
+cycle; below 80 columns explicit short title/census/chain layouts prevent
+wrapping. NEVER dropped: the top chain, census staleness, every running agent,
+the live queue/workers, unclassified and state-conflict warnings, and a short
+legend.
 If even those exceed the height, all of them are emitted with a visible
 HEIGHT OVERFLOW warning at the top — warnings are never silently sliced off.
 
@@ -374,6 +377,10 @@ def build_frame(width, color_on, now=None, refresh=DEFAULT_REFRESH, repo=REPO,
     findings_files = sorted(glob.glob(os.path.join(reviews_dir, "*findings.md")))
     stale = census["ok"] and census["stale"]
     manager = (roster or {}).get("manager", "/root")
+    # Below 80 columns the wide diagram's merged title/census and long chain
+    # would hide critical fields.  Narrow mode uses explicit short lines;
+    # the existing >=80-column rendering remains byte-for-byte compatible.
+    narrow = width < 80
 
     def status_word(word):
         return word + ("?" if stale else "")
@@ -388,8 +395,12 @@ def build_frame(width, color_on, now=None, refresh=DEFAULT_REFRESH, repo=REPO,
     head = Line()
     head.add("=== M5 SWARM TOPOLOGY ===", BOLD + CYAN if color_on else None)
     head.add(f"  {stamp}")
-    head.add(f" (refresh {refresh:g}s)", DIM)
-    blocks.append(Block(KEEP, [head], []))
+    if not narrow or width >= 64:
+        head.add(f" (refresh {refresh:g}s)", DIM)
+    # In narrow mode the title stays on its own line unless a later
+    # width-checked merge can preserve both title and census freshness.
+    head_block = Block(KEEP, [head], [head] if narrow else [])
+    blocks.append(head_block)
 
     # --- census / roster freshness ---------------------------------------------
     census_line = Line()
@@ -451,9 +462,32 @@ def build_frame(width, color_on, now=None, refresh=DEFAULT_REFRESH, repo=REPO,
         combined += " · ⚠ roster MISSING"
     bad_freshness = stale or not census["ok"] or not roster
     compact_fresh = Line()
-    compact_fresh.add(f"=== M5 SWARM TOPOLOGY === {stamp} · ",
-                      BOLD + CYAN if color_on else None)
+    if not narrow:
+        compact_fresh.add(f"=== M5 SWARM TOPOLOGY === {stamp} · ",
+                          BOLD + CYAN if color_on else None)
     compact_fresh.add(combined, RED if bad_freshness else None)
+    if narrow:
+        # Unlimited narrow output still uses the short freshness-first line,
+        # but retains all full banners/detail below it (height=0 is FULL).
+        full_fresh = [compact_fresh] + full_fresh[2:]
+        # At 70 columns a carefully shortened merge can save a row without
+        # hiding either the title/timestamp or census state.  Never merge if
+        # the complete candidate would be truncated (notably at 57 columns).
+        if census["ok"]:
+            short_census = (f"⚠ census STALE {fmt_age(census['age_s'])}" if stale else
+                            f"census {fmt_age(census['age_s'])} fresh")
+        else:
+            short_census = "⚠ census MISSING"
+        short_stamp = datetime.fromtimestamp(now).astimezone().strftime("%Y-%m-%d %H:%M:%S")
+        for candidate_stamp in (stamp, short_stamp):
+            merged = Line()
+            merged.add(f"=== M5 SWARM TOPOLOGY === {candidate_stamp} · ",
+                       BOLD + CYAN if color_on else None)
+            merged.add(short_census, RED if bad_freshness else None)
+            if sum(len(text) for text, _ in merged.segs) <= width:
+                head_block.compact = []
+                compact_fresh = merged
+                break
     blocks.append(Block(KEEP, full_fresh, [compact_fresh]))
 
     blocks.append(Block(P_FOOTER, [Line()], []))  # blank spacer
@@ -467,7 +501,16 @@ def build_frame(width, color_on, now=None, refresh=DEFAULT_REFRESH, repo=REPO,
     chain.add("OBSERVABILITY", CYAN)
     chain.add(" ⇄ ")
     chain.add(f"MANAGER ({manager})", BOLD)
-    blocks.append(Block(KEEP, [chain, Line().add(" │", DIM)], [chain]))
+    if narrow:
+        # Keep every node visible instead of letting the session label or
+        # manager disappear off the right edge of a 57/70-column pane.
+        chain_a = Line().add("USER", BOLD).add(" ⇄ ")
+        chain_a.add("REX DASHBOARD", CYAN).add(" ⇄ ")
+        chain_a.add("OBSERVABILITY", CYAN)
+        chain_b = Line().add("⇄ ", DIM).add(f"MANAGER ({manager})", BOLD)
+        blocks.append(Block(KEEP, [chain_a, chain_b], [chain_a, chain_b]))
+    else:
+        blocks.append(Block(KEEP, [chain, Line().add(" │", DIM)], [chain]))
 
     # --- group sections --------------------------------------------------------
     roster_groups = (roster or {}).get("groups") or {}
@@ -483,7 +526,9 @@ def build_frame(width, color_on, now=None, refresh=DEFAULT_REFRESH, repo=REPO,
         ln = Line()
         ln.add(sub, DIM)
         ln.add(marker + " ", mcolor)
-        ln.add(f"{name:24.24s} ")
+        # Narrow mode must not silently shorten a running agent's name just
+        # to preserve the wide table's fixed 24-column field.
+        ln.add(f"{name:24.24s} " if not narrow else f"{name:24s} ")
         ln.add(status, mcolor)
         if hb:
             ln.add(f"   hb {hb}", DIM)
@@ -565,8 +610,17 @@ def build_frame(width, color_on, now=None, refresh=DEFAULT_REFRESH, repo=REPO,
                 full_agents = [agent_line(sub, "●", GREEN, n, status_word(s),
                                           heartbeat_for(gkey, n))
                                for n, s in bucket["running"]]
-                compact_agents = [agent_line(sub, "●", GREEN, n, status_word(s))
-                                  for n, s in bucket["running"]]
+                if narrow:
+                    # Compact narrow panes keep every running name but do not
+                    # spend one row per agent.  ● carries the running state;
+                    # the stale '?' suffix and legend remain explicit.
+                    entries = [f"● {n}{status_word('')}" for n, _s in bucket["running"]]
+                    packed = pack_entries(entries, width, prefix="  ",
+                                          cont_prefix="  ", sep=" · ")
+                    compact_agents = [Line().add(p, GREEN) for p in packed]
+                else:
+                    compact_agents = [agent_line(sub, "●", GREEN, n, status_word(s))
+                                      for n, s in bucket["running"]]
                 blocks.append(Block(KEEP, full_agents, compact_agents))
             # idle agents
             if bucket["idle"]:
@@ -608,7 +662,10 @@ def build_frame(width, color_on, now=None, refresh=DEFAULT_REFRESH, repo=REPO,
             q_full.add(f"{qtext} ──► GPU workers ──► logs/results (pool/logs → pool/done)")
             q_compact = Line()
             q_compact.add(f"{sub}└─► ", DIM)
-            q_compact.add(f"pool/queue: {len(q_ids)} waiting ──► GPU workers ──► logs/results")
+            if narrow:
+                q_compact.add(f"pool/queue: {len(q_ids)} waiting → GPU → logs/results")
+            else:
+                q_compact.add(f"pool/queue: {len(q_ids)} waiting ──► GPU workers ──► logs/results")
             blocks.append(Block(KEEP, [q_full], [q_compact]))
 
             busy = [(w, ids) for w, ids in workers if ids]
@@ -685,7 +742,7 @@ def build_frame(width, color_on, now=None, refresh=DEFAULT_REFRESH, repo=REPO,
         for name, status in unclassified:
             ln = Line()
             ln.add("   ⚠ ", RED)
-            ln.add(f"{name:24.24s} ")
+            ln.add(f"{name:24.24s} " if not narrow else f"{name:24s} ")
             ln.add(status_word(status), RED)
             ulines.append(ln)
         blocks.append(Block(KEEP, ulines, ulines))
@@ -702,7 +759,7 @@ def build_frame(width, color_on, now=None, refresh=DEFAULT_REFRESH, repo=REPO,
         for name, status, disposition, group in conflicts:
             ln = Line()
             ln.add("   ⚠ ", RED)
-            ln.add(f"{name:24.24s} ")
+            ln.add(f"{name:24.24s} " if not narrow else f"{name:24s} ")
             ln.add(status_word(status), RED)
             ln.add(f"  (roster: {disposition} · group: {group})", DIM)
             clines.append(ln)
@@ -723,7 +780,8 @@ def build_frame(width, color_on, now=None, refresh=DEFAULT_REFRESH, repo=REPO,
                    "this monitor never writes them)", DIM),
     ]
     short_legend = [Line().add(
-        "legend: ● running ○ idle ? no-census ✓ retired ⚠ unclass/conflict · '?'=STALE",
+        ("legend: ●run ○idle ?no-census ✓retired ⚠warn · '?'=STALE" if narrow else
+         "legend: ● running ○ idle ? no-census ✓ retired ⚠ unclass/conflict · '?'=STALE"),
         DIM)]
     blocks.append(Block(KEEP, full_legend, short_legend))
 
@@ -739,30 +797,72 @@ def build_frame(width, color_on, now=None, refresh=DEFAULT_REFRESH, repo=REPO,
                 out.append(ln.render(width, color_on))
         return out
 
-    full_rendered = render(blocks, use_compact=False)
-    if height is None or height <= 0 or len(full_rendered) <= height:
+    # Positive heights use the explicit narrow compact variants below;
+    # unlimited output takes the full variants above.
+    if height is None or height <= 0:
+        # Width-specific short lines are used where needed, but no blocks are
+        # compacted away: --height 0 and piped output remain FULL output.
+        return "\n".join(render(blocks, use_compact=False))
+    full_rendered = render(blocks, use_compact=narrow)
+    if not narrow and len(full_rendered) <= height:
         return "\n".join(full_rendered)
 
     # Compact pass: swap in compact variants, then drop sub-KEEP blocks
     # (lowest priority first, bottom-most first) until the frame fits.
+    # Entries retain their original block index and whether they are compact.
     cur = []
-    for b in blocks:
+    for idx, b in enumerate(blocks):
         lines = b.compact if b.compact is not None else b.full
         if lines:
-            cur.append((b.priority, lines))
+            cur.append([b.priority, list(lines), idx, b.compact is not None])
 
     def count():
-        return sum(len(lines) for _, lines in cur)
+        return sum(len(entry[1]) for entry in cur)
 
     while count() > height:
-        droppable = [i for i, (p, _) in enumerate(cur) if p < KEEP]
+        droppable = [i for i, entry in enumerate(cur) if entry[0] < KEEP]
         if not droppable:
             break
         min_p = min(cur[i][0] for i in droppable)
         idx = max(i for i in droppable if cur[i][0] == min_p)
         del cur[idx]
 
-    rendered = [ln.render(width, color_on) for _, lines in cur for ln in lines]
+    # Reclaim unused rows with real detail rather than leaving a tall pane
+    # blank.  KEEP blocks retain their guaranteed compact representation;
+    # lower-priority blocks are restored/upgraded only when they fit whole.
+    while True:
+        remaining = height - count()
+        if remaining <= 0:
+            break
+        candidates = []
+        for idx, b in enumerate(blocks):
+            if b.priority >= KEEP:
+                continue
+            entry = next((e for e in cur if e[2] == idx), None)
+            if entry is not None:
+                if not entry[3] or b.compact is None:
+                    continue
+                delta = len(b.full) - len(entry[1])
+                if delta > 0 and delta <= remaining:
+                    candidates.append((b.priority, delta, idx, "upgrade", b.full))
+            else:
+                lines = b.compact if b.compact else b.full
+                if lines and len(lines) <= remaining:
+                    candidates.append((b.priority, len(lines), idx, "restore", lines))
+        if not candidates:
+            break
+        priority, delta, idx, action, lines = max(
+            candidates, key=lambda c: (c[0], c[1], -c[2]))
+        if action == "upgrade":
+            entry = next(e for e in cur if e[2] == idx)
+            entry[1] = list(lines)
+            entry[3] = False
+        else:
+            b = blocks[idx]
+            cur.append([priority, list(lines), idx, bool(b.compact)])
+
+    cur.sort(key=lambda entry: entry[2])
+    rendered = [ln.render(width, color_on) for _, lines, _, _ in cur for ln in lines]
     if len(rendered) > height:
         # Last resort: only KEEP blocks remain and they still exceed the
         # height. Emit ALL of them plus a visible warning under the title —
@@ -783,7 +883,7 @@ def parse_args(argv=None):
     p.add_argument("--refresh", type=float, default=DEFAULT_REFRESH, metavar="SECONDS",
                    help="auto-refresh interval")
     p.add_argument("--width", type=int, default=None, metavar="COLUMNS",
-                   help="override terminal width (default: detected, clamped 80–200)")
+                   help="override terminal width (default: detected, clamped 40–200)")
     p.add_argument("--height", type=int, default=None, metavar="ROWS",
                    help="compact output to ROWS rows (default: detected terminal height "
                         "on a TTY; unlimited when piped). 0 = never compact")
@@ -810,7 +910,7 @@ def main(argv=None):
         if args.width is not None:
             return args.width
         try:
-            return max(80, min(shutil.get_terminal_size((120, 30)).columns, 200))
+            return max(40, min(shutil.get_terminal_size((120, 30)).columns, 200))
         except Exception:
             return 120
 

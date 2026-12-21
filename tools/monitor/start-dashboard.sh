@@ -33,6 +33,8 @@
 #       (pool|jobs|ledger|swarm|alerts|findings|training|topology) and
 #       recreate it in the same position with its monitor command — use
 #       after a monitor script was fixed or replaced while its pane ran.
+#       Preserves the old terminal columns/rows/cell geometry and clears the
+#       replacement monitor's one-time startup frame (not the findings backlog).
 set -euo pipefail
 
 ROOT="/home/carlid/dev/m5-flash-decision"
@@ -169,12 +171,40 @@ if [ -n "$RESTART_PANE" ]; then
   [ -n "$existing" ] || { echo "error: session '$LABEL' does not exist — run $0 first" >&2; exit 1; }
   SESSION=$existing
 
+  # restore_geometry OLD_SIZE_JSON NEW_BLOCK LABEL CLEAR(0|1)
+  # rex split/run creates an unowned 80x24 terminal until a client claims it.
+  # Preserve the replaced pane's actual cell geometry immediately, then remove
+  # the one-time startup frame so old 80-column lines cannot remain in scrollback.
+  # Ownership itself can only be claimed by the connected client; the app normally
+  # reclaims it on its next layout refresh. Never claim it on the user's behalf.
+  restore_geometry() {
+    local old_size="$1" new_block="$2" label="$3" clear="$4"
+    local payload actual old_cols old_rows new_cols new_rows owner
+    payload=$(printf '%s' "$old_size" | jq -c '{columns,rows,cell_width_px,cell_height_px}')
+    rex block call -s "$SESSION" -b "$new_block" resize "$payload" >/dev/null
+    if [ "$clear" = 1 ]; then
+      sleep 1
+      rex block call -s "$SESSION" -b "$new_block" clear '{}' >/dev/null
+    fi
+    actual=$(rex block call -s "$SESSION" -b "$new_block" size)
+    old_cols=$(printf '%s' "$old_size" | jq -r '.columns')
+    old_rows=$(printf '%s' "$old_size" | jq -r '.rows')
+    new_cols=$(printf '%s' "$actual" | jq -r '.columns')
+    new_rows=$(printf '%s' "$actual" | jq -r '.rows')
+    if [ "$old_cols" != "$new_cols" ] || [ "$old_rows" != "$new_rows" ]; then
+      echo "error: pane '$label' geometry was $old_cols x $old_rows, replacement is $new_cols x $new_rows" >&2
+      return 1
+    fi
+    owner=$(printf '%s' "$actual" | jq -r '.owner // "unowned (app can claim on its next layout refresh)"')
+    echo "preserved pane '$label' geometry ${new_cols}x${new_rows}; owner: $owner"
+  }
+
   # restart_solo LABEL WINNAME CMD — for full-window panes (training,
   # topology): split a replacement off the old block, then close the old
   # block so the new pane keeps the window. Uses only rex split + rex block
   # close (the same primitives as the grid panes below).
   restart_solo() {
-    local label="$1" winname="$2" cmd="$3" win block anchor
+    local label="$1" winname="$2" cmd="$3" win block anchor old_size new_block size_source
     win=$(window_id_by_label "$SESSION" "$winname")
     [ -n "$win" ] || { echo "error: window '$winname' not found in '$LABEL'" >&2; exit 1; }
     block=$(block_id_by_label "$SESSION" "$label")
@@ -185,12 +215,14 @@ if [ -n "$RESTART_PANE" ]; then
       [ -n "$anchor" ] || { echo "error: window '$winname' has no block to anchor on — use --rebuild" >&2; exit 1; }
       echo "note: pane '$label' was missing; recreating it in window '$winname'" >&2
     fi
-    rex split -s "$SESSION" -b "$anchor" --split=below --ratio 50 --keep-open --focus=false --label "$label" --json -- bash -c "$cmd" | jq -er '.block_ids[0]' >/dev/null
+    size_source=${block:-$anchor}
+    old_size=$(rex block call -s "$SESSION" -b "$size_source" size)
+    new_block=$(rex split -s "$SESSION" -b "$anchor" --split=below --ratio 50 --keep-open --focus=false --label "$label" --json -- bash -c "$cmd" | jq -er '.block_ids[0]')
     if [ -n "$block" ]; then
       rex block close -s "$SESSION" "$block" >/dev/null
     fi
+    restore_geometry "$old_size" "$new_block" "$label" 1
     echo "restarted pane '$label' in session '$LABEL' ($SESSION, window '$winname')"
-    echo "note: if the pane does not fill its window afterwards, focus it and run 'rex zoom' (or use --rebuild)"
   }
 
   case "$RESTART_PANE" in
@@ -212,8 +244,15 @@ if [ -n "$RESTART_PANE" ]; then
   esac
   ANCHOR=$(block_id_by_label "$SESSION" "$anchor")
   [ -n "$ANCHOR" ] || { echo "error: anchor pane '$anchor' not found" >&2; exit 1; }
+  OLD_SIZE=$(rex block call -s "$SESSION" -b "$BLOCK" size)
   rex block close -s "$SESSION" "$BLOCK" >/dev/null
-  rex split -s "$SESSION" -b "$ANCHOR" --split="$dir" --ratio "$ratio" --keep-open --focus=false --label "$RESTART_PANE" --json -- bash -c "$cmd" | jq -er '.block_ids[0]' >/dev/null
+  NEW_BLOCK=$(rex split -s "$SESSION" -b "$ANCHOR" --split="$dir" --ratio "$ratio" --keep-open --focus=false --label "$RESTART_PANE" --json -- bash -c "$cmd" | jq -er '.block_ids[0]')
+  CLEAR=1
+  if [ "$RESTART_PANE" = findings ]; then
+    # tail -n 300 -f supplies its backlog immediately; clearing would discard it.
+    CLEAR=0
+  fi
+  restore_geometry "$OLD_SIZE" "$NEW_BLOCK" "$RESTART_PANE" "$CLEAR"
   echo "restarted pane '$RESTART_PANE' in session '$LABEL' ($SESSION)"
   exit 0
 fi

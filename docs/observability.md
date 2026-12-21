@@ -21,7 +21,7 @@ Session label: **`m5-swarm-dashboard`** (label is stable; the session ID changes
 | Pane | Block label | What it shows | Position / size |
 | --- | --- | --- | --- |
 | Pool | `pool` | `tools/monitor/pool.sh` (wrapper) → `pool_mon.py` — job pool state (queue / claimed / done), height-aware | top-left, 45% × 50% |
-| Jobs | `jobs` | `tools/monitor/jobs.py` — active jobs detail (the big pane; unchanged, verified clean) | top-right, 55% × 60% (largest) |
+| Jobs | `jobs` | `tools/monitor/jobs.py` — active jobs detail, with bounded narrow rows and height-aware detail | top-right, 55% × 60% (largest) |
 | Ledger | `ledger` | `tools/monitor/ledger.py` — results ledger (results-jev.tsv), height-aware | bottom-left, 45% × 50% |
 | Swarm | `swarm` | `tools/monitor/swarm.sh` (wrapper) → `swarm_mon.py` — reviewer-swarm vitals, height-aware | bottom-right, 55% × 40% |
 
@@ -50,7 +50,7 @@ while its script is missing from `tools/monitor/` the pane prints
 `waiting for monitors: <path> not found yet (starts automatically when it
 appears)` and **starts the script automatically within ~5 seconds of the file
 appearing** (polls every 5 s, then `exec`s it — `bash` for `.sh`, `python3` for
-`.py`). No manual rewiring is needed when obs-monitors delivers the scripts.
+`.py`). No manual rewiring is needed when obs-dashboard delivers the scripts.
 
 ## Window `experiments` — training curves (`tools/monitor/training.py`)
 
@@ -59,13 +59,22 @@ Read-only, auto-refreshes every 5 s, clean Ctrl-C/SIGTERM. For every claimed job
 job/worker, step/max and progress %, latest `train_nll`/`train_brier`, recent-window
 mean NLL and trend (both computed over exactly the **last 10** current-attempt
 samples; trend = half-split delta, ↓/↑/→), a compact Unicode sparkline of the
-**last N** NLL samples where **N = the spark column width (6–24, depends on pane
-width**; newest sample at the right, dim `·` pads missing samples), current-attempt
+**last N** NLL samples where **N = the spark column width (6–24 on wide frames,
+3–24 on narrow frames, depending on pane width)**; newest sample at the right,
+dim `·` pads missing samples), current-attempt
 pace (ms/step) and ETA, preemption count, and a STATE column (`aN` = attempt N, or
 `build` / `no-log` / `restart`). The footer states both window sizes exactly
 (`MEAN/TREND = last 10 …`, `SPARK = last N …` with the live N) and shows the queued
-count and idle workers. Layout adapts to 100–140+ columns; long descriptions are
-truncated with `…` and never break alignment.
+count and idle workers. Width and height are re-detected **every refresh**, so a
+live Rex resize does not leave a stale 80-column table behind. At 100+ columns
+the table uses the available width (including wider sparklines and descriptions);
+below 100 columns each job uses three bounded lines for identity/progress,
+NLL/Brier/mean/trend, and spark/pace/ETA/preemptions. Long noncritical text is
+truncated with `…` or explicitly word-wrapped, never left for the terminal to
+wrap. A positive `--height` adds optional current-attempt sample history and
+word-wrapped full descriptions where rows allow; short panes retain all critical
+job values and mark collapsed detail. Naturally short full output is not padded
+with blank rows.
 
 **Current-attempt semantics** (Modal preemptions restart from step 0 and append to
 the same log): a new attempt is detected by a `command: cmake …` restart marker
@@ -81,6 +90,8 @@ Manual/non-interactive use (also handy for testing):
 
 ```sh
 tools/monitor/training.py --once --width 120   # single plain frame, then exit
+tools/monitor/training.py --once --width 130 --height 42  # wide frame + useful history
+tools/monitor/training.py --once --width 57 --height 19   # narrow quadrant frame
 tools/monitor/training.py --refresh 2          # faster refresh
 tools/monitor/training.py --once --refresh 5 --width 140
 ```
@@ -136,7 +147,14 @@ rows, nonessential content is collapsed or dropped lowest-priority-first until
 it fits — retired-only groups collapse to one line, idle/no-census lists become
 count lines, group descriptions, heartbeat details, output-edge lines
 (findings/ledger/research), the long legend and footers are dropped, and busy
-workers pack into a wrapped paragraph. **Never dropped**: the top chain, census
+workers pack into a wrapped paragraph. Once critical content fits, useful
+lower-priority detail is restored into spare rows instead of leaving a tall
+pane blank. Below 80 columns, explicit short title, census-first, two-line top
+chain, queue, and legend variants keep critical values visible without terminal
+wrapping. Running agents are packed into bounded marked lines in compact narrow
+mode (every name and stale `?` remains visible); a title/census merge is used
+only when the complete timestamp and freshness marker fit. `--height 0` still
+renders the full block set with one-agent-per-line detail. **Never dropped**: the top chain, census
 staleness, every running agent, the live queue/workers, unclassified and
 state-conflict warnings, and a short one-line legend. If even those exceed the
 height, all of them are emitted with a visible `⚠ HEIGHT OVERFLOW` warning
@@ -155,26 +173,42 @@ programmatically.
 
 ## Height-aware compact rendering (all monitors)
 
-Every monitor except `jobs.py` (verified clean; its 15-line frame fits its large
-pane with margin, so it was intentionally left unchanged) and the `findings`
-tail shares the same machinery in **`tools/monitor/monitor_kit.py`**
-(owned by obs-dashboard): priority-tagged blocks with full + compact variants,
-a fitting engine, and a standard refresh loop.
+Most monitor scripts, including `jobs.py` and `training.py`, use the shared
+machinery in **`tools/monitor/monitor_kit.py`** (owned by obs-dashboard):
+priority-tagged blocks with full + compact variants, a fitting engine, and
+safe frame writing. `topology.py` keeps an equivalent diagram-specific fitter
+with the same priority, spare-row, and overflow semantics. The `findings` tail
+is the only non-Python panel.
 
 **Options (all monitors):** `--once` (single frame, then exit), `--refresh
 SECONDS`, `--width COLUMNS`, `--height ROWS`. Height default: detected terminal
 height on a TTY (a Rex pane auto-compacts to its size), unlimited when piped;
-`--height 0` means full output, never compact. Refresh rates are unchanged
-(pool 5 s, jobs 5 s, ledger 10 s, alerts 10 s, swarm 15 s, training 5 s,
-topology 10 s). All monitors are read-only and exit cleanly on Ctrl-C/SIGTERM.
+`--height 0` means full output, never height-compaction. Refresh rates are
+unchanged (pool 5 s, jobs 5 s, ledger 10 s, alerts 10 s, swarm 15 s, training
+5 s, topology 10 s). All monitors are read-only and exit cleanly on
+Ctrl-C/SIGTERM.
 
-**No silent clipping.** When a frame exceeds the available rows, sub-critical
-blocks are dropped lowest-priority-first (bottom-most first) and compact
-variants carry explicit `(collapsed)` / `(+N more)` markers. Critical blocks are
-never dropped; if even they cannot fit, a visible `⚠ HEIGHT OVERFLOW` warning
-is inserted under the title. In continuous TTY mode each frame is written as
-CLR + frame with **no trailing newline**, so an exact-height frame cannot scroll
-old titles into scrollback (`--once`/piped output keeps the newline).
+**Width, height, and resize semantics.** Auto-detection uses the actual
+terminal cell dimensions on every refresh, with a sanity floor of 40 columns
+and the existing upper clamps (200 for most monitors, 140 for jobs). There is
+no 80-column floor. Thus the observed 57/70-column quadrants render at 57/70,
+and a full-window 130-column pane renders at 130. Narrow monitors use explicit
+bounded rows or word-aware continuation lines; critical values are not sacrificed
+to a fixed wide table. Wide training uses its full table width and wider
+sparklines, with optional full-description/history detail on tall panes.
+
+When content exceeds the available rows, sub-critical blocks are dropped
+lowest-priority-first (bottom-most first), then useful optional detail is
+restored into spare rows. This avoids both scrolling and needless blank space;
+it does **not** pad a monitor whose full information naturally fits in fewer
+rows. Compact variants carry explicit `(collapsed)` / `(+N more)` markers.
+Critical blocks are never dropped; if even they cannot fit, a visible
+`⚠ HEIGHT OVERFLOW` warning is inserted under the title. In continuous TTY mode
+each frame is written as CLR + frame with **no trailing newline**, so an
+exact-height frame cannot scroll old titles into scrollback (`--once`/piped
+output keeps the newline). The pty suite covers 57/70-column auto-detection,
+130-column/wide and short frames, and a real 80×15 → 130×42 → 57×19 resize
+without restarting the process.
 
 **Per-monitor priority rules** (KEEP = never dropped):
 
@@ -184,45 +218,79 @@ old titles into scrollback (`--once`/piped output keeps the newline).
 | `ledger.py` | title+timestamp+row count, BEST val_nll OVERALL row, latest result rows | best-per-metric table, status counts, canonical 3-seed detail, footer |
 | `alerts_mon.py` (via `alerts.sh`) | title+timestamp, ALERTS.md status, newest CRITICAL/WARNING entries (explicit older-entries markers) | findings file list, other entries, separators/footer |
 | `swarm_mon.py` (via `swarm.sh`) | title+timestamp, branch/worktree/disk/findings vitals | recent commit log, separators/footer |
+| `jobs.py` | title+timestamp and every active job’s ID/worker/step/%/train/elapsed/projected/preemption values | descriptions, headers, queue/idle detail, separators/footer |
 | `training.py` / `topology.py` | see their sections above | see their sections above |
 
 **Wrappers:** `pool.sh`, `swarm.sh`, `alerts.sh` are now thin compatibility
 wrappers that `exec python3` the corresponding `*_mon.py` implementation, so
 the existing `start-dashboard.sh` wiring (`bash tools/monitor/<name>.sh`) and
 any external references keep working unchanged — no wiring change was required.
-`ledger.py` was refactored in place. `jobs.py` and the `findings` tail were not
-modified.
+`ledger.py` was refactored in place. `jobs.py` now uses the same bounded
+height/width fitting and no-scroll writer; the `findings` tail was not modified.
+No `start-dashboard.sh` wiring change is required because all pane commands still
+invoke the same script paths with auto-detected dimensions.
 
-## Current session ID (verified 2026-12-21 ~13:11 UTC):
+**Measured Rex cell bounds (read-only `rex block call ... size`, client 8f00ba;
+desired sizes matched actual):** pool 57×19, ledger 57×19, jobs 70×24, swarm
+70×15, alerts 130×19, findings 130×19, training 130×42, topology 130×42. These
+are measurements, not hardcoded layout constants. The old training process had
+cached its initial 80-column width while its terminal had grown to 130×42;
+topology already re-detected dimensions and therefore reached 130. The new
+loops re-read both dimensions every cycle. Use block IDs with
+`rex block call -s m5-swarm-dashboard -b BLOCK_ID size`; block labels are not
+valid `block inspect` targets.
+
+## Current session ID (verified 2026-12-21 14:58 CET):
 `session:01a29878-03b6-70c1-9e4d-f0c05e204d01`
 
 The session ID above changes only on `--rebuild` (or a server restart).
 **`--update` preserves the session ID and all current panes** — it only adds
-missing windows/panes (see below). The IDs below were read back from Rex after
-the live update and pane restarts; use `rex block ls`/`rex window ls` for the
+missing windows/panes (see below). The IDs below were read back after the live
+deployment and restart-helper tests; use `rex block ls`/`rex window ls` for the
 authoritative current IDs after any later restart.
 
 - window `monitors`: `window:01a29878-03c6-712a-832c-a55a84f4d174`
-  - `pool` `block:01a298b9-b766-788c-bf7f-bbef6dc18c81`
-  - `jobs` `block:01a2987f-061d-7af6-a0de-389a68dcb8a5`
-  - `ledger` `block:01a298b9-b7b8-773c-90e6-4e15aef388f3`
-  - `swarm` `block:01a298b9-b85c-7c2d-aa5f-0acc9c28842d`
+  - `pool` `block:01a298e5-2a5a-7aae-840c-5645da68899f`
+  - `jobs` `block:01a298e1-d93e-7a40-a07d-494888e5b96d`
+  - `ledger` `block:01a298e1-d992-7f39-952d-c2656db63fe5`
+  - `swarm` `block:01a298e1-d9e6-7962-b0e9-f7467a4524b9`
 - window `alerts`: `window:01a29878-041d-7807-97ac-80eeec5926b1`
-  - `alerts` `block:01a298b9-b80a-7abb-9066-1436362321c2`
+  - `alerts` `block:01a298e1-da38-7b6e-98c4-7f0337d5695a`
   - `findings` `block:01a29878-0440-760b-a5f8-e620270526f4`
 - window `experiments`: `window:01a298a6-f812-703e-9687-54fe67ba444c`
-  - `training` `block:01a298aa-7c98-7f0b-9407-0b3fd4e16ceb`
+  - `training` `block:01a298e1-da7c-74c3-b227-2080f58f6632`
 - window `topology`: `window:01a298a6-f850-794b-8551-37e19b5f2ed0`
-  - `topology` `block:01a298aa-7cf5-7d53-85d2-a2b1138016d2`
+  - `topology` `block:01a298e5-0a5f-7083-8c1e-c24ba5dbab93`
 
-Live verification on 2026-12-21: `--update` retained the session, all six
-original blocks, and both original windows; a second update added nothing.
-Both new blocks report `rect=[0,0,1,1]` (full window). After compacting the
-four original monitors, repeated captures of pool/ledger/alerts/swarm showed
-exactly one title per pane, advancing timestamps, and no scrollback growth;
-all eight panes have nonzero layout rectangles and remain live. The monitor
-suite passes 54/54 tests, including real pseudo-terminal exact-height refresh
-tests and live-frame critical-value checks.
+**Deployed live verification (2026-12-21 14:58 CET).** The monitor suite passes
+78/78 tests, including real pty exact-height, narrow auto-detection, wide/short
+frames, critical values, and an 80×15 → 130×42 → 57×19 live resize. Three clean
+capture cycles plus a final two-cycle check after restart-helper tests showed:
+
+| pane | terminal | rows every capture | max width | titles every capture |
+|---|---:|---:|---:|---:|
+| pool | 57×19 | 19 | 57 | 1 |
+| jobs | 70×24 | 24 | 70 | 1 |
+| ledger | 57×19 | 19 | 57 | 1 |
+| swarm | 70×15 | 15 | 70 | 1 |
+| alerts | 130×19 | 19 | 127 (natural content length) | 1 |
+| training | 130×42 | 42 | 130 | 1 |
+| topology | 130×42 | 42 | 130 | 1 |
+
+Timestamps advanced, no pane exceeded its terminal, no `HEIGHT OVERFLOW` appeared,
+and ledger/swarm scrollback stopped growing. The census was refreshed; final
+frames had no stale-census, unclassified-agent, or state-conflict warning.
+`findings` was not restarted and its tail remains active. Before deployment,
+training used only 80 of 130 columns and 15 of 42 rows, topology used 26 of 42
+rows, and ledger/swarm accumulated hundreds of scrollback lines.
+
+`--restart-pane` now captures the old terminal's columns/rows/cell geometry,
+applies them to the replacement, verifies the result, and clears the monitor's
+one-time startup frame. Both full-window and grid restart paths were tested live.
+New rex blocks can begin unowned at 80×24; the app normally claims them on its
+next layout refresh or when their window is selected. The script never claims
+ownership on the user's behalf. The findings tail is exempt from startup clearing
+so its immediate backlog is preserved.
 
 ## How to attach (user)
 
@@ -236,12 +304,15 @@ to this server over Tailscale (`rex.taila4270b.ts.net`):
    training loss/Brier curves, `topology` for the current swarm map, or
    `alerts` for alerts + findings.
 
-An agent can also switch your app to the dashboard for you (the app must have
-Remote Control enabled — it currently does):
+An agent can also switch your app to the dashboard for you **when Remote Control
+is enabled** in Rex.app under Settings → General. It was disabled during the
+2026-12-21 deployment, so client actions were unavailable; server-side block
+inspection, geometry restoration, and captures still worked. Refresh the client
+ID before use rather than relying on a saved short ID:
 
 ```sh
-rex client list                      # find your app's client ID (currently 2352dd)
-rex -C 2352dd do session.select session_id=session:01a29878-03b6-70c1-9e4d-f0c05e204d01
+rex client list                      # find the app's current client ID (8f00ba at verification)
+rex -C 8f00ba do session.select session_id=session:01a29878-03b6-70c1-9e4d-f0c05e204d01
 ```
 
 Read-only inspection without attaching (from any shell on this machine):
@@ -369,18 +440,25 @@ for b in pool jobs ledger swarm alerts findings training topology; do
 done
 # the new monitors also run standalone, non-interactively:
 tools/monitor/training.py --once --width 120
+tools/monitor/training.py --once --width 130 --height 42  # wide + optional history
+tools/monitor/training.py --once --width 57 --height 19   # narrow + short
+python3 tools/monitor/jobs.py --once --width 70 --height 24
+tools/monitor/topology.py --once --width 130 --height 42  # full-width tall frame
 tools/monitor/topology.py --once --width 120            # full frame (piped = unlimited height)
 tools/monitor/topology.py --once --width 100 --height 40  # compact: fits 40 rows
 tools/monitor/topology.py --once --width 80 --height 24   # compact: fits 24 rows
+tools/monitor/topology.py --once --width 57 --height 0    # narrow FULL frame
 # the original monitors (wrapper paths work identically):
 bash tools/monitor/pool.sh   --once --width 120                 # full frame
 bash tools/monitor/pool.sh   --once --width 100 --height 15     # compact quadrant size
 python3 tools/monitor/ledger.py --once --width 80 --height 12
 bash tools/monitor/alerts.sh --once --width 100 --height 15
 bash tools/monitor/swarm.sh  --once --width 80 --height 12
-# monitor unit + pty integration tests (stdlib only, temp dirs — never touch
-# real pool state; pty tests prove no scrollback accumulation at exact height):
+# monitor unit + pty integration tests (stdlib only; fixtures use temp dirs,
+# RealFrameValueTests additionally reads the real repo read-only):
 python3 tools/monitor/test_monitors.py
+# actual terminal cell dimensions and ownership (use a block ID, not a label):
+rex block call -s m5-swarm-dashboard -b block:01a298aa-7c98-7f0b-9407-0b3fd4e16ceb size
 # layout geometry (rect = [x, y, w, h] fractions of the window):
 rex api call session.view "{\"session_id\":\"$(rex ls --json | jq -r '.sessions[] | select(.label=="m5-swarm-dashboard") | .session_id')\"}" \
   | jq -r '.. | objects | select(has("rect") and has("block_id")) | "\(.block_id) \(.rect)"'
@@ -418,8 +496,9 @@ end-to-end with a scratch session.
 - All monitors emit color only on a TTY; `rex capture` and piped `--once`
   output is plain text. All accept `--once`, `--refresh SECONDS`, `--width
   COLUMNS`, `--height ROWS` for non-interactive testing (compact mode default =
-  detected TTY height, unlimited when piped, `0` = full output). `jobs.py`
-  predates the shared options and was left unchanged (verified clean).
+  detected TTY height, unlimited when piped, `0` = full output). Width and
+  height are re-detected on every refresh; explicit `--width`/`--height` are
+  deterministic test overrides.
 - In continuous TTY mode each frame is written as CLR + frame with **no
   trailing newline**, so an exact-terminal-height frame cannot scroll old
   titles into scrollback (a trailing newline at exact height scrolls one row

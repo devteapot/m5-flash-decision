@@ -5,8 +5,9 @@ READ-ONLY: reads pool/claimed/<worker>/<id>.json and pool/logs/<id>.log.
 For every claimed (active) job it shows: job/worker, step/max and progress,
 latest train_nll / train_brier, recent-window mean NLL and trend (both over
 the last WINDOW=10 current-attempt samples), a compact sparkline of the last
-N NLL samples (N = the spark column width, 6–24 depending on terminal width;
-newest sample at the right, dim · pads missing samples), current-attempt
+N NLL samples (N = the spark column width, 6–24 on wide frames and 3–24 on
+narrow frames depending on terminal width; newest sample at the right, dim ·
+pads missing samples), current-attempt
 pace and ETA, and the preemption count. The footer states these window sizes
 exactly and shows the queued count and idle workers; jobs with no log yet,
 still building, or restarting after a preemption are tagged in STATE.
@@ -25,7 +26,11 @@ Current-attempt semantics (verified against real pool logs):
   * A restart with no new samples yet shows STATE=restart with an empty
     curve; a first attempt with no samples yet shows STATE=build.
 
-Auto-refreshes in place every 5 s. Ctrl-C (or SIGTERM) exits cleanly.
+Auto-refreshes in place every 5 s, re-detecting terminal width AND height on
+every cycle (including live Rex resizes). Ctrl-C (or SIGTERM) exits cleanly.
+Widths below 100 columns use three bounded lines per job; wide frames use the
+full table width. A positive --height adds optional current-attempt history
+and full descriptions where rows allow, without padding naturally short output.
 Color is used only when stdout is a TTY, so piped/--once output is plain.
 In continuous TTY mode each frame is written as CLR + frame with no trailing
 newline, so an exact-terminal-height frame cannot scroll old titles into
@@ -35,6 +40,7 @@ Usage:
   tools/monitor/training.py                      # live monitor (from anywhere)
   tools/monitor/training.py --once               # single frame, then exit
   tools/monitor/training.py --once --width 120   # fixed-width single frame
+  tools/monitor/training.py --once --width 130 --height 42  # sized frame + history
   tools/monitor/training.py --refresh 2          # faster refresh
 """
 
@@ -45,8 +51,11 @@ import re
 import shutil
 import signal
 import sys
+import textwrap
 import time
 from datetime import datetime
+
+import monitor_kit as kit
 
 SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 # M5_MONITOR_REPO overrides the repo root (testing hook for pty integration
@@ -86,6 +95,8 @@ YELLOW = "\033[33m"
 RED = "\033[31m"
 
 SPARK_CHARS = "▁▂▃▄▅▆▇█"
+ANSI_RX = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
+HISTORY_SAMPLES = 10
 
 
 def write_frame(stream, frame, color_on, once):
@@ -320,9 +331,118 @@ def layout_widths(width):
     return max(0, spark_w), max(0, desc_w)
 
 
-def build_frame(width, color_on, now=None, refresh=DEFAULT_REFRESH, repo=REPO):
-    """Build one full frame (string) for the given visible width."""
+def build_narrow_frame(width, color_on, now, refresh, repo):
+    """Render the complete training view without terminal wrapping.
+
+    Below 100 columns the original 90+ column table cannot fit.  Each job
+    therefore gets three explicit lines: identity/progress, loss/mean/trend,
+    and spark/pace/ETA/preemptions.  Long descriptions are deliberately
+    collapsed with a visible footer marker; all metric values stay on their
+    own bounded lines instead of being cut off by a fixed-width table.
+    """
+    pool = os.path.join(repo, "pool")
+    claimed_dir = os.path.join(pool, "claimed")
+    queue_dir = os.path.join(pool, "queue")
+    logs_dir = os.path.join(pool, "logs")
+
+    def paint(line):
+        return line.render(width, color_on)
+
+    # Leave enough room for the labels and all non-spark values.  At the
+    # observed 57/70-column pane widths this yields 12/24 samples; smaller
+    # sanity-floor widths gracefully reduce the spark rather than wrapping.
+    spark_w = max(3, min(SPARK_MAX, width - 45))
+    lines = []
+    head = Line()
+    head.add("=== M5 TRAINING ===", BOLD + CYAN if color_on else None)
+    head.add(f"  {datetime.fromtimestamp(now).astimezone().strftime('%Y-%m-%d %H:%M:%S %Z')}")
+    head.add(f" (refresh {refresh:g}s)", DIM)
+    lines.append(paint(head))
+    lines.append(paint(Line().add("─" * width, DIM)))
+    lines.append(paint(Line().add(
+        f"{'JOB':8s} {'WORKER':7s} {'STEP/MAX':13s} {'%':>5s} STATE", BOLD)))
+
+    claimed = load_claimed(claimed_dir)
+    q_count = count_queue(queue_dir)
+    if not claimed:
+        lines.append(paint(Line().add("(no claimed jobs — all workers idle)", DIM)))
+    else:
+        workers_busy = set()
+        for worker, job in claimed:
+            workers_busy.add(worker)
+            jid = str(job.get("id", "?"))
+            extra = str(job.get("extra", "") or "")
+            info = parse_log(os.path.join(logs_dir, jid + ".log"))
+            state = classify_state(info)
+            max_steps = DEFAULT_MAX_STEPS
+            m = MAXSTEPS_RX.search(extra)
+            if m:
+                max_steps = int(m.group(1))
+            elif info["max_steps_cmd"]:
+                max_steps = info["max_steps_cmd"]
+
+            samples = info["samples"]
+            if state == "running":
+                step, train_s, nll, brier = samples[-1]
+                pct = 100.0 * step / max_steps if max_steps else 0.0
+                pace_ms = (train_s / step * 1000.0) if step else None
+                eta = ((max_steps - step) * (train_s / step)) if step else None
+                mean_vals = [s[2] for s in samples[-WINDOW:]]
+                mean_nll = sum(mean_vals) / len(mean_vals)
+                arrow, delta = trend_of(samples)
+                trend_s = (f"{arrow}{abs(delta):.3f}"[:6] if arrow else "-")
+                step_s = f"{step}/{max_steps}"
+                pct_s = f"{pct:.1f}%"
+                nll_s, brier_s, mean_s = f"{nll:.4f}", f"{brier:.4f}", f"{mean_nll:.4f}"
+                pace_s = f"{pace_ms:.0f}ms" if pace_ms is not None else "-"
+                eta_s = fmt_dur(eta)
+                state_s = "a" + str(info["attempts"])
+                spark = sparkline([s[2] for s in samples], spark_w)
+            else:
+                step_s = f"0/{max_steps}" if state == "restart" else f"-/{max_steps}"
+                pct_s = "-"
+                nll_s = brier_s = mean_s = "-"
+                trend_s = "-"
+                pace_s = eta_s = "-"
+                state_s = state
+                spark = ""
+
+            first = Line().add(f"{jid:8.8s} {worker:7.7s} {step_s:13.13s} ")
+            first.add(f"{pct_s:>5.5s} ", GREEN if pct_s.endswith("%") and
+                      float(pct_s.rstrip("%")) >= 90.0 else None)
+            first.add(f"{state_s:8.8s}", DIM)
+            second = Line().add(
+                f"  nll {nll_s:>6.6s} brier {brier_s:>6.6s} "
+                f"mean {mean_s:>6.6s} {trend_s:>6.6s}", DIM)
+            padded_spark = ("·" * max(0, spark_w - len(spark))) + spark
+            third = Line().add(f"  spark {padded_spark:<{spark_w}} ", DIM)
+            third.add(f"pace {pace_s:>6.6s} eta {eta_s:>6.6s} pre ", DIM)
+            third.add(f"{info['preemptions']:>3d}", RED if info["preemptions"] else None)
+            lines.extend((paint(first), paint(second), paint(third)))
+
+        idle = []
+        if os.path.isdir(claimed_dir):
+            for worker in sorted(os.listdir(claimed_dir)):
+                if (os.path.isdir(os.path.join(claimed_dir, worker))
+                        and worker not in workers_busy):
+                    idle.append(worker)
+        foot = Line().add(f"queue: {q_count} waiting · active: {len(claimed)}", DIM)
+        foot.add(f" · idle: {', '.join(idle) if idle else 'none'}", DIM)
+        lines.append(paint(foot))
+
+    lines.append(paint(Line().add(
+        f"MEAN/TREND = last {WINDOW} · SPARK = last {spark_w} · DESC collapsed narrow", DIM)))
+    lines.append(paint(Line().add(
+        "PACE = ms/step · ETA = remaining × pace · PRE = preemptions", DIM)))
+    lines.append(paint(Line().add(f"read-only · repo: {repo} · Ctrl-C to exit", DIM)))
+    return "\n".join(lines)
+
+
+def _build_base_frame(width, color_on, now=None, refresh=DEFAULT_REFRESH, repo=REPO):
+    """Build the legacy base frame (string) for the given visible width."""
     now = now if now is not None else time.time()
+    if width < 100:
+        return build_narrow_frame(width, color_on, now, refresh, repo)
     pool = os.path.join(repo, "pool")
     claimed_dir = os.path.join(pool, "claimed")
     queue_dir = os.path.join(pool, "queue")
@@ -461,6 +581,109 @@ def build_frame(width, color_on, now=None, refresh=DEFAULT_REFRESH, repo=REPO):
     return "\n".join(lines)
 
 
+class RenderedLine:
+    """A line already bounded to the frame width, for monitor_kit.fit_blocks."""
+    def __init__(self, text):
+        self.text = text
+
+    def render(self, width, color_on):
+        return self.text
+
+
+def fit_training_height(base, width, color_on, height, now, repo):
+    """Add optional current-attempt history and fit the base frame to height.
+
+    The legacy base frame remains unchanged when no positive height is given.
+    With a height, critical job/queue rows are KEEP blocks; headers, footers,
+    and per-job recent-sample history are restorable lower-priority blocks.
+    Thus tall panes show useful history, short panes retain every critical
+    value, and any compaction carries an explicit marker.  No blank padding is
+    added when the full information naturally fits in fewer rows.
+    """
+    base_lines = base.split("\n")
+    pool = os.path.join(repo, "pool")
+    claimed_dir = os.path.join(pool, "claimed")
+    logs_dir = os.path.join(pool, "logs")
+    claimed = load_claimed(claimed_dir)
+    job_ids = [str(job.get("id", "?")) for _, job in claimed]
+    footer_prefixes = ("MEAN/TREND", "SPARK =", "PACE =", "STATE:", "read-only")
+
+    def plain(line):
+        return ANSI_RX.sub("", line)
+
+    def is_critical(index, line):
+        text = plain(line)
+        return (index == 0 or text.startswith("queue:")
+                or text.startswith("(no claimed jobs")
+                or text.startswith("  nll ") or text.startswith("  spark ")
+                or any(text.startswith(jid) for jid in job_ids))
+
+    blocks = []
+    insert_at = len(base_lines)
+    for i, line in enumerate(base_lines):
+        text = plain(line)
+        if insert_at == len(base_lines) and text.startswith(footer_prefixes):
+            insert_at = i
+        if is_critical(i, line):
+            rendered = RenderedLine(line)
+            blocks.append(kit.Block(kit.KEEP, [rendered], [rendered]))
+        else:
+            # Headers are more useful than history; separators/legends are
+            # lower priority and collapse first on short panes.
+            priority = (kit.P_FOOTER if (not text.strip() or text.startswith("─")
+                                         or text.startswith(footer_prefixes))
+                        else kit.P_NORMAL)
+            blocks.append(kit.Block(priority, [RenderedLine(line)], []))
+
+    history_blocks = []
+    for worker, job in claimed:
+        jid = str(job.get("id", "?"))
+        desc = str(job.get("desc", "") or "")
+        if desc:
+            # Wide(r) panes can show the complete description over explicit
+            # word-aware lines; the smallest narrow panes restore it only
+            # after current-attempt samples.
+            desc_priority = kit.P_NORMAL if width >= 70 else 15
+            desc_lines = textwrap.wrap(
+                f"  desc {jid} · {desc}", width=width, subsequent_indent="    ",
+                break_long_words=False, break_on_hyphens=False)
+            for line in desc_lines:
+                history_blocks.append(kit.Block(
+                    desc_priority, [RenderedLine(Line().add(line, DIM).render(width, color_on))], []))
+        info = parse_log(os.path.join(logs_dir, jid + ".log"))
+        samples = info["samples"][-HISTORY_SAMPLES:]
+        if not samples:
+            continue
+        group = [Line().add(f"  history {jid} · current attempt · last {len(samples)} samples",
+                            DIM).render(width, color_on)]
+        for step, train_s, nll, brier in samples:
+            group.append(Line().add(
+                f"    step {step} · nll {nll:.4f} · brier {brier:.4f} · {train_s:.1f}s",
+                DIM).render(width, color_on))
+        # Restore history one line at a time (header first), rather than
+        # leaving rows blank when a whole per-job group cannot fit.
+        for line in group:
+            history_blocks.append(kit.Block(
+                kit.P_DETAIL, [RenderedLine(line)], []))
+    blocks[insert_at:insert_at] = history_blocks
+
+    # full=[] means this marker is absent from an uncompact full frame;
+    # compact=[marker] makes every height-compaction explicit, even when all
+    # optional blocks cannot be restored.
+    marker = Line().add(f"… optional detail collapsed to fit {height} rows", DIM)
+    blocks.append(kit.Block(kit.KEEP, [], [RenderedLine(marker.render(width, color_on))]))
+    return "\n".join(kit.fit_blocks(blocks, width, color_on, height))
+
+
+def build_frame(width, color_on, now=None, refresh=DEFAULT_REFRESH, repo=REPO, height=None):
+    """Build a frame, optionally using available rows for useful history."""
+    now = now if now is not None else time.time()
+    base = _build_base_frame(width, color_on, now=now, refresh=refresh, repo=repo)
+    if height is None or height <= 0:
+        return base
+    return fit_training_height(base, width, color_on, height, now, repo)
+
+
 def parse_args(argv=None):
     p = argparse.ArgumentParser(
         description="Live training-curve monitor for the m5 pool (read-only).",
@@ -470,12 +693,16 @@ def parse_args(argv=None):
     p.add_argument("--refresh", type=float, default=DEFAULT_REFRESH, metavar="SECONDS",
                    help="auto-refresh interval")
     p.add_argument("--width", type=int, default=None, metavar="COLUMNS",
-                   help="override terminal width (default: detected, clamped 80–200)")
+                   help="override terminal width (default: detected, clamped 40–200)")
+    p.add_argument("--height", type=int, default=None, metavar="ROWS",
+                   help="use up to ROWS rows for base + optional history; 0 = base/full output")
     args = p.parse_args(argv)
     if args.refresh <= 0:
         p.error("--refresh must be > 0")
     if args.width is not None and args.width < 40:
         p.error("--width must be >= 40")
+    if args.height is not None and args.height < 0:
+        p.error("--height must be >= 0 (0 = full base output)")
     return args
 
 
@@ -487,17 +714,32 @@ def main(argv=None):
     signal.signal(signal.SIGTERM, _term)
 
     color_on = sys.stdout.isatty()
-    if args.width is not None:
-        width = args.width
-    else:
+
+    def cur_width():
+        if args.width is not None:
+            return args.width
         try:
-            width = max(80, min(shutil.get_terminal_size((120, 30)).columns, 200))
+            return max(40, min(shutil.get_terminal_size((120, 30)).columns, 200))
         except Exception:
-            width = 120
+            return 120
+
+    def cur_height():
+        if args.height is not None:
+            return args.height
+        if not color_on:
+            return None
+        try:
+            return shutil.get_terminal_size((120, 30)).lines
+        except Exception:
+            return None
 
     try:
         while True:
-            frame = build_frame(width, color_on, refresh=args.refresh)
+            # Rex can resize a live pane without restarting its process.  Do
+            # not cache either dimension: the next frame must track the new
+            # terminal cell bounds (the live 80→130 training finding).
+            frame = build_frame(cur_width(), color_on, refresh=args.refresh,
+                                height=cur_height())
             if args.once:
                 write_frame(sys.stdout, frame, color_on, once=True)
                 return 0

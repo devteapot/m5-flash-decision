@@ -31,6 +31,7 @@ Usage: tools/monitor/alerts_mon.py [--once] [--refresh S] [--width C] [--height 
 import os
 import re
 import sys
+import textwrap
 import time
 
 import monitor_kit as kit
@@ -90,9 +91,11 @@ def build_frame(width, color_on, now=None, height=None, refresh=REFRESH, repo=RE
     now = now if now is not None else time.time()
     reviews = os.path.join(repo, "reviews")
     alerts_path = os.path.join(reviews, "ALERTS.md")
+    narrow = width < 80
 
     blocks = []
-    blocks.append(Block(KEEP, [kit.title("=== M5 REVIEWER ALERTS ===", now, refresh, color_on)]))
+    alerts_title = "=== M5 ALERTS ===" if narrow else "=== M5 REVIEWER ALERTS ==="
+    blocks.append(Block(KEEP, [kit.title(alerts_title, now, refresh, color_on)]))
     blocks.append(Block(P_FOOTER, [kit.hr(width)], []))
 
     # --- ALERTS.md -----------------------------------------------------------
@@ -114,14 +117,25 @@ def build_frame(width, color_on, now=None, height=None, refresh=REFRESH, repo=RE
         n_warn = sum(1 for e in crit_warn if e[0].upper().startswith("WARNING"))
         n_lines = text.count("\n") + (0 if text.endswith("\n") else 1)
 
-        status = Line()
-        status.add("ALERTS.md ", BOLD)
-        status.add(f"({n_lines} lines, mtime {kit.fmt_age(now - mtime)} ago) · "
-                   f"{len(entries)} entries ", DIM)
-        status.add(f"({n_crit} CRITICAL, {n_warn} WARNING)",
-                   RED if n_crit else (YELLOW if n_warn else DIM))
-        status.add(" — newest CRITICAL/WARNING entries:", DIM)
-        blocks.append(Block(KEEP, [status]))
+        if narrow:
+            # Two short KEEP lines keep the file age, entry total, and both
+            # severity counts visible instead of truncating the counts at 57
+            # columns.  They also leave the newest headings enough rows.
+            status = [Line().add("ALERTS.md ", BOLD).add(
+                f"{n_lines} lines · mtime {kit.fmt_age(now - mtime)} ago", DIM),
+                      Line().add(f"{len(entries)} entries · ", DIM).add(
+                          f"{n_crit} CRITICAL · {n_warn} WARNING",
+                          RED if n_crit else (YELLOW if n_warn else DIM))]
+        else:
+            status_line = Line()
+            status_line.add("ALERTS.md ", BOLD)
+            status_line.add(f"({n_lines} lines, mtime {kit.fmt_age(now - mtime)} ago) · "
+                            f"{len(entries)} entries ", DIM)
+            status_line.add(f"({n_crit} CRITICAL, {n_warn} WARNING)",
+                            RED if n_crit else (YELLOW if n_warn else DIM))
+            status_line.add(" — newest CRITICAL/WARNING entries:", DIM)
+            status = [status_line]
+        blocks.append(Block(KEEP, status, status))
 
         # Newest CRITICAL/WARNING entries — KEEP (minimum preserved content).
         # Selected per severity so the newest WARNING survives even when the
@@ -132,24 +146,45 @@ def build_frame(width, color_on, now=None, height=None, refresh=REFRESH, repo=RE
         else:
             full_pick = _pick_newest(crit_warn, FULL_PER_SEV)
             compact_pick = _pick_newest(crit_warn, COMPACT_PER_SEV)
+            def heading_parts(header):
+                if not narrow:
+                    return ["## " + kit.trunc(header, max(20, width - 6))]
+                # Explicit word-aware wrapping preserves the complete heading
+                # (including job IDs) without asking the terminal to wrap it.
+                return textwrap.wrap(
+                    "## " + header, width=max(20, width - 4),
+                    subsequent_indent="    ", break_long_words=False,
+                    break_on_hyphens=False) or ["## " + header]
+
             full = []
             for header, body in full_pick:
-                full.append(Line().add("## " + kit.trunc(header, max(20, width - 6)),
-                                       _sev_color(header)))
+                for part in heading_parts(header):
+                    full.append(Line().add(part, _sev_color(header)))
                 for b in [b for b in body if b.strip()][:2]:
-                    full.append(Line().add("   " + kit.trunc(b.strip(), max(20, width - 8)), DIM))
+                    if narrow:
+                        parts = textwrap.wrap(
+                            "   " + b.strip(), width=width, subsequent_indent="     ",
+                            break_long_words=False, break_on_hyphens=False)
+                        full.extend(Line().add(part, DIM) for part in parts)
+                    else:
+                        full.append(Line().add(
+                            "   " + kit.trunc(b.strip(), max(20, width - 8)), DIM))
             if len(crit_warn) > len(full_pick):
-                full.append(Line().add(
-                    f"  … ({len(crit_warn) - len(full_pick)} older CRITICAL/WARNING entries "
-                    f"collapsed; full file: reviews/ALERTS.md)", DIM))
+                marker = (f"  … {len(crit_warn) - len(full_pick)} older collapsed · "
+                          "reviews/ALERTS.md" if narrow else
+                          f"  … ({len(crit_warn) - len(full_pick)} older CRITICAL/WARNING entries "
+                          f"collapsed; full file: reviews/ALERTS.md)")
+                full.append(Line().add(marker, DIM))
             compact = []
             for header, _body in compact_pick:
-                compact.append(Line().add("## " + kit.trunc(header, max(20, width - 6)),
-                                          _sev_color(header)))
+                for part in heading_parts(header):
+                    compact.append(Line().add(part, _sev_color(header)))
             if len(crit_warn) > len(compact_pick):
-                compact.append(Line().add(
-                    f"  … ({len(crit_warn) - len(compact_pick)} older entries collapsed; "
-                    f"full file: reviews/ALERTS.md)", DIM))
+                marker = (f"  … {len(crit_warn) - len(compact_pick)} older collapsed · "
+                          "reviews/ALERTS.md" if narrow else
+                          f"  … ({len(crit_warn) - len(compact_pick)} older entries collapsed; "
+                          f"full file: reviews/ALERTS.md)")
+                compact.append(Line().add(marker, DIM))
             blocks.append(Block(KEEP, full, compact))
 
         # Other entries (integrator / manager notes) — P_LOW

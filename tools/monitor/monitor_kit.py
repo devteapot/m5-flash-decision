@@ -8,10 +8,10 @@ Common machinery for height-aware, read-only terminal monitors:
     blocks carrying a full and a compact variant.
   - fit_blocks(): renders blocks to lines and, when a height limit is given,
     compacts to fit by dropping sub-KEEP blocks (lowest priority first,
-    bottom-most first). KEEP blocks are never dropped; if even they exceed
-    the height, a visible ⚠ HEIGHT OVERFLOW warning is inserted directly
-    under the title — content is never silently clipped. Compact variants
-    carry explicit "(collapsed)" / "(+N more)" markers.
+    bottom-most first), then restores useful detail into spare rows. KEEP
+    blocks are never dropped; if even they exceed the height, a visible
+    ⚠ HEIGHT OVERFLOW warning is inserted directly under the title — content
+    is never silently clipped. Compact variants carry explicit markers.
   - write_frame(): continuous TTY output writes CLR + frame with NO trailing
     newline, so an exact-terminal-height frame cannot scroll old titles into
     scrollback; --once and non-TTY streams keep the trailing newline.
@@ -104,13 +104,16 @@ class Block:
 
 
 def fit_blocks(blocks, width, color_on, height=None):
-    """Render blocks to a list of lines, compacting to `height` rows if needed.
+    """Render blocks to lines, compacting to `height` rows if needed.
 
     height None or <= 0 renders the full frame. Otherwise compact variants are
     used and sub-KEEP blocks are dropped (lowest priority first, bottom-most
-    first) until the frame fits. KEEP blocks are never dropped; if they still
-    exceed the height, all of them are emitted with a visible HEIGHT OVERFLOW
-    warning under the first line — never a silent slice.
+    first) until the critical frame fits.  A second pass then restores
+    sub-KEEP detail/upgrades compact variants while rows remain, so a compact
+    frame does not needlessly leave a tall pane mostly blank.  KEEP blocks are
+    never dropped; if they still exceed the height, all of them are emitted
+    with a visible HEIGHT OVERFLOW warning under the first line — never a
+    silent slice.  Compact variants carry explicit collapse markers.
     """
     def render(block_list, use_compact):
         out = []
@@ -124,24 +127,68 @@ def fit_blocks(blocks, width, color_on, height=None):
     if height is None or height <= 0 or len(full) <= height:
         return full
 
+    # Entries are mutable [priority, lines, original block index, compact?].
+    # Keep the original block index so restored detail renders in diagram/order
+    # position rather than being appended after the footer.
     cur = []
-    for b in blocks:
+    for idx, b in enumerate(blocks):
         lines = b.compact if b.compact is not None else b.full
         if lines:
-            cur.append((b.priority, lines))
+            cur.append([b.priority, list(lines), idx, b.compact is not None])
 
     def count():
-        return sum(len(lines) for _, lines in cur)
+        return sum(len(entry[1]) for entry in cur)
 
     while count() > height:
-        droppable = [i for i, (p, _) in enumerate(cur) if p < KEEP]
+        droppable = [i for i, entry in enumerate(cur) if entry[0] < KEEP]
         if not droppable:
             break
         min_p = min(cur[i][0] for i in droppable)
         idx = max(i for i in droppable if cur[i][0] == min_p)  # bottom-most
         del cur[idx]
 
-    rendered = [ln.render(width, color_on) for _, lines in cur for ln in lines]
+    # Use spare rows for real content, highest priority first.  KEEP variants
+    # stay compact: their short forms are the guaranteed critical representation
+    # and often carry the explicit "older rows collapsed" marker.  Sub-KEEP
+    # blocks may be restored or upgraded, including blocks whose compact form
+    # is empty, but only when the complete candidate fits the remaining rows.
+    while True:
+        remaining = height - count()
+        if remaining <= 0:
+            break
+        candidates = []
+        for idx, b in enumerate(blocks):
+            if b.priority >= KEEP:
+                continue
+            entry = next((e for e in cur if e[2] == idx), None)
+            if entry is not None:
+                if b.compact is None or entry[1] == b.full:
+                    continue
+                delta = len(b.full) - len(entry[1])
+                if delta > 0 and delta <= remaining:
+                    candidates.append((b.priority, delta, idx, "upgrade", b.full))
+            else:
+                # Prefer the compact representation when restoring a dropped
+                # block; an empty compact variant falls back to its full detail.
+                lines = b.compact if b.compact else b.full
+                delta = len(lines)
+                if lines and delta <= remaining:
+                    candidates.append((b.priority, delta, idx, "restore", lines))
+        if not candidates:
+            break
+        # Priority dominates; within one tier take the largest fitting candidate
+        # (best use of the remaining rows), then the earliest diagram block.
+        priority, delta, idx, action, lines = max(
+            candidates, key=lambda c: (c[0], c[1], -c[2]))
+        if action == "upgrade":
+            entry = next(e for e in cur if e[2] == idx)
+            entry[1] = list(lines)
+            entry[3] = False
+        else:
+            cur.append([priority, list(lines), idx, True])
+
+    cur.sort(key=lambda entry: entry[2])
+    rendered = [ln.render(width, color_on) for _, lines, _, _ in cur for ln in lines]
     if len(rendered) > height:
         warn = Line().add(
             f"⚠ HEIGHT OVERFLOW — {len(rendered)} critical lines > {height} rows; "
@@ -225,7 +272,7 @@ def add_common_args(parser, default_refresh):
     parser.add_argument("--refresh", type=float, default=default_refresh, metavar="SECONDS",
                         help="auto-refresh interval")
     parser.add_argument("--width", type=int, default=None, metavar="COLUMNS",
-                        help="override terminal width (default: detected, clamped 80–200)")
+                        help="override terminal width (default: detected, clamped 40–200)")
     parser.add_argument("--height", type=int, default=None, metavar="ROWS",
                         help="compact output to ROWS rows (default: detected terminal height "
                              "on a TTY; unlimited when piped). 0 = full output, never compact")
@@ -269,7 +316,7 @@ def run_monitor(name, build_frame, argv=None, default_refresh=5.0, description=N
         if args.width is not None:
             return args.width
         try:
-            return max(80, min(shutil.get_terminal_size((120, 30)).columns, 200))
+            return max(40, min(shutil.get_terminal_size((120, 30)).columns, 200))
         except Exception:
             return 120
 

@@ -13,6 +13,7 @@ All tests use temporary directories — they never touch real pool state.
 import io
 import json
 import os
+import re
 import shutil
 import signal
 import subprocess
@@ -40,9 +41,11 @@ import pool_mon  # noqa: E402
 import swarm_mon  # noqa: E402
 import alerts_mon  # noqa: E402
 import ledger  # noqa: E402
+import jobs  # noqa: E402
 
 TEST_DIR = os.path.dirname(os.path.abspath(__file__))
 FIXED_NOW = 1797850000.0  # 2026-12-21, deterministic timestamps in tests
+ANSI_RX = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]")
 
 CMD = "command: cmake -B build -S . && ./build/train --max-steps 1000\n"
 MCMD = "[modal] command: cmake -B build -S . && ./build/train --max-steps 1000\n"
@@ -138,6 +141,32 @@ def build_training_repo(root):
         json.dump({"id": "q1"}, f)
 
 
+def build_many_training_repo(root, count=3):
+    """Several long-description jobs with ten current-attempt samples each.
+
+    Used for tall/short and live-resize tests: there is enough optional history
+    to fill a 42-row pane, while the critical base rows still fit short panes.
+    """
+    build_training_repo(root)
+    pool = os.path.join(root, "pool")
+    # Make the first job's description long enough to exercise wide DESC use.
+    first = os.path.join(pool, "claimed", "modal-1", "deadbeef.json")
+    with open(first) as f:
+        job = json.load(f)
+    job["desc"] = "wide description " + ("segment " * 30)
+    with open(first, "w") as f:
+        json.dump(job, f)
+    for i in range(1, count):
+        jid = f"job{i:05d}"
+        worker = f"modal-{i + 1}"
+        os.makedirs(os.path.join(pool, "claimed", worker), exist_ok=True)
+        with open(os.path.join(pool, "claimed", worker, jid + ".json"), "w") as f:
+            json.dump({"id": jid, "desc": f"job {i} " + ("detail " * 30),
+                       "extra": "--max-steps 1000"}, f)
+        write_log(os.path.join(pool, "logs", jid + ".log"),
+                  CMD + metric_lines(range(50, 501, 50), base=0.8 - i * 0.05))
+
+
 def build_pool_repo(root, daemon_pid=None):
     """Pool repo: 3 queued jobs, 2 busy workers + 1 idle, 2 done results."""
     pool = os.path.join(root, "pool")
@@ -208,10 +237,12 @@ def build_alerts_repo(root, now):
         os.utime(p, (now - age, now - age))
 
 
-def build_swarm_repo(root):
-    """Real tiny git repo (branch 'testbranch', 2 commits) + 2 findings files."""
+def build_swarm_repo(root, commit_count=2):
+    """Real tiny git repo (branch 'testbranch') + 2 findings files."""
     subprocess.run(["git", "init", "-q", root], check=True)
-    for msg in ("first commit", "second commit"):
+    messages = (["first commit", "second commit"]
+                + [f"commit {i}" for i in range(3, commit_count + 1)])
+    for msg in messages[:commit_count]:
         subprocess.run(["git", "-C", root, "-c", "user.email=t@example.com",
                         "-c", "user.name=t", "commit", "--allow-empty", "-q", "-m", msg],
                        check=True)
@@ -900,6 +931,273 @@ class RealFrameValueTests(unittest.TestCase):
         self.assertIn(pct, frame)                 # exact percent
         self.assertNotIn(fs, frame)               # raw device path must not crowd them out
 
+    def test_real_rex_sized_once_frames_are_bounded(self):
+        """Exercise the actual measured Rex geometries without mutating Rex."""
+        cases = [
+            ("pool.sh", "bash", 57, 19, ("queue:", "claimed:", "done:", "daemon:")),
+            ("jobs.py", "python3", 70, 24, ("JOB", "train", "elapsed")),
+            ("ledger.py", "python3", 57, 19, ("BEST val_nll", "LAST ROWS")),
+            ("swarm.sh", "bash", 70, 15, ("branch:", "disk", "findings")),
+            ("alerts.sh", "bash", 130, 19, ("CRITICAL", "WARNING")),
+            ("training.py", "python3", 130, 42, ("NLL", "SPARK", "queue:")),
+            ("training.py", "python3", 130, 15, ("NLL", "SPARK", "queue:")),
+            ("training.py", "python3", 57, 19, ("nll", "spark", "queue:")),
+            ("topology.py", "python3", 130, 42, ("REX DASHBOARD", "census", "legend")),
+            ("topology.py", "python3", 57, 19, ("REX DASHBOARD", "census", "legend")),
+        ]
+        env = dict(os.environ)
+        env["M5_MONITOR_REPO"] = self.REPO
+        for script, interpreter, width, height, needles in cases:
+            with self.subTest(script=script, width=width, height=height):
+                cmd = ([interpreter, os.path.join(TEST_DIR, script)]
+                       if interpreter == "bash" else
+                       [sys.executable, os.path.join(TEST_DIR, script)])
+                result = subprocess.run(
+                    cmd + ["--once", "--width", str(width), "--height", str(height)],
+                    capture_output=True, text=True, env=env, timeout=30)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertNotIn("Traceback", result.stderr)
+                lines = result.stdout.splitlines()
+                for line in lines:
+                    self.assertLessEqual(len(ANSI_RX.sub("", line)), width)
+                if "HEIGHT OVERFLOW" not in result.stdout:
+                    self.assertLessEqual(len(lines), height)
+                for needle in needles:
+                    self.assertIn(needle, result.stdout)
+
+
+class NarrowWidthFrameTests(unittest.TestCase):
+    """57/70-column frames must be bounded and retain visible KEEP values.
+
+    These complement the pty tests: a raw pty carries bytes but does not
+    emulate a terminal's auto-wrap, so we also assert every visible line is
+    no wider than the requested pane and critical values are present.
+    """
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = self.tmp.name
+        self.now = FIXED_NOW
+
+    def assert_bounded(self, frame, width, height=None):
+        lines = frame.splitlines()
+        for line in lines:
+            self.assertLessEqual(len(ANSI_RX.sub("", line)), width,
+                                 f"line exceeds narrow width {width}: {line!r}")
+        if height is not None and "HEIGHT OVERFLOW" not in frame:
+            self.assertLessEqual(len(lines), height,
+                                 f"frame exceeds {height} rows: {len(lines)}")
+        return lines
+
+    def test_pool_narrow_keep_values(self):
+        build_pool_repo(self.root)
+        for width in (57, 70):
+            with self.subTest(width=width):
+                frame = pool_mon.build_frame(width, False, now=self.now,
+                                             height=12, repo=self.root)
+                self.assert_bounded(frame, width, 12)
+                for needle in ("queue: 3", "claimed: 2", "done: 2", "daemon: up",
+                               "colab-1", "aaa11111", "modal-1", "bbb22222"):
+                    self.assertIn(needle, frame, f"pool value missing at {width}: {needle}")
+
+    def test_ledger_narrow_values_and_timestamp(self):
+        build_ledger_tsv(self.root)
+        for width in (57, 70):
+            with self.subTest(width=width):
+                frame = ledger.build_frame(width, False, now=self.now,
+                                           height=12, repo=self.root)
+                lines = self.assert_bounded(frame, width, 12)
+                for needle in ("BEST val_nll OVERALL", "0.700001", "best0001",
+                               "latest01", "0.990000"):
+                    self.assertIn(needle, frame, f"ledger value missing at {width}: {needle}")
+                self.assertRegex(lines[0], r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
+
+    def test_alerts_narrow_complete_newest_headings_and_counts(self):
+        build_alerts_repo(self.root, self.now)
+        for width in (57, 70):
+            with self.subTest(width=width):
+                frame = alerts_mon.build_frame(width, False, now=self.now,
+                                               height=12, repo=self.root)
+                self.assert_bounded(frame, width, 12)
+                # Headings may use explicit word-aware continuation lines;
+                # normalize whitespace to prove no identifier was truncated.
+                normalized = " ".join(frame.split())
+                for needle in ("NEWEST CRITICAL entry gamma",
+                               "NEWEST WARNING entry delta",
+                               "2 CRITICAL", "2 WARNING"):
+                    self.assertIn(needle, normalized,
+                                  f"alert value missing at {width}: {needle}")
+                self.assertRegex(frame.splitlines()[0],
+                                 r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
+
+    @unittest.skipUnless(shutil.which("git"), "git required for swarm fixture")
+    def test_swarm_narrow_vitals_and_timestamp(self):
+        build_swarm_repo(self.root)
+        out = subprocess.run(["df", "-h", "/"], capture_output=True, text=True,
+                             timeout=10).stdout.strip().splitlines()
+        line = out[-1]
+        if len(line.split()) < 5 and len(out) >= 2:
+            line = out[-2] + " " + line
+        parts = line.split()
+        size, used, pct = parts[1], parts[2], parts[4]
+        for width in (57, 70):
+            with self.subTest(width=width):
+                frame = swarm_mon.build_frame(width, False, now=self.now,
+                                              height=12, repo=self.root)
+                lines = self.assert_bounded(frame, width, 12)
+                for needle in ("testbranch", "worktrees: 1", f"{used}/{size}", pct,
+                               "findings"):
+                    self.assertIn(needle, frame, f"swarm value missing at {width}: {needle}")
+                self.assertRegex(lines[0], r"\d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2}")
+
+    def test_jobs_narrow_active_row_values(self):
+        build_training_repo(self.root)
+        for width in (57, 70):
+            with self.subTest(width=width):
+                frame = jobs.build_frame(width, False, now=self.now,
+                                         height=12, repo=self.root)
+                self.assert_bounded(frame, width, 12)
+                for needle in ("deadbeef", "modal-1", "500/1000", "50.0%",
+                               "train", "elapsed", "proj", "pre"):
+                    self.assertIn(needle, frame, f"jobs value missing at {width}: {needle}")
+
+    def test_training_narrow_all_metric_groups(self):
+        build_training_repo(self.root)
+        for width in (57, 70):
+            with self.subTest(width=width):
+                frame = training.build_frame(width, False, now=self.now, repo=self.root)
+                self.assert_bounded(frame, width)
+                for needle in ("deadbeef", "modal-1", "500/1000", "50.0%",
+                               "0.8500", "nll", "brier", "mean", "spark",
+                               "pace", "eta", "pre", "a1"):
+                    self.assertIn(needle, frame,
+                                  f"training value missing at {width}: {needle}")
+
+    def test_topology_narrow_critical_content(self):
+        build_big_repo(self.root, self.now)
+        for width in (57, 70):
+            with self.subTest(width=width):
+                frame = topology.build_frame(width, False, now=self.now,
+                                             repo=self.root, height=0)
+                self.assert_bounded(frame, width)
+                for needle in ("USER", "REX DASHBOARD", "OBSERVABILITY", "MANAGER (/root)",
+                               "run1", "run2", "rev0", "rev7", "pool/queue: 3 waiting",
+                               "modal-1", "aaa11111", "UNCLASSIFIED", "rogue-1",
+                               "STATE CONFLICT", "old00", "STALE", "legend"):
+                    self.assertIn(needle, frame,
+                                  f"topology critical missing at {width}: {needle}")
+
+    def test_topology_narrow_compact_preserves_every_warning_name(self):
+        build_big_repo(self.root, self.now)
+        for width, height in ((57, 19), (70, 15), (57, 40), (70, 30)):
+            with self.subTest(width=width, height=height):
+                frame = topology.build_frame(width, False, now=self.now,
+                                             repo=self.root, height=height)
+                self.assert_bounded(frame, width, height)
+                for name in ("run1", "run2", "rev0", "rev1", "rev2", "rev3",
+                             "rev4", "rev5", "rev6", "rev7", "rogue-1", "old00"):
+                    self.assertIn(name, frame,
+                                  f"running/warning name lost at {width}x{height}: {name}")
+                if "HEIGHT OVERFLOW" in frame:
+                    self.assertIn("nothing", frame)
+
+    def test_topology_height_zero_is_full_at_narrow_width(self):
+        build_big_repo(self.root, self.now)
+        unlimited = topology.build_frame(57, False, now=self.now, repo=self.root)
+        zero = topology.build_frame(57, False, now=self.now, repo=self.root, height=0)
+        compact = topology.build_frame(57, False, now=self.now, repo=self.root, height=24)
+        self.assertEqual(unlimited, zero)
+        self.assertGreater(len(zero.splitlines()), len(compact.splitlines()))
+        self.assertIn("read-only monitor", zero)
+
+    def test_narrow_overflow_is_still_loud(self):
+        build_big_repo(self.root, self.now)
+        frame = topology.build_frame(57, False, now=self.now, repo=self.root, height=5)
+        self.assertIn("HEIGHT OVERFLOW", frame)
+        for needle in ("REX DASHBOARD", "run1", "rogue-1", "old00", "STALE"):
+            self.assertIn(needle, frame)
+        with tempfile.TemporaryDirectory() as pool_root:
+            build_pool_repo(pool_root)
+            frame = pool_mon.build_frame(57, False, now=self.now, height=3, repo=pool_root)
+            self.assertIn("HEIGHT OVERFLOW", frame)
+            self.assertIn("queue: 3", frame)
+
+
+class SizeUtilizationTests(unittest.TestCase):
+    """Wide, narrow, tall, and short panes use real detail without padding."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = self.tmp.name
+        self.now = FIXED_NOW
+
+    def assert_bounded(self, frame, width, height):
+        lines = frame.splitlines()
+        self.assertLessEqual(len(lines), height)
+        for line in lines:
+            self.assertLessEqual(len(ANSI_RX.sub("", line)), width)
+        return lines
+
+    def test_training_wide_tall_short_and_narrow_dimensions(self):
+        build_many_training_repo(self.root, 3)
+        for width, height in ((80, 15), (130, 42), (130, 15), (57, 19), (70, 24)):
+            with self.subTest(width=width, height=height):
+                frame = training.build_frame(width, False, now=self.now,
+                                             repo=self.root, height=height)
+                lines = self.assert_bounded(frame, width, height)
+                self.assertEqual(len(lines), height,
+                                 "available rows should be filled with real optional detail")
+                self.assertNotIn("HEIGHT OVERFLOW", frame)
+                for jid in ("deadbeef", "job00001", "job00002"):
+                    self.assertIn(jid, frame)
+                if width == 130 and height == 42:
+                    self.assertEqual(max(len(x) for x in lines), 130)
+                    self.assertIn("history deadbeef", frame)
+
+    def test_training_natural_full_content_is_not_padded(self):
+        build_training_repo(self.root)
+        base = training.build_frame(130, False, now=self.now, repo=self.root)
+        tall = training.build_frame(130, False, now=self.now, repo=self.root, height=42)
+        self.assertLess(len(tall.splitlines()), 42)
+        self.assertGreaterEqual(len(tall.splitlines()), len(base.splitlines()))
+        self.assertNotIn("optional detail collapsed", tall)
+
+    def test_topology_restores_spare_rows_at_130x42(self):
+        build_big_repo(self.root, self.now)
+        tall = topology.build_frame(130, False, now=self.now, repo=self.root, height=42)
+        short = topology.build_frame(130, False, now=self.now, repo=self.root, height=24)
+        self.assertEqual(len(self.assert_bounded(tall, 130, 42)), 42)
+        self.assertEqual(len(self.assert_bounded(short, 130, 24)), 24)
+        for frame in (tall, short):
+            for needle in ("REX DASHBOARD", "MANAGER (/root)", "run1", "rev7",
+                           "pool/queue: 3 waiting", "rogue-1", "old00", "STALE", "legend"):
+                self.assertIn(needle, frame)
+
+    def test_shared_fitter_restores_optional_detail(self):
+        build_alerts_repo(self.root, self.now)
+        short = alerts_mon.build_frame(130, False, now=self.now, repo=self.root, height=12)
+        tall = alerts_mon.build_frame(130, False, now=self.now, repo=self.root, height=19)
+        self.assertEqual(len(self.assert_bounded(short, 130, 12)), 12)
+        self.assertLessEqual(len(self.assert_bounded(tall, 130, 19)), 19)
+        self.assertGreater(len(tall.splitlines()), len(short.splitlines()))
+        normalized = " ".join(tall.split())
+        self.assertIn("NEWEST CRITICAL entry gamma", normalized)
+        self.assertIn("NEWEST WARNING entry delta", normalized)
+
+    @unittest.skipUnless(shutil.which("git"), "git required for swarm fixture")
+    def test_swarm_uses_height_for_real_commit_detail(self):
+        build_swarm_repo(self.root, commit_count=20)
+        tall = swarm_mon.build_frame(70, False, now=self.now, repo=self.root, height=15)
+        self.assertEqual(len(self.assert_bounded(tall, 70, 15)), 15)
+        self.assertIn("git log --oneline -5", tall)
+        self.assertIn("testbranch", tall)
+        short = swarm_mon.build_frame(70, False, now=self.now, repo=self.root, height=12)
+        self.assertLessEqual(len(self.assert_bounded(short, 70, 12)), 12)
+        self.assertIn("testbranch", short)
+        self.assertIn("disk", short)
+
 
 class WriteFrameTests(unittest.TestCase):
     """Live-deployment scrollback finding: continuous TTY output must NOT
@@ -1001,7 +1299,77 @@ class PtyScrollTests(unittest.TestCase):
         os.close(fd)
         return out, status
 
-    def assert_no_scrolling_newline(self, out, clr, rows):
+    def run_in_pty_resize(self, script, args, repo, phases):
+        """Run a monitor through real (rows, cols, seconds) pty size phases.
+
+        The child starts at phases[0]'s size.  The parent changes the actual
+        terminal winsize between phases; no --width/--height override is passed
+        unless the caller explicitly includes one in args.
+        """
+        pid, fd = pty.fork()
+        if pid == 0:
+            try:
+                rows, cols, _ = phases[0]
+                fcntl.ioctl(0, termios.TIOCSWINSZ,
+                            struct.pack("HHHH", rows, cols, 0, 0))
+                env = dict(os.environ)
+                env["M5_MONITOR_REPO"] = repo
+                os.execvpe("python3", ["python3", script] + args, env)
+            except BaseException:
+                os._exit(127)
+        outputs = []
+        for index, (rows, cols, duration) in enumerate(phases):
+            if index:
+                fcntl.ioctl(fd, termios.TIOCSWINSZ,
+                            struct.pack("HHHH", rows, cols, 0, 0))
+            data = b""
+            deadline = time.time() + duration
+            while time.time() < deadline:
+                r, _, _ = select.select([fd], [], [], 0.1)
+                if fd in r:
+                    try:
+                        chunk = os.read(fd, 65536)
+                    except OSError:
+                        break
+                    if not chunk:
+                        break
+                    data += chunk
+            outputs.append(data)
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except ProcessLookupError:
+            pass
+        status = None
+        end = time.time() + 5
+        while time.time() < end:
+            r, _, _ = select.select([fd], [], [], 0.1)
+            if fd in r:
+                try:
+                    chunk = os.read(fd, 65536)
+                    if chunk:
+                        outputs[-1] += chunk
+                except OSError:
+                    pass
+            try:
+                done, sts = os.waitpid(pid, os.WNOHANG)
+            except ChildProcessError:
+                break
+            if done == pid:
+                status = sts
+                break
+        if status is None:
+            try:
+                os.kill(pid, signal.SIGKILL)
+            except ProcessLookupError:
+                pass
+            try:
+                _, status = os.waitpid(pid, 0)
+            except ChildProcessError:
+                status = -1
+        os.close(fd)
+        return outputs, status
+
+    def assert_no_scrolling_newline(self, out, clr, rows, cols=None, title=None):
         clr_b = clr.encode()
         self.assertNotIn(b"Traceback", out)
         self.assertGreaterEqual(out.count(clr_b), 3, "expected several refresh cycles")
@@ -1014,6 +1382,23 @@ class PtyScrollTests(unittest.TestCase):
                              "continuous TTY frame must not end with a scrolling newline")
             self.assertEqual(seg.count(b"\n"), rows - 1,
                              "exact-height frame must emit exactly rows-1 line feeds")
+            if cols is not None:
+                # A pty does not emulate terminal auto-wrap.  Check the
+                # visible geometry explicitly so an 80-col frame in a 57/70
+                # col pane cannot pass merely because it has few newlines.
+                text = ANSI_RX.sub("", seg.decode("utf-8", "replace")).replace("\r", "")
+                lines = text.split("\n")
+                self.assertEqual(len(lines), rows)
+                for line in lines:
+                    self.assertLessEqual(len(line), cols,
+                                         f"visible line wraps at {cols} cols: {line!r}")
+                physical_rows = sum(max(1, (len(line) + cols - 1) // cols)
+                                    for line in lines)
+                self.assertLessEqual(physical_rows, rows,
+                                     "wrapped physical rows would scroll the pane")
+                if title is not None:
+                    self.assertEqual(text.count(title), 1,
+                                     f"expected one current title per frame: {title!r}")
 
     def test_topology_continuous_tty_exact_height_no_scroll(self):
         tmp = tempfile.mkdtemp()
@@ -1081,6 +1466,118 @@ class PtyScrollTests(unittest.TestCase):
     @unittest.skipUnless(shutil.which("git"), "git required for swarm fixture")
     def test_swarm_mon_continuous_tty_exact_height_no_scroll(self):
         self._pty_monitor_test("swarm.sh", swarm_mon, build_swarm_repo, interpreter="bash")
+
+    # --- narrow auto-detected panes (no --width override) ---------------------
+
+    def _narrow_pty_monitor_test(self, script_name, module, repo_builder, title,
+                                 interpreter="python3"):
+        for cols in (57, 70):
+            with self.subTest(cols=cols):
+                tmp = tempfile.mkdtemp()
+                self.addCleanup(shutil.rmtree, tmp, True)
+                repo_builder(tmp)
+                now = time.time()
+                if module is training:
+                    probe = module.build_frame(cols, False, now=now, repo=tmp)
+                    exact = module.build_frame(cols, False, now=now, repo=tmp,
+                                               height=len(probe.splitlines()))
+                else:
+                    probe = module.build_frame(cols, False, now=now, repo=tmp, height=0)
+                    exact = module.build_frame(cols, False, now=now, repo=tmp,
+                                               height=len(probe.splitlines()))
+                rows = len(probe.splitlines())
+                if module is topology:
+                    # Full narrow output intentionally contains more detail
+                    # than compact output.  Find the compact fixed point so
+                    # the pty is exactly the height of the frame it will emit.
+                    for _ in range(5):
+                        exact = module.build_frame(cols, False, now=now, repo=tmp,
+                                                   height=rows)
+                        new_rows = len(exact.splitlines())
+                        if new_rows == rows:
+                            break
+                        rows = new_rows
+                self.assertEqual(len(exact.splitlines()), rows,
+                                 "precondition: exact-height narrow frame")
+                out, status = self.run_in_pty(
+                    os.path.join(self.SCRIPT_DIR, script_name),
+                    ["--refresh", "0.2"], rows, cols, tmp, duration=1.4,
+                    interpreter=interpreter)
+                self.assertEqual(status, 0, "monitor must exit cleanly on SIGTERM")
+                self.assert_no_scrolling_newline(out, kit.CLR, rows,
+                                                 cols=cols, title=title)
+
+    def test_pool_narrow_auto_width_pty_no_scroll(self):
+        self._narrow_pty_monitor_test("pool.sh", pool_mon, build_pool_repo,
+                                      "=== M5 POOL STATUS ===", interpreter="bash")
+
+    def test_ledger_narrow_auto_width_pty_no_scroll(self):
+        self._narrow_pty_monitor_test("ledger.py", ledger, build_ledger_tsv,
+                                      "=== M5 LEDGER ===")
+
+    def test_alerts_narrow_auto_width_pty_no_scroll(self):
+        self._narrow_pty_monitor_test(
+            "alerts.sh", alerts_mon, lambda root: build_alerts_repo(root, time.time()),
+            "=== M5 ALERTS ===", interpreter="bash")
+
+    @unittest.skipUnless(shutil.which("git"), "git required for swarm fixture")
+    def test_swarm_narrow_auto_width_pty_no_scroll(self):
+        self._narrow_pty_monitor_test("swarm.sh", swarm_mon, build_swarm_repo,
+                                      "=== M5 SWARM VITALS ===", interpreter="bash")
+
+    def test_jobs_narrow_auto_width_pty_no_scroll(self):
+        self._narrow_pty_monitor_test("jobs.py", jobs, build_training_repo,
+                                      "=== M5 ACTIVE JOBS ===")
+
+    def test_training_narrow_auto_width_pty_no_scroll(self):
+        self._narrow_pty_monitor_test("training.py", training, build_training_repo,
+                                      "=== M5 TRAINING ===")
+
+    def test_topology_narrow_auto_width_pty_no_scroll(self):
+        self._narrow_pty_monitor_test(
+            "topology.py", topology, lambda root: build_big_repo(root, time.time()),
+            "=== M5 SWARM TOPOLOGY ===")
+
+    def test_training_real_pty_resize_tracks_width_and_height(self):
+        """80x15 → 130x42 → 57x19 without restarting the monitor process."""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        build_many_training_repo(tmp, 3)
+        phases = [(15, 80, 1.2), (42, 130, 1.2), (19, 57, 1.2)]
+        outputs, status = self.run_in_pty_resize(
+            os.path.join(self.SCRIPT_DIR, "training.py"),
+            ["--refresh", "0.15"], tmp, phases)
+        self.assertEqual(status, 0, "monitor must exit cleanly on SIGTERM")
+        expected = [
+            (15, 80, "=== M5 TRAINING ==="),
+            (42, 130, "=== M5 POOL — TRAINING CURVES"),
+            (19, 57, "=== M5 TRAINING ==="),
+        ]
+        for data, (rows, cols, title) in zip(outputs, expected):
+            with self.subTest(rows=rows, cols=cols):
+                self.assertNotIn(b"Traceback", data)
+                parts = data.split(training.CLR.encode())
+                # Ignore a partial frame at either phase boundary.  Every
+                # retained segment is followed by another CLR in this phase.
+                frames = [seg for seg in parts[1:-1]
+                          if title.encode() in seg]
+                self.assertGreaterEqual(len(frames), 1,
+                                        "no complete post-resize frame captured")
+                for seg in frames:
+                    self.assertFalse(seg.endswith(b"\n"))
+                    self.assertEqual(seg.count(b"\n"), rows - 1)
+                    text = ANSI_RX.sub("", seg.decode("utf-8", "replace")).replace("\r", "")
+                    lines = text.split("\n")
+                    self.assertEqual(len(lines), rows)
+                    self.assertEqual(text.count(title), 1)
+                    self.assertNotIn("HEIGHT OVERFLOW", text)
+                    for line in lines:
+                        self.assertLessEqual(len(line), cols)
+                    for jid in ("deadbeef", "job00001", "job00002"):
+                        self.assertIn(jid, text)
+                    if cols == 130:
+                        self.assertEqual(max(len(line) for line in lines), 130)
+                        self.assertIn("history deadbeef", text)
 
 
 if __name__ == "__main__":
