@@ -173,11 +173,10 @@ val_brier, val_kl, val_acc, or val_ece.
 
 **Canonical budget: 38400 STEPS (step-defined, adopted 2026-12-21 after the
 budget-scaling probe — see docs/reflections.md).** Submit every experiment
-with `--max-steps 38400 --time-budget 6400` (time budget is a safety cap
+with `--max-steps 38400 --time-budget 7200` (time budget is a safety cap
 only; wall-clock per step varies by machine 0.121-0.145 s/step, and runs
 have hit 97% of a 5600 s cap — HIGH-1 from the perf reviewer: truncation
-below 38400 steps is worth 0.001-0.005 nll, verdict-margin scale. 6400 s
-train + build + eval fits the 7200 s runner timeout. NEVER define the
+below 38400 steps is worth 0.001-0.005 nll, verdict-margin scale. 7200 s train + build + eval fits the 9000 s runner timeout. NEVER define the
 budget in seconds and never compare runs with different step counts). reference metrics at 38400 steps (main = pre-GQA + muon_lr 0.00125, adopted
 2026-12-21 as 3244573 after the combo test showed a NEGATIVE GQA x LR
 interaction — see docs/reflections.md): seed 42 val_nll 0.712889,

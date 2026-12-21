@@ -535,3 +535,25 @@ First deliveries:
 Also logged: wd 1.0 discard (+0.052 nll, dead at new LR), canonical seed 456
 (nll 0.7382; 3-seed canonical mean 0.7275, spread 0.025 — use 3-seed means
 where available).
+
+## Storm escalation + hardening (2026-12-21, manager: main agent)
+
+- reviewer-perf-training CRITICAL addendum: preemption storm spread to a
+  second job (b11152fc lost ~67 min GPU, restarted from step 0); evidence
+  shows it is workspace-capacity-wide (Modal's own preemption message on a
+  colab-1-labeled job, consistent with the known provider=any-runs-Modal
+  quirk), not one-host-specific. Single-host mitigation won't work.
+- Manager hardening: Modal function timeout raised 7200 -> 9000 s (main +
+  all 6 active worktrees synced); submission safety cap guidance raised
+  6400 -> 7200 s (protects restarted attempts on slow hosts from truncating
+  below 38400 steps; truncation threshold moves from ~166 to ~187 ms/step).
+  Agents notified; num_steps==38400 verification remains mandatory on every
+  landing. reviewer-perf-training re-invoked per protocol.
+- reviewer-perf-training baseline (8 passes): step time 120.6-141.5 ms
+  (median 126.2, n=12; spread is instance-level not thermal); ~1079 kernels
+  + ~50 copies + 2 syncs per step; time-split model ~46 ms compute + ~80 ms
+  batch-independent overhead (64% of step); per-op floor ~20 us; eval
+  overhead 0.16% (non-issue). Proposals T0-T8 filed incl. per-phase timers
+  as enabling step. Reviewed impl-perf P3 commit a264ed1: determinism-
+  preserving by construction; bit-match probes queued (baseline 200-step
+  val_nll 1.533043).
