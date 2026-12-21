@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Final analysis for the loop13-A lean path screen (run ONLY after all six
 full runs complete; frozen in docs/research/loop13a-lean-prereg.md, commit
-bcb8ff1). Paired per-seed deltas (treatment a8eee29 minus reference f547fc9)
+80cd063 (was bcb8ff1; archive ref archive/prereg-bcb8ff1). Paired per-seed deltas (treatment a8eee29 minus reference f547fc9)
 on the gated metrics val_nll/val_brier/val_kl/val_acc plus val_ece diagnostic,
 against the frozen PASS bar:
   1. per-seed val_nll delta < 0 on all three fresh seeds;
@@ -9,6 +9,10 @@ against the frozen PASS bar:
   3. 3-seed mean val_kl delta <= 0;
   4. 3-seed mean val_acc delta >= 0.
 val_ece is diagnostic only. Lead owns the final merge call.
+Run validity (pre-reg: count only at exactly 38400 steps with exit 0 and
+commit matching; lead release conditions 19:45:34Z/19:48:35Z): num_steps==38400,
+metrics exit_code==0, local_exit==0 (worker process exit - independent check,
+added pre-results after reviewer catch; no results had landed), commit pinned.
 
 Usage: python3 tools/lean13a_final_analysis.py [done_dir]
 """
@@ -39,7 +43,7 @@ def main():
         TREAT_JOBS = m["treat"]
         REF_JOBS = m["ref"]
 
-    print("loop13-A lean path FINAL ANALYSIS (pre-reg bcb8ff1)")
+    print("loop13-A lean path FINAL ANALYSIS (pre-reg 80cd063, was bcb8ff1)")
     print("treatment a8eee29 vs reference f547fc9, fresh seeds", SEEDS)
     print("=" * 72)
     ok = True
@@ -57,13 +61,15 @@ def main():
             ok = False
             continue
         tvalid = (tm.get("num_steps") == 38400 and tm.get("exit_code") == 0
+                  and td.get("local_exit") == 0
                   and td.get("commit") == "a8eee29")
         rvalid = (rm.get("num_steps") == 38400 and rm.get("exit_code") == 0
+                  and rd.get("local_exit") == 0
                   and rd.get("commit") == "f547fc9")
         print(f"seed {seed}: TREAT {tjid} commit={td.get('commit')} steps={tm.get('num_steps')} "
-              f"exit={tm.get('exit_code')} {'VALID' if tvalid else 'INVALID'} | "
+              f"exit={tm.get('exit_code')} lexit={td.get('local_exit')} {'VALID' if tvalid else 'INVALID'} | "
               f"REF {rjid} commit={rd.get('commit')} steps={rm.get('num_steps')} "
-              f"exit={rm.get('exit_code')} {'VALID' if rvalid else 'INVALID'}")
+              f"exit={rm.get('exit_code')} lexit={rd.get('local_exit')} {'VALID' if rvalid else 'INVALID'}")
         if not (tvalid and rvalid):
             ok = False
             continue
