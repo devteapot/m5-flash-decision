@@ -252,3 +252,47 @@ Backlog:
   0.0381 seed123, ~60% relative). Single-seed ECE comparisons are nearly
   meaningless; only paired ECE deltas count. Consider reporting ECE as
   paired mean +/- spread in future verdict rows.
+
+## Wave 3 final + STRATEGIC FINDING (2026-12-21, manager: main agent) — loop6 + epochs diagnostic
+
+Accepted:
+
+1. loop6: 0 keepers. MixUp paired +0.0236 nll worse (scout calibration claim
+   not reproduced). Muon wd bracketed both directions (0.25/0.5/1.0): 0.5 is
+   the paired-neutral optimum; wd 0.25 seed-42 "keep" (-0.0121) reversed to
+   +0.0121 at seed 123 (paired mean exactly zero) — 6th false positive
+   caught. Prior correction is mathematically dead on this task: generator
+   draws z_k iid U(0,1), no exploitable option-index prior exists (offline
+   proof: applying data-frequency prior to the TRUE posterior raises NLL
+   +0.061). -> Dead axes extended: Muon wd both directions, hidden-state
+   MixUp (this config), prior correction.
+2. STRATEGIC FINDING — the baseline is UNDER-TRAINED, not repetition-
+   limited: batch 16 x 2387 steps = 38,192 examples seen vs 50,000 train
+   examples = 0.76 EPOCHS in the 300 s budget. The learning curve is still
+   descending steeply at the budget boundary (nll 0.865 @ 2214 steps ->
+   0.818 @ 2384 steps, ~0.05 nll per ~170 steps). All 23 experiments so far
+   compared variants at this under-trained budget. -> The next lever is
+   BUDGET SCALING (manager-controlled, not a model.cu change): probe
+   600/1200/2400 s (~1.5/3/6 epochs) on unchanged baseline code to find the
+   convergence/overfitting point. If nll keeps descending, the loop adopts a
+   longer-budget baseline and re-tests the most promising dead axes at
+   convergence (bigger models in particular were only tested under-trained).
+   If it turns up, the overfitting point is found and data scaling
+   (prepare.py can generate unlimited synthetic data) becomes the lever.
+3. Cumulative: 23 experiments, 0 keepers at 300 s. Apparent keeps fail at
+   6/6 under paired confirmation.
+
+Rejected:
+
+- More model.cu architecture sweeps before the budget question is answered —
+   rejected: every axis was tested under-trained; convergence behavior may
+   reorder them (Accepted 2).
+
+Backlog:
+
+- Re-test top dead axes at the new baseline budget if budget scaling wins:
+   d_model 384/L8 (was NLL parity under-trained), window 256, GQA.
+- loop6 reusable infra: flag-gated MixUp implementation (commit a7d0474,
+   default-off bit-identical) if MixUp is retried at other layers/alphas.
+- IIA probe infrastructure decision still open (prepare.py layout or
+   train.cpp metric access).
