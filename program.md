@@ -214,15 +214,21 @@ ordering. No comparison is trustworthy until this is fixed.
 
 ### Architecture sweeps
 
-Wave-1 results (see docs/reflections.md): d_model 384/n_layers 8 (inconclusive,
-budget-capped, rerun at equal steps pending), full-attention every 2nd layer
-(discard), RoPE base 50000 (discard), mean-pool readout (discard), d_ff 1536
-(inconclusive, budget-capped). Width/depth increases are DEPRIORITIZED — prefer
-constant-size tweaks.
+WAVE-1 FINAL (all at equal steps where size changed; see docs/reflections.md
+and results-jev.tsv): d_model 384/n_layers 8 (NLL parity but ECE 1.8x worse,
+6.3x latency — DISCARD), d_ff 1536 (worse on all — DISCARD), n_heads 8
+(worse — DISCARD), full-attention every 2nd layer (worse — DISCARD), RoPE
+50000 (worse NLL/acc, better ECE only — DISCARD), mean-pool readout (worse —
+DISCARD), sliding window 64 (paired equal-steps confirmation FAILED —
+DISCARD; ~4% latency win only). Bigger-is-better is dead (3 independent
+confirmations). Incumbent design wins: [DECIDE] readout, full attention
+every 3rd layer, window 128, RoPE 10000, d_model 128 / 4 layers / ff 512 /
+4 heads. Wave 2 probes UNTRIED axes and opposite directions only.
 
 - Sweep d_model, n_layers, n_heads, and d_ff. Try deeper narrow models and
-  shallower wide models. REMEMBER: size changes need equal-steps budgets
-  (see Rules).
+  shallower wide models. DEAD in wave 1 — do not retry size changes.
+- UNTRIED attention directions: sliding window 256 (64 failed), full
+  attention every 4th layer (every-2nd failed).
 - Sweep the alternating attention pattern. The starting point is full attention
   every 3rd layer and a sliding window of 128 elsewhere. Try full attention
   every 2nd layer, every 4th layer, and window sizes 64 and 256.
@@ -241,16 +247,14 @@ constant-size tweaks.
 ### Calibration methods
 
 The cal split (5,000 examples, seed 456) exists for this work. Use it.
-HIGH PRIORITY (wave-1 reflection 2): calibration wins via architecture changes
-get discarded by the all-metrics rule (RoPE 50000 improved ECE but lost NLL) —
-prefer post-hoc methods on the cal split that do not touch the architecture.
+WAVE-1 FINAL: post-hoc temperature scaling is a DEAD END — fitted T = 1.03,
+the baseline model is already calibrated (~0.0002 nll gain). The
+`--fit-temperature` flag exists on train.cpp (default off, IC-7) for future
+checkpoints. Calibration effort moves to TRAINING-TIME methods.
 
-- Temperature scaling: fit a single T >= 1 on the cal split and apply it to
-  the val logits. Try per-question-type temperatures. (Needs a train.cpp or
-  eval-side flag — record the interface change in docs/interface-changes.md.)
-- Try the Brier auxiliary loss during training (flag-gated, default off).
-- Try a calibration loss during training, such as an ECE-style auxiliary term
-  on the sampled outcomes.
+- Training-time calibration (PRIORITY): try the Brier auxiliary loss during
+  training (flag-gated, default off — `--brier-aux`), and MMCE/ECE-style
+  auxiliary losses implemented inside src/model.cu's loss.
 - Try conformal prediction on the cal split.
 - Try prior correction: adjust the logits by the empirical option-index
   frequency in the train split.

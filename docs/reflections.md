@@ -95,3 +95,44 @@ Backlog:
 - Re-verify `--fit-temperature` default-off path empirically on the next
   main-repo GPU job (loop2 verified functionally; conf jobs use pre-merge
   train.cpp).
+
+## Wave 1 confirmation (2026-12-21, manager: main agent) — E3 paired equal-steps verdict + loop1 final
+
+Accepted:
+
+1. E3 (sliding window 64) DOES NOT CONFIRM at exactly equal steps. Paired
+   seeds 42+123, all runs at exactly 2387 steps: mean dNLL +0.0015 (noise,
+   slightly worse), ECE worse on both seeds, seed-123 pair worse on every
+   quality metric; only latency consistently better (~4%, 1.50 vs 1.56 ms).
+   -> DISCARD, do not merge. The original single-run "all-metrics win" was
+   step-confound luck — this is exactly why the equal-steps rule exists.
+   Latency-only wins are logged as diagnostic for the (already-met) <50 ms
+   latency target; quality is the bottleneck, not latency.
+2. loop1-A at equal steps (9.5M params, 2387 steps, 3000 s budget): NLL
+   parity (0.8239 vs 0.8257) but ECE regressed 1.8x (0.0428 vs 0.0236),
+   latency 6.3x worse, VRAM 2.5x worse. -> Bigger-is-better is conclusively
+   dead at this step budget, now confirmed by THREE independent size
+   experiments (A, E1b, E2b). All wave-2 work is constant-size.
+3. Seed variance on this task is ~0.008-0.019 nll between seeds (baseline
+   seed42 0.8257 vs seed123 0.8335; E3 seed42 0.8216 vs seed123 0.8405).
+   -> The 0.05 NLL noise band in program.md is appropriate; confirmations
+   need >=2 paired seeds minimum, 3+ for close calls. Determinism
+   re-confirmed at full steps: CONF base seed42 is bit-identical to the
+   original baseline row.
+4. loop1-B/D confirm the current design wins: full-attention every 2nd layer
+   and mean-pool readout are both clearly worse on every metric. -> Keep
+   [DECIDE]-position readout and every-3rd full attention as the incumbent;
+   wave 2 probes the opposite directions (window 256, every-4th) plus
+   untried axes (post-norm, GeLU, GQA, value residuals, IIA probe).
+
+Rejected:
+
+- Merging E3 for its latency win — rejected: latency target (<50 ms) is
+  already met at 1.5 ms; the all-metrics rule governs quality metrics.
+
+Backlog:
+
+- Size experiments need budget sized by measured s/step (loop1-A measured
+  1.106 s/step -> 2387 steps needs ~2641 s; the suggested 1500 s would have
+  stayed inconclusive). If size experiments ever resume, compute budget from
+  a measured step time first.
