@@ -5,11 +5,12 @@ named **`m5-swarm-dashboard`** running on the Rex server (this machine). Rex is 
 client-server terminal multiplexer: the session and its terminal panes ("blocks")
 live on the server, and you view them from a Rex client app.
 
-Built by the observability team (Rex-platform agent). Monitor scripts live in
-`tools/monitor/`: the original panels (`pool.sh`, `jobs.py`, `ledger.py`,
-`alerts.sh`, `swarm.sh`) were built by the **obs-monitors** agent; the
-`training.py` and `topology.py` panels, their tests (`test_monitors.py`), and
-the `start-dashboard.sh` wiring are owned by **obs-dashboard**.
+Built by the observability team (Rex-platform agent). **All monitor scripts in
+`tools/monitor/` are now owned by obs-dashboard** (the original panels were
+built by the obs-monitors agent; ownership transferred with the height-aware
+compact-rendering mandate). Shared rendering/loop machinery lives in
+`tools/monitor/monitor_kit.py`; tests are in `tools/monitor/test_monitors.py`;
+the session wiring is `tools/monitor/start-dashboard.sh`.
 
 ## What the dashboard shows
 
@@ -19,16 +20,16 @@ Session label: **`m5-swarm-dashboard`** (label is stable; the session ID changes
 
 | Pane | Block label | What it shows | Position / size |
 | --- | --- | --- | --- |
-| Pool | `pool` | `tools/monitor/pool.sh` — job pool state (queue / claimed / done) | top-left, 45% × 50% |
-| Jobs | `jobs` | `tools/monitor/jobs.py` — active jobs detail (the big pane) | top-right, 55% × 60% (largest) |
-| Ledger | `ledger` | `tools/monitor/ledger.py` — results ledger (results-jev.tsv) | bottom-left, 45% × 50% |
-| Swarm | `swarm` | `tools/monitor/swarm.sh` — reviewer-swarm status | bottom-right, 55% × 40% |
+| Pool | `pool` | `tools/monitor/pool.sh` (wrapper) → `pool_mon.py` — job pool state (queue / claimed / done), height-aware | top-left, 45% × 50% |
+| Jobs | `jobs` | `tools/monitor/jobs.py` — active jobs detail (the big pane; unchanged, verified clean) | top-right, 55% × 60% (largest) |
+| Ledger | `ledger` | `tools/monitor/ledger.py` — results ledger (results-jev.tsv), height-aware | bottom-left, 45% × 50% |
+| Swarm | `swarm` | `tools/monitor/swarm.sh` (wrapper) → `swarm_mon.py` — reviewer-swarm vitals, height-aware | bottom-right, 55% × 40% |
 
 **Window `alerts`**:
 
 | Pane | Block label | What it shows | Position / size |
 | --- | --- | --- | --- |
-| Alerts | `alerts` | `tools/monitor/alerts.sh` — CRITICAL alerts (reviews/ALERTS.md) | top, 100% × 50% |
+| Alerts | `alerts` | `tools/monitor/alerts.sh` (wrapper) → `alerts_mon.py` — CRITICAL/WARNING alerts (reviews/ALERTS.md), height-aware | top, 100% × 50% |
 | Findings | `findings` | `tail -n 300 -f` of the newest `reviews/*-findings.md` (picked when the block starts) | bottom, 100% × 50% |
 
 **Window `experiments`** (full window, single pane):
@@ -152,7 +153,47 @@ programmatically.
   integrator row shows `reviews/integrator-state.md` age. Missing optional
   files render as `-` and never crash the panel.
 
-## Current session ID (verified 2026-12-21 ~12:54 UTC):
+## Height-aware compact rendering (all monitors)
+
+Every monitor except `jobs.py` (verified clean; its 15-line frame fits its large
+pane with margin, so it was intentionally left unchanged) and the `findings`
+tail shares the same machinery in **`tools/monitor/monitor_kit.py`**
+(owned by obs-dashboard): priority-tagged blocks with full + compact variants,
+a fitting engine, and a standard refresh loop.
+
+**Options (all monitors):** `--once` (single frame, then exit), `--refresh
+SECONDS`, `--width COLUMNS`, `--height ROWS`. Height default: detected terminal
+height on a TTY (a Rex pane auto-compacts to its size), unlimited when piped;
+`--height 0` means full output, never compact. Refresh rates are unchanged
+(pool 5 s, jobs 5 s, ledger 10 s, alerts 10 s, swarm 15 s, training 5 s,
+topology 10 s). All monitors are read-only and exit cleanly on Ctrl-C/SIGTERM.
+
+**No silent clipping.** When a frame exceeds the available rows, sub-critical
+blocks are dropped lowest-priority-first (bottom-most first) and compact
+variants carry explicit `(collapsed)` / `(+N more)` markers. Critical blocks are
+never dropped; if even they cannot fit, a visible `⚠ HEIGHT OVERFLOW` warning
+is inserted under the title. In continuous TTY mode each frame is written as
+CLR + frame with **no trailing newline**, so an exact-height frame cannot scroll
+old titles into scrollback (`--once`/piped output keeps the newline).
+
+**Per-monitor priority rules** (KEEP = never dropped):
+
+| Monitor | KEEP (always preserved) | Collapses first |
+| --- | --- | --- |
+| `pool_mon.py` (via `pool.sh`) | title+timestamp, queue/claimed/done counts + daemon, every busy worker + claimed job IDs | queued ID list, idle workers, done history, separators/footer |
+| `ledger.py` | title+timestamp+row count, BEST val_nll OVERALL row, latest result rows | best-per-metric table, status counts, canonical 3-seed detail, footer |
+| `alerts_mon.py` (via `alerts.sh`) | title+timestamp, ALERTS.md status, newest CRITICAL/WARNING entries (explicit older-entries markers) | findings file list, other entries, separators/footer |
+| `swarm_mon.py` (via `swarm.sh`) | title+timestamp, branch/worktree/disk/findings vitals | recent commit log, separators/footer |
+| `training.py` / `topology.py` | see their sections above | see their sections above |
+
+**Wrappers:** `pool.sh`, `swarm.sh`, `alerts.sh` are now thin compatibility
+wrappers that `exec python3` the corresponding `*_mon.py` implementation, so
+the existing `start-dashboard.sh` wiring (`bash tools/monitor/<name>.sh`) and
+any external references keep working unchanged — no wiring change was required.
+`ledger.py` was refactored in place. `jobs.py` and the `findings` tail were not
+modified.
+
+## Current session ID (verified 2026-12-21 ~13:11 UTC):
 `session:01a29878-03b6-70c1-9e4d-f0c05e204d01`
 
 The session ID above changes only on `--rebuild` (or a server restart).
@@ -162,12 +203,12 @@ the live update and pane restarts; use `rex block ls`/`rex window ls` for the
 authoritative current IDs after any later restart.
 
 - window `monitors`: `window:01a29878-03c6-712a-832c-a55a84f4d174`
-  - `pool` `block:01a2987f-05cd-75ff-a513-54bf65df86fe`
+  - `pool` `block:01a298b9-b766-788c-bf7f-bbef6dc18c81`
   - `jobs` `block:01a2987f-061d-7af6-a0de-389a68dcb8a5`
-  - `ledger` `block:01a2987f-066f-7949-9d01-202d90f7576c`
-  - `swarm` `block:01a2987f-0710-78a6-b5dd-6144b0ea9f4d`
+  - `ledger` `block:01a298b9-b7b8-773c-90e6-4e15aef388f3`
+  - `swarm` `block:01a298b9-b85c-7c2d-aa5f-0acc9c28842d`
 - window `alerts`: `window:01a29878-041d-7807-97ac-80eeec5926b1`
-  - `alerts` `block:01a2987f-06c0-7671-8e9e-7309c213e4f4`
+  - `alerts` `block:01a298b9-b80a-7abb-9066-1436362321c2`
   - `findings` `block:01a29878-0440-760b-a5f8-e620270526f4`
 - window `experiments`: `window:01a298a6-f812-703e-9687-54fe67ba444c`
   - `training` `block:01a298aa-7c98-7f0b-9407-0b3fd4e16ceb`
@@ -176,10 +217,12 @@ authoritative current IDs after any later restart.
 
 Live verification on 2026-12-21: `--update` retained the session, all six
 original blocks, and both original windows; a second update added nothing.
-Both new blocks report `rect=[0,0,1,1]` (full window), all original monitors
-remain live, and repeated captures show advancing timestamps with no
-scrollback title accumulation. The monitor suite passes 30/30 tests,
-including real pseudo-terminal exact-height refresh tests.
+Both new blocks report `rect=[0,0,1,1]` (full window). After compacting the
+four original monitors, repeated captures of pool/ledger/alerts/swarm showed
+exactly one title per pane, advancing timestamps, and no scrollback growth;
+all eight panes have nonzero layout rectangles and remain live. The monitor
+suite passes 54/54 tests, including real pseudo-terminal exact-height refresh
+tests and live-frame critical-value checks.
 
 ## How to attach (user)
 
@@ -324,12 +367,19 @@ Requires `rex` and `jq` on PATH. Run it on the machine running the Rex server.
 for b in pool jobs ledger swarm alerts findings training topology; do
   echo "--- $b"; rex capture -s m5-swarm-dashboard -b "$b" --trim | head -5
 done
-# the two new monitors also run standalone, non-interactively:
+# the new monitors also run standalone, non-interactively:
 tools/monitor/training.py --once --width 120
 tools/monitor/topology.py --once --width 120            # full frame (piped = unlimited height)
 tools/monitor/topology.py --once --width 100 --height 40  # compact: fits 40 rows
 tools/monitor/topology.py --once --width 80 --height 24   # compact: fits 24 rows
-# monitor unit tests (stdlib only, temp dirs — never touch real pool state):
+# the original monitors (wrapper paths work identically):
+bash tools/monitor/pool.sh   --once --width 120                 # full frame
+bash tools/monitor/pool.sh   --once --width 100 --height 15     # compact quadrant size
+python3 tools/monitor/ledger.py --once --width 80 --height 12
+bash tools/monitor/alerts.sh --once --width 100 --height 15
+bash tools/monitor/swarm.sh  --once --width 80 --height 12
+# monitor unit + pty integration tests (stdlib only, temp dirs — never touch
+# real pool state; pty tests prove no scrollback accumulation at exact height):
 python3 tools/monitor/test_monitors.py
 # layout geometry (rect = [x, y, w, h] fractions of the window):
 rex api call session.view "{\"session_id\":\"$(rex ls --json | jq -r '.sessions[] | select(.label=="m5-swarm-dashboard") | .session_id')\"}" \
@@ -365,17 +415,21 @@ end-to-end with a scratch session.
   evidence stays visible meanwhile.
 - Monitor panes assume the scripts in `tools/monitor/` are self-refreshing
   (long-running) — they are ("Auto-refreshes in place every N s").
-- `training.py` / `topology.py` emit color only on a TTY; `rex capture` and
-  piped `--once` output is plain text. Both accept `--once`, `--refresh
-  SECONDS`, `--width COLUMNS` for non-interactive testing; `topology.py` also
-  accepts `--height ROWS` (compact mode, default = detected TTY height,
-  unlimited when piped, `0` = never compact).
+- All monitors emit color only on a TTY; `rex capture` and piped `--once`
+  output is plain text. All accept `--once`, `--refresh SECONDS`, `--width
+  COLUMNS`, `--height ROWS` for non-interactive testing (compact mode default =
+  detected TTY height, unlimited when piped, `0` = full output). `jobs.py`
+  predates the shared options and was left unchanged (verified clean).
 - In continuous TTY mode each frame is written as CLR + frame with **no
   trailing newline**, so an exact-terminal-height frame cannot scroll old
   titles into scrollback (a trailing newline at exact height scrolls one row
   per cycle). `--once` and piped streams keep the trailing newline. This is
   covered by pty integration tests in `test_monitors.py` (`PtyScrollTests`);
   `M5_MONITOR_REPO` overrides the repo root for those tests.
+- Height compaction only helps when a frame's *critical* content fits the pane;
+  if a pane is shorter than the critical lines, the monitor shows a loud
+  `⚠ HEIGHT OVERFLOW` warning rather than clipping silently — enlarge the pane
+  or adjust the layout in that case.
 - The `topology` panel's running/idle data is only as fresh as the manager's
   last `pool/agent-census.json` refresh: past 15 minutes it marks the census
   STALE and suffixes census-derived statuses with `?`. `swarm/roster.json`

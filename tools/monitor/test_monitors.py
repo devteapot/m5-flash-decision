@@ -15,6 +15,7 @@ import json
 import os
 import shutil
 import signal
+import subprocess
 import sys
 import tempfile
 import time
@@ -34,6 +35,14 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 import topology  # noqa: E402
 import training  # noqa: E402
+import monitor_kit as kit  # noqa: E402
+import pool_mon  # noqa: E402
+import swarm_mon  # noqa: E402
+import alerts_mon  # noqa: E402
+import ledger  # noqa: E402
+
+TEST_DIR = os.path.dirname(os.path.abspath(__file__))
+FIXED_NOW = 1797850000.0  # 2026-12-21, deterministic timestamps in tests
 
 CMD = "command: cmake -B build -S . && ./build/train --max-steps 1000\n"
 MCMD = "[modal] command: cmake -B build -S . && ./build/train --max-steps 1000\n"
@@ -127,6 +136,91 @@ def build_training_repo(root):
               CMD + metric_lines(range(50, 501, 50)))
     with open(os.path.join(pool, "queue", "q1.json"), "w") as f:
         json.dump({"id": "q1"}, f)
+
+
+def build_pool_repo(root, daemon_pid=None):
+    """Pool repo: 3 queued jobs, 2 busy workers + 1 idle, 2 done results."""
+    pool = os.path.join(root, "pool")
+    os.makedirs(os.path.join(pool, "queue"), exist_ok=True)
+    os.makedirs(os.path.join(pool, "done"), exist_ok=True)
+    os.makedirs(os.path.join(pool, "claimed"), exist_ok=True)
+    for jid, desc in (("q1111111", "queued alpha"), ("q2222222", "queued beta"),
+                      ("q3333333", "queued gamma")):
+        with open(os.path.join(pool, "queue", jid + ".json"), "w") as f:
+            json.dump({"id": jid, "desc": desc, "provider": "any"}, f)
+    for w, jid in (("colab-1", "aaa11111"), ("modal-1", "bbb22222")):
+        os.makedirs(os.path.join(pool, "claimed", w), exist_ok=True)
+        with open(os.path.join(pool, "claimed", w, jid + ".json"), "w") as f:
+            json.dump({"id": jid, "desc": f"claimed job {jid}"}, f)
+    os.makedirs(os.path.join(pool, "claimed", "modal-2"), exist_ok=True)  # idle worker
+    for jid, fin, nll in (("d1111111", 1000.0, 0.81), ("d2222222", 2000.0, 0.75)):
+        with open(os.path.join(pool, "done", jid + ".json"), "w") as f:
+            json.dump({"id": jid, "worker": "modal-1", "desc": f"done {jid}",
+                       "finished": fin, "metrics": {"val_nll": nll, "num_steps": 38400}}, f)
+    with open(os.path.join(pool, "daemon.pid"), "w") as f:
+        f.write(str(daemon_pid if daemon_pid is not None else os.getpid()))
+
+
+def build_ledger_tsv(root):
+    """results-jev.tsv with canonical 3-seed rows, a best row, fillers, and
+    two distinct latest rows (prev0001, latest01)."""
+    header = ("commit\tval_nll\tval_brier\tval_kl\tval_acc\tval_ece\t"
+              "latency_ms\tsteps\tstatus\tdescription")
+    rows = [header]
+    for seed, nll in (("42", "0.712889"), ("123", "0.731565"), ("456", "0.738213")):
+        rows.append(f"ref{seed}\t{nll}\t0.03\t0.1\t0.80\t0.02\t1.5\t38400\tkeep\t"
+                    f"muon_lr 0.00125 canonical base seed {seed} reference run")
+    rows.append("best0001\t0.700001\t0.02\t0.1\t0.85\t0.01\t1.4\t38400\tkeep\t"
+                "best overall experiment row")
+    for i in range(6):
+        rows.append(f"fill{i:04d}\t{0.9 - i * 0.01:.6f}\t0.05\t0.2\t0.7\t0.03\t1.6\t"
+                    f"1000\tdiagnostic\tfiller row {i}")
+    rows.append("prev0001\t0.880000\t0.06\t0.2\t0.72\t0.04\t1.7\t2000\tkeep\t"
+                "previous latest row")
+    rows.append("latest01\t0.990000\t0.07\t0.2\t0.71\t0.05\t1.8\t2000\tdiscard\t"
+                "THE LATEST RESULT ROW")
+    with open(os.path.join(root, "results-jev.tsv"), "w") as f:
+        f.write("\n".join(rows) + "\n")
+
+
+def build_alerts_repo(root, now):
+    """ALERTS.md with older + newest CRITICAL/WARNING entries and 3 findings
+    files with controlled mtimes (alpha newest)."""
+    reviews = os.path.join(root, "reviews")
+    os.makedirs(reviews, exist_ok=True)
+    lines = ["# ALERTS — test", "", "intro line", "---", "",
+             "## CRITICAL 2026-12-21 ~10:00 UTC — OLD critical entry alpha", "",
+             "old body line", "---", "",
+             "## WARNING 2026-12-21 ~11:00 UTC — older warning entry beta", "",
+             "warn body", "---", "",
+             "## INTEGRATOR note 2026-12-21 ~11:30 UTC — integrator stuff", "", "---", "",
+             "## CRITICAL 2026-12-21 ~13:00 UTC — NEWEST CRITICAL entry gamma", "",
+             "newest critical body line one", "newest critical body line two", "---", "",
+             "## WARNING 2026-12-21 ~13:30 UTC — NEWEST WARNING entry delta", "",
+             "newest warning body", ""]
+    with open(os.path.join(reviews, "ALERTS.md"), "w") as f:
+        f.write("\n".join(lines) + "\n")
+    for name, age in (("alpha-findings.md", 30), ("beta-findings.md", 300),
+                      ("gamma-findings.md", 3600)):
+        p = os.path.join(reviews, name)
+        with open(p, "w") as f:
+            f.write("# findings\n" * 5)
+        os.utime(p, (now - age, now - age))
+
+
+def build_swarm_repo(root):
+    """Real tiny git repo (branch 'testbranch', 2 commits) + 2 findings files."""
+    subprocess.run(["git", "init", "-q", root], check=True)
+    for msg in ("first commit", "second commit"):
+        subprocess.run(["git", "-C", root, "-c", "user.email=t@example.com",
+                        "-c", "user.name=t", "commit", "--allow-empty", "-q", "-m", msg],
+                       check=True)
+    subprocess.run(["git", "-C", root, "branch", "-M", "testbranch"], check=True)
+    reviews = os.path.join(root, "reviews")
+    os.makedirs(reviews, exist_ok=True)
+    for name in ("one-findings.md", "two-findings.md"):
+        with open(os.path.join(reviews, name), "w") as f:
+            f.write("# f\n")
 
 
 class TrainingParseTests(unittest.TestCase):
@@ -562,6 +656,251 @@ class TopologyTests(unittest.TestCase):
         self.assertGreater(len(full.splitlines()), 40)
 
 
+class OriginalMonitorsCompactTests(unittest.TestCase):
+    """Height-aware compact rendering for the original monitors (pool, ledger,
+    alerts, swarm): frames fit realistic quadrant sizes, critical lines
+    survive, overflow is loud rather than silent, and compaction is semantic
+    (explicit markers), never a head/tail slice."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = self.tmp.name
+        self.now = FIXED_NOW
+
+    def _check_fit(self, frame, width, height, needles, label):
+        lines = frame.splitlines()
+        self.assertLessEqual(len(lines), height,
+                             f"{label} frame exceeds {height} rows at width {width}: "
+                             f"{len(lines)} lines")
+        for needle in needles:
+            self.assertIn(needle, frame, f"{label} critical missing at {width}x{height}: "
+                                          f"{needle!r}")
+        for line in lines:
+            self.assertLessEqual(len(line), width, f"{label} line exceeds width {width}")
+
+    # --- pool_mon -------------------------------------------------------------
+    POOL_NEEDLES = ("=== M5 POOL STATUS ===", "queue: 3", "claimed: 2", "done: 2",
+                    "colab-1", "aaa11111", "modal-1", "bbb22222", "daemon: up", "2026")
+
+    def test_pool_fits_quadrant_sizes_with_critical(self):
+        build_pool_repo(self.root)
+        for width, height in ((80, 12), (100, 15)):
+            frame = pool_mon.build_frame(width, False, now=self.now, height=height,
+                                         repo=self.root)
+            self._check_fit(frame, width, height, self.POOL_NEEDLES, "pool")
+
+    def test_pool_overflow_is_loud(self):
+        build_pool_repo(self.root)
+        frame = pool_mon.build_frame(80, False, now=self.now, height=3, repo=self.root)
+        self.assertIn("HEIGHT OVERFLOW", frame)
+        for needle in ("queue: 3", "aaa11111", "colab-1"):
+            self.assertIn(needle, frame, f"pool critical lost at height=3: {needle}")
+
+    def test_pool_compact_is_semantic_not_silent(self):
+        build_pool_repo(self.root)
+        full = pool_mon.build_frame(100, False, now=self.now, height=0, repo=self.root)
+        compact = pool_mon.build_frame(100, False, now=self.now, height=12, repo=self.root)
+        self.assertGreater(len(full.splitlines()), len(compact.splitlines()))
+        self.assertIn("d1111111", full)          # done history in full output
+        self.assertIn("collapsed", compact)       # explicit marker in compact output
+        for f in (full, compact):
+            self.assertIn("aaa11111", f)          # critical claimed IDs survive both
+
+    def test_pool_daemon_down_when_pidfile_missing(self):
+        build_pool_repo(self.root)
+        os.remove(os.path.join(self.root, "pool", "daemon.pid"))
+        frame = pool_mon.build_frame(100, False, now=self.now, repo=self.root)
+        self.assertIn("daemon: DOWN", frame)
+
+    def test_pool_summary_line_not_truncated_at_80(self):
+        """Live-review regression: the combined summary used to end at
+        'done:…' at 80 cols, hiding the done count and daemon state."""
+        build_pool_repo(self.root)
+        frame = pool_mon.build_frame(80, False, now=self.now, height=12, repo=self.root)
+        summary = next(l for l in frame.splitlines() if l.startswith("queue:"))
+        for needle in ("queue: 3", "claimed: 2", "done: 2", "daemon: up"):
+            self.assertIn(needle, summary, f"summary value missing: {needle}")
+        self.assertFalse(summary.endswith("…"), f"summary line truncated: {summary!r}")
+
+    def test_pool_sh_wrapper_once(self):
+        """The deprecated pool.sh wrapper execs pool_mon.py with args intact."""
+        build_pool_repo(self.root)
+        env = dict(os.environ)
+        env["M5_MONITOR_REPO"] = self.root
+        r = subprocess.run(["bash", os.path.join(TEST_DIR, "pool.sh"),
+                            "--once", "--width", "100", "--height", "12"],
+                           capture_output=True, text=True, env=env, timeout=30)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertLessEqual(len(r.stdout.splitlines()), 12)
+        self.assertIn("aaa11111", r.stdout)
+        self.assertTrue(r.stdout.endswith("\n"), "--once keeps the trailing newline")
+
+    # --- ledger ---------------------------------------------------------------
+    LEDGER_NEEDLES = ("=== M5 EXPERIMENT LEDGER", "BEST val_nll OVERALL", "0.700001",
+                      "latest01", "THE LATEST RESULT ROW", "2026")
+
+    def test_ledger_fits_quadrant_sizes_with_critical(self):
+        build_ledger_tsv(self.root)
+        for width, height in ((80, 12), (100, 15)):
+            frame = ledger.build_frame(width, False, now=self.now, height=height,
+                                       repo=self.root)
+            self._check_fit(frame, width, height, self.LEDGER_NEEDLES, "ledger")
+
+    def test_ledger_overflow_is_loud(self):
+        build_ledger_tsv(self.root)
+        frame = ledger.build_frame(80, False, now=self.now, height=3, repo=self.root)
+        self.assertIn("HEIGHT OVERFLOW", frame)
+        self.assertIn("0.700001", frame)
+        self.assertIn("latest01", frame)
+
+    def test_ledger_compact_is_semantic_not_silent(self):
+        build_ledger_tsv(self.root)
+        full = ledger.build_frame(100, False, now=self.now, height=0, repo=self.root)
+        compact = ledger.build_frame(100, False, now=self.now, height=12, repo=self.root)
+        self.assertGreater(len(full.splitlines()), len(compact.splitlines()))
+        self.assertIn("CANONICAL 3-SEED", full)   # low-priority section in full output
+        self.assertIn("collapsed", compact)        # explicit marker in compact output
+        self.assertIn("0.700001", compact)         # critical best row survives
+
+    # --- alerts_mon -----------------------------------------------------------
+    ALERTS_NEEDLES = ("=== M5 REVIEWER ALERTS ===", "ALERTS.md",
+                      "NEWEST CRITICAL entry gamma", "NEWEST WARNING entry delta",
+                      "alpha-findings.md", "2026")
+
+    def test_alerts_fits_quadrant_sizes_with_critical(self):
+        build_alerts_repo(self.root, self.now)
+        for width, height in ((80, 12), (100, 15)):
+            frame = alerts_mon.build_frame(width, False, now=self.now, height=height,
+                                           repo=self.root)
+            self._check_fit(frame, width, height, self.ALERTS_NEEDLES, "alerts")
+
+    def test_alerts_overflow_is_loud(self):
+        build_alerts_repo(self.root, self.now)
+        frame = alerts_mon.build_frame(80, False, now=self.now, height=3, repo=self.root)
+        self.assertIn("HEIGHT OVERFLOW", frame)
+        self.assertIn("NEWEST CRITICAL entry gamma", frame)
+
+    def test_alerts_compact_is_semantic_not_silent(self):
+        build_alerts_repo(self.root, self.now)
+        full = alerts_mon.build_frame(100, False, now=self.now, height=0, repo=self.root)
+        compact = alerts_mon.build_frame(100, False, now=self.now, height=12, repo=self.root)
+        self.assertGreater(len(full.splitlines()), len(compact.splitlines()))
+        self.assertIn("OLD critical entry alpha", full)   # older entries in full output
+        self.assertIn("collapsed", compact)
+        self.assertIn("NEWEST CRITICAL entry gamma", compact)
+
+    def test_alerts_compact_keeps_warning_when_newest_are_critical(self):
+        """Live-review regression: when the newest entries all share one
+        severity, the newest WARNING must still surface in compact mode."""
+        build_alerts_repo(self.root, self.now)
+        with open(os.path.join(self.root, "reviews", "ALERTS.md"), "a") as f:
+            f.write("## CRITICAL 2026-12-21 ~14:00 UTC — NEWER CRITICAL entry epsilon\n\n"
+                    "## CRITICAL 2026-12-21 ~14:30 UTC — NEWEST CRITICAL entry zeta\n\n")
+        frame = alerts_mon.build_frame(80, False, now=self.now, height=12, repo=self.root)
+        self.assertLessEqual(len(frame.splitlines()), 12)
+        self.assertIn("NEWEST CRITICAL entry zeta", frame)   # newest CRITICAL heading
+        self.assertIn("NEWEST WARNING entry delta", frame)    # newest WARNING still visible
+
+    @unittest.skipUnless(shutil.which("git"), "git required for swarm fixture")
+    def test_swarm_disk_values_not_truncated_at_80(self):
+        """Live-review regression: the raw df device path truncated away the
+        actual usage values at 80 cols; used/total + percent must be visible."""
+        build_swarm_repo(self.root)
+        out = subprocess.run(["df", "-h", "/"], capture_output=True, text=True,
+                             timeout=10).stdout.strip().splitlines()
+        line = out[-1]
+        if len(line.split()) < 5 and len(out) >= 2:
+            line = out[-2] + " " + line
+        parts = line.split()
+        size, used, pct, fs = parts[1], parts[2], parts[4], parts[0]
+        frame = swarm_mon.build_frame(80, False, now=self.now, height=12, repo=self.root)
+        self.assertIn(f"{used}/{size}", frame)   # exact used/total values visible
+        self.assertIn(pct, frame)                 # exact percent visible
+        self.assertNotIn(fs, frame)               # raw device path must not crowd them out
+
+    # --- swarm_mon ------------------------------------------------------------
+    SWARM_NEEDLES = ("=== M5 SWARM VITALS ===", "testbranch", "worktrees: 1", "disk",
+                     "findings", "2026")
+
+    @unittest.skipUnless(shutil.which("git"), "git required for swarm fixture")
+    def test_swarm_fits_quadrant_sizes_with_critical(self):
+        build_swarm_repo(self.root)
+        for width, height in ((80, 12), (100, 15)):
+            frame = swarm_mon.build_frame(width, False, now=self.now, height=height,
+                                          repo=self.root)
+            self._check_fit(frame, width, height, self.SWARM_NEEDLES, "swarm")
+
+    @unittest.skipUnless(shutil.which("git"), "git required for swarm fixture")
+    def test_swarm_overflow_is_loud(self):
+        build_swarm_repo(self.root)
+        frame = swarm_mon.build_frame(80, False, now=self.now, height=2, repo=self.root)
+        self.assertIn("HEIGHT OVERFLOW", frame)
+        self.assertIn("testbranch", frame)
+
+    @unittest.skipUnless(shutil.which("git"), "git required for swarm fixture")
+    def test_swarm_compact_is_semantic_not_silent(self):
+        build_swarm_repo(self.root)
+        full = swarm_mon.build_frame(100, False, now=self.now, height=0, repo=self.root)
+        compact = swarm_mon.build_frame(100, False, now=self.now, height=6, repo=self.root)
+        self.assertGreater(len(full.splitlines()), len(compact.splitlines()))
+        self.assertIn("first commit", full)        # older commits in full output
+        self.assertIn("second commit", compact)     # latest commit survives compact
+        self.assertIn("testbranch", compact)
+
+
+class RealFrameValueTests(unittest.TestCase):
+    """Exact-value regression tests against the REAL repo frame (read-only).
+    The live-review findings were value truncations that label-only tests on
+    synthetic data could not catch; these assert the visible VALUES."""
+
+    REPO = kit.default_repo()
+
+    def test_pool_summary_values_fully_visible_at_80x12(self):
+        pool = os.path.join(self.REPO, "pool")
+        q = len([f for f in os.listdir(os.path.join(pool, "queue")) if f.endswith(".json")])
+        claimed_dir = os.path.join(pool, "claimed")
+        c = sum(len([f for f in os.listdir(os.path.join(claimed_dir, w)) if f.endswith(".json")])
+                for w in os.listdir(claimed_dir)
+                if os.path.isdir(os.path.join(claimed_dir, w)))
+        d = len([f for f in os.listdir(os.path.join(pool, "done")) if f.endswith(".json")])
+        frame = pool_mon.build_frame(80, False, now=time.time(), height=12, repo=self.REPO)
+        lines = frame.splitlines()
+        self.assertLessEqual(len(lines), 12)
+        summary = next(l for l in lines if l.startswith("queue:"))
+        # all four values on ONE untruncated line, matching live state exactly
+        self.assertIn(f"queue: {q}", summary)
+        self.assertIn(f"claimed: {c}", summary)
+        self.assertIn(f"done: {d}", summary)
+        self.assertRegex(summary, r"daemon: (up \(pid \d+\)|DOWN)")
+        self.assertFalse(summary.endswith("…"), f"summary line truncated: {summary!r}")
+
+    def test_alerts_newest_critical_and_warning_visible_at_80x12(self):
+        frame = alerts_mon.build_frame(80, False, now=time.time(), height=12, repo=self.REPO)
+        lines = frame.splitlines()
+        self.assertLessEqual(len(lines), 12)
+        heads = [l for l in lines if l.startswith("## ")]
+        self.assertTrue(any("CRITICAL" in h for h in heads),
+                        f"no CRITICAL heading visible at 80x12: {heads}")
+        self.assertTrue(any("WARNING" in h for h in heads),
+                        f"no WARNING heading visible at 80x12: {heads}")
+
+    @unittest.skipUnless(shutil.which("df"), "df required")
+    def test_swarm_disk_values_visible_at_80x12(self):
+        out = subprocess.run(["df", "-h", "/"], capture_output=True, text=True,
+                             timeout=10).stdout.strip().splitlines()
+        line = out[-1]
+        if len(line.split()) < 5 and len(out) >= 2:
+            line = out[-2] + " " + line
+        parts = line.split()
+        size, used, pct, fs = parts[1], parts[2], parts[4], parts[0]
+        frame = swarm_mon.build_frame(80, False, now=time.time(), height=12, repo=self.REPO)
+        self.assertLessEqual(len(frame.splitlines()), 12)
+        self.assertIn(f"{used}/{size}", frame)   # exact used/total values
+        self.assertIn(pct, frame)                 # exact percent
+        self.assertNotIn(fs, frame)               # raw device path must not crowd them out
+
+
 class WriteFrameTests(unittest.TestCase):
     """Live-deployment scrollback finding: continuous TTY output must NOT
     append a trailing newline (an exact-height frame would scroll one old
@@ -604,7 +943,8 @@ class PtyScrollTests(unittest.TestCase):
 
     SCRIPT_DIR = os.path.dirname(os.path.abspath(__file__))
 
-    def run_in_pty(self, script, args, rows, cols, repo, duration=1.6):
+    def run_in_pty(self, script, args, rows, cols, repo, duration=1.6,
+                   interpreter="python3"):
         pid, fd = pty.fork()
         if pid == 0:  # child: set the exact window size, then exec the monitor
             try:
@@ -612,7 +952,7 @@ class PtyScrollTests(unittest.TestCase):
                             struct.pack("HHHH", rows, cols, 0, 0))
                 env = dict(os.environ)
                 env["M5_MONITOR_REPO"] = repo
-                os.execvpe("python3", ["python3", script] + args, env)
+                os.execvpe(interpreter, [interpreter, script] + args, env)
             except BaseException:
                 os._exit(127)
         out = b""
@@ -705,6 +1045,42 @@ class PtyScrollTests(unittest.TestCase):
             ["--refresh", "0.2", "--width", "80"], rows, 80, tmp)
         self.assertEqual(status, 0, "monitor must exit cleanly on SIGTERM")
         self.assert_no_scrolling_newline(out, training.CLR, rows)
+
+    # --- original monitors (height-aware compact rendering) ---------------------
+
+    def _pty_monitor_test(self, script_name, module, repo_builder, interpreter="python3"):
+        """Run a monitor's real pane command in a pty sized to EXACTLY its
+        frame height and prove no cycle appends a scrolling newline."""
+        tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, tmp, True)
+        repo_builder(tmp)
+        now = time.time()
+        probe = module.build_frame(100, False, now=now, repo=tmp)
+        rows = len(probe.splitlines())
+        exact = module.build_frame(100, False, now=now, height=rows, repo=tmp)
+        self.assertEqual(len(exact.splitlines()), rows,
+                         "precondition: frame is exactly `rows` lines at that height")
+        out, status = self.run_in_pty(
+            os.path.join(self.SCRIPT_DIR, script_name),
+            ["--refresh", "0.2", "--width", "100"], rows, 100, tmp,
+            interpreter=interpreter)
+        self.assertEqual(status, 0, "monitor must exit cleanly on SIGTERM")
+        self.assert_no_scrolling_newline(out, kit.CLR, rows)
+
+    def test_pool_mon_continuous_tty_exact_height_no_scroll(self):
+        self._pty_monitor_test("pool.sh", pool_mon, build_pool_repo, interpreter="bash")
+
+    def test_ledger_continuous_tty_exact_height_no_scroll(self):
+        self._pty_monitor_test("ledger.py", ledger, build_ledger_tsv)
+
+    def test_alerts_mon_continuous_tty_exact_height_no_scroll(self):
+        self._pty_monitor_test("alerts.sh", alerts_mon,
+                               lambda root: build_alerts_repo(root, time.time()),
+                               interpreter="bash")
+
+    @unittest.skipUnless(shutil.which("git"), "git required for swarm fixture")
+    def test_swarm_mon_continuous_tty_exact_height_no_scroll(self):
+        self._pty_monitor_test("swarm.sh", swarm_mon, build_swarm_repo, interpreter="bash")
 
 
 if __name__ == "__main__":
