@@ -212,3 +212,43 @@ Backlog:
 - loop4 protocol note: never edit worktree model.cu between pool submit and
   the job's snapshot signal ([modal] shipping line) — gate pipelined
   submissions on that signal.
+
+## Wave 3 partial (2026-12-21, manager: main agent) — loop5 architecture probes
+
+Accepted:
+
+1. GQA (2 KV / 4 Q heads) FAILED paired confirmation — the 5th false
+   positive caught by the protocol: seed42 nll -0.0057 with ECE 3.2x worse,
+   seed123 reversed (+0.0096, brier/kl/acc all worse), paired mean +0.0020
+   (noise, wrong direction), no secondary metric consistent across seeds.
+   -> Incumbent 4-head MHA stands. The paired protocol remains essential;
+   apparent keeps now fail at a 5/5 rate.
+2. Value residuals are dead outside the noise band: nll +0.0598, brier/kl/acc
+   all worse; only ECE improved (calibration-only pattern, discardable per
+   RoPE-50000/post-norm precedent). -> Raw value vectors destabilize the
+   residual scale at this LR; do not retry without a scale fix.
+3. IIA encoding probe is BLOCKED BY INFRASTRUCTURE, not by evidence: true
+   independent per-option encoding needs a prepare.py data-layout change
+   (per-option attributes are interleaved in the shared state text) and the
+   reduced probes need a consistency metric in train.cpp — both outside the
+   loop agents' editable surface. -> Manager decision needed if this axis
+   stays high priority: either authorize a prepare.py/train.cpp interface
+   change (recorded in docs/interface-changes.md) or drop the axis. The
+   listwise-vs-independent question remains scientifically open.
+4. Cumulative: 22 experiments, 0 keepers. Every architecture axis tried so
+   far confirms the incumbent; the recurring apparent-keep shape is
+   "nll/brier/acc better, ECE worse" on seed 42 only.
+
+Rejected:
+
+- Merging GQA on seed-42 evidence — rejected: reversed at seed 123
+  (Accepted 1).
+
+Backlog:
+
+- Manager decision: IIA probe infrastructure (prepare.py layout or
+  train.cpp metric access) — authorize via docs/interface-changes.md or drop.
+- ECE seed variance is large on identical code (baseline: 0.0236 seed42 vs
+  0.0381 seed123, ~60% relative). Single-seed ECE comparisons are nearly
+  meaningless; only paired ECE deltas count. Consider reporting ECE as
+  paired mean +/- spread in future verdict rows.
