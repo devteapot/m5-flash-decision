@@ -103,8 +103,10 @@ LOOP FOREVER:
 7. If the grep is empty, the run crashed. `tail -n 40 run.log` for the error.
    Fix dumb bugs (typos, missing includes, wrong dims) and re-run.
    If the idea is fundamentally broken, log `crash` and revert.
-8. Run the same commit with at least 3 paired seeds. Use 10 seeds when
-   comparing close variants. See the evaluation protocol below.
+8. Run the same commit with at least 3 paired seeds for screening. A final
+   keep/discard verdict requires 6 same-seed pairs; use 10 for close variants
+   or when ECE/another high-variance secondary metric is decisive. See the
+   evaluation protocol below.
 9. Log to `results-jev.tsv` (tab-separated, append rows only — never rewrite
    or delete existing rows; the log is frozen evidence):
    commit (7 chars), val_nll, val_brier, val_kl, val_acc, val_ece, latency_ms,
@@ -117,8 +119,11 @@ LOOP FOREVER:
    position or by reference IDs mentioned in a paired description. If a frozen
    row is wrong, append a diagnostic correction naming that job ID and the exact
    field; never rewrite history.
-10. If val_nll improved (lower), keep the commit. The branch advances.
-11. If val_nll is equal or worse, `git reset --hard HEAD~1` to revert.
+10. Advance the branch only when the evaluation protocol's KEEP gate is met.
+   A lower point estimate alone is not sufficient.
+11. If the gate is not met, do not merge. If an already-merged change later
+    fails review, revert it with a new reviewed commit; never rewrite public
+    history with `git reset --hard`.
 12. After each wave integrates (manager only): load the `reflect` skill
     (`.agents/skills/reflect/SKILL.md`), mine the wave for durable learnings,
     append Accepted/Rejected/Backlog to `docs/reflections.md`, and apply the
@@ -136,23 +141,72 @@ LOOP FOREVER:
 - Deterministic kernels are a PREREQUISITE. Two identical runs with the same
   seed must produce bit-identical val_nll. If they do not, run
   compute-sanitizer racecheck and fix the kernels before trusting any
-  comparison.
-- Every experiment uses at least 3 paired seeds. Use 10 seeds when comparing
-  close variants.
-- Single-run deltas below 0.05 NLL are noise. Do not keep or discard based on
-  one run. A paired-mean delta inside the established noise band, especially
-  with seed-direction reversal, is likewise **inconclusive**, not proof that
-  the variant is worse. Record `do-not-merge` separately when there is no
-  justified keep; do not relabel it as a proven-worse `discard`. A close-variant
-  pair collected before the three-seed minimum remains incomplete; add the
-  missing seeds (10 for close variants) before making a stronger claim.
+  comparison. Determinism gates are shipping QA, not statistical evidence and
+  do not count toward seed tiers; a 200-step gate cannot detect late-training
+  divergence, so also verify full-run restart fingerprints after preemption.
+- **Seed panels and evidence tiers.** Use at least 3 same-seed experiment /
+  reference pairs for screening. A final KEEP or DISCARD requires 6 pairs;
+  use 10 for close variants or when ECE/another high-variance secondary metric
+  is decisive. Runs below the required tier are preliminary and cannot advance
+  the branch. Pre-register the hypothesis, base commit, seeds, gates, early-stop
+  rule, and termination rule before seeing results; run the reference on the
+  identical base and seeds. Confirmation seed numbers must be disjoint from
+  screening and earlier panels on that base. Label every panel by base commit
+  and rerun it after a base change. Historical/seen runs are stratified
+  descriptive context and are NEVER pooled with a fresh confirmation panel.
+- **Paired uncertainty with family-wise control.** For the gated set
+  `{val_nll, val_brier, val_acc, val_ece}` compute per-seed deltas, their mean,
+  sample SD, standard error `SD/sqrt(n)`, and a **two-sided 97.5% Student-t
+  interval** with `n-1` degrees of freedom (`k = t_0.9875,n-1`). These are not
+  one-sided 95% bounds. A Bonferroni bound across the four gates' 1.25%
+  wrong-direction tails limits the family-wise rate to 5% for DISCARD and is
+  conservative for the KEEP conjunction. Deterministic same-code/same-seed
+  repeats have a zero null; paired variance is dominated by treatment-by-seed
+  interaction. Never reuse the historical ~0.03 NLL band for other seed counts
+  or metrics. `val_kl = val_nll - 0.694048` is excluded from the gated set:
+  the constant Bayes floor makes it identical information to NLL, not an
+  independent fifth gate. Latency is host-noise dominated: use interleaved A/B repeats on the
+  same worker slot (the same GPU model alone is insufficient), not a seed-t
+  interval.
+- **Uniform verdict rule.** KEEP requires the UPPER bound of the two-sided
+  97.5% NLL interval below zero AND the upper bounds for Brier and ECE <= 0
+  AND the lower bound for accuracy >= 0 at the required seed tier. DISCARD
+  requires the lower NLL bound above zero OR the lower Brier/ECE bound above
+  zero OR the upper accuracy bound below zero. Everything else is INCONCLUSIVE.
+  Record `do-not-merge` separately whenever KEEP is not justified; an unresolved
+  result is not proof of harm. Single runs are never evidence. Zero tolerance
+  applies in BOTH directions: even a small but resolved secondary regression
+  can justify DISCARD despite an NLL gain; do not add a positive allowance to
+  make a preferred experiment pass.
+- **Termination and screening early exit.** When the pre-registered panel
+  completes, its verdict is final for that hypothesis: KEEP if every gate pass,
+  otherwise do-not-merge (with INCONCLUSIVE if unresolved). Do not automatically
+  add seeds forever; more seeds require a new pre-registered hypothesis. Before
+  the final tier, an obviously harmful arm may stop early as `diagnostic` +
+  `do-not-pursue` when both harm resolution and magnitude were pre-registered;
+  the formal DISCARD label still requires the final tier.
+- **ECE and supplementary diagnostics.** The existing fixed-draw `val_ece`
+  definition remains unchanged and gated; sharing that draw makes paired deltas
+  valid even though its absolute value is noisy. Perfect-model floors or
+  outcome-resampled ECE are NON-GATING in both directions: they cannot trigger
+  KEEP or DISCARD, replace the original metric, or relax this rule. Adding a
+  diagnostic requires a manager-approved `docs/interface-changes.md` entry and
+  bit-identity verification that every existing output is unchanged.
 - Pass `--seed` explicitly through the runner (both `modal_run.py` and
-  `colab_run.py` support it, default 42). Use paired seeds 42 and 123 at
-  minimum; add seed 456 for 3-seed means. If a runner ever loses seed
-  passthrough, record the gap in docs/interface-changes.md instead of
-  silently running a single seed.
+  `colab_run.py` support it, default 42). Use seeds 42, 123, and 456 for the
+  initial screen, then a fresh pre-registered 6/10-seed panel for confirmation
+  with seed numbers disjoint from every earlier panel on that base. A fresh
+  execution on unchanged code and a seen seed is a deterministic reproduction,
+  not independent evidence; report reproductions separately and never count
+  them toward confirmation n. If a runner ever loses seed passthrough,
+  record the gap in `docs/interface-changes.md` instead of silently running a
+  single seed.
 - Log the seed, config, commit, and GPU model per run in the description
-  column.
+  column. Multi-seed verdicts report mean, sample SD, SE, and the paired 97.5%
+  interval for every gated metric. Historical rows citing the old ~0.03 band
+  are descriptive only under this protocol. An internal KEEP is not an external
+  SOTA claim: public SOTA language also requires the complete all-metrics panel,
+  same-worker latency evidence, and comparison with an external baseline.
 
 ## Rules
 

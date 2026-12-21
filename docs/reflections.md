@@ -613,3 +613,86 @@ Backlog:
   verifies every metric and clean paired timing. P1 remains unimplemented.
 - Dashboard deployment verification must cover actual Rex sizes 130x42,
   57x19, 70x24, 70x15, and 130x19, plus resize and stable title counts.
+
+## Calibration protocol + deployment audit addendum (2026-12-21, manager: main agent)
+
+Accepted:
+
+1. Independent statistical review -> replace the fixed cross-metric noise band
+   with per-seed paired deltas, sample SD/SE, and **two-sided 97.5% Student-t
+   intervals** (`k = t_0.9875,n-1`), Bonferroni-controlled across NLL/Brier/
+   accuracy/ECE for a family-wise 95% wrong-direction rate in either direction;
+   3 seeds screen, 6 support a final verdict, and 10 are required for close or
+   calibration-decisive comparisons -> `program.md`, applied. Zero tolerance
+   applies to KEEP and DISCARD, with a final termination rule and pre-registered
+   screening early exit; unresolved results never become automatic seed loops.
+2. loop10's offline ECE analysis -> the perfect posterior scores 0.020238 on
+   the fixed validation outcome draw and 0.0131 ± 0.0034 over 2000 resamples,
+   demonstrating substantial single-draw ECE noise -> retain as NON-GATING
+   diagnostic context in both directions. The original `val_ece` definition
+   and gate remain unchanged; sharing the draw keeps paired deltas valid.
+3. wd0.25 has consistent NLL/Brier/KL/accuracy gains but unresolved ECE ->
+   complete the arm with a **fresh independent current-base panel**, not by
+   pooling seen runs or deterministic reproductions. Pre-registered confirmation
+   seeds, verified unused anywhere in the pool before submission:
+   **777, 1234, 2024, 5, 99, 31337, 2718, 101, 2027, 65537**. All 20 full runs
+   are new; screening seeds 42/123/456 are disjoint and remain stratified
+   screening context only -> loop10 manifest/backlog; no jobs submitted and no
+   fresh-panel results seen.
+4. Ledger validator -> 30/30 fixtures, real-repository exit 0 with zero
+   uncorrected mismatches/unexplained gaps, and a manager negative control
+   that deliberately corrupted a correction cell and correctly failed ->
+   `tools/validate_results.py` + `tools/test_validate_results.py`, completed.
+5. Dashboard dimension report -> 78/78 tests, real pty resize coverage,
+   geometry-preserving restart helper, and repeated live captures at every
+   actual Rex size -> `tools/monitor/` + `docs/observability.md`, deployed.
+   Jobs was recovered; all seven affected panes have one title, advancing
+   timestamps, full useful height, bounded width, and no scrollback growth.
+
+Rejected:
+
+- Reusing screening seed numbers for "independent" confirmation — unchanged
+  code and seed deterministically reproduce the seen result, so confirmation
+  seeds must be disjoint and reproductions reported separately.
+- Ambiguous one-sided 95% bounds, unadjusted four-gate multiplicity, or pooling
+  seen favorable seeds into confirmation — each can bias KEEP/DISCARD; the
+  adopted rule uses explicit two-sided 97.5% intervals, Bonferroni control,
+  and fresh stratified panels.
+- Supplementary ECE diagnostics triggering either verdict direction, or
+  automatically adding seeds after every inconclusive panel — diagnostics are
+  non-gating and each pre-registered hypothesis has a termination rule.
+- A positive ECE tolerance or loop10's perfect-model actual-draw value as a
+  "ceiling" for KEEP — a single noisy draw is not an upper bound, and a
+  post-hoc allowance would weaken the user's all-metrics objective.
+- Replacing or retroactively relaxing `val_ece` with resampled ECE — new
+  diagnostics must preserve every existing output and require an interface
+  change plus bit-identity verification.
+- Jumping immediately to wd 0.125 — defer until the pre-registered wd 0.25
+  10-seed panel resolves the current promising arm; avoid bracket inertia.
+- Calling an internal NLL win external SOTA — matched-host latency and an
+  external baseline comparison are still missing.
+
+Backlog:
+
+- loop10: prepare a fresh, independent current-base confirmation manifest:
+  20 full jobs (10 disjoint pre-registered seeds × experiment/canonical
+  reference) plus four 200-step determinism gates (two per arm), 24 jobs total.
+  Use seeds 777/1234/2024/5/99/31337/2718/101/2027/65537, exact quantiles
+  k=3.163381 (df=5) and k=2.685011 (df=9), and the pre-registered termination
+  rule. Accepted harm-only screening early stop: mean NLL delta > +0.02 with
+  all completed seeds positive and >=6 pairs; no keep-side early stop and no
+  formal DISCARD without the strict final-tier gate. Do not mix historical runs
+  or deterministic reproductions into confirmation. Use commit-before-submit
+  and shipping-content identity checks; label the panel by base commit.
+  Determinism gates are QA, not evidence. Manager releases jobs only after the
+  current loop9/loop11/loop12/loop13 landings are integrated and slots are
+  available.
+- Optional IC-10: add deterministic outcome-resampled `val_ece_mc` and a
+  perfect-model reference as SUPPLEMENTARY, NON-GATING diagnostics in both
+  directions. Not authorized or started; requires manager interface review and
+  proof that all existing metrics and training trajectories remain bit-identical.
+- impl-perf P3+P4 still needs a current-base 38400-step equivalence run and
+  clean paired timing before merge; P1 remains unimplemented.
+- Swarm shape remains unchanged: loop10 owns the panel, reviewer-metrics
+  audits the statistics, integrator owns landings/ledger, and no new
+  persistent role is justified by this wave.
