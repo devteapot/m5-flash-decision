@@ -1,0 +1,231 @@
+{
+  "panel": "loop13-A C10",
+  "preregistration": {
+    "commit": "67c09251c60fbbae2c47347f03f705f2045fd733",
+    "path": "docs/research/loop13a-c10-preregistration.md",
+    "sha256": "a3409483d6bbe614b0c9097536f904e40e9e5eae91fc6a620f8eda16b8b08acc"
+  },
+  "data_manifest_sha256": "ec010d3f7509241e41c73e39b0d4a68b65047d0f9e3644eb8ee8e65ab5ba0e88",
+  "execution": {
+    "provider": "modal",
+    "gpu": "T4",
+    "steps": 38400,
+    "batch_size": 16,
+    "time_budget_seconds": 7200,
+    "final_pairs": 10,
+    "early_look": false
+  },
+  "analysis": {
+    "degrees_of_freedom": 9,
+    "t_0.9875": 2.6850108468164544,
+    "gated_metrics": [
+      "val_nll",
+      "val_brier",
+      "val_acc",
+      "val_ece"
+    ]
+  },
+  "rerun_rule": "technical invalidity only; never undesirable metrics",
+  "jobs": [
+    {
+      "pair": 1,
+      "seed": 1438868485,
+      "arm": "TREATMENT",
+      "job_id": "80ffb7ce",
+      "commit": "a8eee291940d28ecfcac71978caf5463b3440e2f",
+      "submitted_unix": 1797872887.9144013,
+      "submitted_utc": "2026-12-21T17:08:07.914401Z",
+      "description_sha256": "4694146e7f5f26611583a82adfd680ac443d55b07b07cd8cf4cb3aabb3bd5ac5"
+    },
+    {
+      "pair": 1,
+      "seed": 1438868485,
+      "arm": "REFERENCE",
+      "job_id": "ab80efbd",
+      "commit": "f547fc9c75866da2665deebbadf964840fda9172",
+      "submitted_unix": 1797872887.9469383,
+      "submitted_utc": "2026-12-21T17:08:07.946938Z",
+      "description_sha256": "a20b68278aabef28fc7f2299f445678022b60d47c96f80f5184e61134c0be9b1"
+    },
+    {
+      "pair": 2,
+      "seed": 318537985,
+      "arm": "TREATMENT",
+      "job_id": "ee9b2c2a",
+      "commit": "a8eee291940d28ecfcac71978caf5463b3440e2f",
+      "submitted_unix": 1797872887.9757822,
+      "submitted_utc": "2026-12-21T17:08:07.975782Z",
+      "description_sha256": "72d716fede0498a144d8d401b3f043091860b6e83b2192da82a10acd33ffc185"
+    },
+    {
+      "pair": 2,
+      "seed": 318537985,
+      "arm": "REFERENCE",
+      "job_id": "1e8cc90a",
+      "commit": "f547fc9c75866da2665deebbadf964840fda9172",
+      "submitted_unix": 1797872888.0086174,
+      "submitted_utc": "2026-12-21T17:08:08.008617Z",
+      "description_sha256": "3e2bc98333b846b7a9a2a7004810a5bde6892e85e68a5a42fbdaf742f8615562"
+    },
+    {
+      "pair": 3,
+      "seed": 1565481626,
+      "arm": "TREATMENT",
+      "job_id": "d00f2e8c",
+      "commit": "a8eee291940d28ecfcac71978caf5463b3440e2f",
+      "submitted_unix": 1797872888.0380158,
+      "submitted_utc": "2026-12-21T17:08:08.038016Z",
+      "description_sha256": "639fa6c28de1bb67939e247401ab1e7df8a8735750e9c35591837905b46db1a3"
+    },
+    {
+      "pair": 3,
+      "seed": 1565481626,
+      "arm": "REFERENCE",
+      "job_id": "cac31282",
+      "commit": "f547fc9c75866da2665deebbadf964840fda9172",
+      "submitted_unix": 1797872888.0699875,
+      "submitted_utc": "2026-12-21T17:08:08.069988Z",
+      "description_sha256": "0aae8d8273c06ae52bf6af16b0887c8c8760afd4c4e28453d17fdfa6ed360bec"
+    },
+    {
+      "pair": 4,
+      "seed": 682754311,
+      "arm": "TREATMENT",
+      "job_id": "6b4001ee",
+      "commit": "a8eee291940d28ecfcac71978caf5463b3440e2f",
+      "submitted_unix": 1797872888.0979192,
+      "submitted_utc": "2026-12-21T17:08:08.097919Z",
+      "description_sha256": "993856e53010c08a33027675550a9c1ea0f91964d70b760e5e38619394618214"
+    },
+    {
+      "pair": 4,
+      "seed": 682754311,
+      "arm": "REFERENCE",
+      "job_id": "d14da708",
+      "commit": "f547fc9c75866da2665deebbadf964840fda9172",
+      "submitted_unix": 1797872888.1302414,
+      "submitted_utc": "2026-12-21T17:08:08.130241Z",
+      "description_sha256": "20ccc063a8c8bd69cbb985d95c3f7700e094ddac9bacfc706cf48c2944d2bc7b"
+    },
+    {
+      "pair": 5,
+      "seed": 720057353,
+      "arm": "TREATMENT",
+      "job_id": "95e58ad6",
+      "commit": "a8eee291940d28ecfcac71978caf5463b3440e2f",
+      "submitted_unix": 1797872888.1655796,
+      "submitted_utc": "2026-12-21T17:08:08.165580Z",
+      "description_sha256": "3d310575cb89cba9bbd66876a6e66c8587cb5651a25578b4855a515e29602040"
+    },
+    {
+      "pair": 5,
+      "seed": 720057353,
+      "arm": "REFERENCE",
+      "job_id": "642c2c62",
+      "commit": "f547fc9c75866da2665deebbadf964840fda9172",
+      "submitted_unix": 1797872888.1964118,
+      "submitted_utc": "2026-12-21T17:08:08.196412Z",
+      "description_sha256": "b9812d8bccbc717961909542868efa3f3e0b638051a1c66cba036a8b0ce65c28"
+    },
+    {
+      "pair": 6,
+      "seed": 1455649754,
+      "arm": "TREATMENT",
+      "job_id": "c7e5e844",
+      "commit": "a8eee291940d28ecfcac71978caf5463b3440e2f",
+      "submitted_unix": 1797872888.2273018,
+      "submitted_utc": "2026-12-21T17:08:08.227302Z",
+      "description_sha256": "4b4afce6697f8347d97bfea79acd40517e96fe67b9c23c69242bd3c925ccb6f6"
+    },
+    {
+      "pair": 6,
+      "seed": 1455649754,
+      "arm": "REFERENCE",
+      "job_id": "7a1030d7",
+      "commit": "f547fc9c75866da2665deebbadf964840fda9172",
+      "submitted_unix": 1797872888.2571633,
+      "submitted_utc": "2026-12-21T17:08:08.257163Z",
+      "description_sha256": "c5adabe0ad6dace2ebe68eca46a4ff5252df8f46ca1aeb42c1898f456efeaf66"
+    },
+    {
+      "pair": 7,
+      "seed": 165537599,
+      "arm": "TREATMENT",
+      "job_id": "c92d65e1",
+      "commit": "a8eee291940d28ecfcac71978caf5463b3440e2f",
+      "submitted_unix": 1797872888.289906,
+      "submitted_utc": "2026-12-21T17:08:08.289906Z",
+      "description_sha256": "ac0942204cb9bc257b2c4532d6fb37d7cf541beb463e51a9a1404ebb1d41c42b"
+    },
+    {
+      "pair": 7,
+      "seed": 165537599,
+      "arm": "REFERENCE",
+      "job_id": "791686ce",
+      "commit": "f547fc9c75866da2665deebbadf964840fda9172",
+      "submitted_unix": 1797872888.3238204,
+      "submitted_utc": "2026-12-21T17:08:08.323820Z",
+      "description_sha256": "1f0f528d78547e22d5e82a09b18003d2a0a4eb7a8fb47a02080cad03f0730493"
+    },
+    {
+      "pair": 8,
+      "seed": 966350547,
+      "arm": "TREATMENT",
+      "job_id": "b85f90c7",
+      "commit": "a8eee291940d28ecfcac71978caf5463b3440e2f",
+      "submitted_unix": 1797872888.3570347,
+      "submitted_utc": "2026-12-21T17:08:08.357035Z",
+      "description_sha256": "860bde092c955bca387042d9641caa3f40c14aec16354658e9df06e86d7a3575"
+    },
+    {
+      "pair": 8,
+      "seed": 966350547,
+      "arm": "REFERENCE",
+      "job_id": "e97febe8",
+      "commit": "f547fc9c75866da2665deebbadf964840fda9172",
+      "submitted_unix": 1797872888.390457,
+      "submitted_utc": "2026-12-21T17:08:08.390457Z",
+      "description_sha256": "c90d4caa0b5ab59feb2d3cfd3cea78adc73925b69e091b1491c10e5e86b8b53c"
+    },
+    {
+      "pair": 9,
+      "seed": 808308476,
+      "arm": "TREATMENT",
+      "job_id": "5604efe9",
+      "commit": "a8eee291940d28ecfcac71978caf5463b3440e2f",
+      "submitted_unix": 1797872888.4231753,
+      "submitted_utc": "2026-12-21T17:08:08.423175Z",
+      "description_sha256": "3bb4c0b58aeae71d8186049a576e1da24b39d8b7a4c2ba17b409ed40cd6f4f1e"
+    },
+    {
+      "pair": 9,
+      "seed": 808308476,
+      "arm": "REFERENCE",
+      "job_id": "9ecc51f9",
+      "commit": "f547fc9c75866da2665deebbadf964840fda9172",
+      "submitted_unix": 1797872888.4519236,
+      "submitted_utc": "2026-12-21T17:08:08.451924Z",
+      "description_sha256": "2572aa69190a62ec736d86cd93e2de770de18fe1a5f4b0820cd2902b4704eb68"
+    },
+    {
+      "pair": 10,
+      "seed": 1459959175,
+      "arm": "TREATMENT",
+      "job_id": "92c27456",
+      "commit": "a8eee291940d28ecfcac71978caf5463b3440e2f",
+      "submitted_unix": 1797872888.4821095,
+      "submitted_utc": "2026-12-21T17:08:08.482110Z",
+      "description_sha256": "8ffb2a0cf9675c749425ed04510d763024f8b8c5ec347642b7cab811309d43ad"
+    },
+    {
+      "pair": 10,
+      "seed": 1459959175,
+      "arm": "REFERENCE",
+      "job_id": "db0daa04",
+      "commit": "f547fc9c75866da2665deebbadf964840fda9172",
+      "submitted_unix": 1797872888.5138526,
+      "submitted_utc": "2026-12-21T17:08:08.513853Z",
+      "description_sha256": "531c93ea2e7f9b4d060d54b8395c2687cf3741a3c1f1f789bb1c101a42fbe877"
+    }
+  ]
+}
