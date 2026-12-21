@@ -871,12 +871,27 @@ same-instance A/B — analytic cost and landed timings are below instance noise,
 and changing fixed-order accumulation threatens the determinism prerequisite.
 Rejected: a dashboard BEST DONE val_nll leaderboard — unequal-step, failed, and
 diagnostic records are not comparable and must never be ranked as model quality.
+Rejected: the detached auxiliary head CE variant for the current wave. It would change
+the base during an active screen. The change requires full-run reproductions.
+When training starts on new-vocab data, detection failure trains the incumbent
+fallback. Target: no code change.
 Backlog: fix the validator's plural-job row classification with a regression
 test before any further GEM2 ledger publication; do not rewrite frozen rows.
 Backlog: pinned host staging for the serialized eval copy/launch chain remains
 a candidate only until a persistent GPU-UUID/host/toolchain-fingerprinted
 interleaved A/B runtime and full-run equality/restart evidence exist; separate
 pool-job latency cells are not performance evidence.
+Backlog: implement proposed IC-13 role metadata after the active screen. The
+independent kernel review approved the design. Add numeric-mask bounds checking.
+Unknown templates must fail loudly. Validate quality equality separately from
+latency on a self-consistent new-vocab fixture. Target: design only, no code change.
+Rejected: ledger append without a schema preflight produced three malformed
+uncommitted rows. The integrator removed only those new lines and restored the
+validated baseline. Manager verified that all 130 pre-existing lines were
+byte-identical. The final validator exited 0. Target: `reviews/integrator-state.md`
+and the manager audit.
+Backlog: enforce the 10-field schema, `classify_row`, and writing-style checks
+before every ledger append. Never use deletion as remediation for frozen rows.
 
 Swarm reshape: grow only the five bounded roles above; keep broad metrics
 review, memory/pipeline performance, data/scaling, and documentation-publication

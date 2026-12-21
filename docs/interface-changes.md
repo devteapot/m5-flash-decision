@@ -613,3 +613,18 @@ names the spec section affected, the gap, and the needed change.
   walk legacy scans exit 0. Downloaded third-party code is confined to the
   ignored `.cache/`; first-party Phase 0 source remains fully scanned and uses
   only the Python standard library.
+
+## IC-13: explicit option-role metadata (PROPOSED, design only)
+
+- **Owner / status:** manager proposal. Independent kernel review returned GO. This interface is not adopted. No source, data, or GPU changes are authorized. Implementation waits for the active loop13 screen and a new base panel.
+- **Reason:** loop13-A hardcodes option-role IDs and a 192-bit numeric mask. A vocab change can select an untrained fallback silently. It can also read the mask out of bounds.
+- **Proposed contract:** add an optional `option_roles` object to `meta.json`. `prepare.py` generates `sep_token`, `option_token`, `colon_token`, `option_digit_tokens`, and `numeric_token_ids`. The data generator owns template strings. Models consume IDs.
+- **Role values:** `option_digit_tokens` covers options 1 through 8. `numeric_token_ids` is sorted. Current numeric IDs cover `-`, `.`, single digits, and two digits. These are IDs 5 through 116, 112 tokens. External pipelines declare their own fragments.
+- **Parsing:** read keys only inside `option_roles`. Cross-check its SEP ID against top-level `MetaInfo.sep_id` in pooled init. Record presence, type-mismatch, and duplicate-key flags in `common.h` without semantic throws.
+- **Validation placement:** pooled init performs all semantic validation. Canonical init ignores the optional fields. Missing, duplicate, wrong-type, out-of-range, or inconsistent roles fail loudly in the pooled model.
+- **Kernel limits:** pooled init requires `k_max <= 8` and enough option digits. Larger K needs a separate dynamic-kernel change. The ported detector retains the `n >= k_max` guard before shared-array writes.
+- **Device mask:** build a vocab-sized mask during init. Every access checks `tok < vocab_size` and `word_index < mask_words`. Kernels receive raw device pointers and counts, not host containers.
+- **Compatibility evidence:** kernel review reproduced the old mask from the 112-token set. It found no OPTION-0 or OPTION-9 headers in 60,000 current examples. Current spans and counts must remain unchanged.
+- **Required validation:** require CPU metadata negative tests. Require current-detector equality and vocab bounds tests. Require GPU determinism and full-run quality equality. Use a self-consistent permuted-vocab fixture. Update `vocab.json`, token binaries, and all role IDs together.
+- **Evidence separation:** quality bit-identity and latency are separate. Separate pool jobs do not provide latency evidence.
+- **Residual follow-up:** record the role-set SHA256 in run metadata. Print it at checkpoint load. A checkpoint sidecar that binds this fingerprint remains future work.
