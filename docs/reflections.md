@@ -469,3 +469,37 @@ Backlog:
    re-bracket at the new LR, 3rd paired seed for GQA (loop8 recommendation).
 - pool README: document the HEAD-label vs shipped-content hazard + the
    commit-before-submit rule.
+
+## COMBO TEST: negative GQA x LR interaction (2026-12-21, manager: main agent) — GQA reverted
+
+Accepted:
+
+1. GQA + muon_lr 0.00125 combo (jobs c7f23ec3/c2cd1499, both seeds at 38400
+   steps): paired mean nll 0.7383 vs muon_lr-only 0.7222 = **+0.0160 WORSE
+   on both seeds, ALL metrics worse** (brier/kl/acc/ece). GQA wins at LR
+   0.0025 (-0.0106 paired) but LOSES at LR 0.00125 (+0.0160). Keepers do
+   not stack — interactions must be tested, not assumed.
+2. DECISION: revert GQA from main (c9917e6) and adopt pre-GQA +
+   muon_lr 0.00125 (3244573, model.cu verified byte-identical to the
+   winning experiment code). New canonical: paired mean nll 0.7222, seed42
+   0.7129 / seed123 0.7316, 0.028 nats above the 0.694048 Bayes floor.
+   Best single run ever: seed42 nll 0.7129, kl 0.0188.
+3. Science log: the loop now has 2 confirmed keepers (budget scaling,
+   muon_lr 0.00125), 1 confirmed-then-reverted keeper (GQA — interaction),
+   and a definitive method: single-change paired tests + combo tests before
+   stacking. GQA remains available in history (fa987bc) if a future LR
+   regime favors it.
+
+Rejected:
+
+- Keeping GQA for its LR-0.0025 win — rejected: the deployed config trains
+   at 0.00125, where GQA measurably hurts on every metric.
+
+Backlog:
+
+- Wave 5 on the new base (pre-GQA + muon_lr 0.00125): muon_lr 0.000625
+   (LR curve monotonic down at convergence: 0.005->0.8159, 0.0025->0.7437,
+   0.00125->0.7129 seed42), AdamW lr retune, Muon wd re-bracket at the new
+   LR, 3rd paired seed for the canonical reference.
+- HF model card must be updated to the muon_lr-only checkpoint (GQA content
+   removed) — in flight with this entry.

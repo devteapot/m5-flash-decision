@@ -175,13 +175,15 @@ val_brier, val_kl, val_acc, or val_ece.
 budget-scaling probe — see docs/reflections.md).** Submit every experiment
 with `--max-steps 38400 --time-budget 5600` (time budget is a safety cap
 only; wall-clock per step varies by machine, so NEVER define the budget in
-seconds and never compare runs with different step counts). reference metrics at 38400 steps (main now includes the GQA keeper, merged
-2026-12-21 as 0542295): seed 42 val_nll 0.7341, val_brier 0.0164,
-val_kl 0.0400, val_acc 0.9026, val_ece 0.0231; seed 123 val_nll 0.7637;
-paired mean nll 0.7489. Pre-GQA reference (seed 42): nll 0.7437. The old
-300 s baseline (2387 steps, nll 0.8257) was under-trained at 0.76 epochs;
-the budget curve was still descending at 12 epochs with no overfitting turn
-(soft exact-posterior targets regularize). Bayes floor = 0.694 nats;
+seconds and never compare runs with different step counts). reference metrics at 38400 steps (main = pre-GQA + muon_lr 0.00125, adopted
+2026-12-21 as 3244573 after the combo test showed a NEGATIVE GQA x LR
+interaction — see docs/reflections.md): seed 42 val_nll 0.712889,
+val_brier 0.006673, val_kl 0.018840, val_acc 0.9400, val_ece 0.011643;
+seed 123 val_nll 0.731565, val_brier 0.015943, val_kl 0.037516,
+val_acc 0.9020, val_ece 0.022118; paired mean nll 0.7222 (0.028 nats above
+the Bayes floor). GQA was merged then REVERTED (c9917e6): it wins at LR
+0.0025 but loses at LR 0.00125. The old 300 s baseline (2387 steps, nll
+0.8257) was under-trained at 0.76 epochs. Bayes floor = 0.694 nats;
 val_nll = floor + val_kl.
 
 **VRAM** is a soft constraint. Modest increases are acceptable for meaningful
