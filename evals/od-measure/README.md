@@ -116,6 +116,10 @@ eval-only regardless.
 
 1. External-gate reviewer freeze of these conventions + Gate-B V/T/license
    decision (this README + results.json are the evidence package).
+   **Update 19:35:58Z**: lead accepted the measurements; freeze deferred
+   pending per-item license review. **Gap responses** (noul mapping spec,
+   ckpt shape table, budget estimates, license verdicts per lead 19:37Z):
+   see `GATE-B-GAPS.md`.
 2. Gate-C actual-shape timing/VRAM probe (GPU) — only after Gate B.
 3. Any subword-tokenizer measurement — new dependency, needs approval.
 4. Eval adapter implementation (noul true/false→no/yes mapping, score

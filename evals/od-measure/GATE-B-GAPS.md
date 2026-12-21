@@ -1,0 +1,85 @@
+# Gate-B gap responses (pod-data, 2026-12-21)
+
+Responds to lead's gap list (peer msg 19:37Z): noul mapping, ckpt shape,
+budget, license verdicts. Additive evidence file — `measure.py` and
+`results.json` are untouched (reviewer GO @ c050cc4 was hash-specific and
+included "re-run reproduces results.json exactly").
+
+## 1. noul mapping (adapter spec — exact, measured)
+
+Measured on all 586 noul rows of the pinned cache (reproduce:
+`python3 -c` aggregate over `question.type=="noul"` — command in git history
+of this file's commit):
+
+- labels (ordered): `("no", "yes")` on **586/586** rows
+- `question.criteria` keys: `("false", "true")` on **586/586** rows
+- predict_letters.py `options()` emits prompt options in order
+  **[true (letter A), false (letter B)]**
+
+**Mapping rule for the eval adapter** (model [DECIDE] probs over prompt
+options → score.py `probs` object keyed by labels):
+
+```
+P(label="yes") = P(option A = "true")
+P(label="no")  = P(option B = "false") = 1 - P("yes")
+probs = {"no": P(B), "yes": P(A)}
+```
+
+This matches score.py's `normalized()` (omitted `no` synthesized as
+1 − P(yes)); we emit both keys explicitly. Score-type rows need no mapping:
+options are enumerated `str(i)` and labels are the same stringified integers
+(all 588 score rows have integer `expected`; labels begin `("0","1")`).
+Choice rows need no mapping: `len(options()) == len(labels)` on all rows
+(measured, results.json M8).
+
+## 2. Checkpoint shape (from src/model.cu parameter layout, exact)
+
+`num_params = 1,050,752 + 128·V` (d=128, ff=512, L=4, k_max=8; per layer
+2d + 4d² + 3d·ff = 262,400; ×4 layers + ln_final 128 + head 128·8).
+Cross-validated against the independently computed figure in
+`m5-external-data`'s gate-b-plan (1,050,752 non-embedding). Float32
+checkpoint = 4 bytes/param. V enters ONLY via tok_emb [V, 128].
+
+| V | total params | ckpt size (f32) | occurrence OOV (OD, measured) |
+|---|---|---|---|
+| 180 (phase-1) | 1,073,792 | 4.30 MB | n/a (own vocab) |
+| 4,096 | 1,575,040 | 6.30 MB | 0.1045 |
+| 8,192 | 2,099,328 | 8.40 MB | 0.0607 |
+| 16,384 | 3,147,904 | 12.59 MB | 0.0281 |
+| 34,273 (full OD coverage) | 5,437,696 | 21.75 MB | 0.0 |
+
+T enters via activation memory/attention window, not parameter count
+(RoPE, no position embedding table). K_MAX=8 head is fixed.
+
+## 3. Budget (estimates, labeled as such)
+
+- **Measured**: p1-ref seed 22 (T=256, batch 16, T4): step 1300 at 180.7s
+  → ~0.139 s/step → 38400 steps ≈ 5,340s ≈ **1.5 GPU-h per full run**.
+- **OpenDecisions eval (inference only)**: 2352 rows; at the 15–50 ms
+  batch-1 latency target → 35–118 s of forward time per full pass;
+  T=1024 raises per-row cost ~4× tokens vs T=256 → still minutes-scale.
+  Eval budget < 0.1 GPU-h per pass. (OpenDecisions is eval-only; no
+  training budget exists for it.)
+- **DecisionBank training (if ever unblocked)**: 261,561 rows (~22× phase-1
+  train), p95 length ~1,015 regex tokens vs phase-1 ~152 → order-of-magnitude
+  3–6 GPU-h per 38400-step run at T=1024 on T4. Estimate only; Gate-C probe
+  must measure actual-shape step time before any budget commitment.
+
+## 4. License verdicts (lead decision, peer msg 19:37Z — recorded)
+
+- **CC BY-SA 3.0 (17 rows) + CC BY-SA 4.0 (2042 rows) = 2,059 rows:
+  BLOCKED for training/conversion** (lead verdict).
+- **Apache-2.0 (288) + MIT (5) = 293 rows: candidates**, pending per-item
+  review before any conversion.
+- **Eval-only use** (inference + aggregate scoring, no adapted dataset
+  published): unaffected by the training block; OpenDecisions remains
+  eval-only regardless (phase-0 gate).
+- Per-item license review (lead, 19:35:58Z) remains the blocking artifact
+  for the V/T freeze; target dataset question asked of lead 19:36:29Z.
+
+## Status
+
+Gap evidence committed on rig/pod-data; measure.py/results.json untouched
+(GO'd artifacts). Awaiting: reviewer hash-specific re-confirm pings
+(c4536e0/c050cc4/72bf59a, sent 19:37:54Z), lead's Gate-B freeze call, and
+the per-item license review target decision.
