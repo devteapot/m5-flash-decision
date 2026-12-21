@@ -557,3 +557,59 @@ where available).
   as enabling step. Reviewed impl-perf P3 commit a264ed1: determinism-
   preserving by construction; bit-match probes queued (baseline 200-step
   val_nll 1.533043).
+
+## Integration + observability audit (2026-12-21, manager: main agent)
+
+Accepted:
+
+1. loop9-b AdamW lr 1.5e-4 paired result -> paired NLL Δ +0.000859 is inside
+   the noise band and seed direction reverses; formal status is
+   **inconclusive / do-not-merge**, not a keeper and not proven harm ->
+   `program.md` Evaluation protocol, applied. Independent reviewer-metrics and
+   integrator pass 22 reproduced all gates and arithmetic.
+2. Async review found a historical latency transcription mismatch -> every raw
+   landing cell must be checked against done JSON/log by explicit primary job
+   ID; frozen-history errors get an ID-targeted append-only diagnostic
+   correction, never a rewrite or row-position edit -> `program.md` loop step 9,
+   applied; cea379e6 correction published in commit c61a559.
+3. Recurring ledger transcription hazard -> integrator owns a one-off
+   stdlib validator with fixture tests and real-repo read-only audit ->
+   `tools/validate_results.py` + `tools/test_validate_results.py`, delegated;
+   no new persistent role and no roster growth.
+4. User reported ineffective TUI pane utilization -> live Rex size inspection
+   found training 130x42 but rendered 80 columns because width was detected
+   only at startup and height was unhandled; narrow panes also wrapped and
+   compact frames could leave usable rows empty -> dynamic width/height
+   refresh, narrow/wide/short/resize tests, and spare-row content restoration
+   in `tools/monitor/`, obs-dashboard in progress. Manager must review green
+   tests and repeated live captures before deployment.
+5. Swarm shape reviewed from a fresh census -> retain current shape; the
+   general performance reviewer was already retired, four specialists remain
+   active, and validation work routes to the existing integrator -> no roster
+   change.
+
+Rejected:
+
+- Calling loop9-b a proven-worse `discard` — the paired delta is deep inside
+  noise, directions reverse, and the close-variant seed minimum is incomplete.
+- Rewriting the frozen TSV row or matching ledger entries by list position —
+  append-only evidence and embedded primary job IDs are required.
+- Padding TUI frames with blank rows to claim full-height utilization — use
+  available rows for real optional detail; naturally short full content may
+  remain short.
+- Deploying the monitor diff while its tests are mid-edit or failing — green
+  tests plus live resize/no-scroll verification are mandatory.
+- Spending the next saturated GPU slot on loop9-b seed456 ahead of the wd0.25
+  arbitration and GEM1/loop13 experiments — there is no keep signal; revisit
+  only if a new hypothesis justifies it.
+
+Backlog:
+
+- Integrator validator: enforce primary-ID parsing, reference-ID ambiguity
+  handling, decimal rounding, corrected vs uncorrected mismatches, and
+  malformed-row detection with temporary fixtures.
+- impl-perf P3+P4 has 200-step cross-host bit-identity but no canonical
+  38400-step equivalence landing; do not merge until a current-base full run
+  verifies every metric and clean paired timing. P1 remains unimplemented.
+- Dashboard deployment verification must cover actual Rex sizes 130x42,
+  57x19, 70x24, 70x15, and 130x19, plus resize and stable title counts.

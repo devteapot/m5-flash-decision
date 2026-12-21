@@ -112,7 +112,11 @@ LOOP FOREVER:
    diagnostic, inconclusive (truncated or noise-band runs are inconclusive,
    never evidence). The description must include the seeds, the config, and the
    GPU model. For multi-seed runs, report the mean and standard deviation
-   across seeds.
+   across seeds. Before appending a raw landing row, cross-check every cell
+   against the done JSON and log by the embedded primary job ID, never by row
+   position or by reference IDs mentioned in a paired description. If a frozen
+   row is wrong, append a diagnostic correction naming that job ID and the exact
+   field; never rewrite history.
 10. If val_nll improved (lower), keep the commit. The branch advances.
 11. If val_nll is equal or worse, `git reset --hard HEAD~1` to revert.
 12. After each wave integrates (manager only): load the `reflect` skill
@@ -136,7 +140,12 @@ LOOP FOREVER:
 - Every experiment uses at least 3 paired seeds. Use 10 seeds when comparing
   close variants.
 - Single-run deltas below 0.05 NLL are noise. Do not keep or discard based on
-  one run.
+  one run. A paired-mean delta inside the established noise band, especially
+  with seed-direction reversal, is likewise **inconclusive**, not proof that
+  the variant is worse. Record `do-not-merge` separately when there is no
+  justified keep; do not relabel it as a proven-worse `discard`. A close-variant
+  pair collected before the three-seed minimum remains incomplete; add the
+  missing seeds (10 for close variants) before making a stronger claim.
 - Pass `--seed` explicitly through the runner (both `modal_run.py` and
   `colab_run.py` support it, default 42). Use paired seeds 42 and 123 at
   minimum; add seed 456 for 3-seed means. If a runner ever loses seed
