@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-21T14:24:56.991Z",
+  "updated_at": "2026-12-21T14:34:26.158Z",
   "manager": "/root",
   "groups": {
     "experiments": {
@@ -13,7 +13,7 @@
     },
     "integration": {
       "label": "INTEGRATION",
-      "description": "Audit landings, metrics, and experiment verdicts"
+      "description": "Audit all deliverables, provenance, metrics, verdicts, and the public integration board"
     },
     "research": {
       "label": "RESEARCH SCOUTS",
@@ -37,7 +37,7 @@
     },
     "infrastructure": {
       "label": "IMPLEMENTATION / INFRA",
-      "description": "Completed implementation and checkpoint roles"
+      "description": "Implementation, checkpoint, and persistent-runtime infrastructure deliverables"
     },
     "operations": {
       "label": "OPERATIONS / HYGIENE",
@@ -64,6 +64,7 @@
     "impl-train": {"group": "infrastructure", "enabled": false, "disposition": "complete"},
     "impl-docs": {"group": "infrastructure", "enabled": false, "disposition": "complete"},
     "ckpt": {"group": "infrastructure", "enabled": false, "disposition": "complete"},
+    "ab-harness": {"group": "infrastructure", "enabled": true, "disposition": "active"},
     "reviewer-kernels": {"group": "reviewers", "enabled": true, "disposition": "active"},
     "reviewer-metrics": {"group": "reviewers", "enabled": true, "disposition": "active"},
     "reviewer-perf": {"group": "reviewers", "enabled": false, "disposition": "retired"},
@@ -88,7 +89,7 @@
     "legacy-guard": {"group": "operations", "enabled": true, "disposition": "active"},
     "docs-sync": {"group": "operations", "enabled": true, "disposition": "active"},
     "scaling-auditor": {"group": "reviewers", "enabled": true, "disposition": "active"},
-    "evals-phase0": {"group": "evals", "enabled": true, "disposition": "active"},
+    "evals-phase0": {"group": "evals", "enabled": false, "disposition": "complete"},
     "perf-integration-review": {"group": "reviewers", "enabled": true, "disposition": "active"}
   }
 }

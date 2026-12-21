@@ -111,10 +111,11 @@ LOOP FOREVER:
    or delete existing rows; the log is frozen evidence):
    commit (7 chars), val_nll, val_brier, val_kl, val_acc, val_ece, latency_ms,
    steps, status, description. Status is one of keep, discard, crash,
-   diagnostic, inconclusive (truncated or noise-band runs are inconclusive,
-   never evidence). The description must include the seeds, the config, and the
-   GPU model. For multi-seed runs, report the mean and standard deviation
-   across seeds. Before appending a raw landing row, cross-check every cell
+   diagnostic, inconclusive (truncated runs or results below the required
+   evidence tier are inconclusive, never evidence). The description must include the seeds, the config, and the
+   GPU model and the actual provider/runtime evidenced by the log; worker or
+   queue labels alone are not provenance. For multi-seed runs, report the mean
+   and standard deviation across seeds. Before appending a raw landing row, cross-check every cell
    against the done JSON and log by the embedded primary job ID, never by row
    position or by reference IDs mentioned in a paired description. If a frozen
    row is wrong, append a diagnostic correction naming that job ID and the exact
@@ -165,9 +166,13 @@ LOOP FOREVER:
   interaction. Never reuse the historical ~0.03 NLL band for other seed counts
   or metrics. `val_kl = val_nll - 0.694048` is excluded from the gated set:
   the constant Bayes floor makes it identical information to NLL, not an
-  independent fifth gate. Latency is host-noise dominated: use interleaved A/B repeats on the
-  same worker slot (the same GPU model alone is insufficient), not a seed-t
-  interval.
+  independent fifth gate. Latency is host-noise dominated: use interleaved A/B repeats in one
+  persistent, fingerprinted physical runtime (same GPU UUID/host, toolchain,
+  and driver; the same GPU model or worker label alone is insufficient), not a
+  seed-t interval or separate pool jobs. Record the actual provider from the
+  runner log. Performance merges also require fresh same-toolchain baselines
+  and full-run equality/restart fingerprints; timing and quality evidence are
+  separate.
 - **Uniform verdict rule.** KEEP requires the UPPER bound of the two-sided
   97.5% NLL interval below zero AND the upper bounds for Brier and ECE <= 0
   AND the lower bound for accuracy >= 0 at the required seed tier. DISCARD
@@ -192,6 +197,16 @@ LOOP FOREVER:
   KEEP or DISCARD, replace the original metric, or relax this rule. Adding a
   diagnostic requires a manager-approved `docs/interface-changes.md` entry and
   bit-identity verification that every existing output is unchanged.
+- **External data and benchmarks are manager-gated.** Every external source
+  requires a pinned public revision, hash/provenance record, and per-item
+  license review before conversion or publication. Raw or converted third-party
+  rows are not public by default; only reviewed aggregate reports and synthetic
+  fixtures may be published. OpenDecisions Phase 0 is the only currently
+  authorized external-data phase: DecisionBank bulk download, new vocab/build,
+  packing, training, and GPU phases require explicit Gate B (measurement-derived
+  V/T/K/checkpoint plan) and Gate C (actual-shape timing/VRAM probe and
+  re-derived budget) approval. A uniform scorer sanity baseline is not a model
+  result.
 - Pass `--seed` explicitly through the runner (both `modal_run.py` and
   `colab_run.py` support it, default 42). Use seeds 42, 123, and 456 for the
   initial screen, then a fresh pre-registered 6/10-seed panel for confirmation
@@ -246,8 +261,11 @@ All runs record these secondary metrics in results-jev.tsv:
 - `latency_ms`: mean milliseconds for a batch-1 forward pass over 100
   iterations. Lower is better. Target below 50 ms.
 
-A change is kept only if it improves val_nll without materially regressing
-val_brier, val_kl, val_acc, or val_ece.
+A change is kept only under the uniform verdict rule above: resolved NLL
+improvement with zero-tolerance all-metrics gates (NLL/Brier/accuracy/ECE;
+KL is NLL-derived), at the required fresh paired-seed tier. “Materially
+regressing” is not a discretionary tolerance; unresolved results are
+inconclusive/do-not-merge.
 
 **Canonical budget: 38400 STEPS (step-defined, adopted 2026-12-21 after the
 budget-scaling probe — see docs/reflections.md).** Submit every experiment
@@ -260,10 +278,13 @@ budget in seconds and never compare runs with different step counts). reference 
 interaction — see docs/reflections.md): seed 42 val_nll 0.712889,
 val_brier 0.006673, val_kl 0.018840, val_acc 0.9400, val_ece 0.011643;
 seed 123 val_nll 0.731565, val_brier 0.015943, val_kl 0.037516,
-val_acc 0.9020, val_ece 0.022118; paired mean nll 0.7222 (0.028 nats above
-the Bayes floor). GQA was merged then REVERTED (c9917e6): it wins at LR
-0.0025 but loses at LR 0.00125. The old 300 s baseline (2387 steps, nll
-0.8257) was under-trained at 0.76 epochs. Bayes floor = 0.694 nats;
+val_acc 0.9020, val_ece 0.022118; seed 456 val_nll 0.738213,
+val_brier 0.018772, val_kl 0.044164, val_acc 0.8902, val_ece 0.015427.
+The current three-seed reference mean NLL is **0.727556**, **0.033508**
+above the fixed Bayes floor 0.694048; the earlier two-seed mean 0.722227
+is historical context only. GQA was merged then REVERTED (c9917e6): it wins
+at LR 0.0025 but loses at LR 0.00125. The old 300 s baseline (2387 steps,
+nll 0.8257) was under-trained at 0.76 epochs. Bayes floor = 0.694048 nats;
 val_nll = floor + val_kl.
 
 **VRAM** is a soft constraint. Modest increases are acceptable for meaningful
@@ -315,6 +336,19 @@ Evidence: ~1,130 stream ops/step, Muon alone = 840 launches (78%), est.
 25-40 ms/step pure launch overhead at batch 16. Proposals are
 MATH-PRESERVING (bit-identical output expected) unless flagged — verify by
 full-run metric equality vs canonical at equal steps, not just determinism.
+Fresh same-toolchain baselines and a persistent same-physical-runtime A/B
+harness are prerequisites for any performance merge; separate pool jobs and
+cross-host timings are not A/B evidence.
+
+Accounting audit (Wave 5): canonical Muon is **3.271557 GFLOP/step**. As
+executed, attention is `2*QK + 5*full_T^2` per layer, not algorithmic `6*QK`.
+The canonical total lower bound is **36.158145 GFLOP/step**, versus
+**36.557652** for the full-attention form, so the W=128 window saves only
+**0.399507 GFLOP (~1.1%)**, excluding softmax and memory traffic. Mechanistic
+Model A is suspended because it double-counts batch-independent Muon. The
+empirical refit `22.808710 + 2.859419*GFLOP` is a tentative two-point fit, not
+a validated scaling law; label algorithmic and as-executed accounting
+explicitly in scaling and performance documents.
 
 - P3 (easiest, ~30 lines): softmax block=1 -> 256 warp-packing with
   identical per-row order.
@@ -330,8 +364,12 @@ full-run metric equality vs canonical at equal steps, not just determinism.
   tensor cores, atomics, online softmax.
 - P8 (batch 32/64): comparability-flagged (changes epochs per step) — only
   with an explicit protocol change.
-- HIGH-1 (mitigated): raise --time-budget safety cap to 6400 (done in Rules
-  above); slowest canonical run was 5433 s = 97% of the old 5600 cap.
+- P9 (deferred): banded/window-aware AV/backward/softmax candidate. Existing
+  P5/P6/P8 numbers are unchanged; P9 stays below P1 and long-T memory work
+  until the persistent A/B harness and as-executed accounting are landed.
+- HIGH-1 (mitigated): the current safety cap is `--time-budget 7200` (older
+  5600/6400 values are historical); slowest canonical run was 5433 s = 97% of
+  the old 5600 cap. A cap hit below 38400 steps remains inconclusive.
 
 ### Gem experiments (deep-literature team, 2026-12-21 — docs/research/gem-*.md)
 

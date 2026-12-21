@@ -696,3 +696,106 @@ Backlog:
 - Swarm shape remains unchanged: loop10 owns the panel, reviewer-metrics
   audits the statistics, integrator owns landings/ledger, and no new
   persistent role is justified by this wave.
+
+## Wave 5 integration reflection + swarm reshape (2026-12-21, manager: main agent)
+
+Accepted:
+
+1. **Activity is not integration.** A team deliverable counts as landed only
+   when the main branch contains it, its required evidence and tests are
+   attached, and the verified public push is complete. Uncommitted reports,
+   ignored reviews, idle agents, and prepared GPU manifests are work in
+   progress, not results -> integrator scope expands to every deliverable and
+   a public integration board; manager retains final audit/publishing.
+2. **OpenDecisions Phase 0 is a data/evals infrastructure result, not a model
+   result.** The pinned fetch/hash, official uniform-scorer sanity run,
+   aggregate schema/length/OOV measurements, synthetic fixtures, and license
+   inventory are public at HEAD `661fc80`. External conversion/publication
+   remains gated by per-item license review; DecisionBank bulk download, new
+   vocab/build, packing, training, and GPU phases require explicit Gate B and
+   Gate C approval -> `program.md` external-data rule, applied in the working
+   tree; no raw/converted third-party rows may be published by default.
+3. **Worker labels are routing metadata, not provider provenance.** The
+   canonical `40c98e52` record is labeled `colab-1` but its log proves Modal
+   CUDA 12.4. Audit every done JSON against its actual log, preserve frozen
+   evidence/verdicts, and append exact-field corrections rather than rewriting
+   history -> `program.md` logging/protocol rules, applied; integrator audit
+   assigned and running. Fresh same-toolchain baselines remain mandatory.
+4. **Performance evidence must be same-runtime and as-executed.** Separate
+   pool jobs and cross-host 2.45 ms readings cannot establish a regression or
+   speedup. Require one persistent fingerprinted physical runtime, interleaved
+   baseline/candidate repeats, fresh baselines, full-run equality/restart
+   fingerprints, and separate timing evidence -> `program.md` performance
+   rules, applied; temporary `ab-harness` owner spawned for additive CPU-tested
+   tooling and an IC-12 draft, with no GPU release before manager review.
+   Canonical accounting is now stated as 36.158145 GFLOP/step lower bound
+   (Muon 3.271557), full-form 36.557652, window saving 0.399507 (~1.1%),
+   excluding softmax/memory; Model A stays suspended and the two-point refit
+   is tentative. The banded candidate is P9; existing P5/P6/P8 numbers stay
+   unchanged.
+5. **T2 ECE needs an overall-statistic interval.** Reviewer-metrics delivered
+   M1 (paired group cluster bootstrap of the overall equal-mass ECE delta,
+   shared draws, recomputed bins, type-7 tails) plus a shared reference and
+   16/16 passing tests, including the sign-flip negative control. Adoption is
+   assigned to evals-engineering with golden direction/degenerate/tie/MC
+   tests and independent re-review -> `docs/evals/comparison-protocol.md`.
+   Until that lands, every T2 ECE-gated verdict remains suspended; the
+   all-metrics zero-tolerance rule is not relaxed.
+6. **Scaling documents must carry their uncertainty with them.** As-executed
+   accounting and the corrected embed-backward thresholds are accepted for the
+   next documentation audit, but Model B′ remains a two-point empirical fit,
+   embed_backward throughput is unmeasured, and V16k/T=512 DecisionBank remain
+   unauthorized -> scaling authors/auditor; do not publish planning estimates
+   as validated scaling laws.
+
+Rejected:
+
+- Treating a completed agent turn, an uncommitted document, or a prepared
+  queue entry as a landed improvement; requiring a commit/evidence/test/push
+  chain prevents the perf-team integration failure from recurring.
+- Using worker names, GPU model alone, or separate hosts as provider or
+  same-runtime evidence; using algorithmic MAC window savings as executed
+  step-time savings; or merging P1/P3/P4 from 200-step/cross-host checks.
+- Pooling seen seeds, retroactively relaxing ECE/all-metrics gates, publishing
+  raw or converted third-party data before license review, or calling an
+  internal synthetic result external SOTA.
+- Adding another management layer while integration is the bottleneck, or
+  releasing GEM2/loop12/wd0.25/scaling/performance jobs implicitly.
+
+Backlog:
+
+- Integrator: complete the all-done provider-provenance audit, append-only TSV
+  corrections, ALERTS/landing notes, and `tools/validate_results.py --all`
+  exit 0; then maintain the public integration board.
+- ab-harness: finish additive `evals/perf/` tooling, CPU tests, and IC-12
+  draft; manager must prove the persistent same-runtime mechanism before any
+  GPU A/B or performance merge.
+- evals-engineering + reviewer-metrics: adopt and independently re-review M1
+  with the authoritative Addendum A.5 goldens; keep R1 open until then.
+- docs-sync/evals/data/scaling: audit and publish documentation in separate
+  reviewed commits with public evidence links; scaling waits for its author
+  and auditor. Re-run scanner, active-path, monitor, and validator suites after
+  final edits.
+- obs-dashboard: finish adaptive topology tests/docs and verify 130x42,
+  80x24, and 57x19 live frames, advancing timestamps, one title, and bounded
+  scrollback before committing the topology change.
+- Publish HF checkpoints/model cards only for a qualified, reviewed model
+  improvement; no model improvement has qualified and external/all-metrics
+  SOTA remains unproven.
+
+Swarm reshape decision:
+
+- **Grow temporarily:** `ab-harness` owns the missing persistent-runtime
+  evidence path; this is an engineering deliverable, not a new management
+  layer. The existing integrator expands to all landings and the public board.
+- **Reshape cadence:** persistent correctness/performance reviewers move to
+  event-driven review of actual diffs/results rather than continuous generic
+  polling; reviewer-metrics remains engaged for M1 adoption and independent
+  re-review. Temporary reviewers/authors stay alive until their deliverables
+  are integrated, then are retired explicitly.
+- **Shrink after evidence:** `evals-phase0` is eligible for retirement because
+  its Phase 0 deliverable is publicly landed; scaling, docs, dashboard, and
+  performance-review roles remain active while their outputs are unlanded or
+  under audit. Roster/census updates accompany the next verified integration
+  commit; no experiment queue/hold state changes are authorized by this
+  reflection.
