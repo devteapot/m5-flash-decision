@@ -13,15 +13,6 @@
 //     -> linear [d, k_max] -> logits beyond the example's K masked out ->
 //     softmax over K. Loss = mean soft-target CE + brier_aux * mean Brier.
 //
-// loop5-c EXPERIMENT (grouped-query attention): Q keeps config.n_heads heads;
-// K/V use GQA_KV_HEADS=2 heads (head dim dh unchanged). Q head h attends with
-// KV head g = h / (H/H_kv) — contiguous groups of H/H_kv=2 Q heads share one
-// KV head. W_k/W_v become [d, H_kv*dh] (was [d, d]); k/v activation buffers
-// are [B*T, H_kv*dh]. RoPE is launched separately for q (H heads) and k
-// (H_kv heads). Backward d_k/d_v sum over the Q heads in each KV group
-// (fixed order, single writer per element — determinism preserved).
-// Param count: 1005952 vs baseline 1071488 (-6.1%, the standard GQA trade).
-//
 // DETERMINISM (spec section 2/4): every accumulation in every kernel is a
 // fixed-order reduction — NO atomicAdd anywhere. Parameter gradients are
 // accumulated with single-writer-per-element kernels (+= by the owning
@@ -71,7 +62,6 @@
 
 static constexpr int SLIDING_WINDOW = 128;   // local attention: |t1-t2| <= 128
 static constexpr float ROPE_BASE = 10000.0f;
-static constexpr int GQA_KV_HEADS = 2;       // loop5-c: KV heads (Q keeps n_heads)
 static constexpr int TILE = 16;              // matmul tile
 static constexpr int RM_BLOCK = 256;         // rmsnorm block (power of two)
 static constexpr int DW_ROWS_PER_BLOCK = 8;  // rmsnorm dw stage-1 rows/block
@@ -157,13 +147,11 @@ __global__ void matmul_kernel(const float* A, const float* B, float* C,
     if (row < m && col < n) C[row * n + col] = sum;
 }
 
-// RoPE: in-place rotary embedding on ONE buffer (flat [B*T*H*dh], H heads of
-// dim dh). sign = +1 forward, -1 inverse (backward). Thread idx over
-// B*T*H*(dh/2); each thread rotates one (2j, 2j+1) pair at one (b, t, h) —
-// disjoint pairs, no cross-thread interference. dh must be even (checked in
-// init). loop5-c GQA: launched separately for q (H_q heads) and k (H_kv
-// heads), since the two buffers have different head counts.
-__global__ void rope_kernel(float* x, int B, int T, int H, int dh,
+// RoPE: in-place rotary embedding on q and k (flat [B*T*d], d = H*dh).
+// sign = +1 forward, -1 inverse (backward). Thread idx over B*T*H*(dh/2);
+// each thread rotates one (2j, 2j+1) pair at one (b, t, h) — disjoint pairs,
+// no cross-thread interference. dh must be even (checked in init).
+__global__ void rope_kernel(float* q, float* k, int B, int T, int H, int dh,
                             float sign) {
     int half = dh / 2;
     int total = B * T * H * half;
@@ -181,28 +169,27 @@ __global__ void rope_kernel(float* x, int B, int T, int H, int dh,
     float c = cosf(angle);
     float s = sinf(angle);
     int base = ((b * T + t) * H + h) * dh + 2 * j;
-    float x0 = x[base], x1 = x[base + 1];
-    x[base] = x0 * c - x1 * s;
-    x[base + 1] = x0 * s + x1 * c;
+    float q0 = q[base], q1 = q[base + 1];
+    q[base] = q0 * c - q1 * s;
+    q[base + 1] = q0 * s + q1 * c;
+    float k0 = k[base], k1 = k[base + 1];
+    k[base] = k0 * c - k1 * s;
+    k[base + 1] = k0 * s + k1 * c;
 }
 
-// Attention scores (loop5-c GQA): scores[bh,t1,t2] = q_h · k_{g(h)} * (1/sqrt(dh))
-// if the position pair is valid, else -inf. bh indexes B*H Q-heads; Q head h
-// uses KV head g = h / (H/H_kv). q rows have stride H*dh, k rows H_kv*dh.
-// BIDIRECTIONAL: valid = t1 < len && t2 < len &&
+// Attention scores: scores[bh,t1,t2] = q·k * (1/sqrt(dh)) if the position pair
+// is valid, else -inf. BIDIRECTIONAL: valid = t1 < len && t2 < len &&
 // (window < 0 || |t1-t2| <= window). window = -1 for full-attention layers.
 __global__ void attn_scores_kernel(const float* q, const float* k, float* scores,
-                                   const int32_t* lens, int B, int T, int H, int H_kv,
-                                   int dh, int window) {
+                                   const int32_t* lens, int B, int T, int H, int dh,
+                                   int window) {
     int t2 = blockIdx.x * blockDim.x + threadIdx.x;
     int t1 = blockIdx.y * blockDim.y + threadIdx.y;
-    int bh = blockIdx.z;  // b * H + h (H = Q heads)
+    int bh = blockIdx.z;  // b * H + h
     if (t1 >= T || t2 >= T) return;
     int b = bh / H;
     int h = bh % H;
-    int g = h / (H / H_kv);
-    int dq = H * dh;
-    int dk = H_kv * dh;
+    int d = H * dh;
     int len = lens[b];
     float* s = &scores[bh * T * T];
     if (t1 >= len || t2 >= len || (window >= 0 && abs(t1 - t2) > window)) {
@@ -211,7 +198,7 @@ __global__ void attn_scores_kernel(const float* q, const float* k, float* scores
     }
     float sum = 0.0f;
     for (int i = 0; i < dh; i++) {
-        sum += q[(b * T + t1) * dq + h * dh + i] * k[(b * T + t2) * dk + g * dh + i];
+        sum += q[(b * T + t1) * d + h * dh + i] * k[(b * T + t2) * d + h * dh + i];
     }
     float scale = 1.0f / sqrtf((float)dh);
     s[t1 * T + t2] = sum * scale;
@@ -245,27 +232,24 @@ __global__ void softmax_forward_kernel(const float* scores, float* probs,
     for (int t2 = 0; t2 < T; t2++) p[t2] *= inv;
 }
 
-// Attention output (loop5-c GQA): out[b,t1,h,i] = sum_{t2=0}^{T-1}
-// probs[bh,t1,t2] * v[b,t2,g(h),i]. out rows have stride H*dh (Q heads), v
-// rows H_kv*dh. probs are exactly 0 at masked/padding positions, so no mask
-// logic is needed here; padding rows sum to exactly 0.
+// Attention output: out[b,t1,h,i] = sum_{t2=0}^{T-1} probs[bh,t1,t2] * v[b,t2,h,i].
+// probs are exactly 0 at masked/padding positions, so no mask logic is needed
+// here; padding rows sum to exactly 0.
 __global__ void attn_out_kernel(const float* probs, const float* v, float* out,
-                                int B, int T, int H, int H_kv, int dh) {
+                                int B, int T, int H, int dh) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;  // over dh
     int t1 = blockIdx.y;                            // over T
-    int bh = blockIdx.z;                            // over B*H (Q heads)
+    int bh = blockIdx.z;                            // over B*H
     if (i >= dh || t1 >= T || bh >= B * H) return;
     int b = bh / H;
     int h = bh % H;
-    int g = h / (H / H_kv);
-    int dq = H * dh;
-    int dk = H_kv * dh;
+    int d = H * dh;
     const float* p = &probs[bh * T * T + t1 * T];
     float sum = 0.0f;
     for (int t2 = 0; t2 < T; t2++) {
-        sum += p[t2] * v[(b * T + t2) * dk + g * dh + i];
+        sum += p[t2] * v[(b * T + t2) * d + h * dh + i];
     }
-    out[(b * T + t1) * dq + h * dh + i] = sum;
+    out[(b * T + t1) * d + h * dh + i] = sum;
 }
 
 // SiLU: y[i] = x[i] * sigmoid(x[i])
@@ -576,13 +560,11 @@ __global__ void silu_backward_kernel(const float* x, const float* dy, float* dx,
     dx[i] = dy[i] * s * (1.0f + x[i] * (1.0f - s));
 }
 
-// Attention backward, d_probs (loop5-c GQA): d_probs[bh,t1,t2] = sum_i
-// d_attn_out[b,t1,h,i] * v[b,t2,g(h),i]. Thread per (bh,t1,t2); fixed order
-// over i. No mask needed: entries at invalid pairs are multiplied by probs=0
-// downstream.
+// Attention backward, d_probs: d_probs[bh,t1,t2] = sum_i d_attn_out[b,t1,h,i]
+// * v[b,t2,h,i]. Thread per (bh,t1,t2); fixed order over i. No mask needed:
+// entries at invalid pairs are multiplied by probs=0 downstream.
 __global__ void attn_dprobs_kernel(const float* d_attn_out, const float* v,
-                                   float* d_probs, int B, int T, int H, int H_kv,
-                                   int dh) {
+                                   float* d_probs, int B, int T, int H, int dh) {
     int total = B * H * T * T;
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= total) return;
@@ -591,13 +573,11 @@ __global__ void attn_dprobs_kernel(const float* d_attn_out, const float* v,
     int bh = idx / (T * T);
     int b = bh / H;
     int h = bh % H;
-    int g = h / (H / H_kv);
-    int dq = H * dh;
-    int dk = H_kv * dh;
+    int d = H * dh;
     float acc = 0.0f;
     for (int i = 0; i < dh; i++) {
-        acc += d_attn_out[(b * T + t1) * dq + h * dh + i] *
-               v[(b * T + t2) * dk + g * dh + i];
+        acc += d_attn_out[(b * T + t1) * d + h * dh + i] *
+               v[(b * T + t2) * d + h * dh + i];
     }
     d_probs[idx] = acc;
 }
@@ -618,91 +598,63 @@ __global__ void softmax_backward_kernel(const float* probs, const float* d_probs
     for (int t2 = 0; t2 < T; t2++) ds[t2] = p[t2] * (dp[t2] - dot);
 }
 
-// Attention backward, d_v (loop5-c GQA): thread per flat element
-// (pos = b*T+t2, i2) of the [B*T, H_kv*dh] d_v buffer. Each KV head g is
-// shared by group = H/H_kv Q heads, so d_v[b,t2,g,i] sums over t1 AND over
-// the Q heads h in g's group:
-//   d_v[...] = sum_{h in group(g)} sum_{t1} probs[bh_h,t1,t2] * d_attn_out[b,t1,h,i]
-// Fixed order (h ascending, then t1 ascending); single writer per element.
-// probs=0 at invalid pairs.
+// Attention backward, d_v: thread per flat element (pos = b*T+t2, i):
+// d_v[pos,i] = sum_{t1} probs[bh,t1,t2] * d_attn_out[b,t1,i]. Fixed order
+// over t1; single writer per element. probs=0 at invalid pairs.
 __global__ void attn_dv_kernel(const float* probs, const float* d_attn_out,
-                               float* d_v, int B, int T, int H, int H_kv, int dh) {
-    int dq = H * dh;
-    int dk = H_kv * dh;
-    int group = H / H_kv;
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;  // over B*T*dk
-    if (idx >= B * T * dk) return;
-    int pos = idx / dk;
-    int i2 = idx % dk;
+                               float* d_v, int B, int T, int H, int dh) {
+    int d = H * dh;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;  // over B*T*d
+    if (idx >= B * T * d) return;
+    int pos = idx / d;
+    int i = idx % d;
     int b = pos / T;
     int t2 = pos % T;
-    int g = i2 / dh;
-    int i = i2 % dh;
+    int h = i / dh;
+    int bh = b * H + h;
     float acc = 0.0f;
-    for (int hh = 0; hh < group; hh++) {
-        int h = g * group + hh;
-        int bh = b * H + h;
-        for (int t1 = 0; t1 < T; t1++) {
-            acc += probs[bh * T * T + t1 * T + t2] *
-                   d_attn_out[(b * T + t1) * dq + h * dh + i];
-        }
+    for (int t1 = 0; t1 < T; t1++) {
+        acc += probs[bh * T * T + t1 * T + t2] * d_attn_out[(b * T + t1) * d + i];
     }
     d_v[idx] = acc;
 }
 
-// Attention backward, d_k (loop5-c GQA): thread per flat element of the
-// [B*T, H_kv*dh] d_k buffer:
-//   d_k[b,t2,g,i] = sum_{h in group(g)} sum_{t1} d_scores[bh_h,t1,t2] * q[b,t1,h,i]
-// (times scale). Fixed order; single writer per element.
+// Attention backward, d_k: thread per flat element (pos = b*T+t2, i):
+// d_k[pos,i] = sum_{t1} d_scores[bh,t1,t2] * q[b,t1,i] * scale.
 __global__ void attn_dk_kernel(const float* d_scores, const float* q,
-                               float* d_k, int B, int T, int H, int H_kv, int dh,
-                               float scale) {
-    int dq = H * dh;
-    int dk = H_kv * dh;
-    int group = H / H_kv;
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;  // over B*T*dk
-    if (idx >= B * T * dk) return;
-    int pos = idx / dk;
-    int i2 = idx % dk;
+                               float* d_k, int B, int T, int H, int dh, float scale) {
+    int d = H * dh;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;  // over B*T*d
+    if (idx >= B * T * d) return;
+    int pos = idx / d;
+    int i = idx % d;
     int b = pos / T;
     int t2 = pos % T;
-    int g = i2 / dh;
-    int i = i2 % dh;
+    int h = i / dh;
+    int bh = b * H + h;
     float acc = 0.0f;
-    for (int hh = 0; hh < group; hh++) {
-        int h = g * group + hh;
-        int bh = b * H + h;
-        for (int t1 = 0; t1 < T; t1++) {
-            acc += d_scores[bh * T * T + t1 * T + t2] *
-                   q[(b * T + t1) * dq + h * dh + i];
-        }
+    for (int t1 = 0; t1 < T; t1++) {
+        acc += d_scores[bh * T * T + t1 * T + t2] * q[(b * T + t1) * d + i];
     }
     d_k[idx] = acc * scale;
 }
 
-// Attention backward, d_q (loop5-c GQA): thread per flat element
-// (pos = b*T+t1, i) of the [B*T, H*dh] d_q buffer:
-//   d_q[b,t1,h,i] = sum_{t2} d_scores[bh,t1,t2] * k[b,t2,g(h),i] * scale.
-// Fixed order over t2; single writer per element.
+// Attention backward, d_q: thread per flat element (pos = b*T+t1, i):
+// d_q[pos,i] = sum_{t2} d_scores[bh,t1,t2] * k[b,t2,i] * scale.
 __global__ void attn_dq_kernel(const float* d_scores, const float* k,
-                               float* d_q, int B, int T, int H, int H_kv, int dh,
-                               float scale) {
-    int dq = H * dh;
-    int dk = H_kv * dh;
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;  // over B*T*dq
-    if (idx >= B * T * dq) return;
-    int pos = idx / dq;
-    int i = idx % dq;
+                               float* d_q, int B, int T, int H, int dh, float scale) {
+    int d = H * dh;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;  // over B*T*d
+    if (idx >= B * T * d) return;
+    int pos = idx / d;
+    int i = idx % d;
     int b = pos / T;
     int t1 = pos % T;
     int h = i / dh;
-    int ii = i % dh;
-    int g = h / (H / H_kv);
     int bh = b * H + h;
     float acc = 0.0f;
     for (int t2 = 0; t2 < T; t2++) {
-        acc += d_scores[bh * T * T + t1 * T + t2] *
-               k[(b * T + t2) * dk + g * dh + ii];
+        acc += d_scores[bh * T * T + t1 * T + t2] * k[(b * T + t2) * d + i];
     }
     d_q[idx] = acc * scale;
 }
@@ -880,8 +832,6 @@ public:
 
     // Capacity (buffers are sized for max_B_ x max_T_; grown on demand)
     int max_B_ = 0, max_T_ = 0, max_bt_ = 0;
-    // loop5-c GQA dims (set in init): KV head count and K/V row width
-    int H_kv_ = 0, k_dim_ = 0;
 
     // Forward activations (single buffers, reused per layer)
     float *d_x_ = nullptr, *d_ln1_ = nullptr, *d_q_ = nullptr, *d_k_ = nullptr,
@@ -979,11 +929,6 @@ public:
         if (d % H != 0) fail("d_model must be divisible by n_heads");
         int dh = d / H;
         if (dh % 2 != 0) fail("head dim (d_model/n_heads) must be even for RoPE");
-        // loop5-c GQA: K/V use GQA_KV_HEADS heads; Q keeps all H heads.
-        if (H % GQA_KV_HEADS != 0)
-            fail("n_heads must be divisible by GQA_KV_HEADS (loop5-c GQA)");
-        H_kv_ = GQA_KV_HEADS;
-        k_dim_ = H_kv_ * dh;  // K/V row width (Q rows stay d = H*dh)
         if (d > 4096) fail("d_model > 4096 exceeds shared-memory kernel limits");
         if (k_max < 1) fail("k_max must be >= 1");
         if (cfg.decide_id < 0 || cfg.decide_id >= V)
@@ -993,8 +938,7 @@ public:
         // Parameter layout (num_params computed here, per v2 model.h note;
         // ModelConfig::num_params() still describes the old v1 architecture):
         //   tok_emb [V, d]
-        //   per layer l: ln1 [d], q/out [d, d], k/v [d, k_dim] (loop5-c GQA:
-        //                k_dim = H_kv*dh < d), ln2 [d],
+        //   per layer l: ln1 [d], q/k/v/out [d, d] each, ln2 [d],
         //                gate/up [d, ff], down [ff, d]
         //   ln_final [d]
         //   head [d, k_max]
@@ -1006,8 +950,8 @@ public:
         for (int l = 0; l < L; l++) {
             off_ln1_[l] = off; off += d;
             off_q_[l] = off; off += d * d;
-            off_k_[l] = off; off += d * k_dim_;   // loop5-c GQA
-            off_v_[l] = off; off += d * k_dim_;   // loop5-c GQA
+            off_k_[l] = off; off += d * d;
+            off_v_[l] = off; off += d * d;
             off_out_[l] = off; off += d * d;
             off_ln2_[l] = off; off += d;
             off_gate_[l] = off; off += d * ff;
@@ -1029,11 +973,9 @@ public:
             for (int i = 0; i < d; i++) host_params[off_ln1_[l] + i] = 1.0f;
             for (int i = 0; i < d * d; i++) {
                 host_params[off_q_[l] + i] = rng.next_normal() * proj_std;
-                host_params[off_out_[l] + i] = rng.next_normal() * proj_std;
-            }
-            for (int i = 0; i < d * k_dim_; i++) {  // loop5-c GQA: smaller K/V
                 host_params[off_k_[l] + i] = rng.next_normal() * proj_std;
                 host_params[off_v_[l] + i] = rng.next_normal() * proj_std;
+                host_params[off_out_[l] + i] = rng.next_normal() * proj_std;
             }
             for (int i = 0; i < d; i++) host_params[off_ln2_[l] + i] = 1.0f;
             for (int i = 0; i < d * ff; i++) {
@@ -1069,15 +1011,14 @@ public:
     void allocate_buffers() {
         int d = config.d_model, ff = config.d_ff, H = config.n_heads;
         int L = config.n_layers, k_max = config.k_max;
-        int k_dim = k_dim_;  // loop5-c GQA: K/V row width
         int bt = max_bt_, B = max_B_, T = max_T_;
         size_t scores_elems = (size_t)B * H * T * T;
 
         allocate_buffer(d_x_, (size_t)bt * d);
         allocate_buffer(d_ln1_, (size_t)bt * d);
         allocate_buffer(d_q_, (size_t)bt * d);
-        allocate_buffer(d_k_, (size_t)bt * k_dim);       // loop5-c GQA
-        allocate_buffer(d_v_act_, (size_t)bt * k_dim);   // loop5-c GQA
+        allocate_buffer(d_k_, (size_t)bt * d);
+        allocate_buffer(d_v_act_, (size_t)bt * d);
         allocate_buffer(d_scores_, scores_elems);
         allocate_buffer(d_probs_, scores_elems);
         allocate_buffer(d_attn_out_, (size_t)bt * d);
@@ -1105,8 +1046,8 @@ public:
         allocate_buffer(d_g_probs_, scores_elems);
         allocate_buffer(d_g_scores_, scores_elems);
         allocate_buffer(d_g_q_, (size_t)bt * d);
-        allocate_buffer(d_g_k_, (size_t)bt * k_dim);     // loop5-c GQA
-        allocate_buffer(d_g_v_, (size_t)bt * k_dim);     // loop5-c GQA
+        allocate_buffer(d_g_k_, (size_t)bt * d);
+        allocate_buffer(d_g_v_, (size_t)bt * d);
         allocate_buffer(d_g_ln1_, (size_t)bt * d);
         allocate_buffer(d_g_ln1_b_, (size_t)bt * d);
         allocate_buffer(d_g_xin_ln_, (size_t)bt * d);
@@ -1143,8 +1084,8 @@ public:
             CUDA_CHECK(cudaMalloc(&d_saved_xin_[l], (size_t)bt * d * sizeof(float)));
             CUDA_CHECK(cudaMalloc(&d_saved_ln1_[l], (size_t)bt * d * sizeof(float)));
             CUDA_CHECK(cudaMalloc(&d_saved_q_[l], (size_t)bt * d * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_saved_k_[l], (size_t)bt * k_dim * sizeof(float)));  // GQA
-            CUDA_CHECK(cudaMalloc(&d_saved_v_[l], (size_t)bt * k_dim * sizeof(float)));  // GQA
+            CUDA_CHECK(cudaMalloc(&d_saved_k_[l], (size_t)bt * d * sizeof(float)));
+            CUDA_CHECK(cudaMalloc(&d_saved_v_[l], (size_t)bt * d * sizeof(float)));
             CUDA_CHECK(cudaMalloc(&d_saved_attn_out_[l], (size_t)bt * d * sizeof(float)));
             CUDA_CHECK(cudaMalloc(&d_saved_xmid_[l], (size_t)bt * d * sizeof(float)));
             CUDA_CHECK(cudaMalloc(&d_saved_ln2_[l], (size_t)bt * d * sizeof(float)));
@@ -1232,7 +1173,6 @@ public:
     void forward(const uint16_t* tokens, const int32_t* lens, const int32_t* ks,
                  const float* targets, int B, int T, bool train_mode) {
         int d = config.d_model, H = config.n_heads, dh = config.d_head();
-        int H_kv = H_kv_, k_dim = k_dim_;  // loop5-c GQA
         int L = config.n_layers, ff = config.d_ff, k_max = config.k_max;
         int bt = B * T;
         ensure_capacity(B, T);
@@ -1275,31 +1215,27 @@ public:
                                            (size_t)bt * d * sizeof(float),
                                            cudaMemcpyDeviceToDevice));
             }
-            // Q, K, V projections (loop5-c GQA: K/V project to k_dim cols)
+            // Q, K, V projections
             dim3 grid_matmul((d + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
-            dim3 grid_matmul_kv((k_dim + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
             matmul_kernel<<<grid_matmul, block_matmul>>>(d_ln1_, d_params_ + off_q_[l],
                                                           d_q_, bt, d, d);
-            matmul_kernel<<<grid_matmul_kv, block_matmul>>>(d_ln1_, d_params_ + off_k_[l],
-                                                          d_k_, bt, d, k_dim);
-            matmul_kernel<<<grid_matmul_kv, block_matmul>>>(d_ln1_, d_params_ + off_v_[l],
-                                                          d_v_act_, bt, d, k_dim);
-            // RoPE on q (H Q-heads) and k (H_kv KV-heads) — separate launches
-            int rope_q_total = bt * d / 2;
-            int rope_k_total = bt * k_dim / 2;
-            rope_kernel<<<(rope_q_total + 255) / 256, block256>>>(d_q_, B, T, H,
-                                                                   dh, 1.0f);
-            rope_kernel<<<(rope_k_total + 255) / 256, block256>>>(d_k_, B, T, H_kv,
-                                                                   dh, 1.0f);
+            matmul_kernel<<<grid_matmul, block_matmul>>>(d_ln1_, d_params_ + off_k_[l],
+                                                          d_k_, bt, d, d);
+            matmul_kernel<<<grid_matmul, block_matmul>>>(d_ln1_, d_params_ + off_v_[l],
+                                                          d_v_act_, bt, d, d);
+            // RoPE on q/k (in place)
+            int rope_total = bt * d / 2;
+            rope_kernel<<<(rope_total + 255) / 256, block256>>>(d_q_, d_k_, B, T, H,
+                                                                 dh, 1.0f);
             if (train_mode) {
                 CUDA_CHECK(cudaMemcpyAsync(d_saved_q_[l], d_q_,
                                            (size_t)bt * d * sizeof(float),
                                            cudaMemcpyDeviceToDevice));
                 CUDA_CHECK(cudaMemcpyAsync(d_saved_k_[l], d_k_,
-                                           (size_t)bt * k_dim * sizeof(float),
+                                           (size_t)bt * d * sizeof(float),
                                            cudaMemcpyDeviceToDevice));
                 CUDA_CHECK(cudaMemcpyAsync(d_saved_v_[l], d_v_act_,
-                                           (size_t)bt * k_dim * sizeof(float),
+                                           (size_t)bt * d * sizeof(float),
                                            cudaMemcpyDeviceToDevice));
             }
             // Attention scores (bidirectional + per-layer window), softmax, out
@@ -1307,14 +1243,14 @@ public:
             dim3 block_scores(16, 16);
             dim3 grid_scores((T + 15) / 16, (T + 15) / 16, B * H);
             attn_scores_kernel<<<grid_scores, block_scores>>>(d_q_, d_k_, d_scores_,
-                                                              d_lens_, B, T, H, H_kv, dh,
+                                                              d_lens_, B, T, H, dh,
                                                               window);
             dim3 grid_softmax(T, B * H);
             softmax_forward_kernel<<<grid_softmax, 1>>>(d_scores_, d_probs_, d_lens_,
                                                         B, T, H);
             dim3 grid_attnout((dh + 63) / 64, T, B * H);
             attn_out_kernel<<<grid_attnout, 64>>>(d_probs_, d_v_act_, d_attn_out_,
-                                                  B, T, H, H_kv, dh);
+                                                  B, T, H, dh);
             if (train_mode) {
                 CUDA_CHECK(cudaMemcpyAsync(d_saved_attn_out_[l], d_attn_out_,
                                            (size_t)bt * d * sizeof(float),
@@ -1391,7 +1327,6 @@ public:
     // -------------------------------------------------------------------------
     void backward(int B, int T) {
         int d = config.d_model, H = config.n_heads, dh = config.d_head();
-        int H_kv = H_kv_, k_dim = k_dim_;  // loop5-c GQA
         int L = config.n_layers, ff = config.d_ff, k_max = config.k_max;
         int V = config.vocab_size;
         int bt = B * T;
@@ -1486,53 +1421,43 @@ public:
             dim3 block_scores(16, 16);
             dim3 grid_scores((T + 15) / 16, (T + 15) / 16, B * H);
             attn_scores_kernel<<<grid_scores, block_scores>>>(
-                d_saved_q_[l], d_saved_k_[l], d_scores_, d_lens_, B, T, H, H_kv, dh,
-                window);
+                d_saved_q_[l], d_saved_k_[l], d_scores_, d_lens_, B, T, H, dh, window);
             dim3 grid_softmax(T, B * H);
             softmax_forward_kernel<<<grid_softmax, 1>>>(d_scores_, d_probs_, d_lens_,
                                                         B, T, H);
             int scores_elems = B * H * T * T;
             attn_dprobs_kernel<<<(scores_elems + 255) / 256, block256>>>(
-                d_g_attn_out_, d_saved_v_[l], d_g_probs_, B, T, H, H_kv, dh);
+                d_g_attn_out_, d_saved_v_[l], d_g_probs_, B, T, H, dh);
             softmax_backward_kernel<<<grid_softmax, 1>>>(d_probs_, d_g_probs_,
                                                          d_g_scores_, B, T, H);
-            int kv_elements = bt * k_dim;  // loop5-c GQA: d_k/d_v are [bt, k_dim]
-            attn_dv_kernel<<<(kv_elements + 255) / 256, block256>>>(
-                d_probs_, d_g_attn_out_, d_g_v_, B, T, H, H_kv, dh);
-            attn_dk_kernel<<<(kv_elements + 255) / 256, block256>>>(
-                d_g_scores_, d_saved_q_[l], d_g_k_, B, T, H, H_kv, dh, attn_scale);
+            attn_dv_kernel<<<(n_elements + 255) / 256, block256>>>(
+                d_probs_, d_g_attn_out_, d_g_v_, B, T, H, dh);
+            attn_dk_kernel<<<(n_elements + 255) / 256, block256>>>(
+                d_g_scores_, d_saved_q_[l], d_g_k_, B, T, H, dh, attn_scale);
             attn_dq_kernel<<<(n_elements + 255) / 256, block256>>>(
-                d_g_scores_, d_saved_k_[l], d_g_q_, B, T, H, H_kv, dh, attn_scale);
-            // RoPE backward (inverse rotation): d_q has H heads, d_k has H_kv
-            int rope_q_total = bt * d / 2;
-            int rope_k_total = bt * k_dim / 2;
-            rope_kernel<<<(rope_q_total + 255) / 256, block256>>>(d_g_q_, B, T, H,
-                                                                   dh, -1.0f);
-            rope_kernel<<<(rope_k_total + 255) / 256, block256>>>(d_g_k_, B, T, H_kv,
-                                                                   dh, -1.0f);
+                d_g_scores_, d_saved_k_[l], d_g_q_, B, T, H, dh, attn_scale);
+            // RoPE backward (inverse rotation) on d_q, d_k
+            int rope_total = bt * d / 2;
+            rope_kernel<<<(rope_total + 255) / 256, block256>>>(d_g_q_, d_g_k_, B, T,
+                                                                H, dh, -1.0f);
             // d_ln1 = d_q @ Wq^T + d_k @ Wk^T + d_v @ Wv^T
-            // (loop5-c GQA: d_k/d_v are [bt, k_dim] and W_k/W_v are [d, k_dim],
-            // so those backward-A matmuls reduce over n = k_dim; dA stays
-            // [bt, d] so grid_mba_d is unchanged)
             matmul_backward_a_kernel<<<grid_mba_d, block_matmul>>>(
                 d_g_q_, d_params_ + off_q_[l], d_g_ln1_, bt, d, d);
             matmul_backward_a_kernel<<<grid_mba_d, block_matmul>>>(
-                d_g_k_, d_params_ + off_k_[l], d_g_ln1_b_, bt, d, k_dim);
+                d_g_k_, d_params_ + off_k_[l], d_g_ln1_b_, bt, d, d);
             add_kernel<<<(n_elements + 255) / 256, 256>>>(d_g_ln1_, d_g_ln1_b_,
                                                           d_g_ln1_, n_elements);
             matmul_backward_a_kernel<<<grid_mba_d, block_matmul>>>(
-                d_g_v_, d_params_ + off_v_[l], d_g_ln1_b_, bt, d, k_dim);
+                d_g_v_, d_params_ + off_v_[l], d_g_ln1_b_, bt, d, d);
             add_kernel<<<(n_elements + 255) / 256, 256>>>(d_g_ln1_, d_g_ln1_b_,
                                                           d_g_ln1_, n_elements);
             // d_Wq/d_Wk/d_Wv += ln1^T @ d_q/d_k/d_v
-            // (loop5-c GQA: d_Wk/d_Wv are [d, k_dim] -> grid over n = k_dim)
-            dim3 grid_mbb_kv((k_dim + TILE - 1) / TILE, (d + TILE - 1) / TILE);
             matmul_backward_b_accum_kernel<<<grid_mbb_dd, block_matmul>>>(
                 d_saved_ln1_[l], d_g_q_, d_grads_ + off_q_[l], bt, d, d);
-            matmul_backward_b_accum_kernel<<<grid_mbb_kv, block_matmul>>>(
-                d_saved_ln1_[l], d_g_k_, d_grads_ + off_k_[l], bt, d, k_dim);
-            matmul_backward_b_accum_kernel<<<grid_mbb_kv, block_matmul>>>(
-                d_saved_ln1_[l], d_g_v_, d_grads_ + off_v_[l], bt, d, k_dim);
+            matmul_backward_b_accum_kernel<<<grid_mbb_dd, block_matmul>>>(
+                d_saved_ln1_[l], d_g_k_, d_grads_ + off_k_[l], bt, d, d);
+            matmul_backward_b_accum_kernel<<<grid_mbb_dd, block_matmul>>>(
+                d_saved_ln1_[l], d_g_v_, d_grads_ + off_v_[l], bt, d, d);
             // RMSNorm 1 backward
             rmsnorm_backward_dx_kernel<<<grid_rmsnorm, block256, smem_rmsnorm_bwd>>>(
                 d_saved_xin_[l], d_params_ + off_ln1_[l], d_g_ln1_,
@@ -1660,9 +1585,9 @@ public:
             muon_step_matrix(d_params_ + off_q_[l],    d_grads_ + off_q_[l],
                              d_m_ + off_q_[l],    d,  d,  muon_lr, muon_momentum);
             muon_step_matrix(d_params_ + off_k_[l],    d_grads_ + off_k_[l],
-                             d_m_ + off_k_[l],    d,  k_dim_,  muon_lr, muon_momentum);
+                             d_m_ + off_k_[l],    d,  d,  muon_lr, muon_momentum);
             muon_step_matrix(d_params_ + off_v_[l],    d_grads_ + off_v_[l],
-                             d_m_ + off_v_[l],    d,  k_dim_,  muon_lr, muon_momentum);
+                             d_m_ + off_v_[l],    d,  d,  muon_lr, muon_momentum);
             muon_step_matrix(d_params_ + off_out_[l],  d_grads_ + off_out_[l],
                              d_m_ + off_out_[l],  d,  d,  muon_lr, muon_momentum);
             muon_step_matrix(d_params_ + off_gate_[l], d_grads_ + off_gate_[l],
