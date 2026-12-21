@@ -54,6 +54,11 @@ struct TrainArgs {
     float brier_aux = 0.0f;  // auxiliary Brier loss weight; 0 = off (spec default)
     int max_steps = 0;  // 0 = no cap (time budget only); >0 enables bit-reproducible runs
     uint64_t seed = 42;
+    // loop2/E4 (idea queue, calibration methods): post-hoc temperature scaling.
+    // Fit a single T >= 1 on the cal split and apply it to the val
+    // distributions. train.cpp addition authorized for this experiment only;
+    // default false keeps the baseline code path bit-identical.
+    bool fit_temperature = false;
 };
 
 void parse_args(int argc, char** argv, TrainArgs& args) {
@@ -78,6 +83,7 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         else if (a == "--brier-aux") args.brier_aux = std::stof(next());
         else if (a == "--max-steps") args.max_steps = std::stoi(next());
         else if (a == "--seed") args.seed = std::stoull(next());
+        else if (a == "--fit-temperature") args.fit_temperature = true;
         else throw std::runtime_error("unknown arg: " + a);
     }
     if (args.batch_size < 1) throw std::runtime_error("--batch-size must be >= 1");
@@ -194,6 +200,119 @@ MetricsAccum evaluate(Model* model, const Dataset& val, int B, int T, int k_max,
             accumulate_example(m, &probs[(size_t)b * k_max], val.seq_target(idx),
                                val.seq_k(idx), val.seq_outcome(idx));
         }
+    }
+    return m;
+}
+
+// --- Post-hoc temperature scaling (loop2/E4; idea queue: calibration) ---
+// q_k = softmax(log(p_k)/T) over k < K, computed in log space for numerical
+// stability; p_k floored at kLogClamp, matching the metric code's clamp.
+void apply_temperature(float* p, int K, double T, std::vector<double>& scratch) {
+    if (T == 1.0) return;
+    double inv_t = 1.0 / T;
+    scratch.assign((size_t)K, 0.0);
+    double mx = -1e300;
+    for (int k = 0; k < K; k++) {
+        double lp = std::log(std::max((double)p[k], kLogClamp)) * inv_t;
+        scratch[(size_t)k] = lp;
+        if (lp > mx) mx = lp;
+    }
+    double s = 0.0;
+    for (int k = 0; k < K; k++) s += std::exp(scratch[(size_t)k] - mx);
+    double lse = mx + std::log(s);
+    for (int k = 0; k < K; k++) p[k] = (float)std::exp(scratch[(size_t)k] - lse);
+}
+
+// Mean soft-target NLL of the temperature-scaled distribution over a split,
+// given pre-collected prob rows in fixed order.
+double nll_at_temperature(const Dataset& d, const std::vector<float>& probs,
+                          int k_max, double T) {
+    double total = 0.0;
+    int N = d.num_examples;
+    double inv_t = 1.0 / T;
+    for (int i = 0; i < N; i++) {
+        int K = d.seq_k(i);
+        const float* p = &probs[(size_t)i * k_max];
+        const float* t = d.seq_target(i);
+        double mx = -1e300;
+        for (int k = 0; k < K; k++) {
+            double lp = std::log(std::max((double)p[k], kLogClamp)) * inv_t;
+            if (lp > mx) mx = lp;
+        }
+        double s = 0.0;
+        for (int k = 0; k < K; k++)
+            s += std::exp(std::log(std::max((double)p[k], kLogClamp)) * inv_t - mx);
+        double lse = mx + std::log(s);
+        for (int k = 0; k < K; k++) {
+            double tk = t[k];
+            if (tk > 0.0)
+                total -= tk * (std::log(std::max((double)p[k], kLogClamp)) * inv_t - lse);
+        }
+    }
+    return total / (N > 0 ? N : 1);
+}
+
+// Run eval_probs over a split in fixed sequential order; store per-example
+// prob rows [N * k_max] (capped at max_batches, same convention as evaluate()).
+void collect_probs(Model* model, const Dataset& d, int B, int T, int k_max,
+                   uint16_t pad_id, int max_batches, std::vector<float>& out) {
+    int N = d.num_examples;
+    int num_batches = (N + B - 1) / B;
+    if (max_batches > 0) num_batches = std::min(num_batches, max_batches);
+    int n_keep = std::min(N, num_batches * B);
+    out.assign((size_t)n_keep * k_max, 0.0f);
+    std::vector<uint16_t> batch_tokens((size_t)B * T);
+    std::vector<int32_t> batch_lens(B), batch_ks(B);
+    std::vector<float> probs((size_t)B * k_max);
+    for (int bi = 0; bi < num_batches; bi++) {
+        int bsz = std::min(B, N - bi * B);
+        for (int b = 0; b < bsz; b++)
+            load_example(d, bi * B + b, T, pad_id, batch_tokens.data(),
+                         batch_lens.data(), batch_ks.data(), nullptr, b, k_max);
+        model->eval_probs(batch_tokens.data(), batch_lens.data(), batch_ks.data(),
+                          bsz, T, probs.data());
+        for (int b = 0; b < bsz; b++)
+            std::memcpy(&out[(size_t)(bi * B + b) * k_max],
+                        &probs[(size_t)b * k_max], (size_t)k_max * sizeof(float));
+    }
+}
+
+// Grid search a single T >= 1 minimizing cal soft-target NLL (queue: "fit a
+// single T >= 1 on the cal split"). Coarse 1.00..5.00 step 0.05, then refine
+// best +/- 0.05 at step 0.005.
+double fit_temperature(const Dataset& cal, const std::vector<float>& cal_probs,
+                       int k_max) {
+    double best_t = 1.0;
+    double best_nll = nll_at_temperature(cal, cal_probs, k_max, 1.0);
+    for (double t = 1.05; t <= 5.0001; t += 0.05) {
+        double nll = nll_at_temperature(cal, cal_probs, k_max, t);
+        if (nll < best_nll) { best_nll = nll; best_t = t; }
+    }
+    double lo = std::max(1.0, best_t - 0.05);
+    double hi = best_t + 0.05;
+    for (double t = lo; t <= hi + 1e-9; t += 0.005) {
+        double nll = nll_at_temperature(cal, cal_probs, k_max, t);
+        if (nll < best_nll) { best_nll = nll; best_t = t; }
+    }
+    return best_t;
+}
+
+// Val metrics with temperature T applied to each example's distribution.
+MetricsAccum evaluate_with_temperature(Model* model, const Dataset& val, int B,
+                                       int T, int k_max, uint16_t pad_id,
+                                       int max_batches, double temperature) {
+    std::vector<float> all;
+    collect_probs(model, val, B, T, k_max, pad_id, max_batches, all);
+    MetricsAccum m;
+    std::vector<float> row((size_t)k_max);
+    std::vector<double> scratch;
+    int N = (int)(all.size() / (size_t)k_max);
+    for (int i = 0; i < N; i++) {
+        int K = val.seq_k(i);
+        std::memcpy(row.data(), &all[(size_t)i * k_max],
+                    (size_t)k_max * sizeof(float));
+        apply_temperature(row.data(), K, temperature, scratch);
+        accumulate_example(m, row.data(), val.seq_target(i), K, val.seq_outcome(i));
     }
     return m;
 }
@@ -349,8 +468,39 @@ int main(int argc, char** argv) {
     if (args.eval_batches > 0)
         val_examples = std::min(val_examples, args.eval_batches * B);
     std::printf("evaluating on %d val examples...\n", val_examples);
-    MetricsAccum val = evaluate(model, val_data, B, T, k_max, pad_id,
-                                args.eval_batches);
+    MetricsAccum val;
+    MetricsAccum val_notemp;
+    double temperature = 1.0;
+    bool have_notemp = false;
+    if (args.fit_temperature) {
+        // loop2/E4: fit a single T >= 1 on the cal split, apply to val.
+        // The val_* lines below are the temperature-scaled metrics; the
+        // unscaled values are printed as val_*_notemp for reference.
+        Dataset cal_data;
+        try {
+            cal_data.load(args.data_dir, "cal", meta.k_max);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "cal data load error: %s\n", e.what());
+            return 1;
+        }
+        std::printf("fitting temperature on %d cal examples...\n",
+                    cal_data.num_examples);
+        std::vector<float> cal_probs;
+        collect_probs(model, cal_data, B, T, k_max, pad_id, 0, cal_probs);
+        double cal_nll_before = nll_at_temperature(cal_data, cal_probs, k_max, 1.0);
+        temperature = fit_temperature(cal_data, cal_probs, k_max);
+        double cal_nll_after =
+            nll_at_temperature(cal_data, cal_probs, k_max, temperature);
+        std::printf("temperature fit: T=%.4f cal_nll %.6f -> %.6f\n",
+                    temperature, cal_nll_before, cal_nll_after);
+        val = evaluate_with_temperature(model, val_data, B, T, k_max, pad_id,
+                                        args.eval_batches, temperature);
+        val_notemp = evaluate(model, val_data, B, T, k_max, pad_id,
+                              args.eval_batches);
+        have_notemp = true;
+    } else {
+        val = evaluate(model, val_data, B, T, k_max, pad_id, args.eval_batches);
+    }
 
     // --- Batch-1 latency benchmark ---
     std::printf("latency benchmark: %d warmup + %d timed batch-1 forwards...\n",
@@ -391,6 +541,17 @@ int main(int argc, char** argv) {
     std::printf("val_examples:     %ld\n", val.count);
     std::printf("train_examples:   %ld\n", total_examples);
     std::printf("seed:             %llu\n", (unsigned long long)args.seed);
+    if (have_notemp) {
+        double nn = val_notemp.count > 0 ? (double)val_notemp.count : 1.0;
+        std::printf("temperature:      %.4f (fitted on cal split; val_* lines above are temperature-scaled)\n",
+                    temperature);
+        std::printf("val_nll_notemp:   %.6f\n", val_notemp.nll / nn);
+        std::printf("val_brier_notemp: %.6f\n", val_notemp.brier / nn);
+        std::printf("val_kl_notemp:    %.6f\n", val_notemp.kl / nn);
+        std::printf("val_acc_notemp:   %.6f\n", val_notemp.correct / nn);
+        std::printf("val_ece_notemp:   %.6f\n",
+                    compute_ece(val_notemp.conf, val_notemp.hit, kEceBins));
+    }
     std::printf("device:           %s\n", model->device_name().c_str());
     std::printf("d_model:          %d\n", cfg.d_model);
     std::printf("n_layers:         %d\n", cfg.n_layers);

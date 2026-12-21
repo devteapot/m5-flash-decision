@@ -55,3 +55,43 @@ Backlog:
   run variance was never root-caused; Jev stack is deterministic by
   construction but unverified on hardware).
 - Multi-seed protocol (3 paired seeds) not yet exercised on the Jev target.
+
+## Wave 1 final (2026-12-21, manager: main agent) — loop2 report integrated
+
+Accepted:
+
+1. Equal-steps reruns CONFIRM width increases hurt: E1b (d_ff 1536 @ exactly
+   2387 steps) worse on every metric (nll 0.875 vs 0.826 baseline); E2b
+   (n_heads 8 @ 2387 steps) nll 0.841, ece doubles to 0.048. -> Width/depth
+   sweeps are conclusively deprioritized; constant-size tweaks only. ->
+   program.md idea queue (already annotated; this confirms it).
+2. Post-hoc temperature scaling is a dead end on this task: fitted T = 1.03
+   (model already calibrated), ~0.0002 nll gain. -> Move calibration effort to
+   TRAINING-TIME methods: brier_aux flag, MMCE/ECE-style auxiliary losses.
+   Keep `--fit-temperature` as flag-gated tooling (merged to main, see
+   docs/interface-changes.md IC-7). -> program.md calibration section.
+3. Step-count jitter is a first-class confound: baseline code at 2214 steps
+   gives nll 0.865 vs 0.818 at 2384 steps (~0.05 nll per ~170 steps late in
+   training). -> ALL comparisons must be at exactly equal steps
+   (`--max-steps` + sufficient `--time-budget`); raw deltas from unequal-step
+   runs are not evidence. -> program.md evaluation protocol (strengthens
+   reflection 1 from wave 1 mid-entry).
+4. E3 (sliding window 128 -> 64) improves all five metrics vs baseline at
+   2234 steps (nll 0.8213, acc 0.830, ece 0.0173) and its equal-steps
+   advantage is estimated ~-0.04 nll (baseline code at ~2214 steps = 0.865).
+   -> Manager submitted a paired confirmation: baseline vs E3 code, both at
+   EXACTLY 2387 steps, seeds 42 + 123 (jobs 7f37ef61, 5ba79118, f51a9787,
+   b57fab27). Merge decision waits for those. -> results-jev.tsv +
+   this file when confirmed.
+
+Rejected:
+
+- Merging E3 on the raw single-seed delta alone — rejected: step confound
+  (Accepted 3) makes the raw -0.004 nll meaningless; paired equal-steps
+  confirmation required first.
+
+Backlog:
+
+- Re-verify `--fit-temperature` default-off path empirically on the next
+  main-repo GPU job (loop2 verified functionally; conf jobs use pre-merge
+  train.cpp).

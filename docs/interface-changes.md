@@ -463,3 +463,22 @@ names the spec section affected, the gap, and the needed change.
 - Related: .gitignore lists `results.tsv` but not `results-jev.tsv`. Add
   `results-jev.tsv` so the new experiment log stays uncommitted, matching the
   results.tsv pattern. No owner is assigned for .gitignore either.
+
+## IC-7: `--fit-temperature` flag on train.cpp (manager-authorized, from loop2/E4 commit 476b491)
+
+- Owner: manager (main agent), merged into `autoresearch/dec20` after loop2's
+  wave-1 report. Source commit `476b491` (branch `loop2/jev`).
+- Change: new optional flag `--fit-temperature` on the training binary. When
+  passed, fits a single temperature T >= 1 on the cal split (grid search,
+  log-space softmax(p/T) over k < K, p floored at kLogClamp) and applies it to
+  the val distributions; `val_*` lines then report scaled metrics and the
+  unscaled metrics print as `val_*_notemp`. Default **off** — the default code
+  path is unchanged (loop2 verified baseline-bit-identical with a functional
+  test: recovers a known T=2.5 exactly, T=1 is exact identity, rows sum to 1).
+- Why: program.md idea queue lists post-hoc temperature scaling under
+  calibration methods, but loop agents may not modify `src/train.cpp`; the
+  manager authorized this one flag-gated addition as shared tooling.
+- Result (wave 1): fitted T = 1.03 on the cal split — the baseline model is
+  already calibrated, post-hoc scaling gives ~0.0002 nll. Flag kept as
+  tooling for future checkpoints; calibration effort should move to
+  training-time methods (brier_aux, MMCE-style aux losses).
