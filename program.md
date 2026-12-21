@@ -212,6 +212,33 @@ ordering. No comparison is trustworthy until this is fixed.
 
 ### Baseline (DONE — commit 22fcf82: val_nll 0.8257, acc 0.813, ece 0.0236, 1.54 ms, 2387 steps)
 
+### Wave 3 priority — UNTRIED axes only (wave-1+2 cumulative: 19 experiments, 0 keepers)
+
+Dead axes — DO NOT RETRY: all size changes (d_model/n_layers/d_ff/n_heads),
+attention span/pattern (window 64/256, every-2nd/4th), post-RMSNorm, GeLU,
+RoPE base (5000/50000), muon_lr (0.00125/0.005), mean-pool readout,
+post-hoc temperature scaling, brier-aux at weight 1.0. See
+docs/reflections.md for the evidence.
+
+Untried axes, in priority order (scout-brief support in docs/research/):
+
+1. IIA encoding probe: listwise encoding (incumbent) vs independent
+   per-option encoding — tests whether decoy options change relative
+   probabilities of other options (independence from irrelevant
+   alternatives). docs/research/scout-brief-*.md, docs/pivot-jev-style.md.
+2. Hidden-state MixUp (scout-smallmodels: ~-50% calibration error) —
+   interpolate hidden states of paired examples during training.
+3. Strong weight decay on Muon matrices (scout-smallmodels: strong wd cuts
+   overfitting coefficient ~70%; gridworld wd winners do NOT transfer —
+   retune on Jev). Muon wd constant in model.cu (~line 1214).
+4. Value residual connections: each layer's value vector also feeds the
+   residual stream.
+5. Grouped-query attention: fewer KV heads than Q heads.
+6. Prior correction: adjust logits by empirical option-index frequency in
+   the train split (training-free, eval-time).
+7. Last-token readout (mean-pool failed; [DECIDE] incumbent).
+8. Batch size / gradient accumulation.
+
 ### Architecture sweeps
 
 WAVE-1 FINAL (all at equal steps where size changed; see docs/reflections.md

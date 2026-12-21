@@ -170,3 +170,45 @@ Backlog:
 - loop3 notes pool jobs with provider="any" run via modal_run.py regardless
   of claiming worker (the colab-1 thread executes Modal commands for "any"
   jobs) — documentation note for pool readers, no action.
+
+## Wave 2 final (2026-12-21, manager: main agent) — loop4 training/optimizer probes
+
+Accepted:
+
+1. RoPE 5000 FAILED paired confirmation: seed42 looked like a keep (nll
+   -0.017, brier/kl/acc better) but seed123 was +0.059 nll, worse on ALL
+   five metrics; paired mean +0.021 worse, ECE worse on both seeds. ->
+   RoPE base is confirmed tuned at 10000 (5000 and 50000 both dead). This is
+   the 4th false positive caught by the paired protocol (E3, window-256,
+   GeLU, RoPE-5000) — the protocol is now validated as essential, not
+   optional.
+2. muon_lr is confirmed tuned at 0.0025 on Jev: 0.00125 (gridworld winner)
+   does NOT transfer (+0.008 nll, ECE 1.4x worse), 0.005 is far outside
+   noise (+0.087, all metrics worse). -> Gridworld hyperparameter winners do
+   not transfer to the Jev task; every axis must be re-tuned per task.
+   Stop sweeping muon_lr.
+3. brier-aux at weight 1.0 hurts nll (+0.0215) with no calibration gain —
+   consistent with wave-1's finding that the model is already near-calibrated
+   (post-hoc T=1.03). -> Deprioritize ALL calibration axes (post-hoc AND
+   training-time); if brier-aux is ever retried, weight <=0.1 only.
+4. Wave-2 cumulative: 8 experiments, 0 keepers. Wave-1+2 cumulative: 19
+   experiments, 0 keepers. The baseline is a robust local optimum at this
+   scale/budget across architecture, attention, normalization, MLP,
+   optimizer, RoPE and calibration axes. -> Wave 3 targets only UNTRIED axes
+   with scout-brief support: IIA encoding probe (listwise vs independent
+   per-option), hidden-state MixUp, strong weight decay on Muon matrices,
+   value residuals, GQA, prior correction.
+
+Rejected:
+
+- Retrying RoPE/muon_lr/calibration axes in wave 3 — rejected: confirmed
+  dead from both directions (Accepted 1-3).
+
+Backlog:
+
+- loop4 protocol note: extra train-binary flags (e.g. --brier-aux) must go
+  through --train-args "..."; runners use strict argparse. Document in
+  pool/README or runner docs.
+- loop4 protocol note: never edit worktree model.cu between pool submit and
+  the job's snapshot signal ([modal] shipping line) — gate pipelined
+  submissions on that signal.
