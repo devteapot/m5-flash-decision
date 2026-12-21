@@ -9,6 +9,10 @@
 > append-only policy and is **superseded by this correction**. The commit
 > message of 4923417 repeated the mis-citation; this correction supersedes it
 > as well. — pod-data
+>
+> **Update (same day, later):** the user has now issued the license ruling —
+> see **section 5** below. The deferral stance recorded above was accurate
+> until that ruling; section 5 is the authoritative license record.
 
 Responds to lead's gap list (peer msg 19:37Z): noul mapping, ckpt shape,
 budget, license verdicts. Additive evidence file — `measure.py` and
@@ -125,3 +129,24 @@ the per-item license review target decision.
    pinned rows: 0 raw ID matches, 0 raw text matches. measure.py is
    deliberately NOT edited here: its sha256 is pinned in results.json
    provenance, and the reviewer GO included exact re-run reproduction.
+
+## 5. User license ruling (2026-12-21, via lead peer msg) — authoritative
+
+The user ruled on the strict-gate license question. This **supersedes the
+deferral stance** recorded in the CORRECTION block above and the superseded
+section 4:
+
+- **Restricted rows (copyleft / NC / unknown-license) = EVAL-ONLY** — no
+  training, no publication.
+- **Training only on permissive subsets, and only after per-item review.**
+- Applies to **DecisionBank and OpenDecisions CC BY-SA** rows.
+- **Gate-C probe required** before any full training.
+
+OpenDecisions mapping (measured counts, results.json): restricted =
+CC BY-SA 4.0 (2,042) + CC BY-SA 3.0 (17) = **2,059 rows → eval-only**;
+permissive candidates = Apache-2.0 (288) + MIT (5) = **293 rows → training
+candidates only after per-item review**. In practice OpenDecisions remains
+eval-only (293 rows is not a training set); any OD training use would
+require the per-item review first. DecisionBank restricted counts per
+reviewer-2's audit (19:40:14Z): NC 11,262 / unknown-queue 48,091 /
+copyleft 102,985 → all eval-only under this ruling.
