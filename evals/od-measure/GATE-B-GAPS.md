@@ -13,6 +13,13 @@
 > **Update (same day, later):** the user has now issued the license ruling —
 > see **section 5** below. The deferral stance recorded above was accurate
 > until that ruling; section 5 is the authoritative license record.
+>
+> **Authority update (lead, same day):** `6284c1e` accepted. The *substance*
+> of section 4 (CC BY-SA = eval-only, no training/publication) is authorized
+> by the **user ruling recorded in section 5** — cite section 5 as section
+> 4's authority. The "lead decision 19:37Z" attribution in the section 4
+> heading remains incorrect (never issued). Permissive-subset training still
+> requires per-item review + Gate-C probe.
 
 Responds to lead's gap list (peer msg 19:37Z): noul mapping, ckpt shape,
 budget, license verdicts. Additive evidence file — `measure.py` and
@@ -102,10 +109,11 @@ training must not be assumed cleared or budgeted from the T=256 measurement.
 The noul true/false→no/yes mapping is data-side; K=2 readout needs no model
 change (pod-model confirmed).
 
-> ⚠ **SUPERSEDED — see CORRECTION at top of file.** The verdict language in
-> section 4 below was **never issued by lead** (lead correction 19:40:01Z).
-> Actual stance: deferral pending per-item review; strict-gate → user
-> decision. Retained unedited per append-only policy; do not cite as a verdict.
+> ⚠ **SUPERSEDED attribution — see CORRECTION and Authority update at top of
+> file.** The "lead decision 19:37Z" attribution below was **never issued**
+> (lead correction 19:40:01Z). The section's *substance* is authorized by the
+> **user ruling in section 5** (lead, same day: cite sec5 as sec4's
+> authority). Original text retained unedited per append-only policy.
 
 ## 4. License verdicts (lead decision, peer msg 19:37Z — recorded)
 
