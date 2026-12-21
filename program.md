@@ -65,6 +65,16 @@ it before touching code. Design rationale is in docs/pivot-jev-style.md.
 
 ## The experiment loop
 
+STRATEGIC CONTEXT (wave-3 finding, see docs/reflections.md): the 300 s
+baseline is UNDER-TRAINED — batch 16 x 2387 steps = 38k examples vs 50k
+train = 0.76 epochs, and the learning curve is still descending steeply at
+the budget boundary. All dead axes below were tested at this under-trained
+budget. A manager-run budget-scaling probe (600/1200/2400 s) is in flight to
+find the convergence/overfitting point; if it wins, the loop adopts a
+longer-budget baseline and the most promising dead axes get re-tested at
+convergence. Check docs/reflections.md for the probe outcome before choosing
+experiments.
+
 LOOP FOREVER:
 
 1. Check git state: `git log --oneline -3` and `git status`.
