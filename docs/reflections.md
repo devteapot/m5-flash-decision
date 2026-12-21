@@ -332,3 +332,15 @@ Backlog:
    GQA, muon_lr retune (LR interacts with budget length).
 - Update program.md fixed-budget rule + equal-steps reference step count
    once the canonical budget is adopted; fetch best checkpoint to HF.
+
+## Budget curve paired data (2026-12-21, manager: main agent)
+
+Paired means (seeds 42+123) by budget: 300s nll 0.8296 / ece 0.0308;
+1200s nll 0.7789 / ece 0.0260; 2400s nll 0.7658 / ece 0.0345. nll, brier,
+kl, acc all improve monotonically with budget; ECE is non-monotonic and
+within its large seed-noise range (identical code varies 0.024-0.038).
+4800s seed42 probe in flight. PROTOCOL NOTE: at the same wall-clock budget
+the two seeds completed different step counts (17386 vs 19074 at 2400s) —
+the canonical budget must be defined in STEPS (--max-steps N with
+time-budget as safety cap), never in seconds, or comparisons re-introduce
+the step confound.
