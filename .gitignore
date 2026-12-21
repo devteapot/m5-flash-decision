@@ -15,3 +15,4 @@ pool/daemon.log
 pool/daemon.pid
 .agents/skills/modal/references/
 results-jev.tsv
+reviews/
