@@ -296,3 +296,20 @@ lead first-hand verification 23:46Z:
    23:43:50Z). Pod-model 23:41:02Z hash-GO re-ping is moot (withdrawn
    23:41:22Z); reviewer 23:41:34Z NO-GO blockers on 64c0998/f4eb66e are
    moot while paused. Nothing fired; no spend; all pins held.
+### IC-15 ADDENDUM v4 numstat correction (2026-12-21 23:49:36Z, append-only; reviewer-caught, lead-verified)
+
+Reviewer targeted re-check of 50eaf90 caught one numstat error in ADDENDUM
+v4 item 1 (~line 266): "src/infer.cpp +245" misread the --stat
+changed-lines count as insertions. Authoritative git numstat for d8a1742:
+src/infer.cpp +190/-55 (245 changed lines total); src/model_cpu.cpp
+0/+690 (pure deletion — as recorded, correct); modal_run.py +113/-23;
+colab_run.py +72/-36; pool/pool.py +38/-10; CMakeLists.txt +30/-33.
+Zero touches of src/model.cu, src/train.cpp, src/model.h reconfirmed
+(absent from numstat). Line 139 (ADDENDUM v1) was already phrased
+correctly as "245 lines changed". All other v4 claims PASS the reviewer
+re-check: d8a1742 ancestry, zero model.cu/train.cpp/model.h touches,
+pre/post-merge merge-bases, both strict-load excerpts, REF/TREAT
+checkpoint arithmetic (+512 B = +128 floats). The same misphrasing
+appears in the v4 commit message and the 23:46:51Z broadcast; this
+correction supersedes those phrasings. No ruling change: loop14c
+PAUSED, promotion UNVALIDATED pending user decision, NO FIRE.
