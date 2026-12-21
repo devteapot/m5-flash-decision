@@ -41,6 +41,33 @@ Next code touch: add a cheap CPU role-consistency check. Do not silently accept
 unknown templates. Validate quality equality separately from latency on a
 self-consistent new-vocab fixture.
 
+## IC-14 (PROPOSED, design only): parametric detector and role IDs for external-task shapes
+
+Status: proposed design only — no interface change made or implied. Number
+provisional pending lead confirmation. Owner: pod-model; design record at
+`research/ic14-external-parametric-prep.md` (written 2026-12-21T19:50:16Z).
+
+Hazard (anchors verified at a8eee29 and main-line src): the option-span
+detector kernel hardcodes K=8 (`__shared__ int s_start[8]/s_end[8]/s_count[8]`,
+src/model.cu:437-439) and caps detection at `n >= 8` (src/model.cu:456),
+falling back silently while metrics still log; token/role IDs are compiled in
+for vocab 162 (src/model.cu:90, :340) — the IC-13 hazard. External
+phase-1-style data (vocab 180, K up to 16, T=1024) would hit both.
+
+Proposed prep, gated: k_max-driven detector bounds with fail-closed error on
+n > k_max; role/token IDs read from data meta.json plus the IC-13 CPU
+role-consistency check (fail closed on unknown templates); V-parametric
+embedding already config-driven (src/model.h:12,32,41). Equivalence class:
+bit-identical metrics on the pinned synthetic manifest (vocab 162,
+max_seq_len 256, k_max 8; manifest SHA-256 ec010d3f… as pinned in pre-reg
+80cd063); proof = det-pair bit-identity + detector re-run on any vocab regen.
+
+Gates before any code touch: reviewer GO on the interface diff + lead
+approval; user licensing ruling 2026-12-21 applies to any external data
+(restricted rows eval-only; permissive-subset training only after per-item
+review); the T=1024 step-time probe is a Gate-C probe, required by that
+ruling and currently unapproved. No Gate-B implication. No external claims.
+
 ## Candidate: DecisionBank reproducibility outputs
 
 Status: candidate in `/home/carlid/dev/m5-external-data`.
