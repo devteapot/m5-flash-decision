@@ -161,3 +161,45 @@ external use, or further promotion may rely on it until a confirmation run
 on the promoted architecture (a3a259d src) is executed and reviewed. Lead
 has surfaced this to the user for a decision (confirmation run vs revert).
 Treatment refs/worktrees remain pinned. Revert path: git revert 14f1f34.
+
+### IC-15 ADDENDUM v2 (2026-12-21 23:34Z, append-only): reviewer mechanical audit NO-GO on closure
+
+Reviewer mechanical audit (23:34Z) verified the merge mechanics (parents,
+blobs, identical treatment patch-ids, comment-only model.cu drift, offline
+verifier exit 0 / TOTAL BAD 0/60k) but issued NO-GO on promotion
+closure/retirement at 14f1f34/a3a259d. Findings verified first-hand by lead:
+
+1. NUMSTAT CORRECTION: merge diff for src/model.cu is +235/-11 (numstat
+   verified), not +246/-11 as IC-15 stated (246 was the changed-lines
+   count, not insertions). IC-15 line corrected by this addendum.
+2. TREE DRIFT (extends the 23:31Z correction): whole-tree changes also
+   include modal_run.py / CMake / pool from 237cfbf (13:25:33Z, pool.py
+   add-worker subcommand +19 — infra, not model code), d8a1742, 849596b.
+   ":125 ONLY" claims are false unless scoped to model.cu.
+3. CHECKPOINT BREAK (operational hazard, mechanism verified): the readout
+   adds a new parameter block (off_util_ += d in the host layout, ~line
+   1166) — reviewer counts +128 floats = +512 B. load() strictly rejects
+   any checkpoint whose byte size != num_params*4 ("checkpoint size
+   mismatch", ~line 1852-1855). Existing old-layout checkpoint 4,285,952 B
+   would be REJECTED by the promoted tree expecting 4,286,464 B. Old
+   checkpoints are incompatible without migration evidence.
+4. model.h:54-55 retains the stale DECIDE-only readout contract comment
+   while promoted model.cu implements the pooled readout (doc-contract
+   staleness verified at a3a259d:src/model.h:50-58).
+5. VERIFIER SCOPE: tools/verify_gemA_detection.py:13 reads hardcoded
+   m5-loop13 data and never reads model.cu — its PASS (BAD 0/60k) is
+   detection-logic evidence, NOT CUDA-source or compile proof. No nvcc on
+   lead host; compile check remains deferred.
+6. REVIEWER CLOSURE REQUIREMENTS (binding before any closure/retirement/
+   deploy): append-only IC-15/L155 corrections (this addendum + L155
+   numstat fix); design-GO exact-tree CUDA build; 200-step det/equivalence
+   on the promoted tree; checkpoint save/load PLUS old-checkpoint
+   fail/migration evidence. All pins kept; no live deploy; no retirement.
+   Loop14 v3/REF-pin and IC-14 72d2f21 reviews remain queued. Whole-tree
+   equivalence must NOT be inferred from the comment-only model.cu diff.
+
+Lead status: NO-GO accepted and recorded. Promotion 14f1f34 remains landed
+but BLOCKED (no deploy, no claims, no retirement of pins). Lead has asked
+the user to choose: revert 14f1f34 now (recommended given the checkpoint
+break) vs keep-landed-but-blocked while closure evidence (CUDA build + det
++ checkpoint migration, requires GPU spend and an nvcc machine) is gathered.
