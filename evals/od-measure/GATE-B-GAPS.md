@@ -42,6 +42,17 @@ options are enumerated `str(i)` and labels are the same stringified integers
 Choice rows need no mapping: `len(options()) == len(labels)` on all rows
 (measured, results.json M8).
 
+**Omitted target_probs keys (6 rows — reviewer-2 observation, addressed):**
+measured on the pinned cache: exactly 6 rows (all `score` type, all
+`calibration_gen` family) omit label `'3'` from `target_probs`
+(disclosed in results.json M8 as `target_probs_omitted_label_keys_rows: 6`).
+**Adapter rule**: follow the pinned score.py convention —
+`target.get(label, 0.0)`, i.e. an omitted label is treated as **0.0 on the
+target side** (TVD/calibration computations); the pinned rows are **not
+repaired or rejected** (phase-0 REPORT §4 caveat); predictions still cover
+every label. This affects only the 129 calibration rows' target side, never
+the prediction side.
+
 ## 2. Checkpoint shape (from src/model.cu parameter layout, exact)
 
 `num_params = 1,050,752 + 128·V` (d=128, ff=512, L=4, k_max=8; per layer
