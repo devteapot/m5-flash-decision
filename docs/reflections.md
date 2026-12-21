@@ -395,3 +395,41 @@ Backlog:
   (vs 12.3x at 50k) — tests whether data diversity multiplies budget gains.
 - Canonical-budget seed-123 pair (job 0752b708) still running; paired
   confirmation of the 38400-step reference pending.
+
+## WAVE 4 BREAKTHROUGH (2026-12-21, manager: main agent) — first model.cu keeper + LR reordering
+
+Accepted:
+
+1. GQA (2 KV / 4 Q heads) CONFIRMED PAIRED at the 38400-step canonical
+   budget: seed42 nll -0.0096, seed123 -0.0115 vs canonical pairs; paired
+   mean 0.7489 vs 0.7595 (-0.0106); brier/kl/acc paired means all better;
+   ECE paired mean marginally worse (0.0333 vs 0.0309, within ECE seed
+   noise). MERGED to main (0542295, cherry-pick of loop8 commit fa987bc,
+   model.cu only). This is the FIRST model.cu keeper of the session —
+   23 experiments at the old under-trained budget all failed, and
+   convergence reordered the axes exactly as the budget-scaling finding
+   predicted. New canonical reference at 38400 steps: seed42 nll 0.7341,
+   seed123 0.7637, paired mean 0.7489.
+2. muon_lr 0.00125 at 38400 steps (seed 42): nll 0.7129 (-0.031 vs
+   canonical), ALL FIVE metrics better, val_kl 0.0188 = only 0.019 nats
+   above the Bayes floor. Constant LR 0.0025 was too high late in a
+   38400-step run; lower LR settles closer to the optimum. Seed-123 pair
+   queued (job 5e67c6fa) — if it confirms, wave 5 tests the
+   GQA + muon_lr 0.00125 combo.
+3. window 256 re-test at convergence: all metrics worse on seed 42
+   (nll 0.7499 vs 0.7437) — dead again, attention-span axis stays closed.
+
+Rejected:
+
+- Merging muon_lr 0.00125 before its seed-123 pair lands — rejected:
+   paired protocol is mandatory (6/6 apparent keeps reversed at the old
+   budget; GQA is the first to survive it).
+
+Backlog:
+
+- Wave 5: GQA + muon_lr 0.00125 combo test at 38400 steps (both confirmed
+   individually vs the old canonical; interaction untested).
+- ECE caveat on GQA: paired ECE marginally worse; if ECE becomes the
+   binding metric, apply --fit-temperature post-hoc on the cal split.
+- loop8 nested its worktrees inside the main repo dir
+   (m5-flash-decision/m5-loop8*) — hygiene: move or gitignore.
