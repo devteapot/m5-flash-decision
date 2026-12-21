@@ -75,6 +75,38 @@ static int layer_window(int l) {
 }
 
 // ---------------------------------------------------------------------------
+// Gem-choice #2 (loop13 experiment A): attribute-wise sufficient-statistic
+// readout. The generator's Bayes posterior depends on an option's observations
+// only through their MEAN (plus the printed sigma and A), yet the monolithic
+// [DECIDE] readout must learn to locate and average up to ~96 scattered value
+// tokens. This experiment mean-pools each option line's value-token hidden
+// states (option_pool_kernel) and scores every option with ONE shared utility
+// map w_util [d] (logits[b,k] = w_util . o_k), falling back to the incumbent
+// [DECIDE] -> W_head readout for any example whose detected line count does
+// not match ks[b] (pure safety: tools/verify_gemA_detection.py confirms the
+// detector matches K on all 60,000 train/val/cal examples).
+//
+// Token ids verified against data/vocab.json (build-deterministic vocab,
+// vocab_size 162): SEP=3, ':'=117, 'option'=145. Numeric tokens ('-', '.',
+// '0'-'9', '00'-'99'; 112 tokens, ids 5..116) are tested with a 162-bit mask
+// generated from vocab.json (roundtrip-verified by the same script).
+static constexpr int TOK_SEP_ID = 3;
+static constexpr int TOK_OPTION_ID = 145;
+static constexpr int TOK_COLON_ID = 117;
+__constant__ unsigned long long kNumericMask[3] = {
+    0xffffffffffffffe0ULL, 0x001fffffffffffffULL, 0x0000000000000000ULL
+};
+__device__ __forceinline__ bool is_numeric_token(int tok) {
+    return ((kNumericMask[tok >> 6] >> (tok & 63)) & 1ULL) != 0ULL;
+}
+// Single-char digit ids '0'..'9' (verified from data/vocab.json); option-line
+// headers are 'option' <digit> ':' with the digit in '1'..'8'.
+__device__ __forceinline__ bool is_digit_token(int tok) {
+    return tok == 7 || tok == 18 || tok == 29 || tok == 40 || tok == 51 ||
+           tok == 62 || tok == 73 || tok == 84 || tok == 95 || tok == 106;
+}
+
+// ---------------------------------------------------------------------------
 // CUDA kernels — forward pass
 // ---------------------------------------------------------------------------
 
@@ -287,6 +319,9 @@ __global__ void add_kernel(const float* a, const float* b, float* y, int n) {
 __global__ void head_forward_kernel(const float* lnfinal, const uint16_t* tokens,
                                     const int32_t* lens, const int32_t* ks,
                                     int decide_id, const float* W_head,
+                                    const float* option_pool,
+                                    const int32_t* pool_ok,
+                                    const float* w_util,
                                     const float* targets, float brier_aux,
                                     float* logits, float* probs,
                                     int32_t* decide_pos, int32_t* found,
@@ -319,10 +354,23 @@ __global__ void head_forward_kernel(const float* lnfinal, const uint16_t* tokens
         h[i] = lnfinal[(b * T + p) * d + i];
     }
     __syncthreads();
-    for (int k = threadIdx.x; k < k_max; k += blockDim.x) {
-        float acc = 0.0f;
-        for (int i = 0; i < d; i++) acc += h[i] * W_head[i * k_max + k];
-        logits[b * k_max + k] = acc;
+    if (pool_ok[b]) {
+        // Pooled readout (experiment A): one SHARED utility map applied to
+        // every option's mean-pooled value-token vector — the RUM "same
+        // utility function per alternative" bias.
+        for (int k = threadIdx.x; k < k_max; k += blockDim.x) {
+            const float* o = &option_pool[(b * k_max + k) * d];
+            float acc = 0.0f;
+            for (int i = 0; i < d; i++) acc += o[i] * w_util[i];
+            logits[b * k_max + k] = acc;
+        }
+    } else {
+        // K-mismatch fallback: incumbent [DECIDE] -> W_head readout.
+        for (int k = threadIdx.x; k < k_max; k += blockDim.x) {
+            float acc = 0.0f;
+            for (int i = 0; i < d; i++) acc += h[i] * W_head[i * k_max + k];
+            logits[b * k_max + k] = acc;
+        }
     }
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -368,6 +416,91 @@ __global__ void head_forward_kernel(const float* lnfinal, const uint16_t* tokens
     }
 }
 
+// Option-line detection + mean-pooling of value-token hidden states
+// (experiment A, gem-choice #2). One block per example b. Thread 0 scans the
+// state span [1, first SEP) for option-line headers (TOK_OPTION, digit,
+// TOK_COLON); each line runs from after its colon to the next header or the
+// state-end SEP. Attribute names are alphabetic, so every numeric-set token
+// inside a line belongs to a value. Mean-pools lnfinal over each line's value
+// tokens (fixed-order sum over t ascending, divide by count) into
+// option_pool[b,k,:]; writes per-line (start,end,count) to pool_info and a
+// per-example ok flag (detected lines == ks[b], every line non-empty, no
+// overflow). Deterministic: single writer per output element, fixed-order
+// loops, no atomicAdd.
+__global__ void option_pool_kernel(const uint16_t* tokens, const int32_t* lens,
+                                   const int32_t* ks, const float* lnfinal,
+                                   float* option_pool, int32_t* pool_info,
+                                   int32_t* pool_ok,
+                                   int B, int T, int d, int k_max) {
+    int b = blockIdx.x;
+    if (b >= B) return;
+    __shared__ int s_start[8];
+    __shared__ int s_end[8];
+    __shared__ int s_count[8];
+    __shared__ int s_nlines;
+    const uint16_t* tok = &tokens[b * T];
+    int len = lens[b];
+    if (threadIdx.x == 0) {
+        int sep = -1;
+        for (int t = 1; t < len; t++) {
+            if ((int)tok[t] == TOK_SEP_ID) { sep = t; break; }
+        }
+        int n = 0;
+        int ok = (sep >= 0) ? 1 : 0;
+        if (sep >= 0) {
+            int prev = -1;
+            for (int t = 1; t + 2 < sep; t++) {
+                if ((int)tok[t] == TOK_OPTION_ID &&
+                    is_digit_token((int)tok[t + 1]) &&
+                    (int)tok[t + 2] == TOK_COLON_ID) {
+                    if (n >= k_max || n >= 8) { ok = 0; continue; }
+                    s_start[n] = t + 3;
+                    if (prev >= 0) s_end[prev] = t;
+                    prev = n;
+                    n++;
+                }
+            }
+            if (prev >= 0) s_end[prev] = sep;
+            for (int j = 0; j < n; j++) {
+                int c = 0;
+                for (int t = s_start[j]; t < s_end[j]; t++) {
+                    if (is_numeric_token((int)tok[t])) c++;
+                }
+                s_count[j] = c;
+                if (c == 0) ok = 0;
+            }
+            if (n != ks[b]) ok = 0;
+        }
+        s_nlines = n;
+        pool_ok[b] = ok;
+        for (int j = 0; j < k_max; j++) {
+            int32_t* info = &pool_info[(b * k_max + j) * 3];
+            if (j < n) {
+                info[0] = s_start[j]; info[1] = s_end[j]; info[2] = s_count[j];
+            } else {
+                info[0] = 0; info[1] = 0; info[2] = 0;
+            }
+        }
+    }
+    __syncthreads();
+    int n = s_nlines;
+    for (int i = threadIdx.x; i < d; i += blockDim.x) {
+        for (int j = 0; j < k_max; j++) {
+            float* out = &option_pool[(b * k_max + j) * d + i];
+            if (j < n && s_count[j] > 0) {
+                float acc = 0.0f;
+                for (int t = s_start[j]; t < s_end[j]; t++) {
+                    if (is_numeric_token((int)tok[t]))
+                        acc += lnfinal[(b * T + t) * d + i];
+                }
+                *out = acc / (float)s_count[j];
+            } else {
+                *out = 0.0f;
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // CUDA kernels — backward pass (all deterministic: single writer per output
 // element, fixed-order accumulation; NO atomicAdd anywhere)
@@ -375,7 +508,10 @@ __global__ void head_forward_kernel(const float* lnfinal, const uint16_t* tokens
 
 // Head backward, weight gradient: dW[i,k] += sum_b dlogits[b,k] * h_b[i],
 // h_b = lnfinal[b, decide_pos[b], :]. Thread per (i,k); fixed order over b.
+// Experiment A: examples using the pooled readout (pool_ok[b]) do not
+// involve W_head and are skipped.
 __global__ void head_backward_dw_kernel(const float* lnfinal, const int32_t* decide_pos,
+                                        const int32_t* pool_ok,
                                         const float* dlogits, float* dW,
                                         int B, int T, int d, int k_max) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;  // over d * k_max
@@ -384,6 +520,7 @@ __global__ void head_backward_dw_kernel(const float* lnfinal, const int32_t* dec
     int k = idx % k_max;
     float acc = 0.0f;
     for (int b = 0; b < B; b++) {
+        if (pool_ok[b]) continue;
         int p = decide_pos[b];
         acc += dlogits[b * k_max + k] * lnfinal[(b * T + p) * d + i];
     }
@@ -393,12 +530,15 @@ __global__ void head_backward_dw_kernel(const float* lnfinal, const int32_t* dec
 // Head backward, input gradient: scatter g_b[i] = sum_k dlogits[b,k] * W[i,k]
 // into d_lnfinal at (b, decide_pos[b]). Thread per (b,i); decide_pos is unique
 // per b so every element has exactly one writer. d_lnfinal must be zeroed first.
+// Experiment A: pooled examples (pool_ok[b]) have no [DECIDE] path; skipped.
 __global__ void head_backward_dh_kernel(const float* W_head, const int32_t* decide_pos,
+                                        const int32_t* pool_ok,
                                         const float* dlogits, float* d_lnfinal,
                                         int B, int T, int d, int k_max) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;  // over B * d
     if (idx >= B * d) return;
     int b = idx / d;
+    if (pool_ok[b]) return;
     int i = idx % d;
     int p = decide_pos[b];
     float acc = 0.0f;
@@ -406,6 +546,59 @@ __global__ void head_backward_dh_kernel(const float* W_head, const int32_t* deci
         acc += dlogits[b * k_max + k] * W_head[i * k_max + k];
     }
     d_lnfinal[(b * T + p) * d + i] = acc;
+}
+
+// Experiment A, pooled-readout backward, utility-map gradient:
+//   dw_util[i] += sum_{b pooled} sum_{k<K} dlogits[b,k] * o_{b,k}[i]
+// Thread per i; fixed order over b then k; single writer per element.
+__global__ void option_pool_backward_dw_kernel(const float* option_pool,
+                                               const int32_t* pool_ok,
+                                               const int32_t* ks,
+                                               const float* dlogits,
+                                               float* dw_util,
+                                               int B, int d, int k_max) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= d) return;
+    float acc = 0.0f;
+    for (int b = 0; b < B; b++) {
+        if (!pool_ok[b]) continue;
+        int K = ks[b];
+        for (int k = 0; k < K; k++) {
+            acc += dlogits[b * k_max + k] * option_pool[(b * k_max + k) * d + i];
+        }
+    }
+    dw_util[i] += acc;
+}
+
+// Experiment A, pooled-readout backward, input gradient: scatter
+// g = dlogits[b,k] * w_util[i] / count back to every value-token position of
+// line k. Lines are disjoint spans, so each d_lnfinal element has exactly one
+// writer; the buffer is zeroed before the head backward. Fixed-order loop
+// over t ascending; no atomicAdd.
+__global__ void option_pool_backward_dh_kernel(const uint16_t* tokens,
+                                               const int32_t* pool_ok,
+                                               const int32_t* ks,
+                                               const int32_t* pool_info,
+                                               const float* dlogits,
+                                               const float* w_util,
+                                               float* d_lnfinal,
+                                               int B, int T, int d, int k_max) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;  // over B * k_max * d
+    if (idx >= B * k_max * d) return;
+    int i = idx % d;
+    int bk = idx / d;
+    int k = bk % k_max;
+    int b = bk / k_max;
+    if (!pool_ok[b] || k >= ks[b]) return;
+    const int32_t* info = &pool_info[(b * k_max + k) * 3];
+    int start = info[0], end = info[1], count = info[2];
+    if (count <= 0) return;
+    float g = dlogits[b * k_max + k] * w_util[i] / (float)count;
+    const uint16_t* tok = &tokens[b * T];
+    for (int t = start; t < end; t++) {
+        if (is_numeric_token((int)tok[t]))
+            d_lnfinal[(b * T + t) * d + i] += g;
+    }
 }
 
 // RMSNorm backward, input gradient only (weight gradient is the two-stage
@@ -829,6 +1022,7 @@ public:
     std::vector<int> off_ln1_, off_q_, off_k_, off_v_, off_out_;
     std::vector<int> off_ln2_, off_gate_, off_up_, off_down_;
     int off_ln_final_ = 0, off_head_ = 0;
+    int off_util_ = 0;  // experiment A: shared per-option utility map [d]
 
     // Capacity (buffers are sized for max_B_ x max_T_; grown on demand)
     int max_B_ = 0, max_T_ = 0, max_bt_ = 0;
@@ -860,6 +1054,10 @@ public:
           *d_ex_nll_ = nullptr, *d_ex_brier_ = nullptr;
     int32_t* d_decide_pos_ = nullptr;
     int32_t* d_found_ = nullptr;
+    // Experiment A: option pooling
+    float* d_option_pool_ = nullptr;  // [B, k_max, d] pooled option vectors
+    int32_t* d_pool_info_ = nullptr;   // [B, k_max, 3] (start, end, count)
+    int32_t* d_pool_ok_ = nullptr;     // [B] 1 = pooled readout, 0 = fallback
     // Inputs (device copies)
     uint16_t* d_tokens_ = nullptr;
     int32_t *d_lens_ = nullptr, *d_ks_ = nullptr;
@@ -896,6 +1094,9 @@ public:
         free_buf(d_x_final_); free_buf(d_dw_partials_);
         free_buf(d_logits_); free_buf(d_probs_head_); free_buf(d_dlogits_);
         free_buf(d_ex_nll_); free_buf(d_ex_brier_); free_buf(d_targets_);
+        free_buf(d_option_pool_);
+        if (d_pool_info_) { cudaFree(d_pool_info_); d_pool_info_ = nullptr; }
+        if (d_pool_ok_) { cudaFree(d_pool_ok_); d_pool_ok_ = nullptr; }
         for (auto& v : {&d_saved_xin_, &d_saved_ln1_, &d_saved_q_, &d_saved_k_,
                         &d_saved_v_, &d_saved_attn_out_, &d_saved_xmid_,
                         &d_saved_ln2_, &d_saved_gate_pre_, &d_saved_up_out_}) {
@@ -943,6 +1144,7 @@ public:
         //                gate/up [d, ff], down [ff, d]
         //   ln_final [d]
         //   head [d, k_max]
+        //   util [d]          (experiment A: shared per-option utility map)
         int off = 0;
         off_tok_emb_ = off; off += V * d;
         off_ln1_.resize(L); off_q_.resize(L); off_k_.resize(L); off_v_.resize(L);
@@ -961,6 +1163,7 @@ public:
         }
         off_ln_final_ = off; off += d;
         off_head_ = off; off += d * k_max;
+        off_util_ = off; off += d;  // experiment A: shared utility map [d]
         num_params = off;
 
         // Host-side initialization, fixed RNG draw order (deterministic).
@@ -989,6 +1192,8 @@ public:
         for (int i = 0; i < d; i++) host_params[off_ln_final_ + i] = 1.0f;
         for (int i = 0; i < d * k_max; i++)
             host_params[off_head_ + i] = rng.next_normal() * proj_std;
+        for (int i = 0; i < d; i++)  // experiment A: shared utility map
+            host_params[off_util_ + i] = rng.next_normal() * proj_std;
 
         allocate_buffer(d_params_, num_params);
         allocate_buffer(d_grads_, num_params);
@@ -1073,6 +1278,12 @@ public:
         CUDA_CHECK(cudaMalloc(&d_tokens_, (size_t)bt * sizeof(uint16_t)));
         CUDA_CHECK(cudaMalloc(&d_lens_, B * sizeof(int32_t)));
         CUDA_CHECK(cudaMalloc(&d_ks_, B * sizeof(int32_t)));
+        // Experiment A: option-pooling buffers
+        allocate_buffer(d_option_pool_, (size_t)B * k_max * d);
+        if (d_pool_info_) cudaFree(d_pool_info_);
+        if (d_pool_ok_) cudaFree(d_pool_ok_);
+        CUDA_CHECK(cudaMalloc(&d_pool_info_, (size_t)B * k_max * 3 * sizeof(int32_t)));
+        CUDA_CHECK(cudaMalloc(&d_pool_ok_, B * sizeof(int32_t)));
 
         // Per-layer saved activations (train mode)
         for (auto& v : {&d_saved_xin_, &d_saved_ln1_, &d_saved_q_, &d_saved_k_,
@@ -1314,10 +1525,16 @@ public:
                                        cudaMemcpyDeviceToDevice));
         }
 
-        // Readout head at the [DECIDE] position
+        // Experiment A: detect option lines and mean-pool value-token states
+        option_pool_kernel<<<B, 128>>>(d_tokens_, d_lens_, d_ks_, d_lnfinal_,
+                                       d_option_pool_, d_pool_info_, d_pool_ok_,
+                                       B, T, d, k_max);
+
+        // Readout head: pooled per-option utility map, [DECIDE] fallback
         head_forward_kernel<<<B, 128, smem_rmsnorm>>>(
             d_lnfinal_, d_tokens_, d_lens_, d_ks_, config.decide_id,
-            d_params_ + off_head_, d_targets_, config.brier_aux,
+            d_params_ + off_head_, d_option_pool_, d_pool_ok_,
+            d_params_ + off_util_, d_targets_, config.brier_aux,
             d_logits_, d_probs_head_, d_decide_pos_, d_found_,
             d_dlogits_, d_ex_nll_, d_ex_brier_, B, T, d, k_max,
             train_mode ? 1 : 0);
@@ -1345,11 +1562,18 @@ public:
         // --- Head backward ---
         CUDA_CHECK(cudaMemsetAsync(d_g_lnfinal_, 0, (size_t)bt * d * sizeof(float)));
         head_backward_dh_kernel<<<(B * d + 255) / 256, block256>>>(
-            d_params_ + off_head_, d_decide_pos_, d_dlogits_, d_g_lnfinal_,
-            B, T, d, k_max);
+            d_params_ + off_head_, d_decide_pos_, d_pool_ok_, d_dlogits_,
+            d_g_lnfinal_, B, T, d, k_max);
         head_backward_dw_kernel<<<(d * k_max + 255) / 256, block256>>>(
-            d_lnfinal_, d_decide_pos_, d_dlogits_, d_grads_ + off_head_,
-            B, T, d, k_max);
+            d_lnfinal_, d_decide_pos_, d_pool_ok_, d_dlogits_,
+            d_grads_ + off_head_, B, T, d, k_max);
+        // Experiment A: pooled-readout backward (value scatter + utility map)
+        option_pool_backward_dh_kernel<<<(B * k_max * d + 255) / 256, block256>>>(
+            d_tokens_, d_pool_ok_, d_ks_, d_pool_info_, d_dlogits_,
+            d_params_ + off_util_, d_g_lnfinal_, B, T, d, k_max);
+        option_pool_backward_dw_kernel<<<(d + 255) / 256, block256>>>(
+            d_option_pool_, d_pool_ok_, d_ks_, d_dlogits_,
+            d_grads_ + off_util_, B, d, k_max);
 
         // --- Final RMSNorm backward ---
         rmsnorm_backward_dx_kernel<<<grid_rmsnorm, block256, smem_rmsnorm_bwd>>>(
@@ -1613,7 +1837,7 @@ public:
             adamw_seg(off_ln1_[l], d);  // ln1 weight
             adamw_seg(off_ln2_[l], d);  // ln2 weight
         }
-        adamw_seg(off_ln_final_, num_params - off_ln_final_);  // ln_final + head
+        adamw_seg(off_ln_final_, num_params - off_ln_final_);  // ln_final + head + util (exp A)
 
         CUDA_CHECK(cudaDeviceSynchronize());
     }
