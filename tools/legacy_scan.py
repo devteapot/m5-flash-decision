@@ -232,6 +232,34 @@ RULES = [
                     "inconclusive (truncated/noise-band runs are inconclusive, "
                     "never evidence; the results log uses all five)"),
     },
+    {
+        "id": "train-time-budget-default",
+        "paths": ["src/train.cpp"],
+        "pattern": r"time_budget_sec\s*=\s*300",
+        "message": ("src/train.cpp must not default the training time budget to "
+                    "300 s; --time-budget is required explicitly (IC-9)"),
+    },
+    {
+        "id": "train-budget-validation-missing",
+        "paths": ["src/train.cpp"],
+        "pattern": r"time_budget_set",
+        "presence": True,
+        "message": ("src/train.cpp must track explicit --time-budget supply "
+                    "(time_budget_set) and reject missing/nonpositive values "
+                    "during argument parsing (IC-9)"),
+    },
+    {
+        "id": "v1-compat-api-reintroduced",
+        "paths": ["src/model.h", "src/model.cu", "src/train.cpp",
+                  "src/infer.cpp", "src/common.h"],
+        "pattern": (r"\b(?:loss_all|loss_action|num_tokens_all|num_tokens_action|"
+                    r"num_correct_action)\b|\bnum_params\s*\(\s*\)"
+                    r"|\.accuracy\b|->accuracy\b|(?:float|int|double)\s+accuracy\b"),
+        "message": ("removed v1 compatibility APIs must not return: BatchResult "
+                    "v1 fields (loss_all/loss_action/accuracy/num_tokens_*) or "
+                    "the ModelConfig num_params() method (IC-9); prose uses of "
+                    "the word 'accuracy' are not flagged"),
+    },
 ]
 
 

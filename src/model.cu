@@ -935,8 +935,9 @@ public:
             fail("decide_id out of range [0, vocab_size)");
         if (T > 65535) fail("max_seq_len > 65535 exceeds grid limits");
 
-        // Parameter layout (num_params computed here, per v2 model.h note;
-        // ModelConfig::num_params() still describes the old v1 architecture):
+        // Parameter layout (num_params is computed here in init() and exposed as
+        // the Model::num_params member; the old v1 config-side formula was
+        // removed from model.h, IC-9):
         //   tok_emb [V, d]
         //   per layer l: ln1 [d], q/k/v/out [d, d] each, ln2 [d],
         //                gate/up [d, ff], down [ff, d]

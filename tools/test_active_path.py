@@ -77,6 +77,122 @@ class ActivePathTest(unittest.TestCase):
         self.assertIn("FATAL_ERROR", cmake)
         self.assertNotIn("model_cpu", cmake)
 
+    # --- turn-8 active-code cleanup contracts (IC-9) -------------------------
+    def test_train_cpp_requires_explicit_budget(self):
+        src = (REPO / "src" / "train.cpp").read_text()
+        self.assertNotRegex(src, r"time_budget_sec\s*=\s*300")   # no 300 s default
+        self.assertIn("time_budget_set", src)                     # supply tracked
+        self.assertIn("--time-budget is required", src)           # clear error
+        self.assertIn("time_budget_sec <= 0", src)                # nonpositive rejected
+
+    def test_model_h_v1_compat_removed(self):
+        src = (REPO / "src" / "model.h").read_text()
+        for legacy in ("loss_all", "loss_action", "num_tokens_all",
+                       "num_tokens_action", "num_correct_action"):
+            self.assertNotIn(legacy, src)
+        self.assertNotRegex(src, r"\bnum_params\s*\(")            # method removed
+        self.assertNotRegex(src, r"\b(?:float|int|double)\s+accuracy\b")  # v1 field
+        self.assertNotIn("source compatibility", src)             # comment removed
+        for kept in ("float nll", "float brier", "int num_examples",
+                     "int num_params = 0"):                       # v2 semantics kept
+            self.assertIn(kept, src)
+
+    def test_model_cu_no_removed_api_refs(self):
+        src = (REPO / "src" / "model.cu").read_text()
+        self.assertNotRegex(src, r"\bnum_params\s*\(")
+        for legacy in ("loss_all", "loss_action", "num_tokens_all",
+                       "num_tokens_action", "num_correct_action"):
+            self.assertNotIn(legacy, src)
+
+    @unittest.skipUnless(shutil.which("g++"), "g++ not available")
+    def test_train_parse_args_behavioral(self):
+        """Compile a harness that includes src/train.cpp (main renamed) with a
+        create_model() stub and run the parse_args contract for real — no GPU
+        needed because the driver main is never called."""
+        harness = r'''
+#include <cstdio>
+#include <string>
+#include <vector>
+#define main train_driver_main
+#include "src/train.cpp"
+#undef main
+Model* create_model() { return nullptr; }  // stub; driver main is never called
+
+static int failures = 0;
+static void expect_throw(const char* name, std::vector<std::string> args) {
+    std::vector<char*> argv;
+    for (auto& s : args) argv.push_back(const_cast<char*>(s.c_str()));
+    TrainArgs a;
+    try {
+        parse_args((int)argv.size(), argv.data(), a);
+        std::printf("FAIL: %s did not throw\n", name);
+        failures++;
+    } catch (const std::exception& e) {
+        std::printf("ok: %s threw: %s\n", name, e.what());
+    }
+}
+static void expect_ok(const char* name, std::vector<std::string> args) {
+    std::vector<char*> argv;
+    for (auto& s : args) argv.push_back(const_cast<char*>(s.c_str()));
+    TrainArgs a;
+    try {
+        parse_args((int)argv.size(), argv.data(), a);
+    } catch (const std::exception& e) {
+        std::printf("FAIL: %s threw unexpectedly: %s\n", name, e.what());
+        failures++;
+    }
+}
+int main() {
+    expect_throw("missing --time-budget", {"train"});
+    expect_throw("zero budget", {"train", "--time-budget", "0"});
+    expect_throw("negative budget", {"train", "--time-budget", "-5"});
+    expect_throw("unknown arg still rejected",
+                 {"train", "--time-budget", "7200", "--bogus"});
+    expect_ok("canonical", {"train", "--time-budget", "7200",
+                            "--max-steps", "38400", "--seed", "42"});
+    {
+        std::vector<std::string> args = {"train", "--time-budget", "7200",
+                                         "--max-steps", "200", "--seed", "42"};
+        std::vector<char*> argv;
+        for (auto& s : args) argv.push_back(const_cast<char*>(s.c_str()));
+        TrainArgs a;
+        parse_args((int)argv.size(), argv.data(), a);
+        if (a.time_budget_sec != 7200.0 || !a.time_budget_set ||
+            a.max_steps != 200 || a.seed != 42) {
+            std::printf("FAIL: canonical values not stored correctly\n");
+            failures++;
+        } else {
+            std::printf("ok: canonical values stored (budget=%.1f set=%d steps=%d seed=%llu)\n",
+                        a.time_budget_sec, (int)a.time_budget_set, a.max_steps,
+                        (unsigned long long)a.seed);
+        }
+    }
+    {
+        TrainArgs a;  // default-constructed: must NOT carry a 300 s default
+        if (a.time_budget_sec == 300.0 || a.time_budget_set) {
+            std::printf("FAIL: default TrainArgs still carries a budget default\n");
+            failures++;
+        } else {
+            std::printf("ok: default TrainArgs has no budget default\n");
+        }
+    }
+    if (failures == 0) std::printf("PARSE_CONTRACT_OK\n");
+    return failures ? 1 : 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as td:
+            cpp = Path(td) / "harness.cpp"
+            cpp.write_text(harness)
+            exe = Path(td) / "harness"
+            comp = subprocess.run(
+                ["g++", "-std=c++17", "-I", str(REPO), "-o", str(exe), str(cpp)],
+                capture_output=True, text=True, timeout=300)
+            self.assertEqual(comp.returncode, 0, comp.stderr)
+            run = subprocess.run([str(exe)], capture_output=True, text=True,
+                                 timeout=60)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("PARSE_CONTRACT_OK", run.stdout)
+
     # --- runner file lists --------------------------------------------------
     def test_runner_file_lists_clean(self):
         for mod, attr in ((self.modal, "SEND_FILES"), (self.colab, "FILE_PATHS")):

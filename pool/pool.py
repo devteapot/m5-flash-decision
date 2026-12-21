@@ -52,6 +52,13 @@ def ensure_dirs():
     for d in (QUEUE, CLAIMED, DONE, LOGS):
         os.makedirs(d, exist_ok=True)
 
+# Metric regexes for parsing run logs. The gridworld-era keys (val_action_ce,
+# val_all_ce, acc) are kept ONLY as an explicit frozen-log compatibility
+# exception (docs/interface-changes.md IC-9): they let status/display parse
+# pre-pivot done/*.json records and old logs. They are NOT part of the active
+# v2 metric set (val_nll/val_brier/val_kl/val_acc/val_ece/latency_ms/num_steps)
+# and must not be used for new runs; display lines prefer v2 metrics with a
+# fallback to these keys for old records.
 METRIC_RES = {
     "val_nll": re.compile(r"^val_nll:\s+([\d.]+)", re.M),
     "val_brier": re.compile(r"^val_brier:\s+([\d.]+)", re.M),

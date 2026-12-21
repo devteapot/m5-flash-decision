@@ -58,6 +58,20 @@ def validate_args(parser, args):
         parser.error("CUDA is required: --gpu cpu is not supported")
 """
 
+CLEAN_TRAIN = """\
+// v2 training driver (IC-9: explicit budget required)
+struct TrainArgs {
+    double time_budget_sec = 0.0;  // no default
+    bool time_budget_set = false;
+};
+void parse_args(TrainArgs& args) {
+    if (!args.time_budget_set)
+        throw std::runtime_error("--time-budget is required (no default)");
+    if (args.time_budget_sec <= 0)
+        throw std::runtime_error("--time-budget must be > 0");
+}
+"""
+
 LEGACY_CMAKE = """\
 cmake_minimum_required(VERSION 3.18)
 project(fixture CXX)
@@ -121,7 +135,7 @@ class LegacyScanFixtureTest(unittest.TestCase):
         write(self.root, "program.md", CLEAN_PROGRAM)
         write(self.root, "CMakeLists.txt", CLEAN_CMAKE)
         write(self.root, "src/model.cu", "// plain CUDA model\n")
-        write(self.root, "src/train.cpp", "// v2 training driver\n")
+        write(self.root, "src/train.cpp", CLEAN_TRAIN)
         write(self.root, "src/infer.cpp", CLEAN_INFER)
         write(self.root, "colab_run.py", CLEAN_COLAB)
         write(self.root, "modal_run.py", 'parser.add_argument("--time-budget", type=float, default=None)\n')
@@ -463,6 +477,55 @@ class LegacyScanFixtureTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 1)
         rules = {f["rule"] for f in findings_of(proc)}
         self.assertIn("program-status-set-incomplete", rules)
+
+    def test_train_budget_rules(self):
+        self.make_clean_tree()
+        # 300 s default reintroduced -> finding
+        write(self.root, "src/train.cpp",
+              "struct TrainArgs { double time_budget_sec = 300.0;"
+              " bool time_budget_set = false; };\n")
+        proc = run_scan(self.root, "--json")
+        rules = {f["rule"] for f in findings_of(proc)}
+        self.assertIn("train-time-budget-default", rules)
+        # explicit-budget tracking removed -> presence finding
+        write(self.root, "src/train.cpp",
+              "struct TrainArgs { double time_budget_sec = 0.0; };\n")
+        proc = run_scan(self.root, "--json")
+        rules = {f["rule"] for f in findings_of(proc)}
+        self.assertIn("train-budget-validation-missing", rules)
+        self.assertNotIn("train-time-budget-default", rules)
+        # clean version -> no train rules fire
+        write(self.root, "src/train.cpp", CLEAN_TRAIN)
+        proc = run_scan(self.root, "--json")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+
+    def test_v1_compat_api_rule(self):
+        self.make_clean_tree()
+        # v1 BatchResult field reintroduced -> finding
+        write(self.root, "src/model.h",
+              "struct BatchResult { float loss_all = 0.0f; float nll = 0.0f; };\n")
+        proc = run_scan(self.root, "--json")
+        rules = {f["rule"] for f in findings_of(proc)}
+        self.assertIn("v1-compat-api-reintroduced", rules)
+        # v1 num_params() method reintroduced -> finding
+        write(self.root, "src/model.h",
+              "struct ModelConfig { int num_params() const { return 0; } };\n")
+        proc = run_scan(self.root, "--json")
+        rules = {f["rule"] for f in findings_of(proc)}
+        self.assertIn("v1-compat-api-reintroduced", rules)
+        # member-style accuracy field -> finding
+        write(self.root, "src/model.h",
+              "struct BatchResult { float accuracy = 0.0f; float nll = 0.0f; };\n")
+        proc = run_scan(self.root, "--json")
+        rules = {f["rule"] for f in findings_of(proc)}
+        self.assertIn("v1-compat-api-reintroduced", rules)
+        # prose use of the word 'accuracy' must NOT fire (member patterns only)
+        write(self.root, "src/model.h", "// clean v2 header\n")
+        write(self.root, "src/infer.cpp",
+              CLEAN_INFER + "// aggregate soft-target NLL and argmax accuracy.\n")
+        proc = run_scan(self.root, "--json")
+        rules = {f["rule"] for f in findings_of(proc)}
+        self.assertNotIn("v1-compat-api-reintroduced", rules)
 
 
 if __name__ == "__main__":

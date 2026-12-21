@@ -1,6 +1,6 @@
 #pragma once
 // model.h — model configuration and interface.
-// v2 (Jev-style): delta from v1 logged in docs/interface-changes.md (IC-1).
+// v2 (Jev-style): deltas from v1 logged in docs/interface-changes.md (IC-1, IC-9).
 
 #include "common.h"
 #include <utility>
@@ -22,37 +22,15 @@ struct ModelConfig {
 
     int d_head() const { return d_model / n_heads; }
 
-    // v1 gridworld formula (position embedding + LM head) no longer matches the
-    // v2 architecture. model.cu must compute its own parameter count in init()
-    // (token embedding [vocab, d] + encoder layers + final RMSNorm + readout
-    // head [d, k_max]) and assign it to Model::num_params. This method may be
-    // left unchanged; train.cpp reads model->num_params, not cfg.num_params().
-    int num_params() const {
-        int p = 0;
-        p += vocab_size * d_model;
-        p += max_seq_len * d_model;
-        for (int l = 0; l < n_layers; l++) {
-            p += d_model;
-            p += d_model * d_model * 4;
-            p += d_model;
-            p += d_model * d_ff * 3;
-        }
-        p += d_model;
-        p += d_model * vocab_size;
-        return p;
-    }
+    // Parameter count is computed by the model itself in init() (token embedding
+    // [vocab, d] + encoder layers + final RMSNorm + readout head [d, k_max]) and
+    // exposed as the Model::num_params member; train.cpp reads model->num_params.
+    // The old v1 config-side formula lived here and was removed (IC-9).
 };
 
-// Results from a training batch. v1 fields retained for source compatibility;
-// v2 fields are what train.cpp logs.
+// Results from a training batch (v2 fields; the unused v1 compatibility fields
+// were removed in docs/interface-changes.md IC-9).
 struct BatchResult {
-    float loss_all = 0.0f;
-    float loss_action = 0.0f;
-    float accuracy = 0.0f;
-    int num_tokens_all = 0;
-    int num_tokens_action = 0;
-    int num_correct_action = 0;
-    // v2:
     float nll = 0.0f;       // mean soft-target CE over examples in this batch
     float brier = 0.0f;     // mean sum_k (p_k - t_k)^2 over examples in this batch
     int num_examples = 0;   // examples in this batch

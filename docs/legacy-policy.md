@@ -57,7 +57,7 @@ The scanner skips these paths entirely:
 | `docs/interface-changes.md` | Append-only interface decision log (IC-1..IC-8); later entries supersede earlier ones, including IC-8's v2 infer restoration |
 | `m5-loop*/`, `worktrees/` | Old experiment worktrees — frozen experiment state; never rewrite |
 | `reviews/`, `swarm/`, `pool/queue/`, `pool/hold/`, `pool/claimed/`, `pool/done/`, `pool/logs/`, `pool/daemon.*`, `pool/agent-census.json` | Runtime state, not the main active path |
-| `build/`, `data/`, `checkpoint.bin`, `run.log`, `nohup.out`, `__pycache__/` | Gitignored build/data/runtime artifacts |
+| `.git/`, `node_modules/`, `build/`, `data/`, `checkpoint.bin`, `run.log`, `nohup.out`, `.nohup.out`, `__pycache__/`, `.agents/skills/modal/references/` | Git/dependency/build/data/runtime artifacts and cached provider references |
 | Git history itself | Never rewritten; deleted files remain recoverable there |
 
 Note: `results.tsv` and `results-jev.tsv` are currently **tracked** on this
@@ -94,6 +94,9 @@ decision; until then, treat them as append-only evidence either way.
 | `colab-cuda-required-missing` | `colab_run.py` lacking a `CUDA is required` rejection | GPU-less Colab sessions must be refused with a clear error (CUDA-only build) |
 | `cpu-fallback-doc` | runners containing `CPU reference` / `CPU runtimes` / `cpu fallback` (case-insensitive) | Runner docs must not describe a CPU fallback |
 | `program-status-set-incomplete` | `program.md` output-format instructions lacking any of `keep` / `discard` / `crash` / `diagnostic` / `inconclusive` near `Status is one of` | The active verdict vocabulary must stay complete; truncated and noise-band runs are inconclusive |
+| `train-time-budget-default` | `src/train.cpp` containing `time_budget_sec = 300` | The pre-pivot 300 s train default must not return; `--time-budget` is required explicitly (IC-9) |
+| `train-budget-validation-missing` | `src/train.cpp` lacking `time_budget_set` | train must track explicit budget supply and reject missing/nonpositive values during parsing (IC-9) |
+| `v1-compat-api-reintroduced` | active `src/*` containing v1 `BatchResult` fields (`loss_all`, `loss_action`, `num_tokens_*`, member `accuracy`) or a `num_params()` method call | Removed v1 compatibility APIs must not return (IC-9); prose uses of the word "accuracy" are not flagged |
 
 Usage:
 
@@ -193,30 +196,56 @@ The scanner is read-only: it never writes to the scanned tree (verified by
   session. Hermetic tests prove zero CLI calls on rejection and unchanged
   normal GPU flow.
 
-## 6. Known remaining items (as of turn 4 + remote verification, 2026-12-21)
+### Turns 5–8 (guard scheduling, allowlist alignment, active-code cleanup)
+
+- **Persistent guard:** the `legacy-guard` cron loop (schedule `6e5603ee`,
+  900 s) was scheduled with manager authorization; see section 7.
+- **Allowlist alignment (turns 6–7):** `pool/hold/` added to walk-mode
+  exclusions; root-level `results*.tsv` and `pool/daemon.*` wildcards
+  implemented via a shared `_is_runtime_file()` helper so the tracked and walk
+  enumeration paths share one file-level decision (`_is_allowlisted` final
+  loop; walk prunes directories only). Hermetic tests cover held-job JSONs,
+  root results archives, `pool/daemon.lock`, and nested `src/results-*.tsv`
+  (which stays active) in both modes, including a real temp git repo for the
+  tracked path.
+- **Active-code cleanup (turn 8, IC-9):** `src/train.cpp` lost its internal
+  `time_budget_sec = 300.0` default — `--time-budget` is now required for every
+  direct invocation (`time_budget_set` tracking + clear parse errors for
+  missing/nonpositive values; verified by a compiled `parse_args` behavioral
+  harness, no GPU needed). `src/model.h` lost the unused v1
+  `ModelConfig::num_params()` formula and the unused v1 `BatchResult`
+  compatibility fields (v2 `nll`/`brier`/`num_examples` and the
+  `Model::num_params` member semantics unchanged; re-grep proves zero
+  references remain). `src/model.cu` received COMMENT-ONLY updates (init
+  parameter-layout comment no longer references the removed formula;
+  comment-only diff proof: all 1429 non-comment lines byte-identical to HEAD).
+  `pool/pool.py` gridworld metric regexes kept ONLY as an explicit frozen-log
+  compatibility exception (comment-marked). New scanner rules:
+  `train-time-budget-default`, `train-budget-validation-missing`,
+  `v1-compat-api-reintroduced`. Manager remote verification COMPLETED: Modal
+  run tags `20261221-132425-a9cfea` (200-step training) and
+  `20261221-132526-125c64` (8-example inference) reproduced every required
+  metric exactly, with exit 0 and volume saving disabled (see IC-9).
+
+## 6. Known remaining items (as of turn 8, 2026-12-21)
 
 `python3 tools/legacy_scan.py --once` exits **0 with zero findings** on the
-tracked main active path (and in `--all-files` audit mode). Remaining items
-are outside the scanner's pattern scope or outside this role's edit scope:
+tracked main active path (and in `--all-files` audit mode). Remaining items:
 
 - `build/` — stale local gridworld-era CPU-fallback build artifacts (see
   section 5); recommend deleting or rebuilding on a CUDA machine. Not touched
   by this role.
 - `results.tsv` / `results-jev.tsv` are tracked despite `.gitignore` listing
   them — manager decision re `git rm --cached` (docs now state reality).
-- `src/train.cpp` still has an internal `time_budget_sec = 300.0` default
-  (do-not-edit file); harmless now that every runner requires an explicit
-  `--time-budget`, but worth aligning when train.cpp is next owned.
-- `pool/pool.py` METRIC_RES retains the old gridworld metric regexes
-  (`val_action_ce`, `acc`, ...) so pre-pivot `done/` records and logs still
-  parse; display lines prefer v2 metrics with fallback. Judgment call:
-  kept for backward compatibility with frozen logs.
-- **Remote CUDA verification COMPLETED** on Modal T4: build-only run tag
-  `20261221-130708-14a92f` compiled and linked both `train` and `infer` with
-  exit 0 and no checkpoint transfer; infer run tag `20261221-130739-4a756a`
-  loaded checkpoint sha256 `0a73ddf225fdfcba1c2820babb7c5276c0260fadda46c7db6af4b8ab08af3e23`,
-  ran 8 val examples with exit 0, `infer_nll=0.543579`, and
-  `infer_acc=0.875000`. See `docs/interface-changes.md` IC-8 for full evidence.
+- `pool/pool.py` METRIC_RES keeps the gridworld-era regexes (`val_action_ce`,
+  `val_all_ce`, `acc`) ONLY as an explicit frozen-log compatibility exception
+  (comment-marked in code, IC-9): they parse pre-pivot `done/` records and old
+  logs; display lines prefer v2 metrics with fallback. Not to be used for new
+  runs; not removed in the turn-8 pass per manager instruction.
+- **Policy/allowlist alignment:** no known mismatches remain. §2 explicitly
+  limits the `results*.tsv` exemption to root level (nested files with similar
+  names stay active), and the runtime/dependency exclusions listed there match
+  the scanner's tracked and walk-mode behavior.
 
 ## 7. Recurring enforcement
 

@@ -13,6 +13,10 @@
 //       val_ece   equal-mass-binned ECE vs sampled outcomes (lower better)
 //   - batch-1 latency benchmark, 100 timed iterations -> latency_ms
 //   - keeps the original CLI args; prints grep-able autoresearch-format lines.
+//   - --time-budget is REQUIRED (no default, IC-9): parse_args tracks whether
+//     the flag was supplied and rejects missing or nonpositive values with a
+//     clear error. All runners pass it explicitly, so canonical runs are
+//     unchanged.
 //
 // REQUIRES the Jev-style model interface (MODEL_INTERFACE_JEV_V2).
 // The exact minimal model.h / model.cu changes are specified in
@@ -41,7 +45,8 @@ constexpr double kLogClamp = 1e-12;  // probability floor for log()
 struct TrainArgs {
     std::string data_dir = "data";
     std::string output_path = "checkpoint.bin";
-    double time_budget_sec = 300.0;
+    double time_budget_sec = 0.0;  // REQUIRED: --time-budget must be supplied explicitly (no default, IC-9)
+    bool time_budget_set = false;   // tracks whether --time-budget was supplied
     int batch_size = 16;
     int seq_len = 0;  // 0 = use MAX_SEQ_LEN from meta.json
     float lr = 3e-4f;
@@ -70,7 +75,10 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         };
         if (a == "--data") args.data_dir = next();
         else if (a == "--output") args.output_path = next();
-        else if (a == "--time-budget") args.time_budget_sec = std::stod(next());
+        else if (a == "--time-budget") {
+            args.time_budget_sec = std::stod(next());
+            args.time_budget_set = true;
+        }
         else if (a == "--batch-size") args.batch_size = std::stoi(next());
         else if (a == "--seq-len") args.seq_len = std::stoi(next());
         else if (a == "--lr") args.lr = std::stof(next());
@@ -86,6 +94,10 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         else if (a == "--fit-temperature") args.fit_temperature = true;
         else throw std::runtime_error("unknown arg: " + a);
     }
+    if (!args.time_budget_set)
+        throw std::runtime_error("--time-budget is required (no default); canonical: --time-budget 7200 --max-steps 38400");
+    if (args.time_budget_sec <= 0)
+        throw std::runtime_error("--time-budget must be > 0");
     if (args.batch_size < 1) throw std::runtime_error("--batch-size must be >= 1");
     if (args.seq_len < 0) throw std::runtime_error("--seq-len must be >= 0");
     if (args.brier_aux < 0.0f) throw std::runtime_error("--brier-aux must be >= 0");

@@ -542,3 +542,50 @@ names the spec section affected, the gap, and the needed change.
   `0a73ddf225fdfcba1c2820babb7c5276c0260fadda46c7db6af4b8ab08af3e23`,
   and completed 8 fixed-order val examples with REMOTE_EXIT_CODE=0,
   `infer_nll=0.543579`, `infer_acc=0.875000` (7/8 argmax agreements).
+
+## IC-9: active-code legacy cleanup — explicit train budget, v1 compat removal (2026-12-21)
+
+- Owner: legacy-prevention operations role (manager-authorized scope expansion,
+  turn 8; major cleanup committed at d8a1742 before this entry). Append-only;
+  all entries above are untouched history.
+- src/train.cpp: removed the internal `time_budget_sec = 300.0` legacy default.
+  `--time-budget` is now REQUIRED for every direct train invocation: parse_args
+  tracks supply via `time_budget_set` and throws a clear error when the flag is
+  missing ("--time-budget is required (no default); canonical: --time-budget
+  7200 --max-steps 38400") or nonpositive ("--time-budget must be > 0"). All
+  runners already pass it explicitly, so canonical behavior is unchanged.
+- src/model.h: removed the unused v1 `ModelConfig::num_params()` formula and
+  the unused v1 `BatchResult` compatibility fields (loss_all, loss_action,
+  accuracy, num_tokens_all, num_tokens_action, num_correct_action) plus the
+  "retained for source compatibility" comments. v2 fields (nll, brier,
+  num_examples) and the `Model::num_params` member semantics are unchanged.
+  Re-grep of the active src tree proves zero references to the removed
+  identifiers remain (verified before and after removal).
+- src/model.cu: COMMENT-ONLY update — the init parameter-layout comment no
+  longer references the removed config-side num_params() formula; it now states
+  num_params is self-computed in init() and exposed as the Model::num_params
+  member. NO functional change: comment-only diff proof shows all 1429
+  non-comment lines byte-identical to HEAD and every changed diff line is a
+  // comment. Pre-edit blob a014269877692b04f2556a1eadcdcf0ba8573a61 was
+  byte-identical to determinism baseline fd5b24d and canonical 3244573
+  (manager-verified).
+- pool/pool.py: gridworld-era metric regexes (val_action_ce, val_all_ce, acc)
+  kept ONLY as an explicit frozen-log compatibility exception (comment-marked
+  in code); not removed in this pass per manager instruction; display lines
+  prefer v2 metrics with fallback to the old keys for old records.
+- Scanner/enforcement: new rules `train-time-budget-default`,
+  `train-budget-validation-missing`, `v1-compat-api-reintroduced` with fixture
+  tests; test_active_path.py gained source-contract tests (train.cpp explicit
+  budget, model.h v1 removal with v2 fields kept, model.cu no removed-API refs)
+  and a compiled parse_args behavioral harness (g++, no GPU): missing/zero/
+  negative budgets throw clear errors, unknown args still rejected, canonical
+  values stored, default TrainArgs carries no 300 s default.
+- Manager remote verification COMPLETED (Modal T4, volume saving disabled):
+  training run tag `20261221-132425-a9cfea` reproduced the determinism baseline
+  EXACTLY on val_nll=1.533043, val_brier=0.373254, val_kl=0.838994,
+  val_acc=0.251400, val_ece=0.037069, and num_steps=200, with
+  REMOTE_EXIT_CODE=0 (latency 1.536 ms; latency was not a comparison gate).
+  Inference run tag `20261221-132526-125c64` then reproduced infer_nll=0.543579
+  and infer_acc=0.875000 exactly on the same 8 validation examples, also with
+  REMOTE_EXIT_CODE=0. Thus the explicit-budget validation, v1 compatibility
+  removals, and comment-only model.cu edit are verified behavior-preserving.
