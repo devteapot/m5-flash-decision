@@ -203,3 +203,45 @@ but BLOCKED (no deploy, no claims, no retirement of pins). Lead has asked
 the user to choose: revert 14f1f34 now (recommended given the checkpoint
 break) vs keep-landed-but-blocked while closure evidence (CUDA build + det
 + checkpoint migration, requires GPU spend and an nvcc machine) is gathered.
+### IC-15 ADDENDUM v3 (2026-12-21 23:42:30Z, append-only): reviewer c23abad verification + STAND-quarantined recommendation + binding confirmation spec
+
+Reviewer re-verified c23abad (message received 23:44Z): shared arm blobs
+and the 86-file drift accurate; src remains fc8d49e; UNVALIDATED status
+correct. Lead re-verified first-hand 23:41Z: a8eee29..14f1f34 = 86 files
++18322/-2863; a8eee29..a3a259d = 86 files +18335/-2863 (delta of 13 =
+IC-15 docs + L155 row added at the a3a259d tip); model.cu blob
+fc8d49ef2748d5b133099e33c6bc9179f3b3e42f identical at 14f1f34, a3a259d,
+and this tip.
+
+Reviewer recommendation on record: STAND 14f1f34 only as a quarantined
+internal/unvalidated change, NOT revert now — the mechanical merge is
+patch-id clean, the live daemon is untouched, pins are held, and pod-data
+already rebased. Revert if prompt confirmation is not authorized.
+Explicitly NOT closure or validation.
+
+Reviewer listed four remaining corrections; all four are already appended
+in ADDENDUM v2 above (items 1, 3, 4, 5: numstat +235/-11; checkpoint
++128 floats with old 4,285,952 B vs new 4,286,464 B strict-load break;
+model.h:54-55 stale DECIDE-only contract; verify_gemA_detection.py
+hardcoded data and never reads model.cu). Recorded here so the request is
+answered against tip 2a6cdd4, not c23abad.
+
+CONFIRMATION SPEC (binding per reviewer, required before any
+closure/validation claim): (a) reviewer design GO first; (b) exact
+promoted tree; (c) MORE THAN ONE 200-step run — two same-seed/config
+Modal runs bit-identical to each other AND to the existing TREAT anchor
+on all 5 val metrics (anchor nll 0.780939, det pair c4e494a3/59b01431 on
+a8eee29); (d) full build including infer; (e) new-checkpoint save/load
+PLUS old-checkpoint fail/migration evidence; (f) fingerprints + raw logs.
+NO FIRE authorized — lead has staged and fired nothing.
+
+Loop14c status: PAUSED per user word received 23:41Z (widget answer
+"Pause loop14c"); hash-GO request withdrawn; no det gates, no fulls, no
+spend; branch rig/pod-model-loop14c2 @ dd694c5 stays committed; staged
+scripts in /tmp remain unfired. Resume only on the user own word.
+
+User decision on 14f1f34: STILL PENDING (asked 23:33Z, 23:35Z, 23:42Z).
+Positions on record: lead recommendation REVERT (append-only, zero
+spend, checkpoint break unresolved); reviewer recommendation
+STAND-quarantined with revert-if-prompt-confirmation-not-authorized.
+All pins held; no deploy; no retirement; no claims.
