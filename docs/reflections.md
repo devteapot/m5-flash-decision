@@ -799,3 +799,42 @@ Swarm reshape decision:
   under audit. Roster/census updates accompany the next verified integration
   commit; no experiment queue/hold state changes are authorized by this
   reflection.
+
+## Integration protocol-wording addendum (2026-12-21, manager: main agent)
+
+Accepted:
+
+1. New ledger rows must be checked against the **current** protocol, not an
+   agent's remembered HEAD. Loop13-B row L118 cited `2087064` and the retired
+   ~0.03 band even though its n=1 diagnostic verdict was correct -> append a
+   current-protocol clarification and add a pre-append current-protocol check
+   to `program.md` step 9. Frozen wording is clarified, never rewritten.
+2. Independent review must cover evidence status as well as arithmetic. The
+   docs audits caught ignored-evidence dependencies, false "landed/public"
+   claims, stale protocol mirrors, and cross-file dependencies that arithmetic
+   review alone missed -> publish only dependency-complete documentation units
+   after content and citation re-review.
+3. Automated performance claims need a pre-registered distributional guard,
+   not only a mean delta -> ab-harness N1 median/sign-consistency requirement
+   before IC-12 or any live run.
+
+Rejected:
+
+- Editing frozen ledger rows to remove stale wording, treating a clean local
+  test run as proof for an external clone, or publishing one side of a
+  cross-linked documentation pair while its references are still unlanded.
+- Inferring provider from a commit cell, worker slot, or frozen description
+  after log-level corrections exist; commit cells are not unique job IDs.
+
+Backlog:
+
+- Add an epoch-aware validator lint with fixtures for stale protocol HEAD /
+  retired noise-band / same-worker wording in newly appended rows; historical
+  rows remain frozen and require explicit clarification rather than a global
+  rewrite.
+- Publish the NumPy version and per-file SHA-256/byte manifest needed for
+  independent exact `data/` regeneration; until then record the limitation.
+- Keep complete artifact hash manifests with every frozen review snapshot.
+
+Swarm reshape: no new role. The existing integrator receives the current-
+protocol append template; reviewers remain event-driven on stable hashes.

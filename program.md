@@ -117,7 +117,11 @@ LOOP FOREVER:
    queue labels alone are not provenance. For multi-seed runs, report the mean
    and standard deviation across seeds. Before appending a raw landing row, cross-check every cell
    against the done JSON and log by the embedded primary job ID, never by row
-   position or by reference IDs mentioned in a paired description. If a frozen
+   position or by reference IDs mentioned in a paired description. Before
+   appending, read the current protocol and reflections: never present `2087064`
+   as current or use the retired ~0.03 noise-band / same-worker latency wording
+   as a gate. If a frozen row contains stale protocol wording, append a
+   clarification naming the current rule; never rewrite history. If a frozen
    row is wrong, append a diagnostic correction naming that job ID and the exact
    field; never rewrite history.
 10. Advance the branch only when the evaluation protocol's KEEP gate is met.
