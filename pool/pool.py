@@ -12,9 +12,14 @@ Usage:
   python3 pool/pool.py status                     # queue / claimed / done
   python3 pool/pool.py stop                       # stop the daemon
 
-Job options: --provider any|colab|modal, --gpu T4, --time-budget 300,
-             --extra "--batch-size 32" (extra args passed to the runner;
-             e.g. --extra "--seed 7" for paired-seed protocol)
+Job options: --provider any|colab|modal, --gpu T4, --time-budget SECONDS
+             (REQUIRED — no default; canonical: 7200), --extra "ARGS"
+             (extra args passed to the runner; canonical:
+             --extra "--max-steps 38400 --seed 42")
+
+Example (canonical training submission):
+  python3 pool/pool.py submit --worktree . --desc "baseline" \
+      --time-budget 7200 --extra "--max-steps 38400 --seed 42"
 
 Results land in pool/done/<id>.json with parsed metrics; full logs in
 pool/logs/<id>.log. Queue state lives in pool/{queue,claimed,done}.
@@ -37,8 +42,15 @@ DONE = os.path.join(POOL_DIR, "done")
 LOGS = os.path.join(POOL_DIR, "logs")
 DAEMON_PID = os.path.join(POOL_DIR, "daemon.pid")
 
-for d in (QUEUE, CLAIMED, DONE, LOGS):
-    os.makedirs(d, exist_ok=True)
+
+def ensure_dirs():
+    """Create the queue state directories on demand.
+
+    Deliberately NOT run at import time, so importing this module (tests,
+    inspection) has no side effects on real queue state.
+    """
+    for d in (QUEUE, CLAIMED, DONE, LOGS):
+        os.makedirs(d, exist_ok=True)
 
 METRIC_RES = {
     "val_nll": re.compile(r"^val_nll:\s+([\d.]+)", re.M),
@@ -63,6 +75,7 @@ def log(msg):
 
 
 def submit(args):
+    ensure_dirs()
     job = {
         "id": uuid.uuid4().hex[:8],
         "worktree": os.path.abspath(args.worktree),
@@ -97,6 +110,7 @@ def parse_metrics(log_path):
 
 def run_job(job, worker_id):
     """Execute one job to completion. Returns the result dict."""
+    ensure_dirs()
     jid = job["id"]
     log_path = os.path.join(LOGS, jid + ".log")
     wt = job["worktree"]
@@ -144,13 +158,14 @@ def run_job(job, worker_id):
         json.dump(result, f, indent=2)
     m = result["metrics"]
     log(f"[{worker_id}] job {jid} done in {elapsed:.0f}s: "
-        f"val_action_ce={m.get('val_action_ce')} acc={m.get('acc')} "
+        f"val_nll={m.get('val_nll')} val_acc={m.get('val_acc')} "
         f"steps={m.get('num_steps')} exit={m.get('exit_code')}")
     return result
 
 
 def worker_loop(worker_id, provider, stop_flag):
     """Claim and run jobs until stopped. provider 'any' takes everything."""
+    ensure_dirs()
     my_claimed = os.path.join(CLAIMED, worker_id)
     os.makedirs(my_claimed, exist_ok=True)
     while not stop_flag.is_set():
@@ -195,6 +210,7 @@ def worker_loop(worker_id, provider, stop_flag):
 
 
 def cmd_daemon(args):
+    ensure_dirs()
     with open(DAEMON_PID, "w") as f:
         f.write(str(os.getpid()))
     # requeue stale claims from a previous daemon life
@@ -238,6 +254,8 @@ def cmd_add_worker(args):
 
 
 def cmd_status(_args):
+    ensure_dirs()
+
     def show(d, label):
         files = sorted(f for f in os.listdir(d) if f.endswith(".json"))
         print(f"{label} ({len(files)}):")
@@ -247,8 +265,12 @@ def cmd_status(_args):
                 with open(path) as f:
                     r = json.load(f)
                 m = r.get("metrics", {})
+                # v2 metrics; fall back to the old gridworld keys so
+                # pre-pivot done/ records still display.
+                nll = m.get("val_nll", m.get("val_action_ce"))
+                acc = m.get("val_acc", m.get("acc"))
                 print(f"  {r['id']} [{r.get('worker','?')}] {r.get('desc','')[:60]} "
-                      f"-> val_action_ce={m.get('val_action_ce')} acc={m.get('acc')} "
+                      f"-> val_nll={nll} val_acc={acc} "
                       f"steps={m.get('num_steps')} commit={r.get('commit','?')}")
             else:
                 with open(path) as f:
@@ -275,7 +297,7 @@ def cmd_stop(_args):
         print(f"no running daemon: {e}")
 
 
-def main():
+def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
     sub = p.add_subparsers(dest="cmd", required=True)
@@ -285,7 +307,9 @@ def main():
     s.add_argument("--desc", required=True)
     s.add_argument("--provider", default="any", choices=["any", "colab", "modal"])
     s.add_argument("--gpu", default="T4")
-    s.add_argument("--time-budget", type=float, default=300.0)
+    s.add_argument("--time-budget", type=float, required=True,
+                   help="Training time budget in seconds (REQUIRED, no default; "
+                        "canonical: 7200 with --extra \"--max-steps 38400 --seed 42\")")
     s.add_argument("--extra", default="")
     s.set_defaults(fn=submit)
 
@@ -304,7 +328,11 @@ def main():
     sp = sub.add_parser("stop")
     sp.set_defaults(fn=cmd_stop)
 
-    args = p.parse_args()
+    return p
+
+
+def main():
+    args = build_parser().parse_args()
     args.fn(args)
 
 

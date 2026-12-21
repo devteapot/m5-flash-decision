@@ -1,8 +1,12 @@
-# Implementation spec: Jev-style decision model (v1)
+# Implementation spec: Jev-style decision model (v2, current)
 
-Authoritative interface contract for the pivot implementation. All agents read this
-file before touching code. Design rationale: docs/pivot-jev-style.md + scout briefs
-(scratchpad scout-brief-*.md). User confirmed pivot.
+Authoritative interface contract for the Jev-style decision model. All agents read
+this file before touching code. Design rationale: docs/pivot-jev-style.md + scout
+briefs (docs/research/scout-brief-*.md). User confirmed pivot; the v2 stack
+described here is IMPLEMENTED and current (integration history:
+docs/interface-changes.md IC-1..IC-8). Section 7 describes the current build,
+runners, and inference interface. Pre-integration framing remaining in sections
+2/5/6 is marked as history where it appears.
 
 ## 1. Dataset format (prepare.py output, in data/)
 
@@ -44,9 +48,11 @@ Splits: 50,000 train examples (seed 42), 5,000 val (seed 123), 5,000 calibration
 (split `cal`, seed 456, for temperature scaling / conformal). Same files with `cal_`
 prefix.
 
-## 2. Model changes (src/model.cu — the big rewrite)
+## 2. Model architecture (src/model.cu — implemented in v2)
 
-Current model.cu is a causal decoder LM for gridworld. New target:
+History: the pre-pivot model.cu was a causal decoder LM for the gridworld
+target; it was replaced during integration (docs/interface-changes.md
+IC-1..IC-3). The current model.cu implements the v2 target:
 - BIDIRECTIONAL encoder: remove the causal mask in attention (all positions attend
   to all positions within the valid length; padding still masked).
 - Replace learned position embeddings with RoPE (rotary embeddings applied to q/k
@@ -60,8 +66,10 @@ Current model.cu is a causal decoder LM for gridworld. New target:
   New parameters: head weight [d_model, K_MAX] (+ optional bias — spec says no
   biases; keep none). Extend num_params/offsets inside model.cu only (model.h is
   fixed; compute num_params = cfg-based count + head params in init()).
-- Keep: Muon+AdamW hybrid optimizer (muon_lr 0.0025, Muon-matrices wd 0.5, AdamW
-  lr 3e-4 wd 0.1 — gridworld-proven constants; retune later on the new task).
+- Keep: Muon+AdamW hybrid optimizer (started from gridworld-proven constants
+  muon_lr 0.0025 / Muon-matrices wd 0.5 / AdamW lr 3e-4 wd 0.1; since retuned on
+  this task — canonical muon_lr 0.00125 at the 38400-step budget, see
+  program.md Rules).
 - DETERMINISTIC REDUCTIONS FIRST: replace every atomicAdd accumulation in backward
   kernels (rmsnorm dw, embed backward, attn backward d_k/d_v, cross-entropy
   accumulators) with deterministic fixed-order reduction (per-block shared-memory
@@ -91,18 +99,21 @@ Current model.cu is a causal decoder LM for gridworld. New target:
 - Deterministic kernels are a PREREQUISITE. Verify: two identical runs same seed
   produce bit-identical val_nll. If not, run compute-sanitizer racecheck and fix.
 - Every experiment: >= 3 paired seeds minimum (10 when comparing close variants);
-  report mean +- std in results.tsv description. Single-run deltas < 0.05 NLL are noise.
-- Log seed, config, commit, GPU model per run (results.tsv description column).
+  report mean +- std in results-jev.tsv description. Single-run deltas < 0.05 NLL are noise.
+- Log seed, config, commit, GPU model per run (results-jev.tsv description column).
+- Canonical budget (adopted 2026-12-21; supersedes any seconds-based budget):
+  submit every run as --max-steps 38400 --time-budget 7200 (safety cap) and
+  compare only runs with identical step counts.
 
 ## 5. File-by-file tasks
 
 - prepare.py: FULL REWRITE per section 1 (agent impl-data). Keep CLI: no args needed;
   writes data/. Print split sizes and a sample example for sanity.
-- src/model.cu: changes per section 2 (agent impl-model). The gridworld embedding/
-  LM-head parameter layout is replaced by: token embedding [vocab, d], RoPE (no
-  params), encoder layers, final RMSNorm, readout head [d, K_MAX]. vocab_size and
-  MAX_SEQ_LEN now come from data/meta.json — train.cpp must read meta.json and pass
-  them into ModelConfig (agent impl-train coordinates with impl-model on this).
+- src/model.cu: implemented per section 2 (agent impl-model). The gridworld
+  embedding/LM-head parameter layout was replaced by: token embedding [vocab, d],
+  RoPE (no params), encoder layers, final RMSNorm, readout head [d, K_MAX].
+  vocab_size and MAX_SEQ_LEN come from data/meta.json — train.cpp reads meta.json
+  and passes them into ModelConfig.
 - src/train.cpp: read meta.json; new loss/metrics per section 3; latency benchmark;
   keep CLI args (time-budget, batch-size, seq-len, d-model, n-heads, n-layers, d-ff,
   lr, seed, data, output). (agent impl-train)
@@ -110,13 +121,13 @@ Current model.cu is a causal decoder LM for gridworld. New target:
   everything inside model.cu/train.cpp. common.h Dataset loader must read the new
   file formats (uint16 tokens, float32 targets, k arrays) — agent impl-train owns
   common.h changes; impl-model must not change common.h.
-- program.md: FULL REWRITE for the new target (agent impl-docs): new goal (lowest
-  val_nll, improve all metrics), new metrics list, new idea queue (architecture
-  sweeps, calibration methods, latency work), keep the loop mechanics (edit only
-  src/model.cu, fixed budget, results.tsv, keep/discard, NEVER STOP).
+- program.md: rewritten for the new target (agent impl-docs): goal (lowest
+  val_nll, improve all metrics), metrics list, idea queue (architecture
+  sweeps, calibration methods, latency work), loop mechanics (edit only
+  src/model.cu, canonical step budget, results-jev.tsv, keep/discard, NEVER STOP).
 - README.md: update to the new target (agent impl-docs).
-- results.tsv: START A NEW FILE results-jev.tsv for the new target (keep the
-  gridworld results.tsv as history). Header:
+- results.tsv: DONE during integration — results-jev.tsv was started for the new
+  target (gridworld results.tsv kept as frozen history). Header:
   commit	val_nll	val_brier	val_kl	val_acc	val_ece	latency_ms	steps	status	description
 
 ## 6. Coordination rules
@@ -127,10 +138,48 @@ Current model.cu is a causal decoder LM for gridworld. New target:
 - impl-docs owns program.md + README.md.
 - Interface contract = this file. If an agent needs an interface change, it must
   record it in docs/interface-changes.md (new file) instead of silently diverging.
-- Build/verify locally on CPU where possible: model_cpu.cpp is gridworld-specific;
-  impl-model may add a CPU reference path for the new architecture inside model.cu
-  guarded by #ifndef __CUDACC__ OR provide a small python reference for the head
-  math. GPU verification happens via the pool (modal_run.py / colab_run.py ship
-  whatever is in the worktree).
-- First milestone: prepare.py runs locally and produces data/ + a printed sample;
-  model+train build on GPU via one pool job from a worktree and print all metrics.
+- Build is CUDA-only: CMake requires nvcc and fails configure with a clear error
+  when it is absent (no CPU model exists for the current target; the pre-pivot
+  gridworld CPU reference was removed — see docs/legacy-policy.md). Verification
+  happens on GPU via the pool (modal_run.py / colab_run.py ship whatever is in
+  the worktree). Training runs require an explicit --time-budget (canonical:
+  --time-budget 7200 --max-steps 38400); --build-only and --infer need none.
+  See section 7 for the current build/runner/inference interface.
+- First milestone (done during integration): prepare.py runs locally and produces
+  data/ + a printed sample; model+train build on GPU via pool jobs and print all
+  metrics.
+
+## 7. Current build, runners, and inference interface (v2, post-integration)
+
+Added 2026-12-21 (docs/interface-changes.md IC-8). This section is the current
+contract; sections 2/5/6 above retain pre-integration framing marked as history.
+
+- Build (CMakeLists.txt): CUDA-only. `model_impl` is built solely from
+  src/model.cu; `train` (src/train.cpp) and `infer` (src/infer.cpp) both link
+  it and include src/. Configure fails with FATAL_ERROR when nvcc is absent —
+  never a silent fallback to a different model.
+- src/infer.cpp (v2 inference driver): CLI `--data DIR --checkpoint PATH
+  --split NAME --num-examples N --seq-len T --seed S --d-model D --n-heads H
+  --n-layers L --d-ff F` (canonical architecture defaults 128/4/4/512; 0 for
+  --num-examples / --seq-len means whole split / meta max_seq_len). It reads
+  meta.json via load_meta(), loads the split via Dataset::load(dir, split,
+  meta.k_max), creates the model via create_model() / init(cfg, seed) /
+  load(checkpoint), and runs batch-1 eval_probs(tokens, lens, ks, 1, T, probs)
+  over a fixed sequential prefix of the split. Per example it prints K, valid
+  length, predicted argmax, target argmax, sampled outcome, and the option
+  probabilities sorted descending; at the end it prints grep-able aggregate
+  lines infer_examples / infer_nll (mean soft-target CE, same formula and log
+  clamp as train.cpp) / infer_acc (argmax agreement with the target).
+  Exit codes: 0 success, 1 data/meta/checkpoint error, 2 usage error.
+- Runners: modal_run.py and colab_run.py ship CMakeLists.txt, prepare.py,
+  src/{common.h, model.h, model.cu, train.cpp, infer.cpp} and data/.
+  Training runs require an explicit --time-budget (default None + parser.error);
+  --build-only (and modal --infer / --fetch-checkpoint) need none.
+  colab_run.py refuses sessions without a GPU (--gpu cpu is rejected: CUDA is
+  required). modal_run.py --infer builds, then runs ./build/infer with the
+  shipped local checkpoint (or the volume's latest/checkpoint.bin when no local
+  file exists). pool/pool.py submit requires --time-budget (required=True).
+- Canonical training submission: --time-budget 7200 --max-steps 38400 with
+  paired --seed values (42/123/456), via modal_run.py, colab_run.py, or
+  `pool/pool.py submit --worktree . --desc "..." --time-budget 7200
+  --extra "--max-steps 38400 --seed 42"`.

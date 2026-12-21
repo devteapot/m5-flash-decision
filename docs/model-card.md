@@ -94,7 +94,11 @@ Custom CUDA training loop (`src/train.cpp` + kernels in `src/model.cu`):
   0.00125** (retuned at the 38400-step canonical budget — paired-confirmed
   keeper; the LR x budget interaction is real: 0.00125 was worse at the
   old 2387-step budget)
-- 300 s wall-clock budget on one Tesla T4 (Modal), ~2380 steps
+- canonical 38400-step budget on one Tesla T4 (Modal), submitted as
+  `--max-steps 38400 --time-budget 7200` (7200 s safety cap; ~4800 s training).
+  The original 300 s / ~2380-step wall-clock budget is frozen history
+  (under-trained at 0.76 epochs — see "Research loop" below), not the current
+  protocol.
 - deterministic given (seed, step count)
 
 ## Files
@@ -114,10 +118,17 @@ gate/up/down, then ln_final and the readout head). `load()` validates the exact 
 
 Inference is a single forward pass: tokenize with `vocab.json` using the
 layout above, run the encoder, read the softmax distribution at the `[DECIDE]`
-position, mask to the first K entries. Reference implementation:
-`src/model.cu` (`eval_probs`) and `src/infer.cpp` in the GitHub repo.
-Training reproduction: `python3 prepare.py && python3 modal_run.py --keep`
-(Modal) or `python3 colab_run.py` (Colab).
+position, mask to the first K entries. Reference implementations:
+`src/model.cu` (`eval_probs`) and `src/infer.cpp` — the v2 inference CLI
+(`--data --checkpoint --split --num-examples`, canonical architecture flags
+128/4/4/512): it loads meta.json + the checkpoint, runs batch-1 `eval_probs`
+over a fixed prefix of the split, and prints per-example K / predicted vs
+target argmax / sampled outcome / option probabilities plus aggregate
+`infer_nll` (soft-target CE) and `infer_acc` (argmax accuracy).
+Training reproduction (canonical flags; training runs require an explicit
+`--time-budget`): `python3 prepare.py && python3 modal_run.py --time-budget
+7200 --max-steps 38400 --seed 42 --keep` (Modal) or `python3 colab_run.py
+--time-budget 7200 --max-steps 38400 --seed 42` (Colab).
 
 ## Research loop
 

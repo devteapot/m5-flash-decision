@@ -3,15 +3,21 @@
 modal_run.py — Build and run the CUDA training stack on a Modal GPU.
 
 Usage:
-    python3 modal_run.py                      # build + train on GPU
-    python3 modal_run.py --build-only         # just verify the build
-    python3 modal_run.py --gpu H100           # use a specific GPU
-    python3 modal_run.py --time-budget 600    # custom time budget
-    python3 modal_run.py --infer              # run inference instead of training
-    python3 modal_run.py --keep               # also download checkpoint.bin locally
-    python3 modal_run.py --max-steps 50       # short run (checkpoint still saved)
+    python3 modal_run.py --time-budget 7200 --max-steps 38400 --seed 42
+        # canonical training run (an explicit --time-budget is REQUIRED for
+        # training; there is no silent default)
+    python3 modal_run.py --build-only         # just verify the build (no budget needed)
+    python3 modal_run.py --gpu H100 --time-budget 7200 --max-steps 38400
+    python3 modal_run.py --infer --num-examples 16   # v2 inference (no budget needed)
+    python3 modal_run.py --time-budget 7200 --max-steps 38400 --keep
+        # also download checkpoint.bin locally
+    python3 modal_run.py --time-budget 600 --max-steps 50   # short diagnostic run
     python3 modal_run.py --fetch-checkpoint ./checkpoint.bin   # download only
     python3 modal_run.py --fetch-checkpoint ./ckpt.bin --remote-path RUN_TAG/checkpoint.bin
+
+The canonical training protocol is --time-budget 7200 --max-steps 38400 with
+paired --seed values. --build-only, --infer and --fetch-checkpoint do not
+require a budget.
 
 Checkpoint transfer (ckpt/volume branch):
     Every training run writes checkpoint.bin into the Modal Volume
@@ -50,7 +56,6 @@ SEND_FILES = [
     "src/common.h",
     "src/model.h",
     "src/model.cu",
-    "src/model_cpu.cpp",
     "src/train.cpp",
     "src/infer.cpp",
 ]
@@ -160,6 +165,21 @@ def main():
             with open(os.path.join(data_dir, fname), "rb") as f:
                 files[f"data/{fname}"] = f.read()
 
+    # Ship the local checkpoint for --infer (remote command uses
+    # --checkpoint checkpoint.bin); when absent, the command falls back to
+    # the volume's latest/checkpoint.bin mounted at VOLUME_MOUNT.
+    ckpt_rel = __CHECKPOINT_FILE__
+    if ckpt_rel:
+        full = os.path.join(REPO_ROOT, ckpt_rel)
+        if os.path.isfile(full):
+            with open(full, "rb") as f:
+                files["checkpoint.bin"] = f.read()
+            print(f"[modal] shipping checkpoint {ckpt_rel} -> checkpoint.bin",
+                  flush=True)
+        else:
+            print(f"[modal] warning: local checkpoint {ckpt_rel} not found",
+                  flush=True)
+
     print(f"[modal] shipping {len(files)} files "
           f"({sum(len(v) for v in files.values()) / 1e6:.1f} MB raw)", flush=True)
     blob = gzip.compress(pickle.dumps(files))
@@ -170,17 +190,33 @@ def main():
 '''
 
 
+def infer_checkpoint(args):
+    """Return (remote --checkpoint argument, local file to ship or None).
+
+    Prefers the local checkpoint file (shipped into the remote workdir as
+    checkpoint.bin); falls back to the volume's latest/checkpoint.bin, which
+    is mounted in the remote function at VOLUME_MOUNT.
+    """
+    local = os.path.join(REPO_ROOT, args.checkpoint)
+    if os.path.isfile(local):
+        return "checkpoint.bin", args.checkpoint
+    return f"{VOLUME_MOUNT}/latest/checkpoint.bin", None
+
+
 def build_command(args) -> str:
     build = ("cmake -B build -S . -DCMAKE_BUILD_TYPE=Release "
              "&& cmake --build build -j8")
     if args.build_only:
         return build
     if args.infer:
+        ckpt_arg, _ship = infer_checkpoint(args)
         return (build + " && "
-                f"./build/infer --data data --checkpoint checkpoint.bin "
+                f"./build/infer --data data --checkpoint {ckpt_arg} "
+                f"--split {args.split} --num-examples {args.num_examples} "
+                f"--seq-len {args.seq_len} "
                 f"--d-model {args.d_model} --n-heads {args.n_heads} "
                 f"--n-layers {args.n_layers} --d-ff {args.d_ff} "
-                f"--seq-len {args.seq_len}")
+                f"--seed {args.seed}")
     train = (f"./build/train --data data --time-budget {args.time_budget} "
              f"--batch-size {args.batch_size} --seq-len {args.seq_len} "
              f"--d-model {args.d_model} --n-heads {args.n_heads} "
@@ -291,12 +327,44 @@ def fetch_from_volume(volume_name: str, remote_path: str, local_path: str,
         shutil.rmtree(meta_tmpdir, ignore_errors=True)
 
 
-def main():
+def checkpoint_to_ship(args):
+    """Local checkpoint file to ship to the remote, or None.
+
+    Only --infer loads a checkpoint, so only infer renders may ship one.
+    Build-only, training, and fetch-checkpoint renders must pass None so the
+    multi-MB checkpoint is never transferred unnecessarily (mode isolation);
+    the template ships the file only when this value is truthy.
+    """
+    if not args.infer:
+        return None
+    return infer_checkpoint(args)[1]
+
+
+def render_app_source(args, command, run_tag, save_to_volume) -> str:
+    """Render the self-contained Modal app source for this run."""
+    ship = checkpoint_to_ship(args)
+    return (APP_TEMPLATE
+            .replace("__REPO_ROOT__", repr(REPO_ROOT))
+            .replace("__COMMAND__", repr(command))
+            .replace("__GPU__", repr(args.gpu))
+            .replace("__WANT_CHECKPOINT__", repr(bool(args.keep)))
+            .replace("__SAVE_TO_VOLUME__", repr(bool(save_to_volume)))
+            .replace("__RUN_TAG__", repr(run_tag))
+            .replace("__VOLUME_NAME__", repr(args.volume))
+            .replace("__VOLUME_MOUNT__", repr(VOLUME_MOUNT))
+            .replace("__SEND_FILES__", repr(SEND_FILES))
+            .replace("__CHECKPOINT_FILE__", repr(ship)))
+
+
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run m5-flash-decision on Modal GPU")
     parser.add_argument("--gpu", default="T4", help="GPU type (T4, L4, A100, H100)")
     parser.add_argument("--build-only", action="store_true", help="Only build, don't train")
-    parser.add_argument("--infer", action="store_true", help="Run inference instead of training")
-    parser.add_argument("--time-budget", type=float, default=300.0, help="Training time budget (seconds)")
+    parser.add_argument("--infer", action="store_true", help="Run v2 inference instead of training")
+    parser.add_argument("--time-budget", type=float, default=None,
+                        help="Training time budget in seconds. REQUIRED for training "
+                             "runs (canonical: 7200 with --max-steps 38400); not needed "
+                             "for --build-only/--infer/--fetch-checkpoint")
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--seq-len", type=int, default=256)
     parser.add_argument("--d-model", type=int, default=128)
@@ -319,7 +387,38 @@ def main():
     parser.add_argument("--remote-path", default="latest/checkpoint.bin",
                         help="Path inside the volume for --fetch-checkpoint "
                              "(default latest/checkpoint.bin)")
+    parser.add_argument("--checkpoint", default="checkpoint.bin",
+                        help="Local checkpoint file to ship and use for --infer "
+                             "(default checkpoint.bin; falls back to the volume's "
+                             "latest/checkpoint.bin when missing locally)")
+    parser.add_argument("--split", default="val",
+                        help="Dataset split for --infer (default val)")
+    parser.add_argument("--num-examples", type=int, default=16,
+                        help="Examples to run for --infer (default 16; 0 = whole split)")
+    return parser
+
+
+def validate_args(parser, args) -> None:
+    """Reject accidental bare training submissions.
+
+    Training runs require an explicit --time-budget (no silent default);
+    --build-only, --infer and --fetch-checkpoint do not need one.
+    """
+    training = not args.build_only and not args.infer and not args.fetch_checkpoint
+    if training and args.time_budget is None:
+        parser.error("--time-budget is required for training runs "
+                     "(canonical: --time-budget 7200 --max-steps 38400); "
+                     "--build-only, --infer and --fetch-checkpoint do not need one")
+    if args.time_budget is not None and args.time_budget <= 0:
+        parser.error("--time-budget must be > 0")
+    if args.num_examples < 0:
+        parser.error("--num-examples must be >= 0")
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
+    validate_args(parser, args)
 
     # Standalone fetch mode: no build, no GPU run.
     if args.fetch_checkpoint:
@@ -335,16 +434,7 @@ def main():
     save_to_volume = (not args.build_only) and (not args.infer) \
         and (not args.no_volume_save)
 
-    app_source = (APP_TEMPLATE
-                  .replace("__REPO_ROOT__", repr(REPO_ROOT))
-                  .replace("__COMMAND__", repr(command))
-                  .replace("__GPU__", repr(args.gpu))
-                  .replace("__WANT_CHECKPOINT__", repr(bool(args.keep)))
-                  .replace("__SAVE_TO_VOLUME__", repr(bool(save_to_volume)))
-                  .replace("__RUN_TAG__", repr(run_tag))
-                  .replace("__VOLUME_NAME__", repr(args.volume))
-                  .replace("__VOLUME_MOUNT__", repr(VOLUME_MOUNT))
-                  .replace("__SEND_FILES__", repr(SEND_FILES)))
+    app_source = render_app_source(args, command, run_tag, save_to_volume)
 
     with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
         f.write(app_source)

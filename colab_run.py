@@ -4,10 +4,10 @@ colab_run.py — Build and run the m5-flash-decision training stack on Google Co
 via the colab CLI.
 
 Usage:
-    python3 colab_run.py --build-only --session m5-colabtest  # build on an existing session
-    python3 colab_run.py --gpu T4                             # create a GPU session, build + train
-    python3 colab_run.py --gpu cpu --session m5-cpu           # create a CPU session, build + train
-    python3 colab_run.py --time-budget 600 --d-model 64 ...   # custom training config
+    python3 colab_run.py --build-only --session m5-colabtest  # build on an existing session (no budget needed)
+    python3 colab_run.py --gpu T4 --time-budget 7200 --max-steps 38400 --seed 42
+        # canonical training run (an explicit --time-budget is REQUIRED for training)
+    python3 colab_run.py --gpu T4 --time-budget 600 --max-steps 50 ...   # short diagnostic run
 
 Auth:
     Every colab CLI invocation passes --auth=adc (Application Default Credentials)
@@ -21,7 +21,10 @@ File transfer:
     repr inside the exec payload, which was fragile and huge; the tarball is ~600KB.)
 
 Notes:
-    - On CPU runtimes cmake falls back to the verified CPU reference (src/model_cpu.cpp).
+    - The build is CUDA-only: --gpu cpu is rejected, and CMake fails clearly
+      when nvcc is absent (see docs/legacy-policy.md).
+    - Training runs require an explicit --time-budget (canonical: 7200 with
+      --max-steps 38400); --build-only needs no budget.
     - The session is stopped afterwards unless --keep-session is passed.
 """
 
@@ -43,7 +46,6 @@ FILE_PATHS = [
     "src/common.h",
     "src/model.h",
     "src/model.cu",
-    "src/model_cpu.cpp",
     "src/train.cpp",
     "src/infer.cpp",
 ]
@@ -80,24 +82,30 @@ def make_tarball(dest):
 
 
 def ensure_session(auth, session, gpu):
-    """Return True if the session already exists, else create it."""
+    """Return True if the session already exists, else create it.
+
+    CPU sessions are refused: the build requires CUDA (CMake needs nvcc).
+    The GPU check runs first, before any status/create call, so no caller
+    can bypass the refusal via an existing session.
+    """
+    if not gpu or gpu.strip().lower() in ("cpu", "none", ""):
+        sys.exit("error: CUDA is required — refusing to use or create a session "
+                 "without a GPU (CMake requires nvcc); pass --gpu T4 or another "
+                 "GPU type")
     st = run_colab(auth, ["status", "-s", session], timeout=60)
     if st.returncode == 0:
         print(f"using existing Colab session '{session}'")
         print(st.stdout.strip())
         return False
-    cmd = ["new", "-s", session]
-    want_gpu = gpu and gpu.lower() not in ("cpu", "none", "")
-    if want_gpu:
-        cmd += ["--gpu", gpu]
-    print(f"creating Colab session '{session}' "
-          f"({'GPU ' + gpu if want_gpu else 'CPU'})...")
+    cmd = ["new", "-s", session, "--gpu", gpu]
+    print(f"creating Colab session '{session}' (GPU {gpu})...")
     cr = run_colab(auth, cmd, timeout=300)
     if cr.returncode != 0:
         print(cr.stdout)
         print(cr.stderr, file=sys.stderr)
         sys.exit(f"error: failed to create session '{session}' "
-                 f"(GPU allocation is tier-gated; try --gpu cpu)")
+                 f"(GPU allocation is tier-gated; try a different GPU type "
+                 f"such as --gpu T4, or check quota)")
     print(cr.stdout.strip())
     return True
 
@@ -144,14 +152,15 @@ if missing:
     subprocess.run(["apt-get", "install", "-y", "-qq",
                     "cmake", "build-essential"], check=False)
 
-# 3. GPU info (nvidia-smi is absent on CPU runtimes — do not crash on that).
+# 3. GPU info (printed when nvidia-smi is available; the CUDA-only build
+#    below fails clearly if no GPU is present).
 #    Capture and re-print: raw subprocess fd writes are not forwarded by the kernel.
 if shutil.which("nvidia-smi"):
     r = subprocess.run(["nvidia-smi"], capture_output=True, text=True,
                        errors="replace")
     print(r.stdout or r.stderr, flush=True)
 else:
-    print("nvidia-smi not found (CPU runtime)", flush=True)
+    print("nvidia-smi not found; no GPU visible", flush=True)
 
 # 4. Build (+ train). Stream through Python prints: raw subprocess fd writes
 #    are NOT forwarded by the IPython kernel over the exec websocket.
@@ -167,14 +176,18 @@ sys.exit(rc)
 '''
 
 
-def main():
+def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         description="Build/run m5-flash-decision on Colab (ADC auth)")
     parser.add_argument("--gpu", default="T4",
-                        help="GPU type (T4, L4, A100, H100) or 'cpu' for a CPU "
-                             "session; only used when creating a new session")
+                        help="GPU type (T4, L4, A100, H100). Sessions without a "
+                             "GPU are refused because the build requires CUDA; "
+                             "only used when creating a new session")
     parser.add_argument("--build-only", action="store_true")
-    parser.add_argument("--time-budget", type=float, default=300.0)
+    parser.add_argument("--time-budget", type=float, default=None,
+                        help="Training time budget in seconds. REQUIRED for "
+                             "training runs (canonical: 7200 with --max-steps "
+                             "38400); not needed for --build-only")
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--seq-len", type=int, default=256)
     parser.add_argument("--d-model", type=int, default=128)
@@ -192,27 +205,50 @@ def main():
                         help="colab CLI auth provider (default: adc)")
     parser.add_argument("--exec-timeout", type=float, default=3600.0,
                         help="Local timeout (s) for the remote exec call")
+    return parser
+
+
+def validate_args(parser, args) -> None:
+    """Reject CPU sessions and accidental bare training submissions."""
+    if not args.gpu or args.gpu.strip().lower() in ("cpu", "none", ""):
+        parser.error("CUDA is required: --gpu cpu is not supported (CMake "
+                     "requires nvcc and fails clearly without it). Choose a "
+                     "GPU, e.g. --gpu T4")
+    if not args.build_only and args.time_budget is None:
+        parser.error("--time-budget is required for training runs "
+                     "(canonical: --time-budget 7200 --max-steps 38400); "
+                     "--build-only does not need one")
+    if args.time_budget is not None and args.time_budget <= 0:
+        parser.error("--time-budget must be > 0")
+
+
+def build_run_command(args) -> str:
+    """Build (+ train) command executed on the VM (cwd = REMOTE_WORKDIR)."""
+    build_cmd = ("cmake -B build -S . -DCMAKE_BUILD_TYPE=Release && "
+                 "cmake --build build -j$(nproc)")
+    if args.build_only:
+        return build_cmd
+    return (
+        build_cmd + " && "
+        f"./build/train --data data --time-budget {args.time_budget} "
+        f"--batch-size {args.batch_size} --seq-len {args.seq_len} "
+        f"--d-model {args.d_model} --n-heads {args.n_heads} "
+        f"--n-layers {args.n_layers} --d-ff {args.d_ff} "
+        f"--lr {args.lr} --seed {args.seed} "
+        + (f"--max-steps {args.max_steps} " if args.max_steps > 0 else "")
+        + args.train_args + " --output checkpoint.bin"
+    )
+
+
+def main():
+    parser = build_parser()
     args = parser.parse_args()
+    validate_args(parser, args)
 
     auth = args.auth
     session = args.session
 
-    # Build / train command executed on the VM (cwd = REMOTE_WORKDIR)
-    build_cmd = ("cmake -B build -S . -DCMAKE_BUILD_TYPE=Release && "
-                 "cmake --build build -j$(nproc)")
-    if args.build_only:
-        run_cmd = build_cmd
-    else:
-        run_cmd = (
-            build_cmd + " && "
-            f"./build/train --data data --time-budget {args.time_budget} "
-            f"--batch-size {args.batch_size} --seq-len {args.seq_len} "
-            f"--d-model {args.d_model} --n-heads {args.n_heads} "
-            f"--n-layers {args.n_layers} --d-ff {args.d_ff} "
-            f"--lr {args.lr} --seed {args.seed} "
-            + (f"--max-steps {args.max_steps} " if args.max_steps > 0 else "")
-            + args.train_args + " --output checkpoint.bin"
-        )
+    run_cmd = build_run_command(args)
 
     tmpdir = tempfile.mkdtemp(prefix="colab_run_")
     tarball_path = os.path.join(tmpdir, "repo.tar.gz")

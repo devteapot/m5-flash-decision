@@ -36,17 +36,24 @@ it before touching code. Design rationale is in docs/pivot-jev-style.md.
 | `src/model.cu` | Model architecture, CUDA kernels, optimizer | YES |
 | `src/model.h` | Model config struct and interface | NO |
 | `src/train.cpp` | Training loop driver, eval, metric output | NO |
-| `src/infer.cpp` | Inference driver (load weights, run forward) | NO |
+| `src/infer.cpp` | v2 inference driver (batch-1 eval_probs CLI; built by CMake alongside train — see docs/implementation-spec.md section 7) | NO |
 | `src/common.h` | Tensor utilities, dataset loader, random, timing | NO |
-| `CMakeLists.txt` | Build configuration | NO |
+| `CMakeLists.txt` | Build configuration. CUDA-only; fails clearly without nvcc (no CPU fallback) | NO |
 | `modal_run.py` | Run build and train on Modal GPU | NO |
 | `colab_run.py` | Run build and train on Colab GPU | NO |
 | `pool/pool.py` | File-based GPU job queue | NO |
+| `docs/legacy-policy.md` | Legacy-prevention policy and frozen-history allowlist | NO |
+| `tools/legacy_scan.py` | Read-only legacy scanner for the main active path | NO |
 | `program.md` | These instructions | human edits |
-| `results-jev.tsv` | Experiment log for the current target | NO (gitignored) |
+| `results-jev.tsv` | Experiment log for the current target; append-only frozen evidence | NO (tracked on this branch) |
 | `results.tsv` | Gridworld experiment history. Do not add rows. | NO |
 
 ## Setup (one time, before the loop)
+
+NOTE: this setup was already completed for the current branch
+(`autoresearch/dec20`) and the loop is running. It is kept for reference when
+starting a new run tag. Do not re-run it over the existing repo state — in
+particular, never re-initialize or truncate `results-jev.tsv` (step 6).
 
 1. Agree on a run tag with the human (such as `mar5`). Branch `autoresearch/<tag>` must not exist.
 2. Create the branch: `git checkout -b autoresearch/<tag>`.
@@ -58,22 +65,23 @@ it before touching code. Design rationale is in docs/pivot-jev-style.md.
    If missing, run `python3 prepare.py` (CPU only).
 5. Verify the build works: `python3 modal_run.py --build-only`
    (or `python3 colab_run.py --build-only` if Modal is unavailable).
-6. Initialize `results-jev.tsv` with the header row:
+6. Verify `results-jev.tsv` exists with the header row below and its existing
+   rows intact (only when starting a brand-new log, create it with that
+   header; never overwrite or truncate an existing log — it is frozen
+   evidence):
    `commit	val_nll	val_brier	val_kl	val_acc	val_ece	latency_ms	steps	status	description`
    Keep the gridworld `results.tsv` as history. Do not add rows to it.
 7. Confirm setup with the human, then begin the loop.
 
 ## The experiment loop
 
-STRATEGIC CONTEXT (wave-3 finding, see docs/reflections.md): the 300 s
-baseline is UNDER-TRAINED — batch 16 x 2387 steps = 38k examples vs 50k
-train = 0.76 epochs, and the learning curve is still descending steeply at
-the budget boundary. All dead axes below were tested at this under-trained
-budget. A manager-run budget-scaling probe (600/1200/2400 s) is in flight to
-find the convergence/overfitting point; if it wins, the loop adopts a
-longer-budget baseline and the most promising dead axes get re-tested at
-convergence. Check docs/reflections.md for the probe outcome before choosing
-experiments.
+STRATEGIC CONTEXT: the canonical budget is 38400 steps (see Rules below),
+adopted 2026-12-21 after the budget-scaling probe showed the old 300 s
+baseline was under-trained (0.76 epochs, learning curve still descending at
+the budget boundary). The probe is complete — do not re-litigate the budget.
+All dead axes below were tested at the old under-trained budget unless the
+reflections say they were re-tested at 38400 steps. Check docs/reflections.md
+for the current reference main and wave outcomes before choosing experiments.
 
 LOOP FOREVER:
 
@@ -84,20 +92,25 @@ LOOP FOREVER:
    there unless the reflection says to retest.
 3. Edit `src/model.cu` with an experimental idea. This is the ONLY file you edit.
 4. Commit: `git add src/model.cu && git commit -m "<short description>"`.
-5. Run the experiment on GPU:
-   `python3 modal_run.py > run.log 2>&1`
-   (or `python3 colab_run.py > run.log 2>&1`, or submit through
-   `python3 pool/pool.py submit --worktree . --desc "text"`).
+5. Run the experiment on GPU with the canonical flags (always explicit —
+   never rely on runner defaults):
+   `python3 modal_run.py --max-steps 38400 --time-budget 7200 --seed 42 > run.log 2>&1`
+   (or `python3 colab_run.py --max-steps 38400 --time-budget 7200 --seed 42 > run.log 2>&1`,
+   or submit through
+   `python3 pool/pool.py submit --worktree . --desc "text" --time-budget 7200 --extra "--max-steps 38400 --seed 42"`).
+   A run that lands below 38400 steps is inconclusive, never evidence.
 6. Read results: `grep -E "^(val_nll|val_brier|val_kl|val_acc|val_ece|latency_ms):" run.log`
 7. If the grep is empty, the run crashed. `tail -n 40 run.log` for the error.
    Fix dumb bugs (typos, missing includes, wrong dims) and re-run.
    If the idea is fundamentally broken, log `crash` and revert.
 8. Run the same commit with at least 3 paired seeds. Use 10 seeds when
    comparing close variants. See the evaluation protocol below.
-9. Log to `results-jev.tsv` (tab-separated, do NOT commit this file):
+9. Log to `results-jev.tsv` (tab-separated, append rows only — never rewrite
+   or delete existing rows; the log is frozen evidence):
    commit (7 chars), val_nll, val_brier, val_kl, val_acc, val_ece, latency_ms,
    steps, status, description. Status is one of keep, discard, crash,
-   diagnostic. The description must include the seeds, the config, and the
+   diagnostic, inconclusive (truncated or noise-band runs are inconclusive,
+   never evidence). The description must include the seeds, the config, and the
    GPU model. For multi-seed runs, report the mean and standard deviation
    across seeds.
 10. If val_nll improved (lower), keep the commit. The branch advances.
@@ -124,8 +137,10 @@ LOOP FOREVER:
   close variants.
 - Single-run deltas below 0.05 NLL are noise. Do not keep or discard based on
   one run.
-- Pass `--seed` to the training script through the runner. If the runner has
-  no seed passthrough, record the gap in docs/interface-changes.md instead of
+- Pass `--seed` explicitly through the runner (both `modal_run.py` and
+  `colab_run.py` support it, default 42). Use paired seeds 42 and 123 at
+  minimum; add seed 456 for 3-seed means. If a runner ever loses seed
+  passthrough, record the gap in docs/interface-changes.md instead of
   silently running a single seed.
 - Log the seed, config, commit, and GPU model per run in the description
   column.
@@ -196,9 +211,12 @@ that adds 50 lines of hacky CUDA is probably not worth it. A 0.001 improvement
 from deleting code is definitely worth it. An improvement near zero with much
 simpler code is worth keeping.
 
-**Timeout.** Each run should take about 5 minutes of training plus 2 to 3
-minutes of build and data loading. If a run exceeds 15 minutes total, kill it
-and treat it as a failure.
+**Timeout.** Canonical runs train for exactly 38400 steps with
+`--time-budget 7200` as a safety cap (wall-clock per step varies by machine;
+7200 s train + build + eval fits the 9000 s runner timeout). A run that hits
+the cap below 38400 steps is `inconclusive`, never evidence — resubmit it. If
+a run exceeds the runner timeout, treat it as a crash: check the log, record
+`crash` or `inconclusive` in the TSV, and move on.
 
 **Crashes.** If a run crashes with an OOM or a bug, check the cause. If it is a
 dumb bug (typo, missing include, wrong dimension), fix it and re-run. If the
@@ -413,10 +431,10 @@ val_kl:           0.001234
 val_acc:          0.876543
 val_ece:          0.012345
 latency_ms:       12.3
-training_seconds: 300.2
-total_seconds:    312.5
+training_seconds: 4821.3
+total_seconds:    4950.7
 peak_vram_mb:     1234.5
-num_steps:        1234
+num_steps:        38400
 num_params_M:     12.3
 ```
 

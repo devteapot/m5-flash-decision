@@ -1,6 +1,16 @@
-// infer.cpp — FIXED infrastructure. Do not modify.
-// Inference driver. Loads a trained checkpoint and runs the model on
-// validation sequences, printing predicted vs actual actions.
+// infer.cpp — inference driver for the Jev-style decision model (v2 interface).
+//
+// Loads data/meta.json and a trained checkpoint, runs batch-1 eval_probs over a
+// configurable number of examples from a split, and prints per-example
+// distributions plus aggregate soft-target NLL and argmax accuracy.
+//
+// Interface contract: docs/implementation-spec.md (section 7) and src/model.h
+// (MODEL_INTERFACE_JEV_V2). Architecture defaults are the canonical
+// d_model=128 / n_heads=4 / n_layers=4 / d_ff=512; vocab_size, max_seq_len,
+// k_max, pad_id and decide_id come from data/meta.json via load_meta().
+//
+// Exit codes: 0 = success, 1 = data/meta/checkpoint/runtime error,
+// 2 = command-line usage error.
 
 #include "common.h"
 #include "model.h"
@@ -8,87 +18,212 @@
 #include <cstring>
 #include <string>
 #include <vector>
+#include <algorithm>
 
-int main(int argc, char** argv) {
+#ifndef MODEL_INTERFACE_JEV_V2
+#error "src/infer.cpp requires the Jev-style model interface (MODEL_INTERFACE_JEV_V2). See docs/interface-changes.md."
+#endif
+
+namespace {
+
+constexpr double kLogClamp = 1e-12;  // probability floor for log(); matches train.cpp
+
+struct InferArgs {
     std::string data_dir = "data";
     std::string checkpoint = "checkpoint.bin";
-    int d_model = 128, n_heads = 4, n_layers = 4, d_ff = 512;
-    int seq_len = 256;
-    int num_seqs = 5;
+    std::string split = "val";
+    int num_examples = 16;  // 0 = run the whole split
+    int seq_len = 0;        // 0 = use max_seq_len from meta.json
+    int d_model = 128;      // canonical architecture defaults
+    int n_heads = 4;
+    int n_layers = 4;
+    int d_ff = 512;
+    uint64_t seed = 42;     // init seed; parameters are overwritten by load()
+};
 
+void parse_args(int argc, char** argv, InferArgs& args) {
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
-        auto next = [&]() -> std::string { return argv[++i]; };
-        if (a == "--data") data_dir = next();
-        else if (a == "--checkpoint") checkpoint = next();
-        else if (a == "--d-model") d_model = std::stoi(next());
-        else if (a == "--n-heads") n_heads = std::stoi(next());
-        else if (a == "--n-layers") n_layers = std::stoi(next());
-        else if (a == "--d-ff") d_ff = std::stoi(next());
-        else if (a == "--seq-len") seq_len = std::stoi(next());
-        else if (a == "--num-seqs") num_seqs = std::stoi(next());
+        auto next = [&]() -> std::string {
+            if (i + 1 >= argc) throw std::runtime_error("missing value for " + a);
+            return argv[++i];
+        };
+        if (a == "--data") args.data_dir = next();
+        else if (a == "--checkpoint") args.checkpoint = next();
+        else if (a == "--split") args.split = next();
+        else if (a == "--num-examples") args.num_examples = std::stoi(next());
+        else if (a == "--seq-len") args.seq_len = std::stoi(next());
+        else if (a == "--d-model") args.d_model = std::stoi(next());
+        else if (a == "--n-heads") args.n_heads = std::stoi(next());
+        else if (a == "--n-layers") args.n_layers = std::stoi(next());
+        else if (a == "--d-ff") args.d_ff = std::stoi(next());
+        else if (a == "--seed") args.seed = std::stoull(next());
+        else if (a == "--help" || a == "-h") {
+            std::printf(
+                "usage: infer [--data DIR] [--checkpoint PATH] [--split NAME]\n"
+                "             [--num-examples N] [--seq-len T] [--seed S]\n"
+                "             [--d-model D] [--n-heads H] [--n-layers L] [--d-ff F]\n"
+                "defaults: --data data --checkpoint checkpoint.bin --split val\n"
+                "          --num-examples 16 (0 = whole split) --seq-len 0 (meta)\n"
+                "          canonical arch --d-model 128 --n-heads 4 --n-layers 4 --d-ff 512\n");
+            std::exit(0);
+        }
+        else throw std::runtime_error("unknown arg: " + a);
+    }
+    if (args.num_examples < 0) throw std::runtime_error("--num-examples must be >= 0");
+    if (args.seq_len < 0) throw std::runtime_error("--seq-len must be >= 0");
+    if (args.d_model < 1 || args.n_heads < 1 || args.n_layers < 1 || args.d_ff < 1)
+        throw std::runtime_error("architecture dims must be >= 1");
+}
+
+// Fill the batch-1 slot from example idx (same padding convention as train.cpp).
+// Returns the valid length used.
+int load_example(const Dataset& d, int idx, int T, uint16_t pad_id,
+                 uint16_t* tokens, int32_t* lens, int32_t* ks) {
+    int len = std::min(d.seq_len(idx), T);
+    std::memcpy(tokens, d.seq_tokens(idx), (size_t)len * sizeof(uint16_t));
+    for (int t = len; t < T; t++) tokens[t] = pad_id;
+    lens[0] = len;
+    ks[0] = d.seq_k(idx);
+    return len;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    InferArgs args;
+    try {
+        parse_args(argc, argv, args);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "arg error: %s\n", e.what());
+        std::fprintf(stderr, "run `infer --help` for usage\n");
+        return 2;
     }
 
-    Dataset val;
+    // --- meta.json (vocab_size / max_seq_len / k_max / pad / decide) ---
+    MetaInfo meta;
     try {
-        val.load(data_dir, "val");
+        meta = load_meta(args.data_dir);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "meta load error: %s\n", e.what());
+        std::fprintf(stderr, "run `python3 prepare.py` first\n");
+        return 1;
+    }
+    std::printf("meta: vocab_size=%d max_seq_len=%d k_max=%d pad=%d decide=%d\n",
+                meta.vocab_size, meta.max_seq_len, meta.k_max, meta.pad_id,
+                meta.decide_id);
+
+    // --- Dataset split (Jev-style format; validated by Dataset::load) ---
+    Dataset data;
+    try {
+        data.load(args.data_dir, args.split, meta.k_max);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "data load error: %s\n", e.what());
+        std::fprintf(stderr, "run `python3 prepare.py` first\n");
         return 1;
     }
+    std::printf("loaded split '%s': %d examples, max_seq_len=%d k_max=%d\n",
+                args.split.c_str(), data.num_examples, data.max_seq_len,
+                data.k_max);
 
+    // --- Sequence length ---
+    int T = args.seq_len > 0 ? std::min(args.seq_len, meta.max_seq_len)
+                             : meta.max_seq_len;
+    if (args.seq_len > 0 && args.seq_len < meta.max_seq_len)
+        std::printf("warning: --seq-len %d < max_seq_len %d; sequences are "
+                    "truncated and the [DECIDE] readout position may be cut off\n",
+                    args.seq_len, meta.max_seq_len);
+
+    // --- Model: config from meta + CLI architecture, then checkpoint ---
     ModelConfig cfg;
-    cfg.vocab_size = 256;
-    cfg.d_model = d_model;
-    cfg.n_heads = n_heads;
-    cfg.n_layers = n_layers;
-    cfg.d_ff = d_ff;
-    cfg.max_seq_len = seq_len;
+    cfg.vocab_size = meta.vocab_size;
+    cfg.d_model = args.d_model;
+    cfg.n_heads = args.n_heads;
+    cfg.n_layers = args.n_layers;
+    cfg.d_ff = args.d_ff;
+    cfg.max_seq_len = meta.max_seq_len;
+    cfg.k_max = meta.k_max;
+    cfg.pad_id = meta.pad_id;
+    cfg.decide_id = meta.decide_id;
+    cfg.brier_aux = 0.0f;
 
-    Model* model = create_model();
-    model->init(cfg, 0);
+    Model* model = create_model();  // exits cleanly if no CUDA device is present
+    model->init(cfg, args.seed);
+    std::printf("model: d_model=%d n_heads=%d n_layers=%d d_ff=%d k_max=%d "
+                "params=%d device=%s\n",
+                cfg.d_model, cfg.n_heads, cfg.n_layers, cfg.d_ff, cfg.k_max,
+                model->num_params, model->device_name().c_str());
     try {
-        model->load(checkpoint);
-        std::printf("loaded checkpoint: %s\n", checkpoint.c_str());
+        model->load(args.checkpoint);
+        std::printf("loaded checkpoint: %s\n", args.checkpoint.c_str());
     } catch (const std::exception& e) {
         std::fprintf(stderr, "checkpoint load error: %s\n", e.what());
+        std::fprintf(stderr, "hint: architecture flags must match the checkpoint "
+                     "(canonical: --d-model 128 --n-heads 4 --n-layers 4 --d-ff 512)\n");
+        delete model;
         return 1;
     }
 
-    const char* action_names[] = {"up", "right", "down", "left"};
+    // --- Batch-1 inference over a fixed sequential prefix of the split ---
+    int N = data.num_examples;
+    int n_run = args.num_examples > 0 ? std::min(args.num_examples, N) : N;
+    int k_max = meta.k_max;
+    std::vector<uint16_t> tokens((size_t)T);
+    std::vector<int32_t> lens(1), ks(1);
+    std::vector<float> probs((size_t)k_max);
 
-    std::printf("\n%-6s %-40s %-40s\n", "step", "predicted", "actual");
-    std::printf("%-6s %-40s %-40s\n", "----", "---------", "------");
+    std::printf("running eval_probs on %d examples (batch-1, fixed order)...\n",
+                n_run);
+    std::printf("per-example: K / len / predicted argmax / target argmax / "
+                "sampled outcome / option probabilities (sorted desc)\n");
 
-    int total_correct = 0;
-    int total_actions = 0;
+    double nll_sum = 0.0;
+    long correct = 0;
+    for (int i = 0; i < n_run; i++) {
+        int len = load_example(data, i, T, (uint16_t)meta.pad_id,
+                               tokens.data(), lens.data(), ks.data());
+        model->eval_probs(tokens.data(), lens.data(), ks.data(), 1, T,
+                          probs.data());
 
-    for (int s = 0; s < num_seqs && s < val.num_seqs; s++) {
-        int len = std::min(val.seq_len(s), seq_len);
-        std::vector<uint8_t> tokens(len);
-        std::vector<uint8_t> mask(len);
-        std::memcpy(tokens.data(), val.seq_tokens(s), len);
-        std::memcpy(mask.data(), val.seq_mask(s), len);
-        std::vector<int32_t> lens = {len};
+        int K = data.seq_k(i);
+        const float* p = probs.data();
+        const float* t = data.seq_target(i);
 
-        // Run eval_batch to get loss, but we need per-position predictions.
-        // For inference we do a forward pass and read logits directly.
-        // Since the Model interface doesn't expose logits, we use eval_batch
-        // and rely on the accuracy metric. For per-action detail, we would
-        // need a forward-only API. Here we just report aggregate metrics.
+        // Metrics identical to train.cpp's accumulate_example (host-side,
+        // double accumulation, log clamp).
+        double nll = 0.0;
+        int argmax_p = 0, argmax_t = 0;
+        for (int k = 0; k < K; k++) {
+            double pk = std::max((double)p[k], kLogClamp);
+            nll -= (double)t[k] * std::log(pk);
+            if (k > 0 && p[k] > p[argmax_p]) argmax_p = k;
+            if (k > 0 && t[k] > t[argmax_t]) argmax_t = k;
+        }
+        nll_sum += nll;
+        correct += (argmax_p == argmax_t) ? 1 : 0;
 
-        BatchResult r = model->eval_batch(tokens.data(), mask.data(), lens.data(), 1, len);
-        total_correct += r.num_correct_action;
-        total_actions += r.num_tokens_action;
+        // Option probabilities sorted by model probability, descending.
+        std::vector<int> order((size_t)K);
+        for (int k = 0; k < K; k++) order[(size_t)k] = k;
+        std::stable_sort(order.begin(), order.end(),
+                         [&](int a, int b) { return p[a] > p[b]; });
 
-        std::printf("seq %d: len=%d loss_action=%.4f acc=%.4f (%d/%d actions correct)\n",
-                    s, len, r.loss_action, r.accuracy,
-                    r.num_correct_action, r.num_tokens_action);
+        std::printf("example %d: K=%d len=%d pred=%d target=%d outcome=%d probs=",
+                    i, K, len, argmax_p, argmax_t, data.seq_outcome(i));
+        for (int k = 0; k < K; k++)
+            std::printf("%s%d:%.4f", k == 0 ? "" : " ", order[(size_t)k],
+                        p[order[(size_t)k]]);
+        std::printf("\n");
     }
 
-    std::printf("\noverall action accuracy: %d/%d = %.4f\n",
-                total_correct, total_actions,
-                total_actions > 0 ? (float)total_correct / total_actions : 0.0f);
+    double n = n_run > 0 ? (double)n_run : 1.0;
+    std::printf("---\n");
+    std::printf("infer_split:     %s\n", args.split.c_str());
+    std::printf("infer_examples:  %d\n", n_run);
+    std::printf("infer_nll:       %.6f\n", nll_sum / n);
+    std::printf("infer_acc:       %.6f\n", (double)correct / n);
+    std::printf("checkpoint:      %s\n", args.checkpoint.c_str());
+    std::printf("device:          %s\n", model->device_name().c_str());
 
     delete model;
     return 0;

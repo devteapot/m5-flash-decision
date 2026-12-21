@@ -12,14 +12,16 @@ pattern.
 ## How the loop works
 
 `program.md` holds the instructions for the research agent. `src/model.cu` is
-the only file the agent edits. `prepare.py`, `src/train.cpp`, and
-`src/infer.cpp` are fixed infrastructure.
+the only file the agent edits. `prepare.py` and `src/train.cpp` are fixed
+infrastructure.
 
 Each experiment follows the same steps:
 
 1. The agent edits `src/model.cu` and commits the change.
-2. A rented GPU from Modal or Colab trains the model for a fixed budget of 300
-   seconds.
+2. A rented GPU from Modal or Colab trains the model for the canonical budget
+   of 38400 steps, submitted as `--max-steps 38400 --time-budget 7200` (the
+   time budget is a safety cap only; a run that hits the cap below 38400 steps
+   is inconclusive, never evidence).
 3. The training script prints metrics. The primary metric is `val_nll`, the
    soft-target cross-entropy between the model distribution and the exact Bayes
    posterior on a held-out validation split. Lower is better.
@@ -29,10 +31,11 @@ Each experiment follows the same steps:
 
 `val_brier`, `val_kl`, `val_acc`, `val_ece`, and `latency_ms` are secondary
 metrics. A change is kept only if it improves `val_nll` without materially
-regressing them. The fixed budget makes results comparable across model sizes.
-Faster kernels fit more training steps into the same 300 seconds. Every
-experiment runs at least 3 paired seeds, because single-run deltas below 0.05
-NLL are noise.
+regressing them. The step-defined budget makes results comparable across model
+sizes and machines: every comparison uses exactly equal step counts, and faster
+kernels lower wall-clock per step rather than changing the step count. Every
+experiment runs at least 3 paired seeds (42, 123, 456), because single-run
+deltas below 0.05 NLL are noise.
 
 ## Files
 
@@ -47,14 +50,16 @@ Only `src/model.cu` changes during the loop. Every other file is fixed.
 | `src/model.cu` | Model architecture, CUDA kernels, optimizer |
 | `src/model.h` | Model config struct and interface |
 | `src/train.cpp` | Training loop driver, eval, metric output |
-| `src/infer.cpp` | Inference driver, loads weights and runs forward |
 | `src/common.h` | Tensor utilities, dataset loader, random, timing |
-| `src/model_cpu.cpp` | CPU reference model. Gridworld-specific. The port to the current target is unresolved |
-| `CMakeLists.txt` | Build config. Uses CUDA when nvcc exists, else the CPU reference |
+| `src/infer.cpp` | v2 inference driver: loads meta.json + checkpoint, runs batch-1 eval_probs, prints per-example distributions + aggregate infer_nll/infer_acc |
+| `CMakeLists.txt` | Build config. CUDA-only: configure fails with a clear error when nvcc is absent (no CPU fallback) |
 | `modal_run.py` | Build and train on a Modal GPU |
 | `colab_run.py` | Build and train on a Colab GPU |
 | `pool/pool.py` | File-based GPU job queue |
-| `results-jev.tsv` | Experiment log for the current target, one row per run. Gitignored |
+| `docs/legacy-policy.md` | Legacy-prevention policy: scope, frozen-history allowlist, scanner rules |
+| `tools/legacy_scan.py` | Read-only scanner; fails on legacy patterns in the main active path |
+| `tools/test_legacy_scan.py` | Focused tests for the scanner (temporary fixtures) |
+| `results-jev.tsv` | Experiment log for the current target, one row per run. Append-only frozen evidence (tracked on this branch) |
 | `results.tsv` | Gridworld experiment history. Frozen |
 
 ## The model
@@ -111,33 +116,43 @@ Verify the build on a Modal GPU without training:
 python3 modal_run.py --build-only
 ```
 
-Train on a Modal GPU:
+Train on a Modal GPU (canonical flags — always pass them explicitly, never
+rely on runner defaults):
 
 ```bash
-python3 modal_run.py --gpu T4
+python3 modal_run.py --gpu T4 --max-steps 38400 --time-budget 7200 --seed 42
 ```
 
 Or train on a Colab GPU:
 
 ```bash
-python3 colab_run.py --gpu T4
+python3 colab_run.py --gpu T4 --max-steps 38400 --time-budget 7200 --seed 42
 ```
 
 Or submit a run to the local GPU pool:
 
 ```bash
-python3 pool/pool.py submit --worktree . --desc "baseline"
+python3 pool/pool.py submit --worktree . --desc "baseline" --time-budget 7200 --extra "--max-steps 38400 --seed 42"
 ```
 
-A short smoke run uses a reduced time budget:
+A short smoke run uses a reduced time budget (diagnostic only — never compare
+against canonical 38400-step runs):
 
 ```bash
 python3 modal_run.py --gpu T4 --time-budget 60
 ```
 
-A local CPU smoke test needs a CPU reference implementation of the current
-architecture. That port is unresolved, so use the GPU build check and the short
-smoke run above for verification until it lands.
+Run v2 inference on a checkpoint (no budget needed; ships the local
+checkpoint.bin, or uses the volume's latest when absent):
+
+```bash
+python3 modal_run.py --infer --num-examples 16
+```
+
+There is no local CPU build: CMake requires CUDA and fails clearly when nvcc is
+absent (the legacy gridworld CPU reference was removed; see
+docs/legacy-policy.md). Verify with the GPU build check and the short smoke run
+above.
 
 ## Requirements
 
@@ -152,18 +167,40 @@ need a local GPU. GPU runs happen on Modal or Colab.
 
 ## Current status
 
-The repo is mid-pivot from the gridworld target to the Jev-style decision
-target. The interface contract is `docs/implementation-spec.md`.
+The pivot to the Jev-style decision target is complete; the interface contract
+is `docs/implementation-spec.md`. The gridworld stack is verified history (best
+run: `val_action_ce` 0.3225, `acc` 0.8777 — see `results.tsv`) and is preserved
+as frozen evidence along with `docs/pivot-jev-style.md`, `docs/research/`, and
+`docs/reflections.md`.
 
-- The gridworld stack is verified history. The best gridworld run reached
-  `val_action_ce` 0.3225 and `acc` 0.8777. See `results.tsv` for the full log.
-- The dataset generator, model, and training driver for the current target are
-  defined by the spec. Verification runs through GPU jobs in the pool after
-  integration.
-- The CPU reference in `src/model_cpu.cpp` is gridworld-specific. A CPU path
-  for the current architecture is unresolved.
-- `results-jev.tsv` starts with the header row only. The first baseline run of
-  the current target has not happened yet.
-- `modal_run.py` and `colab_run.py` do not yet pass a `--seed` argument through
-  to the training script. The multi-seed evaluation protocol needs this. See
-  `docs/interface-changes.md`.
+The active protocol is the canonical step-defined budget adopted 2026-12-21
+after the budget-scaling probe (see `docs/reflections.md`):
+
+- **Canonical budget: 38400 steps.** Submit every experiment as
+  `--max-steps 38400 --time-budget 7200` — the 7200 s time budget is a safety
+  cap only (the runner timeout is 9000 s). Never define the budget in seconds
+  and never compare runs with different step counts; a run truncated below
+  38400 steps is inconclusive.
+- **Reference main** (commit `3244573`, pre-GQA + muon_lr 0.00125): seed 42
+  val_nll 0.712889, seed 123 val_nll 0.731565, seed 456 val_nll 0.7382; paired
+  mean (42+123) 0.7222, 3-seed mean 0.7275. Bayes floor = 0.694048 nats.
+- `results-jev.tsv` is the active experiment log (90+ rows and growing).
+  Append rows only — it is frozen evidence; never rewrite or delete rows. It
+  is tracked on this branch (also listed in `.gitignore` for when tracking is
+  dropped).
+- Both runners pass `--seed` (default 42) and `--max-steps` through to the
+  training script; always submit with explicit canonical flags rather than
+  relying on runner defaults.
+- The build is CUDA-only: CMake fails clearly when nvcc is absent. There is no
+  CPU model for the current target; the legacy gridworld CPU reference was
+  removed (see `docs/legacy-policy.md`).
+- Inference: `src/infer.cpp` is a v2 driver built by CMake alongside `train`
+  (batch-1 `eval_probs` CLI; see `docs/implementation-spec.md` section 7).
+  `modal_run.py --infer` runs it remotely. All runners require an explicit
+  `--time-budget` for training runs (canonical 7200 + `--max-steps 38400`; no
+  silent default) — build-only/infer need none, and `pool/pool.py submit`
+  requires it.
+- Legacy prevention: `python3 tools/legacy_scan.py` scans the main active path
+  and fails on legacy gridworld / pre-pivot patterns; frozen history is
+  allowlisted. Policy and rules: `docs/legacy-policy.md`. Tests:
+  `python3 tools/test_legacy_scan.py`.

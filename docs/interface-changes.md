@@ -482,3 +482,63 @@ names the spec section affected, the gap, and the needed change.
   already calibrated, post-hoc scaling gives ~0.0002 nll. Flag kept as
   tooling for future checkpoints; calibration effort should move to
   training-time methods (brier_aux, MMCE-style aux losses).
+
+## IC-8: v2 infer restoration, CUDA-only build, explicit budget validation (2026-12-21)
+
+- Owner: legacy-prevention operations role (manager-authorized scope expansion,
+  turn 2). Recorded here per the coordination rule that interface/build changes
+  are logged instead of silently diverging. All entries above are untouched
+  history; this entry is append-only.
+- src/infer.cpp rewritten for the v2 interface (supersedes the IC-3 exclusion):
+  deterministic batch-1 driver using load_meta() + Dataset::load(dir, split,
+  k_max) + create_model()/init(cfg, seed)/load(checkpoint) +
+  eval_probs(uint16 tokens, lens, ks) -> float probs. Prints per-example K /
+  valid length / predicted argmax / target argmax / sampled outcome / option
+  probabilities (sorted desc), plus grep-able aggregate lines infer_examples,
+  infer_nll (mean soft-target CE, same formula and log clamp as train.cpp) and
+  infer_acc (argmax agreement). CLI: --data --checkpoint --split
+  --num-examples --seq-len --seed plus architecture flags (canonical defaults
+  d_model=128 / n_heads=4 / n_layers=4 / d_ff=512; vocab_size, max_seq_len,
+  k_max, pad_id, decide_id come from meta.json). Exit codes: 0 success,
+  1 data/meta/checkpoint error, 2 usage error.
+- CMakeLists.txt: infer target added back (add_executable(infer src/infer.cpp),
+  links model_impl, src includes); the build remains CUDA-only — configure
+  fails with FATAL_ERROR when nvcc is absent. No build file or runner file
+  list references the removed pre-pivot gridworld CPU reference anymore (its
+  removal from the active path is logged in docs/legacy-policy.md).
+- Runners: modal_run.py / colab_run.py file lists no longer include the removed
+  CPU reference model. modal_run.py --infer now builds and runs the v2
+  ./build/infer (shipping the local checkpoint into the remote workdir, else
+  falling back to the volume's latest/checkpoint.bin; new --checkpoint,
+  --split, --num-examples flags). colab_run.py refuses --gpu cpu and any
+  GPU-less session (error message states CUDA is required). Training runs in
+  modal_run.py / colab_run.py require an explicit --time-budget (default None +
+  parser.error; --build-only / --infer / --fetch-checkpoint are exempt);
+  pool/pool.py submit makes --time-budget required (required=True). Canonical
+  submission everywhere: --time-budget 7200 --max-steps 38400 with paired
+  --seed values. pool.py also creates its queue state directories lazily (on
+  command execution, not at import) so tooling can import it without side
+  effects; queue/claimed/done/hold state and the running daemon were not
+  touched.
+- docs/implementation-spec.md: stale pre-integration statements (gridworld
+  causal-LM framing, CPU build/verify bullet) fixed or marked as history; new
+  section 7 records the current build/runner/inference contract.
+  docs/model-card.md: Training section now states the canonical 38400-step /
+  7200 s-cap protocol (the 300 s / ~2380-step budget marked frozen history);
+  Usage describes the v2 infer CLI and canonical training reproduction flags.
+- Verification (local, no GPU): g++ -fsyntax-only on src/infer.cpp against the
+  current headers; py_compile on all runners including the generated Modal app
+  source and the Colab runner template; CLI validation tests (bare training
+  rejected with exit 2, --build-only/--infer/--fetch-checkpoint exempt,
+  canonical args accepted, --gpu cpu rejected, pool submit requires
+  --time-budget) run against temp-dir module copies with zero pool state
+  writes; tools/legacy_scan.py exits 0 with zero findings on the tracked
+  active path.
+- Manager remote verification (2026-12-21, Modal T4): build-only run tag
+  `20261221-130708-14a92f` compiled and linked BOTH train and infer with
+  REMOTE_EXIT_CODE=0 (24 files / 33.5 MB; no checkpoint shipped). Inference run
+  tag `20261221-130739-4a756a` then shipped the local checkpoint only in infer
+  mode (25 files / 37.8 MB), loaded sha256
+  `0a73ddf225fdfcba1c2820babb7c5276c0260fadda46c7db6af4b8ab08af3e23`,
+  and completed 8 fixed-order val examples with REMOTE_EXIT_CODE=0,
+  `infer_nll=0.543579`, `infer_acc=0.875000` (7/8 argmax agreements).
