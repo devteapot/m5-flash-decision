@@ -22,7 +22,7 @@ The canonical synthetic three-seed mean NLL is 0.727556. The stored-target entro
 
 No external model comparison or valid persistent-runtime latency comparison exists. Do not claim SOTA.
 
-Old C10 panel runs are descriptive only. External release of old successors still requires user approval and the strict external gates below. Values incidentally exposed to lead via status output stay descriptive-only; any new screen uses fresh seeds.
+Old C10 panel runs are descriptive only. External release of old successors still requires user approval and the strict external gates below. Values incidentally exposed to lead via status output stay descriptive-only. Any new screen intended to support a promotion or merge claim uses fresh seeds; descriptive-only screens pre-registered as such may pair public seeds against public ledger references.
 
 Old-session specialist roles (blinded conductor, protocol owner, integrator, analyst) are retired per user decision on 2026-12-21. The 6-seat rig (lead, pod-model, pod-perf, pod-data, reviewer, ops) is the whole team. Lead owns rig/main and the internal promotion bar; no step waits on a retired role.
 
