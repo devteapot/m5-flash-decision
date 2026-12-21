@@ -82,7 +82,7 @@ RUN_TAG = __RUN_TAG__
 VOLUME_MOUNT = __VOLUME_MOUNT__
 
 
-@app.function(image=cuda_image, gpu=__GPU__, timeout=3600, cpu=8.0, memory=32768,
+@app.function(image=cuda_image, gpu=__GPU__, timeout=7200, cpu=8.0, memory=32768,
               volumes={VOLUME_MOUNT: volume})
 def run_experiment(command: str, files_blob: bytes, want_checkpoint: bool,
                    save_to_volume: bool, run_tag: str) -> int:
