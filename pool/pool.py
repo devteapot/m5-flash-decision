@@ -114,8 +114,12 @@ def run_job(job, worker_id):
     if provider == "colab":
         # Colab allows one concurrent T4 account-wide; serialize with agent-driven
         # runs through the same flock lock the swarm uses.
+        # PP-4 fix (reviewer-perf-pipeline): colab_run.py defaults --exec-timeout
+        # to 3600 s, killing canonical-length jobs (~4800 s) at 60 min.
+        exec_timeout = float(job["time_budget"]) + 1800.0
         cmd = (f"flock /tmp/m5-gpu-lock -c \"cd {wt} && python3 colab_run.py "
                f"--gpu {job['gpu']} --session pool-{jid} "
+               f"--exec-timeout {exec_timeout} "
                f"--time-budget {job['time_budget']}{extra} > {log_path} 2>&1\"")
     else:
         cmd = (f"cd {wt} && python3 modal_run.py --gpu {job['gpu']} "

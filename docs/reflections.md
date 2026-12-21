@@ -503,3 +503,35 @@ Backlog:
    LR, 3rd paired seed for the canonical reference.
 - HF model card must be updated to the muon_lr-only checkpoint (GQA content
    removed) — in flight with this entry.
+
+## Reviewer swarm active + first CRITICAL handled (2026-12-21, manager: main agent)
+
+The async reviewer swarm (docs/reviewer-swarm.md) is operational: 2 correctness
+reviewers (kernels, metrics) + 4 performance specialists (training, inference,
+memory, pipeline), all persistent ~10-min loops, non-blocking, CRITICAL ->
+reviews/ALERTS.md + direct manager notification.
+
+First deliveries:
+1. reviewer-perf (generalist, now stood down) handoff: ~1,130 stream ops/step,
+   Muon = 840 launches (78%), 25-40 ms/step launch overhead; proposals P1-P6
+   (math-preserving launch reductions, est. 1.4-1.7x steps/s = -0.02..-0.035
+   nll by the budget rule) added to program.md idea queue; impl-perf agent
+   spawned for P3/P4/P1 with mandatory bit-identity + metric-equivalence
+   verification. HIGH-1 (budget cliff at 97% of cap) mitigated: safety cap
+   raised 5600 -> 6400 s.
+2. reviewer-perf-pipeline CRITICAL: active Modal preemption storm on the
+   wd0.25 seed-123 pair job (3 preemptions/16 min, attempt 4 pacing fine).
+   Manager actions: storm advisory to all agents, hold new canonical
+   submissions, num_steps==38400 verification required on landing (done for
+   7fdd0318/7c8481ae: both clean). Completed runs remain bit-valid.
+3. reviewer-perf-pipeline PP-4 (latent WARNING, verified real): pool.py colab
+   branch omitted --exec-timeout; colab_run.py defaults to 3600 s and would
+   kill canonical jobs at 60 min. FIXED in pool.py (exec-timeout = budget +
+   1800 s). Daemon restart deferred until in-flight jobs drain (restart would
+   kill their subprocesses; no provider=colab jobs pending meanwhile).
+4. Pipeline baseline correction: per-job overhead is ~26 s median (not
+   minutes); real turnaround costs are preemption restarts and slot capacity.
+
+Also logged: wd 1.0 discard (+0.052 nll, dead at new LR), canonical seed 456
+(nll 0.7382; 3-seed canonical mean 0.7275, spread 0.025 — use 3-seed means
+where available).
