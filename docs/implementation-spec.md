@@ -98,8 +98,46 @@ IC-1..IC-3). The current model.cu implements the v2 target:
 
 - Deterministic kernels are a PREREQUISITE. Verify: two identical runs same seed
   produce bit-identical val_nll. If not, run compute-sanitizer racecheck and fix.
-- Every experiment: >= 3 paired seeds minimum (10 when comparing close variants);
-  report mean +- std in results-jev.tsv description. Single-run deltas < 0.05 NLL are noise.
+- Seed tiers: >= 3 same-seed experiment/reference pairs (seeds 42, 123, 456) for
+  screening only; a final KEEP or DISCARD verdict requires 6 pairs; use 10 for
+  close variants or when ECE/another high-variance secondary metric is decisive.
+  Runs below the required tier are preliminary and cannot advance the branch.
+  Single runs are never evidence. Pre-register the hypothesis, base commit,
+  seeds, gates, early-stop rule, and termination rule before seeing results;
+  run the reference on the identical base and seeds.
+- Paired uncertainty with family-wise control: for the gated set
+  {val_nll, val_brier, val_acc, val_ece} compute per-seed deltas, their mean,
+  sample SD, standard error SD/sqrt(n), and a two-sided 97.5% Student-t
+  interval with n-1 degrees of freedom (k = t_0.9875,n-1) — these are not
+  one-sided 95% bounds. A Bonferroni bound across the four gates' 1.25%
+  wrong-direction tails limits the family-wise rate to 5% for DISCARD and is
+  conservative for the KEEP conjunction. Report mean, sample SD, SE, and the
+  paired 97.5% interval for every gated metric in results-jev.tsv.
+- Zero-tolerance verdict rule: KEEP requires the UPPER bound of the two-sided
+  97.5% NLL interval below zero AND the upper bounds for Brier and ECE <= 0
+  AND the lower bound for accuracy >= 0 at the required seed tier. DISCARD
+  requires the lower NLL bound above zero OR the lower Brier/ECE bound above
+  zero OR the upper accuracy bound below zero. Everything else is INCONCLUSIVE.
+  Zero tolerance applies in BOTH directions; do not add a positive allowance to
+  make a preferred experiment pass.
+- val_kl = val_nll - 0.694048 is excluded from the gated set: the constant Bayes
+  floor makes it an identity (identical information to NLL), not an independent
+  fifth gate. Latency is host-noise dominated: use interleaved A/B repeats on
+  the same worker slot (the same GPU model alone is insufficient), not a seed-t
+  interval.
+- Confirmation seed numbers must be disjoint from screening and every earlier
+  panel on that base. Historical/seen runs are stratified descriptive context
+  and are NEVER pooled with a fresh confirmation panel; never reuse the
+  historical ~0.03 NLL band for other seed counts or metrics. A fresh execution
+  on unchanged code and a seen seed is a deterministic reproduction, not
+  independent evidence; report reproductions separately and never count them
+  toward confirmation n.
+- Termination: when the pre-registered panel completes, its verdict is final for
+  that hypothesis — do not add seeds automatically; more seeds require a new
+  pre-registered hypothesis. Before the final tier, an obviously harmful arm may
+  stop early as diagnostic + do-not-pursue when both harm resolution and
+  magnitude were pre-registered; the formal DISCARD label still requires the
+  final tier.
 - Log seed, config, commit, GPU model per run (results-jev.tsv description column).
 - Canonical budget (adopted 2026-12-21; supersedes any seconds-based budget):
   submit every run as --max-steps 38400 --time-budget 7200 (safety cap) and

@@ -26,16 +26,36 @@ Each experiment follows the same steps:
    soft-target cross-entropy between the model distribution and the exact Bayes
    posterior on a held-out validation split. Lower is better.
 4. The agent appends a row to `results-jev.tsv`.
-5. The commit stays if `val_nll` improved. If not, the agent reverts it with
-   `git reset --hard HEAD~1`.
+5. The branch advances only when the evaluation protocol's KEEP gate is met
+   (see below); a lower `val_nll` point estimate alone is not sufficient. If
+   the gate is not met, the change is not merged. An already-merged change that
+   later fails review is reverted with a new reviewed commit — never rewrite
+   public history with `git reset --hard`.
 
 `val_brier`, `val_kl`, `val_acc`, `val_ece`, and `latency_ms` are secondary
-metrics. A change is kept only if it improves `val_nll` without materially
-regressing them. The step-defined budget makes results comparable across model
+metrics. The step-defined budget makes results comparable across model
 sizes and machines: every comparison uses exactly equal step counts, and faster
-kernels lower wall-clock per step rather than changing the step count. Every
-experiment runs at least 3 paired seeds (42, 123, 456), because single-run
-deltas below 0.05 NLL are noise.
+kernels lower wall-clock per step rather than changing the step count.
+
+The evaluation protocol (full text in `program.md`, "Evaluation protocol") uses
+seed tiers: 3 same-seed experiment/reference pairs (seeds 42, 123, 456) for
+screening, 6 pairs for a final KEEP/DISCARD verdict, and 10 for close variants
+or when ECE/another high-variance secondary metric is decisive. Single runs
+are never evidence. Verdicts come from per-seed paired deltas with two-sided
+97.5% Student-t intervals (k = t_0.9875,n-1) and a Bonferroni bound across the
+four gates {`val_nll`, `val_brier`, `val_acc`, `val_ece`}: KEEP requires the
+upper NLL interval bound below zero, upper Brier/ECE bounds <= 0, and the lower
+accuracy bound >= 0 at the required tier; DISCARD requires the lower NLL bound
+above zero, lower Brier/ECE bounds above zero, or the upper accuracy bound
+below zero. Zero tolerance applies in both directions; everything else is
+inconclusive. Confirmation panels use fresh seed numbers disjoint from every
+earlier panel on that base; seen runs are never pooled with a fresh panel, and
+same-code/same-seed reruns are deterministic reproductions, not independent
+evidence. A completed pre-registered panel's verdict is final — more seeds
+require a new pre-registered hypothesis. `val_kl` = `val_nll` - 0.694048 is an
+identity (the constant Bayes floor), not an independent gate. Latency is
+host-noise dominated: use interleaved same-worker A/B repeats, not a seed-t
+interval.
 
 ## Files
 
