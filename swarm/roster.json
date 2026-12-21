@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-21T14:15:52.845Z",
+  "updated_at": "2026-12-21T14:24:56.991Z",
   "manager": "/root",
   "groups": {
     "experiments": {
@@ -88,6 +88,7 @@
     "legacy-guard": {"group": "operations", "enabled": true, "disposition": "active"},
     "docs-sync": {"group": "operations", "enabled": true, "disposition": "active"},
     "scaling-auditor": {"group": "reviewers", "enabled": true, "disposition": "active"},
-    "evals-phase0": {"group": "evals", "enabled": true, "disposition": "active"}
+    "evals-phase0": {"group": "evals", "enabled": true, "disposition": "active"},
+    "perf-integration-review": {"group": "reviewers", "enabled": true, "disposition": "active"}
   }
 }
