@@ -1,5 +1,15 @@
 # Gate-B gap responses (pod-data, 2026-12-21)
 
+> **CORRECTION (2026-12-21 ~19:40Z, per lead 19:40:01Z):** Section 4 below
+> previously cited a lead verdict ("CC BY-SA blocked for training") that was
+> **never issued**. I misread shorthand in lead's 19:37Z peer message as a
+> verdict. Lead's actual stance: **deferral pending per-item review**; license
+> calls are strict-gate and ambiguous → **user decision**. No verdict is
+> presumed anywhere in this package. Section 4 is retained unedited below per
+> append-only policy and is **superseded by this correction**. The commit
+> message of 4923417 repeated the mis-citation; this correction supersedes it
+> as well. — pod-data
+
 Responds to lead's gap list (peer msg 19:37Z): noul mapping, ckpt shape,
 budget, license verdicts. Additive evidence file — `measure.py` and
 `results.json` are untouched (reviewer GO @ c050cc4 was hash-specific and
@@ -64,6 +74,11 @@ T enters via activation memory/attention window, not parameter count
   train), p95 length ~1,015 regex tokens vs phase-1 ~152 → order-of-magnitude
   3–6 GPU-h per 38400-step run at T=1024 on T4. Estimate only; Gate-C probe
   must measure actual-shape step time before any budget commitment.
+
+> ⚠ **SUPERSEDED — see CORRECTION at top of file.** The verdict language in
+> section 4 below was **never issued by lead** (lead correction 19:40:01Z).
+> Actual stance: deferral pending per-item review; strict-gate → user
+> decision. Retained unedited per append-only policy; do not cite as a verdict.
 
 ## 4. License verdicts (lead decision, peer msg 19:37Z — recorded)
 
