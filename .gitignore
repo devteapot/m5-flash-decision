@@ -26,3 +26,6 @@ reviews/
 # OpenDecisions Phase 0 downloads and generated predictions are local only.
 evals/phase0/.cache/
 evals/phase0/__pycache__/
+
+# Phase-1 generated dataset binaries are local only.
+tasks/phase1/data/
