@@ -90,6 +90,18 @@ T enters via activation memory/attention window, not parameter count
   3–6 GPU-h per 38400-step run at T=1024 on T4. Estimate only; Gate-C probe
   must measure actual-shape step time before any budget commitment.
 
+**Model-side facts (pod-model peer msg, same day) — appended, supersedes
+nothing above but bounds it:** V change scales only tok_emb [V,128]; the
+1,050,752-param body is V-agnostic (confirmed in src — matches section 2).
+At T=1024, B=16, H=4: d_scores_/d_probs_ (+backward twins) allocate full
+B·H·T·T ≈ 268 MB each, ~1.07 GB total — **fits T4 16 GB** — but
+every-3rd-layer full attention costs T² FLOPs = **16× vs T=256**. Therefore
+the T=1024 step-time figures above are **not cleared**: the actual-shape
+step-time probe belongs to **Gate C (still unapproved)**, and T=1024
+training must not be assumed cleared or budgeted from the T=256 measurement.
+The noul true/false→no/yes mapping is data-side; K=2 readout needs no model
+change (pod-model confirmed).
+
 > ⚠ **SUPERSEDED — see CORRECTION at top of file.** The verdict language in
 > section 4 below was **never issued by lead** (lead correction 19:40:01Z).
 > Actual stance: deferral pending per-item review; strict-gate → user
