@@ -1,0 +1,31 @@
+{
+  "accessed_at": "2026-12-21T14:19:03.317230+00:00",
+  "dataset": "jgeuter/OpenDecisions",
+  "files": {
+    "README.md": {
+      "bytes": 14305,
+      "sha256": "30661f7362a59ca215df44dd47418dd0d12f2b7792e2a5d92840d8b618af82e5",
+      "url": "https://huggingface.co/datasets/jgeuter/OpenDecisions/resolve/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/README.md"
+    },
+    "opendecisions.jsonl": {
+      "bytes": 4931936,
+      "sha256": "78614972006c5e5efbbfc121ce31e15cf576ef6c0cdf24a229b33d34d2bfcda6",
+      "url": "https://huggingface.co/datasets/jgeuter/OpenDecisions/resolve/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/opendecisions.jsonl"
+    },
+    "predict_letters.py": {
+      "bytes": 5977,
+      "sha256": "53e60b4a992cf1433e0ff5bdb4f31554f8e0431b8f5bda977ef3395255f70aa8",
+      "url": "https://huggingface.co/datasets/jgeuter/OpenDecisions/resolve/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/predict_letters.py"
+    },
+    "score.py": {
+      "bytes": 11463,
+      "sha256": "478d14ae7a779c72e0dcd6c3225a3462e24faa8d7e8092afb0d6422ff84e4377",
+      "url": "https://huggingface.co/datasets/jgeuter/OpenDecisions/resolve/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/score.py"
+    }
+  },
+  "license": "cc-by-sa-4.0",
+  "pin": "ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe",
+  "pin_type": "huggingface_api_commit_sha",
+  "schema_version": 1,
+  "usage_notice": "OpenDecisions is eval-only; do not use it for training."
+}

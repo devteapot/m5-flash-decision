@@ -1,0 +1,821 @@
+{
+  "aggregate_only": {
+    "cache_directory": "evals/phase0/.cache/",
+    "cache_gitignored": true,
+    "converted_dataset_publication": "BLOCKED pending per-item license review",
+    "example_text_included": false,
+    "raw_rows_included": false
+  },
+  "aggregate_only_audit": {
+    "example_text_included": false,
+    "long_text_min_characters": 20,
+    "method": "Final RESULTS/REPORT text scanned against pinned raw JSONL lines, item IDs, and state/question strings; only aggregate match counts are recorded.",
+    "ok": true,
+    "raw_item_id_matches": 0,
+    "raw_jsonl_row_matches": 0,
+    "raw_long_text_matches": 0,
+    "raw_rows_included": false
+  },
+  "commands": [
+    {
+      "command": "python3 -m py_compile evals/phase0/phase0.py evals/phase0/run_tests.py evals/phase0/report.py evals/phase0/test_phase0.py",
+      "step": "compile"
+    },
+    {
+      "command": "python3 evals/phase0/phase0.py fetch",
+      "step": "fetch"
+    },
+    {
+      "command": "python3 evals/phase0/phase0.py verify --online",
+      "step": "verify"
+    },
+    {
+      "command": "python3 evals/phase0/phase0.py predict",
+      "step": "predict"
+    },
+    {
+      "command": "python3 evals/phase0/phase0.py measure",
+      "step": "measure"
+    },
+    {
+      "command": "python3 evals/phase0/phase0.py score",
+      "executed_command": "/usr/bin/python3 /home/carlid/dev/m5-flash-decision/evals/phase0/.cache/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/score.py /home/carlid/dev/m5-flash-decision/evals/phase0/.cache/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/uniform_predictions.jsonl --data /home/carlid/dev/m5-flash-decision/evals/phase0/.cache/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/opendecisions.jsonl --json",
+      "step": "score"
+    },
+    {
+      "command": "python3 evals/phase0/run_tests.py",
+      "executed_command": "/usr/bin/python3 -m unittest discover -s evals/phase0 -p 'test_*.py' -v",
+      "step": "tests"
+    },
+    {
+      "command": "python3 evals/phase0/report.py",
+      "step": "report"
+    },
+    {
+      "command": "git diff --check",
+      "step": "git-check"
+    }
+  ],
+  "dataset": "jgeuter/OpenDecisions",
+  "eval_only_notice": "OpenDecisions is eval-only; do not use it for training.",
+  "files_changed": [
+    ".gitignore",
+    "evals/phase0/phase0.py",
+    "evals/phase0/run_tests.py",
+    "evals/phase0/report.py",
+    "evals/phase0/test_phase0.py",
+    "evals/phase0/fixtures/README.md",
+    "evals/phase0/fixtures/tiny.jsonl",
+    "evals/phase0/fixtures/vocab.json",
+    "evals/phase0/source-manifest.json",
+    "evals/phase0/results.json",
+    "evals/phase0/REPORT.md"
+  ],
+  "generated_at": "2026-12-21T14:28:21.489065+00:00",
+  "limitations": [
+    "Aggregate outputs only; raw dataset rows, raw example text, and generated predictions are confined to the ignored cache.",
+    "Primary length scope is state + instructions + option descriptions constructed like predict_letters.py. Structured state uses canonical JSON; this is a measurement convention, not a claim about a model tokenizer.",
+    "Raw whitespace and prepare-regex lengths exclude special tokens and truncation. The K+4 existing-layout special-token-ID overhead is reported separately and is not a chosen sequence length.",
+    "Percentiles use linear interpolation at (n-1)*p. The 200-row OOV sample is the first 200 source-order rows, not a random sample; full-dataset measurements are primary.",
+    "OOV uses the local data/vocab.json and the copied prepare.py regex convention; no new vocab was constructed. The local vocab/meta hashes are recorded because data/ is ignored in this checkout.",
+    "exact_posterior is source-documented semantics for the 129 programmatic calibration targets (README line 142 and manager-cited arXiv:2610.17205), not independently re-derived here. Six rows omit label keys; score.py handles them with target.get(lab, 0.0).",
+    "Dataset-card license is cc-by-sa-4.0, but per-item provenance licenses are mixed. Converted-dataset publication is blocked pending per-item license review; OpenDecisions remains eval-only and must not be used for training.",
+    "The uniform scorer row validates plumbing only. No model, GPU, training, DecisionBank download/scan, or binary conversion was performed; no commit or push was issued by this task. predict_letters.py was inspected but not run because it requires a model and is outside Phase 0."
+  ],
+  "measurements": {
+    "current_repo": {
+      "k_max": 8,
+      "max_seq_len": 256,
+      "meta_path": "data/meta.json",
+      "meta_sha256": "9574c92ccf9492870d60808ae5d412efc6711c6b96d8ae41ee7af475fcb9bd11",
+      "prepare_py_path": "prepare.py",
+      "prepare_py_sha256": "b82bd59017d5b79f875f689d7a94675bf23edf10902b271ecce6b1ed037ca97f",
+      "tokenizer_convention": "lowercase; re.findall(r'[a-z0-9]+|[^\\sa-z0-9]', text)",
+      "vocab_path": "data/vocab.json",
+      "vocab_sha256": "6694770a6dc46ea67fb407b25598acbf9bf65e2e48755c7da209eda9d036ab9a",
+      "vocab_size": 162
+    },
+    "data_bytes": 4931936,
+    "data_sha256": "78614972006c5e5efbbfc121ce31e15cf576ef6c0cdf24a229b33d34d2bfcda6",
+    "license_and_publication": {
+      "aggregate_only": true,
+      "converted_dataset_publication": "BLOCKED pending per-item license review",
+      "dataset_card_license": "cc-by-sa-4.0",
+      "per_item_provenance_license_counts": {
+        "Apache-2.0": 288,
+        "CC BY-SA 3.0": 17,
+        "CC BY-SA 4.0": 2042,
+        "MIT": 5
+      },
+      "raw_rows_included": false,
+      "usage_notice": "OpenDecisions is eval-only; do not use it for training."
+    },
+    "measured_at": "2026-12-21T14:28:21.138847+00:00",
+    "measured_vs_assumed": {
+      "assumptions_or_conventions": "Structured state is serialized as canonical JSON for measurement; option text follows predict_letters.py; raw text excludes special tokens and truncation; the 200-row OOV sample is source-order, not random. No candidate new vocab or model tokenizer is assumed.",
+      "measured": "All counts, distributions, hashes, OOV rates, and length statistics in measurements are computed from the pinned JSONL and local vocab/meta files."
+    },
+    "measurements": {
+      "duplicate_id_rows": 0,
+      "expected_type_counts_by_question_type": {
+        "choice": {
+          "str": 1178
+        },
+        "noul": {
+          "str": 586
+        },
+        "score": {
+          "int": 588
+        }
+      },
+      "family_counts": {
+        "calibration": 35,
+        "calibration_gen": 94,
+        "composite_gen": 106,
+        "fairness": 236,
+        "jaggedness": 162,
+        "llm_router": 694,
+        "multilingual": 422,
+        "negation_pair_gen": 160,
+        "option_order": 120,
+        "perturb_pair": 110,
+        "usecase": 213
+      },
+      "groups": {
+        "by_family": {
+          "fairness": {
+            "group_size_distribution": {
+              "2": 59,
+              "3": 38,
+              "4": 1
+            },
+            "groups": 98,
+            "rows": 236
+          },
+          "negation_pair_gen": {
+            "group_size_distribution": {
+              "2": 80
+            },
+            "groups": 80,
+            "rows": 160
+          },
+          "option_order": {
+            "group_size_distribution": {
+              "2": 60
+            },
+            "groups": 60,
+            "rows": 120
+          },
+          "perturb_pair": {
+            "group_size_distribution": {
+              "2": 55
+            },
+            "groups": 55,
+            "rows": 110
+          }
+        },
+        "distinct_non_null_groups": 293,
+        "field_present": true,
+        "group_size_distribution": {
+          "2": 254,
+          "3": 38,
+          "4": 1
+        },
+        "non_null_rows": 626,
+        "null_rows": 1726,
+        "pair_field_names": [],
+        "pair_field_present": false
+      },
+      "k_by_question_type": {
+        "choice": {
+          "3": 169,
+          "4": 564,
+          "5": 315,
+          "6": 113,
+          "7": 17
+        },
+        "noul": {
+          "2": 586
+        },
+        "score": {
+          "3": 60,
+          "4": 450,
+          "5": 72,
+          "6": 6
+        }
+      },
+      "k_distribution": {
+        "2": 586,
+        "3": 229,
+        "4": 1014,
+        "5": 387,
+        "6": 119,
+        "7": 17
+      },
+      "k_max": 7,
+      "k_min": 2,
+      "k_rows_exceeding_current_k_max": 0,
+      "label_element_type_counts": {
+        "str": 8683
+      },
+      "language_counts": {
+        "ar": 21,
+        "cs": 14,
+        "da": 30,
+        "de": 37,
+        "el": 19,
+        "en": 1842,
+        "es": 41,
+        "fi": 13,
+        "fr": 24,
+        "hi": 21,
+        "id": 8,
+        "it": 25,
+        "ja": 35,
+        "ko": 20,
+        "mixed": 18,
+        "nl": 17,
+        "no": 10,
+        "pl": 46,
+        "pt": 43,
+        "sv": 8,
+        "tr": 19,
+        "uk": 20,
+        "zh": 21
+      },
+      "non_en_rows": 510,
+      "noul_rows": 586,
+      "noul_rows_with_no_yes_label_set": 586,
+      "oov": {
+        "by_scope": {
+          "question": {
+            "oov_rate": 0.7617250232151636,
+            "oov_regex_tokens": 139449,
+            "total_regex_tokens": 183070,
+            "unique_oov_rate": 0.98989206784307,
+            "unique_oov_regex_tokens": 11556,
+            "unique_regex_tokens": 11674
+          },
+          "state": {
+            "oov_rate": 0.801060992832311,
+            "oov_regex_tokens": 421447,
+            "total_regex_tokens": 526111,
+            "unique_oov_rate": 0.9951626947015383,
+            "unique_oov_regex_tokens": 30859,
+            "unique_regex_tokens": 31009
+          },
+          "state_plus_question": {
+            "oov_rate": 0.7909066937777521,
+            "oov_regex_tokens": 560896,
+            "total_regex_tokens": 709181,
+            "unique_oov_rate": 0.9956227384148477,
+            "unique_oov_regex_tokens": 34118,
+            "unique_regex_tokens": 34268
+          }
+        },
+        "first_200_sample": {
+          "definition": "first 200 rows in source order; deterministic, not random",
+          "oov_rate": 0.7955960711305129,
+          "oov_regex_tokens": 24786,
+          "rows": 200,
+          "total_regex_tokens": 31154,
+          "unique_oov_regex_tokens": 3666,
+          "unique_regex_tokens": 3757
+        },
+        "metric": "occurrence-level OOV regex tokens / all regex tokens; raw input text only, no special tokens",
+        "vocab_size": 162
+      },
+      "provenance_license_counts": {
+        "Apache-2.0": 288,
+        "CC BY-SA 3.0": 17,
+        "CC BY-SA 4.0": 2042,
+        "MIT": 5
+      },
+      "question_criteria_container_counts_by_type": {
+        "choice": {
+          "dict": 1178
+        },
+        "noul": {
+          "dict": 586
+        },
+        "score": {
+          "list": 588
+        }
+      },
+      "question_field_names": [
+        "criteria",
+        "instructions",
+        "type"
+      ],
+      "question_type_counts": {
+        "choice": 1178,
+        "noul": 586,
+        "score": 588
+      },
+      "row_count": 2352,
+      "score_labels_exactly_stringified_range_rows": 588,
+      "score_rows": 588,
+      "state_container_counts": {
+        "dict": 594,
+        "str": 1758
+      },
+      "target_probs": {
+        "argmax_comparison": "score expected converted to str; other types compared directly; missing target labels default to 0 as in score.py",
+        "dict_rows": 129,
+        "exact_definition": "non-null object; finite non-negative values over labels using scorer's missing-key=0 rule; sum within 1e-12 of 1",
+        "exact_label_key_set_rows": 123,
+        "exact_target_probs_rows": 129,
+        "expected_argmax_match_rows": 129,
+        "family_counts": {
+          "calibration": 35,
+          "calibration_gen": 94
+        },
+        "finite_nonnegative_rows": 129,
+        "label_source_counts": {
+          "programmatic": 129
+        },
+        "non_null_rows": 129,
+        "omitted_key_breakdown": {
+          "family_counts": {
+            "calibration_gen": 6
+          },
+          "omitted_label_key_type_counts": {
+            "str": 6
+          },
+          "omitted_labels_per_row_distribution": {
+            "1": 6
+          },
+          "question_type_counts": {
+            "score": 6
+          },
+          "raw_keys_or_rows_included": false,
+          "rows": 6,
+          "target_object_key_type_counts": {
+            "str": 18
+          }
+        },
+        "omitted_key_caveat": "6 rows omit label keys. score.py item_outcome uses target.get(lab, 0.0) for TVD, so omitted labels are treated as zero; do not repair or reject the pinned rows on key-set equality alone.",
+        "programmatic_calibration_rows": 129,
+        "rows_sum_within_scorer_tolerance": 129,
+        "rows_with_extra_label_keys": 0,
+        "rows_with_omitted_label_keys": 6,
+        "scorer_missing_key_handling": "target.get(lab, 0.0) in score.py item_outcome; prediction normalization separately checks predicted probabilities over item labels.",
+        "source_evidence": {
+          "arxiv_access": "Identifier recorded from the manager authorization; not fetched because Phase 0 allows only four dataset files.",
+          "arxiv_id": "arXiv:2610.17205",
+          "programmatic_calibration_rows": 129,
+          "readme_evidence": "README.md line 142 documents target_probs on 129 calibration items as the exact probability of each option implied by the state.",
+          "readme_line": 142,
+          "semantic_tag": "exact_posterior",
+          "semantic_tag_basis": "Source-documented semantics for the programmatic calibration targets; not independently re-derived by Phase 0."
+        },
+        "sum_over_labels_max": 1.0,
+        "sum_over_labels_min": 1.0
+      },
+      "text_measurement": {
+        "length_threshold_curve": {
+          "definition": "strict count of primary state_plus_question prepare-regex lengths greater than each threshold; raw text has no special tokens and no truncation",
+          "raw_plus_existing_layout_special_token_ids": {
+            "1024": 39,
+            "2048": 4,
+            "256": 1049,
+            "512": 461
+          },
+          "raw_prepare_regex": {
+            "1024": 37,
+            "2048": 4,
+            "256": 1020,
+            "512": 439
+          },
+          "special_token_overhead": {
+            "adjusted_length_definition": "raw primary prepare-regex length + (K+4), with no padding or truncation",
+            "adjusted_lengths": {
+              "count": 2352,
+              "max": 2213,
+              "mean": 309.2142857142857,
+              "min": 39,
+              "p50": 218.0,
+              "p95": 775.0
+            },
+            "distribution": {
+              "count": 2352,
+              "max": 11,
+              "mean": 7.691751700680272,
+              "min": 6,
+              "p50": 8.0,
+              "p95": 10.0
+            },
+            "formula": "K+4 non-PAD special token IDs per item: [CLS] + [SEP] after state + [SEP] after question + K option [SEP]s + [DECIDE]",
+            "included_in_raw_prepare_regex": false,
+            "label": "separate illustrative existing-prepare.py-layout overhead; not included in raw lengths and not a chosen T",
+            "one_id_per_special_token": true
+          },
+          "thresholds": [
+            256,
+            512,
+            1024,
+            2048
+          ]
+        },
+        "lengths": {
+          "question": {
+            "prepare_regex": {
+              "count": 2352,
+              "max": 541,
+              "mean": 77.83588435374149,
+              "min": 21,
+              "p50": 66.0,
+              "p95": 152.0
+            },
+            "whitespace": {
+              "count": 2352,
+              "max": 136,
+              "mean": 46.656462585034014,
+              "min": 5,
+              "p50": 42.0,
+              "p95": 82.0
+            }
+          },
+          "state": {
+            "prepare_regex": {
+              "count": 2352,
+              "max": 1926,
+              "mean": 223.68664965986395,
+              "min": 3,
+              "p50": 133.0,
+              "p95": 668.4499999999998
+            },
+            "whitespace": {
+              "count": 2352,
+              "max": 612,
+              "mean": 110.44345238095238,
+              "min": 1,
+              "p50": 71.0,
+              "p95": 331.4499999999998
+            }
+          },
+          "state_plus_question": {
+            "prepare_regex": {
+              "count": 2352,
+              "max": 2205,
+              "mean": 301.5225340136054,
+              "min": 33,
+              "p50": 211.0,
+              "p95": 767.0
+            },
+            "whitespace": {
+              "count": 2352,
+              "max": 709,
+              "mean": 157.0999149659864,
+              "min": 6,
+              "p50": 119.0,
+              "p95": 387.4499999999998
+            }
+          }
+        },
+        "percentile_definition": "linear interpolation at sorted position (n-1)*p; p50=p=0.50 and p95=p=0.95",
+        "primary_rows_exceeding_current_max_seq_len": {
+          "current_max_seq_len": 256,
+          "definition": "strict > comparison; raw text only",
+          "prepare_regex": 1020,
+          "whitespace": 435
+        },
+        "primary_scope": "state_plus_question",
+        "raw_word_definition": "Python str.split() whitespace-delimited tokens; punctuation remains attached",
+        "regex_definition": "lowercase; re.findall(r'[a-z0-9]+|[^\\sa-z0-9]', text)",
+        "scope_definition": "state + newline + question instructions + newline + option descriptions constructed like predict_letters.py; structured state is canonical JSON (sort_keys, compact separators, ensure_ascii=False)",
+        "special_tokens_included": false,
+        "truncation_applied": false
+      },
+      "tier_counts": {
+        "easy": 443,
+        "hard": 921,
+        "judge": 581,
+        "standard": 407
+      },
+      "top_level_field_names": [
+        "expected",
+        "family",
+        "group",
+        "id",
+        "label_source",
+        "labels",
+        "language",
+        "panel",
+        "provenance",
+        "question",
+        "state",
+        "target_probs",
+        "tier",
+        "topic",
+        "trap_answer",
+        "use_case"
+      ],
+      "unicode_separator_counts_in_measured_text": {
+        "U+0085": 0,
+        "U+2028": 1,
+        "U+2029": 0
+      },
+      "unique_id_count": 2352
+    },
+    "ok": true,
+    "pin": "ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe"
+  },
+  "official_scorer": {
+    "aggregate": {
+      "accuracy_per_type": {
+        "choice": 21.477079796264857,
+        "noul": 51.02389078498294,
+        "score": 18.537414965986397
+      },
+      "calibration": 90.34150558033112,
+      "calibration_items": 129,
+      "calibration_items_tvd": 0.3257765859029159,
+      "calibration_per_type": {
+        "choice": 89.21600579395246,
+        "noul": 97.95221843003412,
+        "score": 83.85629251700678
+      },
+      "capability": 45.38561603045438,
+      "competence_per_type": {
+        "choice": 0.0,
+        "noul": 1.2891794417329097,
+        "score": 0.0
+      },
+      "intelligence": 0.4297264805776365,
+      "items": 2352,
+      "predicted": 2352
+    },
+    "cli_inspection": {
+      "data_default": "opendecisions.jsonl next to score.py unless --data is supplied",
+      "id_rule": "unknown and duplicate prediction IDs raise ValueError; missing predictions count as wrong in the official scorer, while Phase 0 requires complete coverage",
+      "prediction_format": "one JSON object per item with id and a probs object keyed by the item's labels",
+      "probability_rule": "finite, non-negative probabilities over item labels; sum within 0.01 of 1; noul may omit no and normalized() synthesizes it as 1-P(yes)",
+      "question_types": [
+        "choice",
+        "noul",
+        "score"
+      ],
+      "usage": "python score.py predictions.jsonl [--data path/to/opendecisions.jsonl] [--json]"
+    },
+    "command": "/usr/bin/python3 /home/carlid/dev/m5-flash-decision/evals/phase0/.cache/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/score.py /home/carlid/dev/m5-flash-decision/evals/phase0/.cache/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/uniform_predictions.jsonl --data /home/carlid/dev/m5-flash-decision/evals/phase0/.cache/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/opendecisions.jsonl --json",
+    "data_sha256": "78614972006c5e5efbbfc121ce31e15cf576ef6c0cdf24a229b33d34d2bfcda6",
+    "finished_at": "2026-12-21T14:28:21.272658+00:00",
+    "interpretation": "Uniform noul P(yes)=0.5 is thresholded as yes by score.py (>=0.5); observed yes/no accuracy above 50% therefore gives positive noul competence and nonzero Intelligence. High Calibration is a property of these uniform forecasts and the scorer's ECE/nRPS/clipping calculations, not evidence of a trained or calibrated model.",
+    "predictions_sha256": "b5b44d89c542fb58f505bd60e88a55069906a034889bc8d62379c9fe283869c5",
+    "returncode": 0,
+    "role": "pipeline sanity check only; uniform baseline, not a model result",
+    "scorer_sha256": "478d14ae7a779c72e0dcd6c3225a3462e24faa8d7e8092afb0d6422ff84e4377",
+    "started_at": "2026-12-21T14:28:21.203482+00:00"
+  },
+  "phase": "OpenDecisions Phase 0 only",
+  "pin": "ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe",
+  "prediction_validation": {
+    "data_sha256": "78614972006c5e5efbbfc121ce31e15cf576ef6c0cdf24a229b33d34d2bfcda6",
+    "generated_at": "2026-12-21T14:28:20.745051+00:00",
+    "ok": true,
+    "pin": "ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe",
+    "prediction_rule": "for every item, each label receives float 1/K; K=len(labels)",
+    "predictions_path": "evals/phase0/.cache/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/uniform_predictions.jsonl",
+    "predictions_sha256": "b5b44d89c542fb58f505bd60e88a55069906a034889bc8d62379c9fe283869c5",
+    "scorer_sha256": "478d14ae7a779c72e0dcd6c3225a3462e24faa8d7e8092afb0d6422ff84e4377",
+    "validation": {
+      "all_probability_sums_within_scorer_tolerance": true,
+      "all_rows_cover_item_labels": true,
+      "duplicate_prediction_rows": 0,
+      "max_abs_probability_sum_error": 0.0,
+      "missing_prediction_rows": 0,
+      "prediction_rows": 2352,
+      "probability_sum_max": 1.0,
+      "probability_sum_min": 1.0,
+      "rows_with_any_missing_label_key": 0,
+      "rows_with_extra_label_keys": 0,
+      "scorer_normalized_rows": 2352,
+      "scorer_sum_tolerance": 0.01,
+      "task_rows": 2352,
+      "unique_prediction_ids": 2352,
+      "unknown_prediction_rows": 0
+    }
+  },
+  "repository_scope_note": "Only .gitignore and evals/phase0 files were edited by this task. Concurrent external HEAD/status changes were left untouched; no commit or push was issued by this task.",
+  "schema_version": 1,
+  "source": {
+    "fetch": {
+      "accessed_at": "2026-12-21T14:19:03.317230+00:00",
+      "dataset": "jgeuter/OpenDecisions",
+      "fetched_at": "2026-12-21T14:28:19.520892+00:00",
+      "files": [
+        {
+          "bytes": 14305,
+          "file": "README.md",
+          "sha256": "30661f7362a59ca215df44dd47418dd0d12f2b7792e2a5d92840d8b618af82e5",
+          "url": "https://huggingface.co/datasets/jgeuter/OpenDecisions/resolve/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/README.md"
+        },
+        {
+          "bytes": 4931936,
+          "file": "opendecisions.jsonl",
+          "sha256": "78614972006c5e5efbbfc121ce31e15cf576ef6c0cdf24a229b33d34d2bfcda6",
+          "url": "https://huggingface.co/datasets/jgeuter/OpenDecisions/resolve/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/opendecisions.jsonl"
+        },
+        {
+          "bytes": 11463,
+          "file": "score.py",
+          "sha256": "478d14ae7a779c72e0dcd6c3225a3462e24faa8d7e8092afb0d6422ff84e4377",
+          "url": "https://huggingface.co/datasets/jgeuter/OpenDecisions/resolve/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/score.py"
+        },
+        {
+          "bytes": 5977,
+          "file": "predict_letters.py",
+          "sha256": "53e60b4a992cf1433e0ff5bdb4f31554f8e0431b8f5bda977ef3395255f70aa8",
+          "url": "https://huggingface.co/datasets/jgeuter/OpenDecisions/resolve/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/predict_letters.py"
+        }
+      ],
+      "ok": true,
+      "pin": "ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe",
+      "remote_commit_headers": {
+        "README.md": "ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe",
+        "opendecisions.jsonl": "ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe",
+        "predict_letters.py": "ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe",
+        "score.py": "ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe"
+      }
+    },
+    "manifest": {
+      "accessed_at": "2026-12-21T14:19:03.317230+00:00",
+      "dataset": "jgeuter/OpenDecisions",
+      "files": {
+        "README.md": {
+          "bytes": 14305,
+          "sha256": "30661f7362a59ca215df44dd47418dd0d12f2b7792e2a5d92840d8b618af82e5",
+          "url": "https://huggingface.co/datasets/jgeuter/OpenDecisions/resolve/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/README.md"
+        },
+        "opendecisions.jsonl": {
+          "bytes": 4931936,
+          "sha256": "78614972006c5e5efbbfc121ce31e15cf576ef6c0cdf24a229b33d34d2bfcda6",
+          "url": "https://huggingface.co/datasets/jgeuter/OpenDecisions/resolve/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/opendecisions.jsonl"
+        },
+        "predict_letters.py": {
+          "bytes": 5977,
+          "sha256": "53e60b4a992cf1433e0ff5bdb4f31554f8e0431b8f5bda977ef3395255f70aa8",
+          "url": "https://huggingface.co/datasets/jgeuter/OpenDecisions/resolve/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/predict_letters.py"
+        },
+        "score.py": {
+          "bytes": 11463,
+          "sha256": "478d14ae7a779c72e0dcd6c3225a3462e24faa8d7e8092afb0d6422ff84e4377",
+          "url": "https://huggingface.co/datasets/jgeuter/OpenDecisions/resolve/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/score.py"
+        }
+      },
+      "license": "cc-by-sa-4.0",
+      "pin": "ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe",
+      "pin_type": "huggingface_api_commit_sha",
+      "schema_version": 1,
+      "usage_notice": "OpenDecisions is eval-only; do not use it for training."
+    },
+    "manifest_sha256": "cd566becf0c3a03946854df9ed0765dcdd6a65e5e9ab1f0dad00643ce9798a55",
+    "verification": {
+      "cached_files": [
+        {
+          "bytes": 14305,
+          "file": "README.md",
+          "sha256": "30661f7362a59ca215df44dd47418dd0d12f2b7792e2a5d92840d8b618af82e5",
+          "url": "https://huggingface.co/datasets/jgeuter/OpenDecisions/resolve/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/README.md"
+        },
+        {
+          "bytes": 4931936,
+          "file": "opendecisions.jsonl",
+          "sha256": "78614972006c5e5efbbfc121ce31e15cf576ef6c0cdf24a229b33d34d2bfcda6",
+          "url": "https://huggingface.co/datasets/jgeuter/OpenDecisions/resolve/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/opendecisions.jsonl"
+        },
+        {
+          "bytes": 11463,
+          "file": "score.py",
+          "sha256": "478d14ae7a779c72e0dcd6c3225a3462e24faa8d7e8092afb0d6422ff84e4377",
+          "url": "https://huggingface.co/datasets/jgeuter/OpenDecisions/resolve/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/score.py"
+        },
+        {
+          "bytes": 5977,
+          "file": "predict_letters.py",
+          "sha256": "53e60b4a992cf1433e0ff5bdb4f31554f8e0431b8f5bda977ef3395255f70aa8",
+          "url": "https://huggingface.co/datasets/jgeuter/OpenDecisions/resolve/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/predict_letters.py"
+        }
+      ],
+      "dataset": "jgeuter/OpenDecisions",
+      "manifest_accessed_at": "2026-12-21T14:19:03.317230+00:00",
+      "mode": "cache+online",
+      "ok": true,
+      "online_files": [
+        {
+          "bytes": 14305,
+          "file": "README.md",
+          "sha256": "30661f7362a59ca215df44dd47418dd0d12f2b7792e2a5d92840d8b618af82e5",
+          "url": "https://huggingface.co/datasets/jgeuter/OpenDecisions/resolve/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/README.md"
+        },
+        {
+          "bytes": 4931936,
+          "file": "opendecisions.jsonl",
+          "sha256": "78614972006c5e5efbbfc121ce31e15cf576ef6c0cdf24a229b33d34d2bfcda6",
+          "url": "https://huggingface.co/datasets/jgeuter/OpenDecisions/resolve/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/opendecisions.jsonl"
+        },
+        {
+          "bytes": 11463,
+          "file": "score.py",
+          "sha256": "478d14ae7a779c72e0dcd6c3225a3462e24faa8d7e8092afb0d6422ff84e4377",
+          "url": "https://huggingface.co/datasets/jgeuter/OpenDecisions/resolve/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/score.py"
+        },
+        {
+          "bytes": 5977,
+          "file": "predict_letters.py",
+          "sha256": "53e60b4a992cf1433e0ff5bdb4f31554f8e0431b8f5bda977ef3395255f70aa8",
+          "url": "https://huggingface.co/datasets/jgeuter/OpenDecisions/resolve/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/predict_letters.py"
+        }
+      ],
+      "pin": "ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe",
+      "remote_commit_headers": {
+        "README.md": "ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe",
+        "opendecisions.jsonl": "ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe",
+        "predict_letters.py": "ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe",
+        "score.py": "ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe"
+      },
+      "verified_at": "2026-12-21T14:28:20.121815+00:00"
+    }
+  },
+  "status": "complete_pipeline_sanity_check_not_a_model_result",
+  "test_count": 15,
+  "tests": {
+    "command": [
+      "/usr/bin/python3",
+      "-m",
+      "unittest",
+      "discover",
+      "-s",
+      "evals/phase0",
+      "-p",
+      "test_*.py",
+      "-v"
+    ],
+    "cwd": "/home/carlid/dev/m5-flash-decision",
+    "errors": 0,
+    "failures": 0,
+    "finished_at": "2026-12-21T14:28:21.440661+00:00",
+    "fixture_files": [
+      "evals/phase0/fixtures/tiny.jsonl",
+      "evals/phase0/fixtures/vocab.json"
+    ],
+    "ok": true,
+    "output_path": "evals/phase0/.cache/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/test-output.txt",
+    "output_sha256": "d110f9d3289b12882bf486383d890c14185446a5c1cb1f70a90843d8858ac9e9",
+    "raw_dataset_rows_in_output": false,
+    "returncode": 0,
+    "shell_command": "/usr/bin/python3 -m unittest discover -s evals/phase0 -p 'test_*.py' -v",
+    "skipped": 0,
+    "started_at": "2026-12-21T14:28:21.322997+00:00",
+    "test_file": "evals/phase0/test_phase0.py",
+    "tests_run": 15
+  },
+  "verification": {
+    "git_diff_check": {
+      "checked_at": "2026-12-21T14:28:21.489017+00:00",
+      "command": "git diff --check",
+      "cwd": "/home/carlid/dev/m5-flash-decision",
+      "ok": true,
+      "returncode": 0,
+      "scope": "tracked working-tree diff; final post-report rerun is also required",
+      "stderr_sha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"
+    },
+    "source_whitespace_check": {
+      "files_checked": 11,
+      "ok": true,
+      "problems": []
+    }
+  },
+  "wave_plan_implications": {
+    "T_1024_full_coverage": false,
+    "T_2048_full_coverage": false,
+    "T_256_full_coverage": false,
+    "T_512_full_coverage": false,
+    "assessment": "The official scorer and K_MAX=8 smoke-path assumptions remain valid. The unmodified current-T/string-only conversion and earlier 150–600-token full-coverage assumptions are invalidated by measured structured states and length/OOV results; Gate B must choose V/T/truncation and license handling. No later phase is authorized.",
+    "converted_dataset_publication_blocked_pending_per_item_license_review": true,
+    "current_k_max": 8,
+    "current_max_seq_len": 256,
+    "earlier_150_600_length_assumption_invalidated": true,
+    "k_fits_current_k_max": true,
+    "k_max_measured": 7,
+    "no_new_T_or_vocab_chosen": true,
+    "occurrence_oov_state_plus_question": 0.7909066937777521,
+    "overhead_adjusted_threshold_counts": {
+      "1024": 39,
+      "2048": 4,
+      "256": 1049,
+      "512": 461
+    },
+    "raw_threshold_counts": {
+      "1024": 37,
+      "2048": 4,
+      "256": 1020,
+      "512": 439
+    },
+    "score_expected_integer_rows": 588,
+    "structured_state_rows": 594,
+    "target_rows_with_omitted_keys": 6,
+    "unique_oov_state_plus_question": 0.9956227384148477
+  }
+}

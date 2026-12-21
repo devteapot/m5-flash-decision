@@ -565,3 +565,51 @@ names the spec section affected, the gap, and the needed change.
   and infer_acc=0.875000 exactly on the same 8 validation examples, also with
   REMOTE_EXIT_CODE=0. Thus the explicit-budget validation, v1 compatibility
   removals, and comment-only model.cu edit are verified behavior-preserving.
+
+## IC-11: OpenDecisions Phase 0 CPU-only evaluation tooling (2026-12-21)
+
+- **Owner / status:** manager-authorized evals-phase0 work; **Phase 0 complete**.
+  IC-10 remains reserved for the optional outcome-resampled ECE diagnostic in
+  docs/reflections.md and was not implemented or reused here.
+- **Authorized file surface:** new stdlib-only `evals/phase0/` source, synthetic
+  fixtures, aggregate `REPORT.md` / `results.json` / `source-manifest.json`, and
+  `.gitignore` entries for `evals/phase0/.cache/` and
+  `evals/phase0/__pycache__/`. No changes to `src/`, `prepare.py`, model/data
+  formats, runners, pool state, or existing experiment files.
+- **Exact scope:** fetch only README.md, opendecisions.jsonl, score.py and
+  predict_letters.py from `jgeuter/OpenDecisions` at commit
+  `ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe`; verify hashes; generate uniform
+  1/K predictions; run the unmodified official scorer; record aggregate schema,
+  K, length, OOV, target and license facts. Raw downloads and generated
+  predictions remain ignored cache artifacts and are never committed.
+- **Not authorized:** DecisionBank download/scan, new vocab construction,
+  binary conversion, v2 writer/reader modules, training, GPU jobs, or later
+  benchmark phases. Gate B requires a manager-reviewed V/T/K/checkpoint and
+  truncation/license plan from the measurements; Gate C requires an actual-shape
+  200-step timing/VRAM/determinism probe. Each later interface needs its own IC.
+- **License / target semantics:** OpenDecisions is eval-only. The 129
+  programmatic calibration rows have source-documented exact option
+  probabilities (pinned README line 142 + arXiv:2610.17205), so
+  `exact_posterior` applies only to those rows; six omitted-label-key rows must
+  preserve the official scorer's missing-key=0 behavior. Other rows are hard
+  answer keys. Per-item licenses are mixed (Apache-2.0:288, CC BY-SA 3.0:17,
+  CC BY-SA 4.0:2042, MIT:5); converted-dataset publication is blocked pending
+  per-item compatibility review. Only aggregate non-row results are published.
+- **Manager-independent verification (2026-12-21T14:28:21Z):** reran py_compile,
+  fetch, `verify --online`, predict, measure, score, `run_tests.py`, `report.py`
+  and `git diff --check` using the exact commands in `evals/phase0/REPORT.md`.
+  Online pin verification passed 4/4 files including commit headers; fixture
+  tests passed **15/15**; official scorer exited 0 on 2352/2352 uniform rows;
+  aggregate audit found zero raw-row, item-ID or long-source-text matches.
+  Uniform sanity output (not a model result): Capability 45.3856160,
+  Intelligence 0.4297265, Calibration 90.3415056, TVD 0.3257766.
+- **Measured Gate-B inputs:** pinned JSONL 4,931,936 B, sha256
+  `78614972006c5e5efbbfc121ce31e15cf576ef6c0cdf24a229b33d34d2bfcda6`;
+  current-vocab occurrence OOV 0.7909067 and unique OOV 0.9956227; primary
+  prepare-regex p95/max length 767/2205; rows over T=256/512/1024/2048 =
+  1020/439/37/4 (special-token overhead reported separately). K∈[2,7], so the
+  current K_MAX=8 fits. No new T or vocab was chosen.
+- **Enforcement:** scanner 32/32 and active-path 23/23 tests pass; tracked and
+  walk legacy scans exit 0. Downloaded third-party code is confined to the
+  ignored `.cache/`; first-party Phase 0 source remains fully scanned and uses
+  only the Python standard library.
