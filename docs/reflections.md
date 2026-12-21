@@ -852,14 +852,25 @@ Accepted: the direct Colab quickstart omitted the local exec timeout and the
 status bullet generalized Modal's 9000 s timeout to Colab -> add an explicit
 `--exec-timeout 9000` and distinguish the two runners -> README.md, manager-
 verified with the actual parser and legacy tests.
+Accepted: the existing job monitor lacked completed-experiment context ->
+add only a descriptive latest-completed current-v2 summary to the existing
+Rex pane, with no cross-run ranking or legacy metric fallback ->
+tools/monitor/jobs.py + test_monitors.py, manager-verified with 81/81 monitor
+tests and real bounded frames.
 Rejected: continuous status documentation, adaptive dashboard layout polishing,
 and new performance harnesses while all GPU slots are occupied — these consumed
 manager attention without producing model evidence.
 Rejected: parallelizing loop13-A option-pool detection/accumulation without a
 same-instance A/B — analytic cost and landed timings are below instance noise,
 and changing fixed-order accumulation threatens the determinism prerequisite.
+Rejected: a dashboard BEST DONE val_nll leaderboard — unequal-step, failed, and
+diagnostic records are not comparable and must never be ranked as model quality.
 Backlog: fix the validator's plural-job row classification with a regression
 test before any further GEM2 ledger publication; do not rewrite frozen rows.
+Backlog: pinned host staging for the serialized eval copy/launch chain remains
+a candidate only until a persistent GPU-UUID/host/toolchain-fingerprinted
+interleaved A/B runtime and full-run equality/restart evidence exist; separate
+pool-job latency cells are not performance evidence.
 
 Swarm reshape: grow only the five bounded roles above; keep broad metrics
 review, memory/pipeline performance, data/scaling, and documentation-publication

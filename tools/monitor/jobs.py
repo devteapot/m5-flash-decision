@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
-"""jobs.py — per-ACTIVE-job progress board for the m5-flash-decision pool.
+"""jobs.py — experiment-progress board for the m5-flash-decision pool.
 
-READ-ONLY: reads pool/claimed/<worker>/<id>.json and pool/logs/<id>.log.
-For every claimed (active) job it shows: job id, worker, short desc,
-step/max-steps, progress %, current-attempt train time, wall elapsed since
-job start, projected total at current pace, and preemption count.
+READ-ONLY: reads pool/claimed/<worker>/<id>.json, pool/logs/<id>.log, and
+pool/done/<id>.json. For every claimed (active) job it shows: job id, worker,
+short desc, step/max-steps, progress %, current-attempt train time, wall
+elapsed since job start, projected total at current pace, and preemption count.
+A small latest-completed summary adds the completed count, newest finished
+job's steps and current-v2 validation metrics strictly as descriptive data,
+not a cross-run ranking. Non-v2 records show no quality metric.
 
 Notes on semantics (verified against pool logs + reviews/ALERTS.md):
   * A Modal preemption restarts training FROM STEP 0 (checkpoint holds model
@@ -25,6 +28,7 @@ Usage: tools/monitor/jobs.py [--once] [--refresh S] [--width C] [--height R]
 
 import argparse
 import json
+import math
 import os
 import re
 import shutil
@@ -47,6 +51,7 @@ LOGS = os.path.join(POOL, "logs")
 
 REFRESH = 5
 DEFAULT_MAX_STEPS = 38400
+DONE_V2_METRICS = ("val_nll", "val_brier", "val_kl", "val_acc", "val_ece")
 
 STEP_RX = re.compile(r"step (\d+) \(([\d.]+)s\)")
 CMD_RX = re.compile(r"^(?:\[modal\] )?command: cmake.*$", re.M)
@@ -172,6 +177,79 @@ def load_claimed(claimed_dir=CLAIMED):
     return out
 
 
+def load_done(done_dir):
+    """Return [(job_id, job_dict), ...] newest finished first.
+
+    Unreadable/malformed entries are skipped.  A missing or invalid finished
+    timestamp sorts as zero rather than hiding an otherwise valid result.
+    """
+    out = []
+    try:
+        names = sorted(os.listdir(done_dir))
+    except OSError:
+        return out
+    for name in names:
+        if not name.endswith(".json"):
+            continue
+        try:
+            with open(os.path.join(done_dir, name)) as f:
+                job = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            continue
+        if not isinstance(job, dict):
+            continue
+        try:
+            finished = float(job.get("finished") or 0)
+        except (TypeError, ValueError):
+            finished = 0.0
+        if not math.isfinite(finished):
+            finished = 0.0
+        out.append((finished, name[:-5], job))
+    out.sort(key=lambda item: (item[0], item[1]), reverse=True)
+    return [(jid, job) for _finished, jid, job in out]
+
+
+def _done_metric(job, key):
+    """Return a finite numeric done metric, or None for missing/bad values."""
+    metrics = job.get("metrics") or {}
+    if not isinstance(metrics, dict):
+        return None
+    value = metrics.get(key)
+    if isinstance(value, bool):
+        return None
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return None
+    return number if math.isfinite(number) else None
+
+
+def done_summary_lines(done):
+    """Return descriptive latest-completed lines; never rank across runs."""
+    if not done:
+        return [Line().add("DONE 0 · no completed jobs", DIM)]
+
+    latest_id, latest = done[0]
+    latest_id = str(latest.get("id") or latest_id)
+    steps = _done_metric(latest, "num_steps")
+    head = Line().add(f"DONE {len(done)} · LATEST {latest_id}", BOLD)
+    details = [f"{steps:g} steps" if steps is not None else "steps=?", "not ranked"]
+    if latest.get("status"):
+        details.append(f"status={latest['status']}")
+    head.add(" · " + " · ".join(details), DIM)
+
+    metrics = []
+    for key in DONE_V2_METRICS:
+        value = _done_metric(latest, key)
+        if value is not None:
+            metrics.append(f"{key}={value:.6f}")
+    if metrics:
+        detail = Line().add("  descriptive current-v2: ", DIM).add(" · ".join(metrics))
+    else:
+        detail = Line().add("  descriptive: no current-v2 quality metrics", DIM)
+    return [head, detail]
+
+
 def trunc(s, n):
     s = s or ""
     if n <= 0:
@@ -193,6 +271,7 @@ def build_frame(width, color_on=True, now=None, height=None, refresh=REFRESH, re
     queue_dir = os.path.join(pool, "queue")
     logs_dir = os.path.join(pool, "logs")
     claimed = load_claimed(claimed_dir)
+    done = load_done(os.path.join(pool, "done"))
     try:
         q_count = len([f for f in os.listdir(queue_dir) if f.endswith(".json")])
     except OSError:
@@ -306,6 +385,11 @@ def build_frame(width, color_on=True, now=None, height=None, refresh=REFRESH, re
         foot.add(f" · idle workers: {', '.join(idle) if idle else 'none'}", DIM)
         compact_foot = Line().add(f"queue: {q_count} · active: {len(claimed)}", DIM)
         blocks.append(Block(P_NORMAL, [Line(), foot], [compact_foot]))
+
+    # Completed experiments are lower priority than every active row.  The
+    # existing fitter drops this small summary before active progress when a
+    # pane is short; no pane wiring or layout code changes are needed.
+    blocks.append(Block(P_NORMAL, done_summary_lines(done)))
 
     blocks.append(Block(P_FOOTER, [
         Line().add("TRAIN/PROJ = current attempt (a preemption restarts from step 0); "

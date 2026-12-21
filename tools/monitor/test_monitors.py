@@ -254,6 +254,113 @@ def build_swarm_repo(root, commit_count=2):
             f.write("# f\n")
 
 
+class JobsProgressTests(unittest.TestCase):
+    """Focused coverage for descriptive, unranked latest-completed progress."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.root = self.tmp.name
+        self.done_dir = os.path.join(self.root, "pool", "done")
+        os.makedirs(self.done_dir, exist_ok=True)
+
+    def write_done(self, jid, finished, metrics, status=None):
+        job = {"id": jid, "finished": finished, "metrics": metrics}
+        if status is not None:
+            job["status"] = status
+        with open(os.path.join(self.done_dir, jid + ".json"), "w") as f:
+            json.dump(job, f)
+
+    def test_active_and_latest_done_are_descriptive_never_ranked(self):
+        build_training_repo(self.root)
+        self.write_done("zzz99999", 100.0, {
+            "num_steps": 38400, "val_nll": 0.7,
+        }, status="keep")
+        self.write_done("mmm55555", 200.0, {
+            "num_steps": 0, "val_nll": 0.001,
+        }, status="inconclusive")
+        # This unequal-step diagnostic record would win the removed leaderboard.
+        self.write_done("aaa11111", 300.0, {
+            "num_steps": 200, "val_nll": 0.01, "val_brier": 0.03,
+            "val_kl": 0.2, "val_acc": 0.7, "val_ece": 0.04,
+        }, status="diagnostic")
+        frame = jobs.build_frame(160, False, now=FIXED_NOW,
+                                 repo=self.root, height=0)
+        for needle in ("deadbeef", "modal-1", "500/1000", "50.0%",
+                       "DONE 3 · LATEST aaa11111", "200 steps", "not ranked",
+                       "status=diagnostic", "descriptive current-v2",
+                       "val_nll=0.010000", "val_brier=0.030000",
+                       "val_kl=0.200000", "val_acc=0.700000",
+                       "val_ece=0.040000"):
+            self.assertIn(needle, frame)
+        self.assertNotIn("zzz99999", frame)
+        self.assertNotIn("mmm55555", frame)
+        self.assertNotIn("best", frame.lower())
+
+    def test_malformed_and_non_v2_records_are_safe_and_unranked(self):
+        with open(os.path.join(self.done_dir, "broken.json"), "w") as f:
+            f.write("{not json")
+        with open(os.path.join(self.done_dir, "list.json"), "w") as f:
+            json.dump([], f)
+        self.write_done("v2old", 100.0, {
+            "num_steps": 38400, "val_nll": 0.75,
+        })
+        self.write_done("legacy01", 200.0, {
+            "num_steps": 3497, "val_action_ce": 1.146311,
+            "val_all_ce": 1.415588, "acc": 0.547988,
+        }, status="diagnostic")
+        done = jobs.load_done(self.done_dir)
+        self.assertEqual([jid for jid, _job in done], ["legacy01", "v2old"])
+        frame = jobs.build_frame(160, False, now=FIXED_NOW,
+                                 repo=self.root, height=0)
+        self.assertIn("(no claimed jobs", frame)
+        for needle in ("DONE 2 · LATEST legacy01", "3497 steps", "not ranked",
+                       "status=diagnostic", "no current-v2 quality metrics"):
+            self.assertIn(needle, frame)
+        for forbidden in ("broken", "v2old", "val_action_ce", "val_all_ce",
+                          "acc=0.547988", "val_nll=", "best"):
+            self.assertNotIn(forbidden, frame.lower())
+        for value in (float("nan"), float("inf"), True, "not-a-number"):
+            self.assertIsNone(jobs._done_metric({"metrics": {"val_nll": value}},
+                                                "val_nll"))
+
+    def test_latest_values_and_active_rows_survive_narrow_frames(self):
+        build_many_training_repo(self.root, 3)
+        self.write_done("aaa11111", 300.0, {
+            "num_steps": 38400, "val_nll": 0.696981,
+            "val_brier": 0.001127,
+        }, status="keep")
+        self.write_done("zzz99999", 100.0, {
+            "num_steps": 0, "val_nll": 0.001,
+        }, status="inconclusive")
+        done = jobs.load_done(self.done_dir)
+        summary = "\n".join(line.render(57, False)
+                            for line in jobs.done_summary_lines(done))
+        for needle in ("DONE 2 · LATEST aaa11111", "38400 steps", "not ranked",
+                       "val_nll=0.696981"):
+            self.assertIn(needle, summary)
+        self.assertNotIn("best", summary.lower())
+        self.assertNotIn("zzz99999", summary)
+        for line in summary.splitlines():
+            self.assertLessEqual(len(line), 57)
+
+        for width, height in ((57, 19), (70, 24)):
+            with self.subTest(width=width, height=height):
+                frame = jobs.build_frame(width, False, now=FIXED_NOW,
+                                         repo=self.root, height=height)
+                lines = frame.splitlines()
+                self.assertLessEqual(len(lines), height)
+                self.assertNotIn("HEIGHT OVERFLOW", frame)
+                for line in lines:
+                    self.assertLessEqual(len(line), width)
+                for needle in ("deadbeef", "job00001", "job00002", "500/1000",
+                               "LATEST aaa11111", "38400 steps", "not ranked",
+                               "val_nll=0.696981"):
+                    self.assertIn(needle, frame)
+                self.assertNotIn("best", frame.lower())
+                self.assertNotIn("zzz99999", frame)
+
+
 class TrainingParseTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
