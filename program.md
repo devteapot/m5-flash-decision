@@ -252,6 +252,52 @@ full-run metric equality vs canonical at equal steps, not just determinism.
 - HIGH-1 (mitigated): raise --time-budget safety cap to 6400 (done in Rules
   above); slowest canonical run was 5433 s = 97% of the old 5600 cap.
 
+### Gem experiments (deep-literature team, 2026-12-21 — docs/research/gem-*.md)
+
+Prioritized by predicted impact x feasibility x theory-fit. All at canonical
+protocol (38400 steps, batch 16, seeds 42+123 paired, --time-budget 7200,
+single change vs main @ 3244573-lineage). Reference: seed42 nll 0.712889,
+seed123 0.731565, floor 0.694048.
+
+1. **Down-proj fan-in init fix** (gem-training #1, MANAGER-VERIFIED mechanical
+   finding): model.cu:969 single proj_std=1/sqrt(d) applied to down [ff x d]
+   whose fan-in is ff=512 -> init std 2x too large. Fix: down init std =
+   1/sqrt(ff). Single-line. ALERTS.md WARNING filed.
+2. **Probit quadrature head** (gem-choice #1, "Rosetta stone": our floor is
+   Thurstone Case-V probit RUM; softmax = Gumbel link = wrong noise family for
+   the Gaussian generator). Split off_head_ into W_mu/W_tau, fixed-grid
+   log-space erfcf quadrature of the probit integral, analytic backward.
+   Predicted biggest val_kl win (gap 0.019 -> ~0.008-0.014). Complex surgery —
+   dedicated agent. Brief: docs/research/gem-choice.md.
+3. **Attribute-wise sufficient-statistic readout** (gem-choice #2): mean of an
+   option's A attribute values is sufficient for the posterior; monolithic
+   [DECIDE] readout must learn to find/average ~96 scattered tokens. Surgery:
+   option_pool_kernel mean-pool + shared per-option utility map.
+4. **Target-temperature annealing** (gem-training #2): virtual sigma
+   curriculum via head_forward temperature T0=2->1 over first 25% of steps
+   (eval path untouched -> metrics stay honest). model.cu-only.
+5. **Looped/shared-weight depth** (gem-arch #1 / gem-choice #4): alias
+   per-layer offsets, ~40 lines, CRITICAL hazard: dedupe Muon/AdamW loops in
+   step() or shared matrices get 4x updates. Predicted -0.005..-0.020.
+6. **Iterative refinement readout** (gem-arch #2): R=3 shared bottleneck cell
+   on [DECIDE] state; diagnostic value (localizes encoder vs readout gap).
+7. **Gated linear attention / delta-rule scans** (gem-arch #3) and **selective
+   SSM scan** (gem-arch #4): heaviest surgery (~250-300 lines), predicted
+   -0.010..-0.040; causal layout insight (evidence -> options -> [DECIDE]).
+   Later wave, shares scan-kernel infrastructure.
+8. **Lookahead slow/fast weights** (gem-training #3) and **gradient
+   centralization on AdamW segments** (gem-training #4): later wave.
+9. **QK-norm/NormFormer re-test** (gem-training #5): only with the new
+   convergence evidence (GKA dead-at-2387 -> keeper-at-38400 precedent);
+   pre-registered kill criterion + latency guardrail.
+
+Considered-and-rejected by scouts (do not re-propose): z-loss (no-op under
+shift-invariant masked softmax), Shampoo/K-FAC (infeasible in plain CUDA),
+data-order sigma curriculum (not model.cu-only), static label smoothing
+(wrong for exact posteriors), post-hoc temperature (dead), nested logit/GEV
+(no nests in generator), pure EBA (anti-Bayes here), decoy module (no
+similarity structure), mixed logit proper (subsumed by probit quadrature).
+
 ### Wave 3 priority — UNTRIED axes only (wave-1+2 cumulative: 19 experiments, 0 keepers)
 
 Dead axes — DO NOT RETRY: all size changes (d_model/n_layers/d_ff/n_heads),
