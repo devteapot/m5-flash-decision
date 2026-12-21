@@ -1,0 +1,22 @@
+{
+  "files": {
+    "interface-changes-through-ic13.md": {
+      "bytes": 38437,
+      "lines": 630,
+      "sha256": "2cf4d3c4f68b4d01bdd205f703e3c33fd028460dbba4f461074dfe3980dcb633"
+    },
+    "program-through-wave8.md": {
+      "bytes": 33193,
+      "lines": 561,
+      "sha256": "0707f22a5dd8f4b6f9c5f8c4fbfeb77bf2736d851b52d61abce7f8c1272c7020"
+    },
+    "reflections-through-wave8.md": {
+      "bytes": 54739,
+      "lines": 962,
+      "sha256": "8f37af24937dbb79cb205fb6c8485c10f1cdf5cecb799388f0798287b1798937"
+    }
+  },
+  "purpose": "Byte-preserved history removed from the active builder read path. No evidence is deleted.",
+  "schema_version": 1,
+  "source_head": "c2a5b1fcf3a360a33c81fe422da228ca305e0b3a"
+}

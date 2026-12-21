@@ -262,10 +262,25 @@ class LegacyScanFixtureTest(unittest.TestCase):
         write(self.root, "docs/reflections.md", legacy_text)
         write(self.root, "docs/interface-changes.md", legacy_text)
         write(self.root, "docs/research/scout-brief.md", legacy_text)
+        write(self.root, "docs/archive/program-through-wave8.md", legacy_text)
         proc = run_scan(self.root, "--json")
         self.assertEqual(proc.returncode, 0, proc.stdout)
         report = json.loads(proc.stdout)
-        self.assertGreaterEqual(report["allowlisted_skipped"], 6)
+        self.assertGreaterEqual(report["allowlisted_skipped"], 7)
+
+    def test_archive_is_skipped_but_active_copy_fires(self):
+        self.make_clean_tree()
+        legacy_text = "model_cpu.cpp eval_batch num_seqs seq_mask\n"
+        write(self.root, "docs/archive/old-program.md", legacy_text)
+        write(self.root, "src/active_note.txt", legacy_text)
+        proc = run_scan(self.root, "--all-files", "--json")
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        hit_files = {f["file"] for f in findings_of(proc)}
+        self.assertIn("src/active_note.txt", hit_files)
+        self.assertNotIn("docs/archive/old-program.md", hit_files)
+        os.remove(self.root / "src" / "active_note.txt")
+        proc = run_scan(self.root, "--all-files", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
 
     def test_old_worktrees_and_runtime_state_excluded(self):
         self.make_clean_tree()

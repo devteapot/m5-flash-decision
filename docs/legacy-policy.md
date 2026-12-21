@@ -53,6 +53,7 @@ The scanner skips these paths entirely:
 | Root-level `results*.tsv` (including `results.tsv` and `results-jev.tsv`) | Frozen experimental evidence; append-only, never rewrite or delete rows. Nested source files with similar names are not exempt |
 | `docs/pivot-jev-style.md` | Pivot rationale / history |
 | `docs/research/` | Literature and scout briefs |
+| `docs/archive/` | Byte-preserved program, reflection, and interface history; never active instructions and never rewritten |
 | `docs/reflections.md` | Manager feedback log (history) |
 | `docs/interface-changes.md` | Append-only interface decision log (IC-1..IC-9); later entries supersede earlier ones, including IC-8's v2 infer restoration and IC-9's active-code cleanup |
 | `m5-loop*/`, `worktrees/` | Old experiment worktrees — frozen experiment state; never rewrite |
@@ -293,12 +294,19 @@ the turn-9 scanner changes, scanner VERSION 3). Remaining items:
   `evals/phase0/.cache/` to `.gitignore` (concurrent change, not made by this
   role).
 
-## 7. Recurring enforcement
+- **Turn 10 archive alignment:** scanner VERSION 4 excludes `docs/archive/` from
+  the active path in both enumeration modes. Archived bytes remain unchanged.
+  Regression coverage includes an archived legacy string and the same string in
+  an active file. The scanner suite has 33 tests.
 
-The `legacy-guard` operations agent runs every **900 s** (schedule `6e5603ee`).
-It reruns the scanner and active-path tests, makes only minimal policy-compliant
-fixes with regression coverage in its owned files, and files a `reviews/ALERTS.md`
-WARNING with file:line for anything out of scope or concurrent/uncertain. Frozen
-history, old worktrees, results, runtime pool state, and the core model/training
-files are never edited by this loop. The scanner remains the authoritative
-up-to-date list.
+## 7. Event-driven enforcement
+
+Hygiene runs only before publication or for a concrete legacy task. No recurring
+schedule is active. The manager invokes a single-use hygiene agent, which reruns
+the scanner and active-path tests and makes only minimal policy-compliant fixes
+with regression coverage. It files a `reviews/ALERTS.md` WARNING with file:line
+for anything out of scope or concurrent or uncertain.
+
+Frozen history, old worktrees, results, runtime pool state, and the core model
+and training files are never edited by that agent. The scanner remains the
+authoritative up-to-date list.

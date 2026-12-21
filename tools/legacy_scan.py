@@ -42,7 +42,7 @@ import re
 import subprocess
 import sys
 
-VERSION = 3
+VERSION = 4
 
 # ---------------------------------------------------------------------------
 # Scope: what is scanned and what is allowlisted (docs/legacy-policy.md)
@@ -60,6 +60,7 @@ ALLOWLIST_EXACT = {
 # Frozen-history directory prefixes (repo-relative).
 ALLOWLIST_PREFIXES = (
     "docs/research/",           # literature and scout briefs
+    "docs/archive/",            # byte-preserved history, not the active path
 )
 
 # Enforcement machinery: these files must quote legacy patterns to define the

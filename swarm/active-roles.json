@@ -1,0 +1,19 @@
+{
+  "updated_at": "2026-12-21T18:56:56.982Z",
+  "source": "swarm/roster.json",
+  "roles": [
+    {"name":"impl-perf","group":"experiments","disposition":"single-use"},
+    {"name":"reviewer-kernels","group":"reviewers","disposition":"active"},
+    {"name":"reviewer-metrics","group":"reviewers","disposition":"active"},
+    {"name":"reviewer-perf-training","group":"reviewers","disposition":"active"},
+    {"name":"integrator","group":"integration","disposition":"active"},
+    {"name":"evals-engineering","group":"evals","disposition":"single-use"},
+    {"name":"data-engineering","group":"data","disposition":"single-use"},
+    {"name":"hygiene","group":"operations","disposition":"temporary"},
+    {"name":"provider-fix","group":"infrastructure","disposition":"single-use"},
+    {"name":"publication-review","group":"reviewers","disposition":"single-use"},
+    {"name":"cosine-builder","group":"experiments","disposition":"single-use"},
+    {"name":"cleanup-audit","group":"operations","disposition":"single-use"},
+    {"name":"external-gate-review","group":"reviewers","disposition":"single-use"}
+  ]
+}

@@ -1,0 +1,40 @@
+{
+  "generator": "prepare.py \u2014 synthetic exact-posterior decision task (docs/implementation-spec.md section 1)",
+  "vocab_size": 162,
+  "max_seq_len": 256,
+  "k_max": 8,
+  "num_train": 50000,
+  "num_val": 5000,
+  "num_cal": 5000,
+  "pad_token": 0,
+  "unk_token": 1,
+  "cls_token": 2,
+  "sep_token": 3,
+  "decide_token": 4,
+  "sigma_min": 0.05,
+  "sigma_max": 0.5,
+  "a_min": 2,
+  "a_max": 4,
+  "seed_train": 42,
+  "seed_val": 123,
+  "seed_cal": 456,
+  "token_layout": "[CLS] state [SEP] question [SEP] (option_name [SEP])* [DECIDE] [PAD]*",
+  "decide_position": "len - 1 (the [DECIDE] token is the last valid token)",
+  "option_names": "option 1 .. option K (tokens: 'option', '<k>')",
+  "hard_label": "argmax of the target row (derivable from {split}_target.bin; not stored separately)",
+  "sigma_in_text": "sigma is printed in the state text (logged per example)",
+  "files": {
+    "{split}_tokens.bin": "uint16 LE, flat [N * max_seq_len]",
+    "{split}_len.bin": "int32 LE [N], valid length incl. [DECIDE]",
+    "{split}_target.bin": "float32 LE [N * k_max] row-major, zero-padded beyond K, rows sum to 1 over first K",
+    "{split}_k.bin": "int32 LE [N]",
+    "{split}_outcome.bin": "int32 LE [N], one seeded draw from the target posterior, in [0, K)",
+    "vocab.json": "token -> id"
+  },
+  "splits": [
+    "train",
+    "val",
+    "cal"
+  ],
+  "posterior": "exact Bayes: p(z_k|x) = Normal(mean(x_k), sigma^2/A) truncated to [0,1]; P(k best) = \u222b f_k \u220f_{j\u2260k} F_j dz by Simpson quadrature (G=4096)"
+}

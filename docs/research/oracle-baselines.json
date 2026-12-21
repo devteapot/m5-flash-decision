@@ -1,0 +1,150 @@
+{
+  "attribution": "Primary job attributed with tools/validate_results.py. Listed raw rows match all four metrics and steps exactly.",
+  "content": "Public metric extracts for the six pre-C10 screening jobs used by oracle_gate_audit.py.",
+  "jobs": {
+    "12153bc9": {
+      "actual_provider": "modal",
+      "commit": "a8eee291940d28ecfcac71978caf5463b3440e2f",
+      "done_json": "pool/done/12153bc9.json",
+      "done_sha256": "d80146d15984d8a11963d548d70c422da6f59414b714c1ddb92132eda8111e6e",
+      "gpu": "T4",
+      "ledger_rows": [
+        135
+      ],
+      "local_exit": 0,
+      "log": "pool/logs/12153bc9.log",
+      "log_sha256": "aeb9ad4f54f327e35916e890a4187e4e46fb35d72ea7326fd748b1806d7eb184",
+      "metrics": {
+        "exit_code": 0,
+        "num_steps": 38400,
+        "val_acc": 0.9774,
+        "val_brier": 0.001248,
+        "val_ece": 0.019291,
+        "val_nll": 0.69696
+      },
+      "provider_evidence": "Runner log contains 'running on Modal' and '[modal]' markers. Worker labels were not used.",
+      "seed": 456
+    },
+    "40c98e52": {
+      "actual_provider": "modal",
+      "commit": "3758bb13c7b3e3f6d0b765ab3e3726d0a0bf8977",
+      "done_json": "pool/done/40c98e52.json",
+      "done_sha256": "4e74032a65d903f2fb0f4e07e51ba8c7d3da3e4e04da338a0c35e9ae78fca1ef",
+      "gpu": "T4",
+      "ledger_rows": [
+        57,
+        68
+      ],
+      "local_exit": 0,
+      "log": "pool/logs/40c98e52.log",
+      "log_sha256": "3e01fe4a46a49840783d191444ae6a64e5b80ee45594f7bc408ec673c0364ad6",
+      "metrics": {
+        "exit_code": 0,
+        "num_steps": 38400,
+        "val_acc": 0.94,
+        "val_brier": 0.006673,
+        "val_ece": 0.011643,
+        "val_nll": 0.712889
+      },
+      "provider_evidence": "Runner log contains 'running on Modal' and '[modal]' markers. Worker labels were not used.",
+      "seed": 42
+    },
+    "5e67c6fa": {
+      "actual_provider": "modal",
+      "commit": "3758bb13c7b3e3f6d0b765ab3e3726d0a0bf8977",
+      "done_json": "pool/done/5e67c6fa.json",
+      "done_sha256": "e34d0ab9fa3e1d2fe4f5598f7d7dc19bc40008fb10e09dc8380b72bf31cf65c4",
+      "gpu": "T4",
+      "ledger_rows": [
+        71
+      ],
+      "local_exit": 0,
+      "log": "pool/logs/5e67c6fa.log",
+      "log_sha256": "b0fbb77de8d7776413536cd7d81d593a7b7054c1da95a2a2bca625ac1442ba6e",
+      "metrics": {
+        "exit_code": 0,
+        "num_steps": 38400,
+        "val_acc": 0.902,
+        "val_brier": 0.015943,
+        "val_ece": 0.022118,
+        "val_nll": 0.731565
+      },
+      "provider_evidence": "Runner log contains 'running on Modal' and '[modal]' markers. Worker labels were not used.",
+      "seed": 123
+    },
+    "7c8481ae": {
+      "actual_provider": "modal",
+      "commit": "f3454659fb71e72bfdf92ae89946a2bcf47e89f7",
+      "done_json": "pool/done/7c8481ae.json",
+      "done_sha256": "f550ec1d338dcee4a06fed7feabd8f15faaa0491ab5cb8333268ff550d99ec24",
+      "gpu": "T4",
+      "ledger_rows": [
+        78,
+        86
+      ],
+      "local_exit": 0,
+      "log": "pool/logs/7c8481ae.log",
+      "log_sha256": "ebcd504f71ae8f4a086898113618711e85497a1c7f12c922bc545d9cc8e0669e",
+      "metrics": {
+        "exit_code": 0,
+        "num_steps": 38400,
+        "val_acc": 0.8902,
+        "val_brier": 0.018772,
+        "val_ece": 0.015427,
+        "val_nll": 0.738213
+      },
+      "provider_evidence": "Runner log contains 'running on Modal' and '[modal]' markers. Worker labels were not used.",
+      "seed": 456
+    },
+    "8add7baa": {
+      "actual_provider": "modal",
+      "commit": "a8eee291940d28ecfcac71978caf5463b3440e2f",
+      "done_json": "pool/done/8add7baa.json",
+      "done_sha256": "e8b661318778365b2346de5616a5c48fedd60e23febaed510c6883abb418724f",
+      "gpu": "T4",
+      "ledger_rows": [
+        124
+      ],
+      "local_exit": 0,
+      "log": "pool/logs/8add7baa.log",
+      "log_sha256": "f12823044c12690733ecb47823b6ae19f6829e2b2af4d44976cb2a73e9713a8b",
+      "metrics": {
+        "exit_code": 0,
+        "num_steps": 38400,
+        "val_acc": 0.9744,
+        "val_brier": 0.001209,
+        "val_ece": 0.016966,
+        "val_nll": 0.697339
+      },
+      "provider_evidence": "Runner log contains 'running on Modal' and '[modal]' markers. Worker labels were not used.",
+      "seed": 42
+    },
+    "9d2ec9e8": {
+      "actual_provider": "modal",
+      "commit": "a8eee291940d28ecfcac71978caf5463b3440e2f",
+      "done_json": "pool/done/9d2ec9e8.json",
+      "done_sha256": "7c7de49070884fc66a230b2de3996a4e8f1076deefbb5eabcd3c9289c8a629a7",
+      "gpu": "T4",
+      "ledger_rows": [
+        127
+      ],
+      "local_exit": 0,
+      "log": "pool/logs/9d2ec9e8.log",
+      "log_sha256": "40b0cd0bd29d439cb6ac449558df7683a5956a28f2f00d162dfb56c6ab53bd12",
+      "metrics": {
+        "exit_code": 0,
+        "num_steps": 38400,
+        "val_acc": 0.981,
+        "val_brier": 0.001127,
+        "val_ece": 0.018401,
+        "val_nll": 0.696981
+      },
+      "provider_evidence": "Runner log contains 'running on Modal' and '[modal]' markers. Worker labels were not used.",
+      "seed": 123
+    }
+  },
+  "ledger": "results-jev.tsv",
+  "ledger_sha256_at_extract": "6f25a3d96973ed2f7c2b555698515162db27bf1a884f843d04c599b2f7e7b5b1",
+  "required_labels": "Every job includes seed, num_steps, full commit, local_exit, metric exit_code, actual provider evidence, and GPU.",
+  "schema_version": 1
+}
