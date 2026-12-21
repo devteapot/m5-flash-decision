@@ -1,7 +1,8 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-21T18:56:56.982Z",
+  "updated_at": "2026-12-21T19:20:00Z",
   "manager": "/root",
+  "session_status": "RETIRED per user decision 2026-12-21 - old-session swarm roles (incl. blinded conductor, protocol owner, integrator, analyst) no longer exist; the 6-seat rig (lead, pod-model, pod-perf, pod-data, reviewer, ops) is the whole team. See swarm/active-roles.json. This file is kept as historical record; do not wait on any role listed here.",
   "groups": {
     "experiments": {
       "label": "EXPERIMENT AGENTS",

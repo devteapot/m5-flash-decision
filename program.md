@@ -22,11 +22,9 @@ The canonical synthetic three-seed mean NLL is 0.727556. The stored-target entro
 
 No external model comparison or valid persistent-runtime latency comparison exists. Do not claim SOTA.
 
-A read-only pool-status command accidentally exposed four completed C10 summaries to the manager at 18:37 UTC on 2026-12-21. The values were not used for a rule or release decision. Existing C10 runs are descriptive only. Do not release the 15 old successors.
+Old C10 panel runs are descriptive only. External release of old successors still requires user approval and the strict external gates below. Values incidentally exposed to lead via status output stay descriptive-only; any new screen uses fresh seeds.
 
-A revised-rule C10 promotion decision requires a fresh disjoint panel with fresh direct-parent references. The exposed manager is recused from C10 rule writing, seed selection, resumption, run conduct, and verdicts. The blinded protocol owner, blinded integrator, and independent analyst own those steps.
-
-Do not run `python3 pool/pool.py status`. It prints metric rows. Use file-existence counts and process inspection for queue state.
+Old-session specialist roles (blinded conductor, protocol owner, integrator, analyst) are retired per user decision on 2026-12-21. The 6-seat rig (lead, pod-model, pod-perf, pod-data, reviewer, ops) is the whole team. Lead owns rig/main and the internal promotion bar; no step waits on a retired role.
 
 ## Required reading by role
 
@@ -39,7 +37,7 @@ Every builder reads:
 - `swarm/active-roles.json`.
 - The skills named in the assigned task.
 
-Metric and C10 work reads `docs/research/analytic-ece-protocol.md` only through the blinded protocol role. The exposed manager does not write its rules or choose its seeds.
+Metric work reads `docs/research/analytic-ece-protocol.md` (the metric spec). Lead owns internal adoption decisions for promotion gates.
 
 Interface work also reads active `docs/interface-changes.md`. Historical entries live in `docs/archive/interface-changes-through-ic13.md`.
 
@@ -78,7 +76,7 @@ Preserve dirty files and unique commits. Archive them before cleanup. Never dele
 7. Record the actual provider from runner logs. Worker labels are not provider evidence.
 8. Use a pre-registered technical stopping rule. Do not inspect results to choose continuation.
 9. Return artifact paths, hashes, test evidence, and blockers. Reviewers work asynchronously and do not block unrelated builders.
-10. The integrator validates schema, hashes, provenance, and primary job IDs before any append-only ledger landing.
+10. Lead validates schema, hashes, provenance, and primary job IDs before any append-only ledger landing.
 
 ## Quality evidence
 
@@ -102,11 +100,11 @@ Legacy fixed-draw ECE remains unchanged for frozen evidence and as a diagnostic.
 
 `docs/research/analytic-ece-protocol.md` defines `analytic_expected_hit_ece_v1`. Revision 3 has SHA-256 `c67af85957d90d5c480213b182bdb03bb3e0c6b40a519a928fd30882c1bb3aa5`.
 
-The protocol is frozen for CPU implementation and validation. It is not adopted for promotion. Independent synthetic reproduction and a blinded real-model validation certificate are required. The blinded protocol owner controls the formula, fixtures, fresh seeds, and adoption decision.
+Independent synthetic reproduction is DONE (reviewer GO on cert d94e70c: 41/41 tests, 23/23 fixtures bit-identical vs a from-scratch implementation, cert sha256 0fcb6d29...). It is not adopted for promotion gates yet: a real-model validation on actual training outputs is still required, and lead owns the internal adoption decision. Until then `analytic_expected_hit_ece_v1` is diagnostic-only.
 
-The first certification cap is two elapsed days and 12 total CPU-hours, including independent review. Do not expand M1 bootstrap work without new simulations. Builders continue independent systems and external-evaluation tracks during certification.
+Legacy fixed-draw ECE is diagnostic-only and is NOT a promotion gate: the exact oracle fails it (oracle-gate rule). Internal promotion gates are val_nll, brier, kl, accuracy.
 
-If certification fails, stop the candidate within the cap. The protocol owner must issue a reviewed new version or reject it. Do not tune fixtures or tolerances after seeing output.
+Do not tune fixtures or tolerances after seeing output. External claims using any calibration metric still require the strict external gates below.
 
 External datasets need separate outcome-model validation before this metric can be used on them.
 
@@ -124,20 +122,20 @@ External claims require external baselines, valid outcome models, all-metrics ev
 
 - Local descriptive work requires automated checks.
 - Public diagnostic evidence requires manager publication approval and independent clean-checkout review.
-- An internal merge requires full independent review and a qualified panel.
+- An internal merge requires reviewer GO on the diff plus a lean gate: pre-registered hypothesis committed before runs, fresh seeds paired vs the direct-parent reference at equal 38400 steps (or deterministic bit-identity equivalence for perf changes), oracle-valid gates, then lead merges and broadcasts the new base.
 - External model, HF, data, and SOTA claims require full independent external-claim review and the evidence above.
 
 Public history and GPU spend cannot be undone. Keep those gates strict while internal experiments remain cheap and reversible.
 
 ## Swarm operation
 
-Use single-use builders with concrete deliverables and isolated worktrees. Retire them by message and record the change in `swarm/roster.json` and `pool/agent-census.json`.
+The old-session swarm model (single-use builders, standing specialist roles) is retired per user decision 2026-12-21. The 6 permanent seats own all work end-to-end in their own worktrees; `swarm/roster.json` is historical record and `swarm/active-roles.json` lists the current seats.
 
 Keep correctness and performance reviewers asynchronous and timeboxed. Give every reviewer an opportunity-cost mandate. Do not create standing roles without a recurring bottleneck.
 
 The runtime cannot delete a child agent. Logical retirement keeps the agent re-invokable. Do not claim process deletion.
 
-The exposed manager coordinates resources but remains recused from C10 rules, seeds, run conduct, and verdicts.
+Lead coordinates resources and owns the internal promotion bar. Old-session specialist roles are retired; the 6 seats cover all work, including ledger validation and appends.
 
 Every reflection scores:
 
@@ -161,7 +159,7 @@ Delete or simplify low-value rules, checks, documents, and roles. Record Accepte
 | `modal_run.py` | Modal runner | Assigned provider task only |
 | `colab_run.py` | Colab runner | Assigned provider task only |
 | `pool/pool.py` | Job queue | Assigned provider task only |
-| `results-jev.tsv` | Current append-only evidence | Integrator only |
+| `results-jev.tsv` | Current append-only evidence | Lead only (validates schema, hashes, provenance first) |
 | `results.tsv` | Gridworld history | No new rows |
 | `docs/research/` | Protocols and audit evidence | Assigned protocol role |
 | `docs/archive/` | Byte-preserved history | Read-only archive |

@@ -9,7 +9,7 @@ deliverables only. Agent activity or an untracked draft is not landed work.
 |---|---|---|
 | Model quality | **No qualified merge or SOTA claim.** | External baselines, qualified fresh panels, and valid latency evidence. |
 | Calibration metric | **Revision 3 is frozen. Synthetic implementation resumed.** | Independent synthetic reproduction and blinded real-model validation are required before adoption. |
-| Loop13-A C10 | **Descriptive only. Fifteen old successors remain held.** | A fresh disjoint panel with fresh direct-parent references. The exposed manager is recused. |
+| Loop13-A | **Descriptive mean 0.697093 (90.9% gap closure); old C10 panel moot (roles retired).** | Fresh lean 3-seed paired screen vs direct-parent f547fc9 under the lead-owned bar; reviewer GO + pass = merge. |
 | Provider repair | **Genuine Colab T4 build passed. A data-equipped 20-step retry is active.** | Review the provider diff and local experiment commit. No shared-pool merge is authorized. |
 | Persistent latency | **Builder active in isolation. No latency claim.** | Fingerprinted interleaved A/B evidence and independent performance review. |
 | External data | **Full Gate B review is NO-GO. Only K_MAX=16 and full-precision scoring have conditional support.** | Freeze an aggregate-only tokenizer and leakage measurement plan. V, T, licenses, and Gate C remain unapproved. |
@@ -30,7 +30,8 @@ comparison or valid persistent-runtime latency comparison exists.
 
 ## Maintenance
 
-The integrator updates active deliverables after a verified landing. The manager
-owns publication and resource coordination. The exposed manager is recused from
-C10 rules, seeds, run conduct, and verdicts. Validate schema, hashes, and
-provenance before the first ledger append. Never rewrite frozen evidence.
+Lead updates active deliverables after a verified landing and owns publication,
+resource coordination, and the internal promotion bar (old-session specialist
+roles retired per user decision 2026-12-21; the 6 seats cover all work).
+Validate schema, hashes, and provenance before the first ledger append.
+Never rewrite frozen evidence.

@@ -1,19 +1,13 @@
 {
-  "updated_at": "2026-12-21T18:56:56.982Z",
-  "source": "swarm/roster.json",
+  "updated_at": "2026-12-21T19:20:00Z",
+  "source": "user decision 2026-12-21: old-session swarm roles retired; 6-seat rig is the whole team",
   "roles": [
-    {"name":"impl-perf","group":"experiments","disposition":"single-use"},
-    {"name":"reviewer-kernels","group":"reviewers","disposition":"active"},
-    {"name":"reviewer-metrics","group":"reviewers","disposition":"active"},
-    {"name":"reviewer-perf-training","group":"reviewers","disposition":"active"},
-    {"name":"integrator","group":"integration","disposition":"active"},
-    {"name":"evals-engineering","group":"evals","disposition":"single-use"},
-    {"name":"data-engineering","group":"data","disposition":"single-use"},
-    {"name":"hygiene","group":"operations","disposition":"temporary"},
-    {"name":"provider-fix","group":"infrastructure","disposition":"single-use"},
-    {"name":"publication-review","group":"reviewers","disposition":"single-use"},
-    {"name":"cosine-builder","group":"experiments","disposition":"single-use"},
-    {"name":"cleanup-audit","group":"operations","disposition":"single-use"},
-    {"name":"external-gate-review","group":"reviewers","disposition":"single-use"}
-  ]
+    {"name":"lead","group":"lead","disposition":"active","owns":"rig/main, internal promotion bar, strategy, ledger validation"},
+    {"name":"pod-model","group":"experiments","disposition":"active","owns":"src/model.cu quality (architecture, training dynamics, optimizer, readout, calibration)"},
+    {"name":"pod-perf","group":"experiments","disposition":"active","owns":"CUDA throughput + batch-1 latency_ms; also provider/fix (reassigned from retired builder)"},
+    {"name":"pod-data","group":"data","disposition":"active","owns":"harder decision tasks + real-world data pipelines; benchmark-stage proposals need lead approval"},
+    {"name":"reviewer","group":"reviewers","disposition":"active","owns":"event-driven GO/NO-GO correctness audits (concrete bugs only, <=10 lines)"},
+    {"name":"ops","group":"operations","disposition":"active","owns":"GPU pool saturation, job-landing notifications, disk/worktree hygiene"}
+  ],
+  "retired_old_session_roles": ["impl-perf","reviewer-kernels","reviewer-metrics","reviewer-perf-training","integrator","evals-engineering","data-engineering","hygiene","provider-fix","publication-review","cosine-builder","cleanup-audit","external-gate-review","blinded conductor","protocol owner","independent analyst"]
 }
