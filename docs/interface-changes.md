@@ -253,3 +253,46 @@ in ADDENDUM v3 above. (2) The third user-decision ask was the ~23:41Z
 widget (which returned the loop14c pause answer), not 23:42Z. (3) All
 other ADDENDUM v3 content stands unchanged. Lead self-reported; no
 reviewer prompt.
+### IC-15 ADDENDUM v4 (2026-12-21 23:46:42Z, append-only): drift attribution refined + checkpoint layouts (pod-model V7 findings, lead-verified)
+
+Pod-model V7.1/V7.2 findings (branch rig/pod-model-loop14c2 @ 64c0998 /
+f4eb66e, local/unpushed; board lines 65-66, orig 23:41:02Z / 23:41:09Z),
+lead first-hand verification 23:46Z:
+
+1. DRIFT ATTRIBUTION REFINED (verified): d8a1742a9d89e378732977c77df5352768540c59
+   "Remove legacy gridworld path and restore v2 inference" (13:16:45Z) is
+   ancestor of a3a259d/14466e1 YES, of a8eee29/d9c70ed/f547fc9 NO
+   (merge-base --is-ancestor checked each). Its file stat: src/infer.cpp
+   +245, src/model_cpu.cpp deleted (-690), modal_run.py / colab_run.py /
+   pool/pool.py / CMakeLists.txt rewritten, docs/model-card.md — and ZERO
+   touches of src/model.cu, src/train.cpp, src/model.h (grep count 0).
+   So: d8a1742 = infer.cpp + model_cpu.cpp + run-script drift (training
+   compute path untouched); 849596b = model.h / train.cpp / model.cu
+   comment-hunk drift. This attribution matters for the confirmation
+   spec: the full build must include infer (d8a1742 rewrote it), and the
+   bit-identity-to-anchor question turns on whether 849596b model.h /
+   train.cpp changes affect numerics.
+2. PRECISION NOTE (lead): post-promotion, merge-base(a8eee29, a3a259d) =
+   a8eee29 itself — a8eee29 became an ancestor of main via the 14f1f34
+   second parent. The "arm line diverged at f547fc9" statement holds
+   against the PRE-merge main line (14466e1); readers should not misread
+   arm ancestry after 14f1f34.
+3. CHECKPOINT LAYOUTS (pod-model first-hand; lead verified the REF-side
+   numbers against the IC-15 v2 audit, TREAT-side +512 B delta per
+   pod-model offset-walk computation, not independently re-derived by
+   lead): REF (a8eee29) checkpoint 4,286,464 B = 1,071,616 floats; TREAT
+   (d9c70ed) 4,286,976 B = 1,071,744 floats (+512 B = +128 floats vs
+   REF; off_mu_ reuses the off_util_ slot, off_tau_ [d] is new).
+   num_params is computed by the CudaModel::init() offset walk, not the
+   model.h formula. Both arms strict-reject size-mismatched loads
+   (a8eee29 model.cu:1851-1856 / d9c70ed:2270-2277) — cross-arm
+   checkpoint load is impossible by construction. Loop14c frozen
+   protocol: all runs train from scratch, no resume; any checkpoint
+   evidence must use matching-layout same-arm checkpoints. Relevance:
+   the checkpoint break blocks resume / old-checkpoint load, not
+   from-scratch training — exactly what the confirmation spec old-ckpt
+   fail/migration evidence must address.
+4. Loop14c remains PAUSED per user word ~23:41Z (pod-model acked
+   23:43:50Z). Pod-model 23:41:02Z hash-GO re-ping is moot (withdrawn
+   23:41:22Z); reviewer 23:41:34Z NO-GO blockers on 64c0998/f4eb66e are
+   moot while paused. Nothing fired; no spend; all pins held.
