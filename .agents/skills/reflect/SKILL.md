@@ -53,6 +53,44 @@ Then apply the Accepted edits immediately. Loop agents MUST read
 `docs/reflections.md` before choosing their next experiments — the manager
 adds this to every spawn message and to `program.md` loop step 2.
 
+## Swarm reshape (standing mandate — "no limits")
+
+Every reflection pass ALSO evaluates the swarm's topology, not just the
+experiments. The manager may grow, shrink, or reshape the swarm freely based
+on evidence — including inventing roles that do not exist yet. Inputs:
+
+- Agent census: `tools.agents.list` — who is running, idle, or done; how
+  long each has produced nothing.
+- Output quality per role: findings files (reviewers), experiment reports
+  (loop agents), alert rate and false-positive rate (ALERTS.md history),
+  brief quality (scouts).
+- Throughput bottlenecks: pool stats (3 GPU slots, ~85-95 min/job, queue
+  waits), manager token budget and attention (integration, storm response,
+  publishing are manager-owned and expensive).
+- User directives (highest priority): new requests imply new roles.
+
+Decision rules:
+- GROW when a bottleneck maps to a missing role (e.g. mechanical
+  integration work consuming manager attention -> integrator agent; a new
+  user interest area -> scout team; a recurring hazard nobody owns ->
+  dedicated owner agent).
+- SHRINK/RETIRE when a role's output is duplicative, noisy (high false
+  positive rate), or its mandate is complete (observability team retired
+  after delivery). Retire by message + noting in docs/reflections.md;
+  agents stay re-invokable.
+- RESHAPE when a role is overloaded (split it), overlapping (merge), or
+  mis-cadenced (review loops too fast/slow for the event rate).
+- Every reshape decision gets logged in docs/reflections.md with its
+  evidence, so the swarm's evolution is auditable like the experiments.
+
+Current topology baseline (2026-12-21): 3 experiment agents (loop9, loop10,
+impl-perf), 6 persistent reviewers (kernels, metrics, perf-training,
+perf-inference, perf-memory, perf-pipeline), 3 gem scouts (arch, choice,
+training), 2 retired observability agents (obs-rex, obs-monitors — delivered
+the Rex dashboard), manager-owned: integration, reflections, publishing,
+storm response. Known bottleneck: manager attention (token budget) — first
+reshape action: integrator agent for mechanical integration work.
+
 ## Safety
 
 - Never edit a skill under `plugins/cache/`.
