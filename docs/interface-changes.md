@@ -128,3 +128,36 @@ Do not record a candidate as landed from agent activity alone.
 - **Process record:** deviation 4aea7c0 + waiver 15ef187 + L152 cited in merge message; screen NOT strict-pre-reg certification.
 - **Validity/revocation:** revert = git revert 14f1f34 (clean, docs/tools unaffected). No CUDA build available on lead host (no nvcc) - kernel compile verification deferred to next GPU run; offline detection logic verified.
 - **Publication:** internal rig/main only; external release requires user approval + strict external gates per program.md. Treatment refs/worktrees (lean13a/treat, m5-lean13a-treat/ref) remain pinned pending seat re-verification.
+
+### IC-15 CORRECTION (2026-12-21 23:31Z, append-only; supersedes the drift description above)
+
+The merge message for 14f1f34 and the IC-15 entry above described main-line
+drift since the REF pin (f547fc9) as "exactly one commit (849596b), 3+/2-
+lines" — that was verified for src/model.cu ONLY and is WRONG tree-wide.
+First-hand full-tree inspection (git diff --stat a8eee29 a3a259d) shows the
+promoted tree differs from the tested TREAT tree in model-code files:
+src/infer.cpp (245 lines changed), src/model.h (36), src/train.cpp (16),
+src/model_cpu.cpp (690 lines DELETED), plus tools/ and swarm/ files
+(86 files, +18335/-2863 overall). Only TWO commits caused the model-code
+drift, both committed AFTER the TREAT pin (a8eee29, 12:19:26Z) on the main
+line: d8a1742 "Remove legacy gridworld path and restore v2 inference"
+(13:16:45Z; infer.cpp + model_cpu.cpp deletion; NO verification claim in its
+commit message) and 849596b "Remove remaining v1 compatibility code"
+(13:26:27Z; model.h/train.cpp; commit message claims Modal T4 bit-identical
+200-step metrics + 8-example inference vs pre-cleanup baseline).
+
+CONSEQUENCE (honest status): the lean13a screen validly isolated the readout
+change on the f547fc9-era base (both arms shared identical infer.cpp /
+model.h / train.cpp / model_cpu.cpp — blob-verified cf366acd infer.cpp
+equal in both arms). The PROMOTED rig/main tree = drifted main line +
+readout, a combination the screen did NOT test. The readout regions of
+model.cu are byte-identical to the tested TREAT (comment-only hunk at
+:1136-1141 per pod-model first-hand diff), but infer.cpp / model.h /
+train.cpp / model_cpu.cpp in the promoted tree differ from the tested
+tree. 849596b carries its own bit-identical verification claim; d8a1742
+carries none. Therefore: the code promotion 14f1f34 stands as landed, but
+the promoted combination is UNVALIDATED as a whole — no performance claim,
+external use, or further promotion may rely on it until a confirmation run
+on the promoted architecture (a3a259d src) is executed and reviewed. Lead
+has surfaced this to the user for a decision (confirmation run vs revert).
+Treatment refs/worktrees remain pinned. Revert path: git revert 14f1f34.
