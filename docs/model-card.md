@@ -28,22 +28,32 @@ scoring.
 
 ## This checkpoint
 
-Baseline re-run through the Modal-Volume checkpoint pipeline
-(run tag `20261220-235002-7b57a0`, seed 42, Tesla T4, 300 s training budget,
-2384 steps). Same `src/model.cu` as the original baseline commit `22fcf82`;
-metrics differ slightly because the wall-clock budget landed on 2384 steps
-instead of 2387.
+Budget-scaled run through the Modal-Volume checkpoint pipeline (run tag
+`20261221-015956-28df16`, seed 123, Tesla T4, **1200 s training budget**,
+9593 steps ≈ 3.1 epochs). Same `src/model.cu` as the original baseline — the
+improvement comes from training longer, not from an architecture change.
 
 | metric | value | meaning |
 |---|---|---|
-| val_nll | **0.818407** | soft-target CE vs exact Bayes posterior (primary, lower better) |
-| val_brier | **0.050665** | mean sum_k (p_k − target_k)² (lower better) |
-| val_kl | **0.124359** | mean KL(target \|\| model) (lower better) |
-| val_acc | **0.828000** | argmax agreement with target (higher better) |
-| val_ece | **0.012898** | equal-mass-binned calibration error (lower better) |
-| latency_ms | **1.544** | batch-1 forward pass, mean of 100 iterations |
-| peak_vram_mb | 744.9 | training peak |
+| val_nll | **0.772066** | soft-target CE vs exact Bayes posterior (primary, lower better) |
+| val_brier | **0.033468** | mean sum_k (p_k − target_k)² (lower better) |
+| val_kl | **0.078018** | mean KL(target \|\| model) (lower better) |
+| val_acc | **0.861000** | argmax agreement with target (higher better) |
+| val_ece | **0.028272** | equal-mass-binned calibration error (lower better) |
+| latency_ms | **1.527** | batch-1 forward pass, mean of 100 iterations |
 | params | 1,071,488 | ~1.07 M |
+
+**Paired context (seeds 42 + 123):** at the 1200 s budget the paired mean
+val_nll is **0.7789** vs **0.8296** at the original 300 s budget (−0.051,
+every metric better on both seeds) — the first confirmed improvement of the
+research loop. Budget scaling curve (seed 42): 300 s → 0.8257, 600 s →
+0.7900, 1200 s → 0.7857, 2400 s → 0.7759 (still descending).
+
+**Bayes floor:** the exact-posterior targets have mean entropy
+E[H(target)] = **0.694048 nats** (computed from the val split), and
+val_nll = floor + val_kl exactly. This checkpoint sits 0.078 nats above the
+floor; closing that gap (driving val_kl → 0) is the loop's definition of
+SOTA on this task.
 
 Validation split: 5,000 held-out synthetic exact-posterior decision problems
 (generator: `prepare.py`, see repo `docs/implementation-spec.md`).
@@ -77,7 +87,7 @@ Custom CUDA training loop (`src/train.cpp` + kernels in `src/model.cu`):
 
 | file | description |
 |---|---|
-| `checkpoint.bin` | raw little-endian float32 weights, `num_params × 4` = **4,285,952 bytes**, no header. sha256 `1787e3033a5dc41b3013a202ad9004abfd5c2e5694f2f65e85c32aa04139345b` |
+| `checkpoint.bin` | raw little-endian float32 weights, `num_params × 4` = **4,285,952 bytes**, no header. sha256 `71bc1f74dbf3215886a282e2e8c9df8ce32c5d062a6830007ced29c7221a6581` |
 | `vocab.json` | 162-token vocabulary (PAD=0, UNK=1, CLS=2, SEP=3, DECIDE=4) |
 | `meta.json` | dataset/model config (vocab size, max seq len, k_max, split sizes) |
 
