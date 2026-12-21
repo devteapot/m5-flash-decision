@@ -245,3 +245,11 @@ Positions on record: lead recommendation REVERT (append-only, zero
 spend, checkpoint break unresolved); reviewer recommendation
 STAND-quarantined with revert-if-prompt-confirmation-not-authorized.
 All pins held; no deploy; no retirement; no claims.
+### IC-15 ADDENDUM v3 timestamp corrections (2026-12-21 23:42:54Z, append-only)
+
+(1) The reviewer c23abad-verification message was received ~23:41Z
+(before lead first-hand verification at 23:41:47Z), not 23:44Z as stated
+in ADDENDUM v3 above. (2) The third user-decision ask was the ~23:41Z
+widget (which returned the loop14c pause answer), not 23:42Z. (3) All
+other ADDENDUM v3 content stands unchanged. Lead self-reported; no
+reviewer prompt.
