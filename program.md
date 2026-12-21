@@ -48,6 +48,18 @@ it before touching code. Design rationale is in docs/pivot-jev-style.md.
 | `results-jev.tsv` | Experiment log for the current target; append-only frozen evidence | NO (tracked on this branch) |
 | `results.tsv` | Gridworld experiment history. Do not add rows. | NO |
 
+## Skill routing
+
+Load the project skills at these points.
+
+- Load `modal` before using the Modal CLI, SDK, documentation, or `modal_run.py`.
+- Load `colab-operator` before creating or managing a Colab session, including work through `colab_run.py`.
+- Load `technical-writing` and `unslop` before writing or reviewing public documentation, model cards, pull request descriptions, or commit messages.
+- Load `reflect` after each experiment wave and before the next wave.
+- Follow the `karpathy/autoresearch` pattern in this file. Edit `src/model.cu` for each experiment. Preserve fixed infrastructure. Append evidence without rewriting history.
+
+Do not assume that subagents inherit project skills. The manager must check skill availability in each subagent. If a subagent cannot load a skill, paste the relevant skill instructions into that subagent's task message.
+
 ## Setup (one time, before the loop)
 
 NOTE: this setup was already completed for the current branch

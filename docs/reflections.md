@@ -857,6 +857,12 @@ add only a descriptive latest-completed current-v2 summary to the existing
 Rex pane, with no cross-run ranking or legacy metric fallback ->
 tools/monitor/jobs.py + test_monitors.py, manager-verified with 81/81 monitor
 tests and real bounded frames.
+Accepted: `disable-model-invocation` hid both required writing skills from the
+model. Remove that field. Verify both loads in a fresh parent process.
+Target: `.agents/skills/`, landed in `24ca6a4`.
+Accepted: subagents did not inherit project skills in the current runtime.
+Add explicit skill routing. When a subagent cannot load a skill, require
+manager-provided instructions. Target: `program.md`, active.
 Rejected: continuous status documentation, adaptive dashboard layout polishing,
 and new performance harnesses while all GPU slots are occupied — these consumed
 manager attention without producing model evidence.
