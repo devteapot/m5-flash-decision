@@ -934,3 +934,29 @@ running. Activate reviewer-metrics only for the independent screen and design
 review; it returned GO and is idle again. Keep the other idle roles idle. The
 integrator owns raw landings, while the manager retains fixed-n statistics,
 verdicts, reflection, and publishing. No new persistent role is justified.
+
+## Wave 8 (2026-12-21, manager: main agent)
+Accepted: loop13-B reversed direction across seeds and its near-zero mean NLL
+delta had large uncertainty -> append raw L137 and the INCONCLUSIVE /
+do-not-merge verdict at L138; terminate the current hypothesis with no new
+panel -> `results-jev.tsv`, reviewer-metrics turn 17 independently reproduced
+the arithmetic and termination assessment.
+Accepted: independent review found that seed42 also preempted and frozen L125
+omitted it -> manager verified 48/48 exact shared metric records through 2400,
+605/605 through 30250 for seed456, and no reset for seed123; download and hash
+all three checkpoints; clarify L125 and L137 in L138 without editing frozen
+history -> integrator template must scan every sibling for resets and report
+coverage asymmetry before a panel row, active.
+Rejected: optional continuation or a fresh loop13-B panel built from two
+favorable point-estimate seeds. A new panel needs a genuinely new scientific
+hypothesis pre-registered independently of the observed sign pattern.
+Backlog: automate preemption/reset detection and equal-step metric-fingerprint
+comparison for every full-run landing and its siblings, with fixtures for
+multiple resets, short overlap, final-step ownership, and checkpoint-sidecar
+verification limits. Manual review caught the seed42 omission.
+
+Swarm reshape: loop13 monitoring is complete and idle. Reviewer-metrics returns
+to event-driven review and is idle. No new persistent role is justified. C10
+continues on four Modal workers with no interim verdict. The separate
+DecisionBank measurement remains under independent review and is not part of
+this model-verdict commit.
