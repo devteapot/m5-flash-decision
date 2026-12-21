@@ -9,9 +9,16 @@
 //   - alternating attention: layer l uses FULL attention iff l % 3 == 2 (the
 //     3rd, 6th, 9th, ... layer, 1-indexed); all other layers use sliding-window
 //     attention with |t1 - t2| <= SLIDING_WINDOW (128)
-//   - final RMSNorm, then readout head: hidden state at the [DECIDE] position
-//     -> linear [d, k_max] -> logits beyond the example's K masked out ->
-//     softmax over K. Loss = mean soft-target CE + brier_aux * mean Brier.
+//   - final RMSNorm, then readout (loop14 gem-choice combo = Gem1 link x Gem2
+//     pooled statistics): option lines are detected and their value-token
+//     hidden states mean-pooled per option (option_pool_kernel); pooled
+//     examples score each option o_k with TWO shared [d] maps -> mu_k / tau_k
+//     -> P(k best) by fixed-grid log-space Simpson quadrature (G=256) of the
+//     Thurstone Case-V integral with truncated-normal f/F on [0,1] (the same
+//     aggregation prepare.py uses for its stored targets); logP_k goes through
+//     the masked softmax over K. Examples whose detected line count != ks[b]
+//     fall back to the incumbent [DECIDE] -> linear [d, k_max] -> softmax
+//     readout. Loss = mean soft-target CE + brier_aux * mean Brier.
 //
 // DETERMINISM (spec section 2/4): every accumulation in every kernel is a
 // fixed-order reduction — NO atomicAdd anywhere. Parameter gradients are
@@ -75,16 +82,21 @@ static int layer_window(int l) {
 }
 
 // ---------------------------------------------------------------------------
-// Gem-choice #2 (loop13 experiment A): attribute-wise sufficient-statistic
-// readout. The generator's Bayes posterior depends on an option's observations
-// only through their MEAN (plus the printed sigma and A), yet the monolithic
-// [DECIDE] readout must learn to locate and average up to ~96 scattered value
-// tokens. This experiment mean-pools each option line's value-token hidden
-// states (option_pool_kernel) and scores every option with ONE shared utility
-// map w_util [d] (logits[b,k] = w_util . o_k), falling back to the incumbent
-// [DECIDE] -> W_head readout for any example whose detected line count does
-// not match ks[b] (pure safety: tools/verify_gemA_detection.py confirms the
-// detector matches K on all 60,000 train/val/cal examples).
+// Gem-choice #2 (loop13 experiment A) + loop14 combo (Gem1 link x Gem2 pool):
+// attribute-wise sufficient-statistic readout with probit quadrature
+// aggregation. The generator's Bayes posterior depends on an option's
+// observations only through their MEAN (plus the printed sigma and A), yet the
+// monolithic [DECIDE] readout must learn to locate and average up to ~96
+// scattered value tokens. This code mean-pools each option line's value-token
+// hidden states (option_pool_kernel) into o_k and scores every option with
+// SHARED [d] maps (RUM "same utility function per alternative" bias):
+//   mu_k = w_mu . o_k,  tau_k = TAU_FLOOR + softplus(w_tau . o_k),
+// then aggregates P(k best) by probit quadrature of the Case-V integral —
+// mirroring the generator's own posterior form (z_k|x ~ TN(mu_k, tau^2; [0,1])).
+// Any example whose detected line count does not match ks[b] falls back to the
+// incumbent [DECIDE] -> W_head softmax readout (pure safety:
+// tools/verify_gemA_detection.py confirms the detector matches K on all 60,000
+// train/val/cal examples).
 //
 // Token ids verified against data/vocab.json (build-deterministic vocab,
 // vocab_size 162): SEP=3, ':'=117, 'option'=145. Numeric tokens ('-', '.',
@@ -305,23 +317,205 @@ __global__ void add_kernel(const float* a, const float* b, float* y, int n) {
     y[i] = a[i] + b[i];
 }
 
+// ---------------------------------------------------------------------------
+// Probit (Thurstone Case-V) quadrature aggregation on pooled option vectors —
+// loop14 gem-choice combo (Gem 1 link x Gem 2 pooled sufficient statistics).
+//
+// For pooled examples (pool_ok[b]) the readout replaces loop13-A's softmax
+// link with the probit link matched to the generator's Gaussian noise family.
+// Each option's mean-pooled value-token vector o_k feeds TWO shared [d] maps
+// (RUM weight sharing across options):
+//   mu_k  = sum_i o_k[i] * w_mu[i]
+//   raw_k = sum_i o_k[i] * w_tau[i];  tau_k = TAU_FLOOR + softplus(raw_k)
+// and P(k best) is computed by fixed-grid log-space Simpson quadrature (G=256)
+// of the Case-V integral  P(k) = ∫ f_k(z) * prod_{j!=k} F_j(z) dz  on [0,1]
+// with truncated-normal f/F — the same aggregation prepare.py uses for its
+// stored targets (z_k|x ~ TN(mu_k, tau^2; [0,1])). logP_k is written into the
+// logits buffer and the existing masked-softmax/CE/Brier epilogue is
+// unchanged, so dlogits holds d(loss)/d(logP_k). Fallback examples (pool_ok=0)
+// keep the incumbent [DECIDE] -> W_head softmax readout untouched.
+//
+// The device math below is ported verbatim from the CPU-validated gem-choice#1
+// probit head (commit 5c181e4): G=256 float32 log-space quadrature fed the
+// TRUE mu/tau reproduces the stored G=4096 float64 targets to KL ~5e-10 nats,
+// and the analytic backward matches central finite differences to ~5e-8
+// relative. Everything is log-space; log F_j(z) = log(Phi(az)-Phi(a0)) - logZ_j
+// with tail-stable probit_logPhiDiff (upper tail mirrored to the lower tail;
+// 5-term asymptotic log-Phi below x = -12). DETERMINISM: no atomicAdd;
+// fixed-order loops, single writer per output element; every multiply-add pair
+// in the shared device functions uses explicit _rn intrinsics, which pin the
+// instruction sequence under the build's --use_fast_math (FMA contraction), so
+// the backward kernel's recomputation is bit-identical to the forward.
+// ---------------------------------------------------------------------------
+
+static constexpr int PROBIT_G = 256;               // Simpson intervals on [0,1]
+static constexpr float PROBIT_TAU_FLOOR = 0.02f;   // tau floor (prepare.py guard)
+static constexpr float PROBIT_LOG_SQRT_2PI = 0.91893853f;   // 0.5*log(2*pi)
+static constexpr float PROBIT_INV_SQRT2 = 0.70710678f;       // 1/sqrt(2)
+static constexpr float PROBIT_LOGW_BASE = -6.6437898f;       // log(1/(3*G))
+static constexpr float PROBIT_LOG2 = 0.69314718f;            // log(2)
+static constexpr float PROBIT_LOG4 = 1.3862944f;             // log(4)
+
+// Stable log Phi(x). Direct erfcf for x >= -12 (result stays in the float32
+// normal range); 5-term asymptotic expansion of log Phi below. All
+// multiply-add pairs use explicit _rn intrinsics (see block comment above).
+__device__ __forceinline__ float probit_logPhi(float x) {
+    if (x >= -12.0f) {
+        float t = -x * PROBIT_INV_SQRT2;
+        float v = 0.5f * erfcf(t);
+        return logf(v);
+    }
+    float x2 = __fmul_rn(x, x);
+    float inv2 = 1.0f / x2;
+    float i2 = __fmul_rn(inv2, inv2);
+    float i3 = __fmul_rn(i2, inv2);
+    float i4 = __fmul_rn(i2, i2);
+    float corr = __fsub_rn(1.0f, inv2);
+    corr = __fmaf_rn(3.0f, i2, corr);
+    corr = __fmaf_rn(-15.0f, i3, corr);
+    corr = __fmaf_rn(105.0f, i4, corr);
+    float r = __fmul_rn(-0.5f, x2);
+    r = __fsub_rn(r, logf(-x));
+    r = __fsub_rn(r, PROBIT_LOG_SQRT_2PI);
+    r = __fadd_rn(r, logf(corr));
+    return r;
+}
+
+// log(Phi(hi) - Phi(lo)) for hi > lo; -inf when hi <= lo (F = 0). Upper-tail
+// arguments are mirrored to the lower tail via Phi(h)-Phi(l) = Phi(-l)-Phi(-h)
+// so the asymptotic branch only ever sees negative arguments.
+__device__ __forceinline__ float probit_logPhiDiff(float hi, float lo) {
+    if (!(hi > lo)) return -INFINITY;
+    if (lo >= 0.0f) {
+        float t = hi;
+        hi = -lo;
+        lo = -t;
+    }
+    float lhi = probit_logPhi(hi);
+    float llo = probit_logPhi(lo);
+    float d = llo - lhi;
+    float e = expf(d);
+    float m = -e;
+    float l1 = log1pf(m);
+    return lhi + l1;
+}
+
+// log standard-normal pdf.
+__device__ __forceinline__ float probit_logphi(float x) {
+    float x2 = __fmul_rn(x, x);
+    float r = __fmul_rn(-0.5f, x2);
+    r = __fsub_rn(r, PROBIT_LOG_SQRT_2PI);
+    return r;
+}
+
+// softplus(x) = log(1+e^x), stable for all x; derivative is probit_sigmoid.
+__device__ __forceinline__ float probit_softplus(float x) {
+    float a = fabsf(x);
+    float e = expf(-a);
+    float l = log1pf(e);
+    float m = fmaxf(x, 0.0f);
+    return m + l;
+}
+
+__device__ __forceinline__ float probit_sigmoid(float x) {
+    float e = expf(-x);
+    float d = 1.0f + e;
+    return 1.0f / d;
+}
+
+// Per-option head parameters from a pooled option vector o (shared [d] maps):
+//   mu = o . w_mu;  raw = o . w_tau;  tau = TAU_FLOOR + softplus(raw);
+//   a0 = -mu/tau;  a1 = (1-mu)/tau;  logZ = log(Phi(a1)-Phi(a0)).
+// Explicit __fmaf_rn accumulation: identical instructions in every kernel.
+__device__ __forceinline__ void probit_option_params_shared(
+    const float* o, const float* w_mu, const float* w_tau, int d,
+    float* mu, float* raw, float* tau, float* a0, float* a1, float* logZ) {
+    float m = 0.0f;
+    float r = 0.0f;
+    for (int i = 0; i < d; i++) {
+        m = __fmaf_rn(o[i], w_mu[i], m);
+        r = __fmaf_rn(o[i], w_tau[i], r);
+    }
+    float t = probit_softplus(r);
+    t += PROBIT_TAU_FLOOR;
+    float aa0 = (0.0f - m) / t;
+    float aa1 = (1.0f - m) / t;
+    *mu = m;
+    *raw = r;
+    *tau = t;
+    *a0 = aa0;
+    *a1 = aa1;
+    *logZ = probit_logPhiDiff(aa1, aa0);
+}
+
+// logF[j][g] = log truncated-normal CDF of option j at grid point z_g = g/G:
+//   log(Phi((z_g-mu_j)/tau_j) - Phi(-mu_j/tau_j)) - logZ_j.
+__device__ __forceinline__ float probit_logF_entry(
+    const float* s_mu, const float* s_tau, const float* s_a0, const float* s_logZ,
+    int j, int g) {
+    float z = (float)g / (float)PROBIT_G;
+    float az = (z - s_mu[j]) / s_tau[j];
+    float raw = probit_logPhiDiff(az, s_a0[j]);
+    return raw - s_logZ[j];
+}
+
+// Quadrature term for option k at grid point g:
+//   term = log w_g + log f_k(z_g) + sum_{j != k, j < K} logF[j][g]
+// with log f_k(z) = -0.5 u^2 - log(tau_k) - 0.5 log(2pi) - logZ_k,
+// u = (z_g - mu_k)/tau_k, and Simpson log-weights
+// log w_g = log(1/(3G)) + {0 at endpoints, log 4 odd, log 2 even interior}.
+// At g = 0 every logF[j][0] = -inf, so term = -inf for K >= 2 (integrand is
+// exactly 0 at z = 0); for K = 1 the j-loop is empty and term stays finite.
+__device__ __forceinline__ float probit_term(
+    const float* s_logF, const float* s_mu, const float* s_tau, const float* s_logZ,
+    int k, int g, int K) {
+    float z = (float)g / (float)PROBIT_G;
+    float u = (z - s_mu[k]) / s_tau[k];
+    float u2 = __fmul_rn(u, u);
+    float logf_k = __fmul_rn(-0.5f, u2);
+    logf_k = __fsub_rn(logf_k, logf(s_tau[k]));
+    logf_k = __fsub_rn(logf_k, PROBIT_LOG_SQRT_2PI);
+    logf_k = __fsub_rn(logf_k, s_logZ[k]);
+    float logw = PROBIT_LOGW_BASE;
+    if (g == 0 || g == PROBIT_G) {
+        // endpoint Simpson weight 1: logw unchanged
+    } else if (g & 1) {
+        logw = __fadd_rn(logw, PROBIT_LOG4);
+    } else {
+        logw = __fadd_rn(logw, PROBIT_LOG2);
+    }
+    float term = __fadd_rn(logw, logf_k);
+    for (int j = 0; j < K; j++) {
+        if (j == k) continue;
+        term = __fadd_rn(term, s_logF[j * (PROBIT_G + 1) + g]);
+    }
+    return term;
+}
+
 // Readout head forward. One block per example b (128 threads).
 //   phase 1 (thread 0): find the [DECIDE] position p in [0, len); if absent
 //           (e.g. truncated sequence) fall back to len-1 and set found=0.
-//   phase 2: logits[b,k] = sum_i h[i] * W_head[i,k] for all k < k_max,
-//            h = lnfinal[b, p, :] (cached in shared memory).
-//   phase 3 (thread 0): masked softmax over k < K (logits for k >= K are
+//   phase 2: cache h = lnfinal[b, p, :] in shared memory (fallback path).
+//   phase 3 (pooled examples, pool_ok[b]): per-option mu/raw/tau/a0/a1/logZ
+//            from o_k via the shared w_mu/w_tau maps (threads k), then the
+//            logF table [k_max][G+1], then logP_k = logsumexp_g term_kg
+//            (fixed order over g, threads k) written into the logits buffer.
+//   phase 3 (fallback examples): logits[b,k] = sum_i h[i] * W_head[i,k].
+//   phase 4 (thread 0): masked softmax over k < K (logits for k >= K are
 //            ignored and probs written as exactly 0); in train mode also
 //            per-example nll/brier and dlogits = d(loss)/d(logits) scaled by
 //            1/B, including the brier_aux term:
 //              CE:    (p_k - t_k) / B
 //              Brier: brier_aux * 2 p_k ((p_k - t_k) - sum_j p_j (p_j - t_j)) / B
+//            (for pooled examples logits hold logP_k, so dlogits is
+//            d(loss)/d(logP_k) — identical formulas, logP in the logits role)
 __global__ void head_forward_kernel(const float* lnfinal, const uint16_t* tokens,
                                     const int32_t* lens, const int32_t* ks,
                                     int decide_id, const float* W_head,
                                     const float* option_pool,
                                     const int32_t* pool_ok,
-                                    const float* w_util,
+                                    const float* w_mu,
+                                    const float* w_tau,
                                     const float* targets, float brier_aux,
                                     float* logits, float* probs,
                                     int32_t* decide_pos, int32_t* found,
@@ -329,8 +523,15 @@ __global__ void head_forward_kernel(const float* lnfinal, const uint16_t* tokens
                                     int B, int T, int d, int k_max, int train_mode) {
     int b = blockIdx.x;
     if (b >= B) return;
-    extern __shared__ float smem[];  // h[d]
+    extern __shared__ float smem[];  // h[d] | mu,raw,tau,a0,a1,logZ [k_max] | logF[k_max][G+1]
     float* h = &smem[0];
+    float* s_mu = h + d;
+    float* s_raw = s_mu + k_max;
+    float* s_tau = s_raw + k_max;
+    float* s_a0 = s_tau + k_max;
+    float* s_a1 = s_a0 + k_max;
+    float* s_logZ = s_a1 + k_max;
+    float* s_logF = s_logZ + k_max;
     __shared__ int s_pos;
     __shared__ int s_found;
     int len = lens[b];
@@ -355,14 +556,45 @@ __global__ void head_forward_kernel(const float* lnfinal, const uint16_t* tokens
     }
     __syncthreads();
     if (pool_ok[b]) {
-        // Pooled readout (experiment A): one SHARED utility map applied to
-        // every option's mean-pooled value-token vector — the RUM "same
-        // utility function per alternative" bias.
+        // Pooled probit readout (loop14 combo): shared maps -> mu_k/tau_k ->
+        // Case-V quadrature aggregation -> logP_k into the logits buffer.
+        int K = ks[b];
         for (int k = threadIdx.x; k < k_max; k += blockDim.x) {
             const float* o = &option_pool[(b * k_max + k) * d];
-            float acc = 0.0f;
-            for (int i = 0; i < d; i++) acc += o[i] * w_util[i];
-            logits[b * k_max + k] = acc;
+            float mu, raw, tau, a0, a1, logZ;
+            probit_option_params_shared(o, w_mu, w_tau, d,
+                                        &mu, &raw, &tau, &a0, &a1, &logZ);
+            s_mu[k] = mu;
+            s_raw[k] = raw;
+            s_tau[k] = tau;
+            s_a0[k] = a0;
+            s_a1[k] = a1;
+            s_logZ[k] = logZ;
+        }
+        __syncthreads();
+        int table = k_max * (PROBIT_G + 1);
+        for (int idx = threadIdx.x; idx < table; idx += blockDim.x) {
+            int j = idx / (PROBIT_G + 1);
+            int g = idx - j * (PROBIT_G + 1);
+            s_logF[idx] = probit_logF_entry(s_mu, s_tau, s_a0, s_logZ, j, g);
+        }
+        __syncthreads();
+        for (int k = threadIdx.x; k < k_max; k += blockDim.x) {
+            float m = -INFINITY;
+            for (int g = 0; g <= PROBIT_G; g++) {
+                float term = probit_term(s_logF, s_mu, s_tau, s_logZ, k, g, K);
+                m = fmaxf(m, term);
+            }
+            float logP = -INFINITY;
+            if (m > -INFINITY) {
+                float sum = 0.0f;
+                for (int g = 0; g <= PROBIT_G; g++) {
+                    float term = probit_term(s_logF, s_mu, s_tau, s_logZ, k, g, K);
+                    sum += expf(term - m);
+                }
+                logP = m + logf(sum);
+            }
+            logits[b * k_max + k] = logP;
         }
     } else {
         // K-mismatch fallback: incumbent [DECIDE] -> W_head readout.
@@ -548,39 +780,204 @@ __global__ void head_backward_dh_kernel(const float* W_head, const int32_t* deci
     d_lnfinal[(b * T + p) * d + i] = acc;
 }
 
-// Experiment A, pooled-readout backward, utility-map gradient:
-//   dw_util[i] += sum_{b pooled} sum_{k<K} dlogits[b,k] * o_{b,k}[i]
+// Loop14 combo, pooled probit backward, stage 1 (one block per example b, 128
+// threads; pooled examples only): recompute mu/tau/logF/terms bit-identically
+// to the forward kernel from the pooled vectors o_k, form q[k][g] = softmax
+// over g of term_kg, then accumulate the analytic chain rule
+//   dL/dmu_j  = sum_g [ A_jg * dlogF_jg/dmu_j + gj*q_jg * dlogf_jg/dmu_j ]
+//   dL/dtau_j = sum_g [ A_jg * dlogF_jg/dtau_j + gj*q_jg * dlogf_jg/dtau_j ]
+//   A_jg = T_g - gj*q_jg,  T_g = sum_k dlogP_k * q_kg,  gj = dlogP_j
+// and write dL/dmu_j and dL/draw_j = dL/dtau_j * sigmoid(raw_j) per (b, j)
+// (0 for j >= K). Derivations identical to the gem-choice#1 probit head
+// (commit 5c181e4, finite-difference validated); only the parameter source
+// changes ([DECIDE] h with [d,k_max] columns -> pooled o_k with shared [d]
+// maps). Derivatives (validated by finite differences):
+//   dlogF/dmu  = (1/tau)(-e_az + e_a0F + e_a1 - e_a0Z)
+//   dlogF/dtau = (1/tau)(-az*e_az + a0*e_a0F + a1*e_a1 - a0*e_a0Z)
+//   dlogf/dmu  = (1/tau)(az + e_a1 - e_a0Z)
+//   dlogf/dtau = (1/tau)(az^2 - 1 + a1*e_a1 - a0*e_a0Z)
+// with e_az = phi(az)/(Phi(az)-Phi(a0)), e_a0F = phi(a0)/(Phi(az)-Phi(a0)),
+// e_a1 = phi(a1)/Z, e_a0Z = phi(a0)/Z, all evaluated in log space.
+// Zero-coefficient terms are skipped, which also avoids 0 * inf at g = 0
+// (where logF = -inf but q = 0 and T_0 = 0 exactly for K >= 2).
+__global__ void probit_pool_backward_kernel(
+    const float* option_pool, const int32_t* pool_ok, const int32_t* ks,
+    const float* w_mu, const float* w_tau, const float* dlogits,
+    float* dmu_out, float* draw_out, int B, int d, int k_max) {
+    int b = blockIdx.x;
+    if (b >= B || !pool_ok[b]) return;
+    extern __shared__ float smem[];  // 6*k_max | logF[k_max][G+1] | q[k_max][G+1] | T[G+1]
+    float* s_mu = &smem[0];
+    float* s_raw = s_mu + k_max;
+    float* s_tau = s_raw + k_max;
+    float* s_a0 = s_tau + k_max;
+    float* s_a1 = s_a0 + k_max;
+    float* s_logZ = s_a1 + k_max;
+    float* s_logF = s_logZ + k_max;
+    float* s_q = s_logF + k_max * (PROBIT_G + 1);
+    float* s_T = s_q + k_max * (PROBIT_G + 1);
+    int K = ks[b];
+    for (int k = threadIdx.x; k < k_max; k += blockDim.x) {
+        const float* o = &option_pool[(b * k_max + k) * d];
+        float mu, raw, tau, a0, a1, logZ;
+        probit_option_params_shared(o, w_mu, w_tau, d,
+                                    &mu, &raw, &tau, &a0, &a1, &logZ);
+        s_mu[k] = mu;
+        s_raw[k] = raw;
+        s_tau[k] = tau;
+        s_a0[k] = a0;
+        s_a1[k] = a1;
+        s_logZ[k] = logZ;
+    }
+    __syncthreads();
+    int table = k_max * (PROBIT_G + 1);
+    for (int idx = threadIdx.x; idx < table; idx += blockDim.x) {
+        int j = idx / (PROBIT_G + 1);
+        int g = idx - j * (PROBIT_G + 1);
+        s_logF[idx] = probit_logF_entry(s_mu, s_tau, s_a0, s_logZ, j, g);
+    }
+    __syncthreads();
+    for (int k = threadIdx.x; k < k_max; k += blockDim.x) {
+        float m = -INFINITY;
+        for (int g = 0; g <= PROBIT_G; g++) {
+            float term = probit_term(s_logF, s_mu, s_tau, s_logZ, k, g, K);
+            m = fmaxf(m, term);
+        }
+        if (m > -INFINITY) {
+            float sum = 0.0f;
+            for (int g = 0; g <= PROBIT_G; g++) {
+                float term = probit_term(s_logF, s_mu, s_tau, s_logZ, k, g, K);
+                s_q[k * (PROBIT_G + 1) + g] = term;
+                sum += expf(term - m);
+            }
+            float logP = m + logf(sum);
+            for (int g = 0; g <= PROBIT_G; g++) {
+                float term = s_q[k * (PROBIT_G + 1) + g];
+                s_q[k * (PROBIT_G + 1) + g] = expf(term - logP);
+            }
+        } else {
+            for (int g = 0; g <= PROBIT_G; g++) {
+                s_q[k * (PROBIT_G + 1) + g] = 0.0f;
+            }
+        }
+    }
+    __syncthreads();
+    for (int g = threadIdx.x; g <= PROBIT_G; g += blockDim.x) {
+        float acc = 0.0f;
+        for (int k = 0; k < k_max; k++) {
+            acc += dlogits[b * k_max + k] * s_q[k * (PROBIT_G + 1) + g];
+        }
+        s_T[g] = acc;
+    }
+    __syncthreads();
+    for (int j = threadIdx.x; j < k_max; j += blockDim.x) {
+        float dmu = 0.0f;
+        float dtau = 0.0f;
+        if (j < K) {
+            float gj = dlogits[b * k_max + j];
+            float mu = s_mu[j];
+            float tau = s_tau[j];
+            float a0 = s_a0[j];
+            float a1 = s_a1[j];
+            float logZ = s_logZ[j];
+            float lphi_a0 = probit_logphi(a0);
+            float lphi_a1 = probit_logphi(a1);
+            float e_a1 = expf(lphi_a1 - logZ);
+            float e_a0Z = expf(lphi_a0 - logZ);
+            float inv_tau = 1.0f / tau;
+            for (int g = 0; g <= PROBIT_G; g++) {
+                float q_jg = s_q[j * (PROBIT_G + 1) + g];
+                float gjq = gj * q_jg;
+                float A_jg = s_T[g] - gjq;
+                if (A_jg != 0.0f) {
+                    float z = (float)g / (float)PROBIT_G;
+                    float az = (z - mu) / tau;
+                    float Draw = s_logF[j * (PROBIT_G + 1) + g] + logZ;
+                    float e_az = expf(probit_logphi(az) - Draw);
+                    float e_a0F = expf(lphi_a0 - Draw);
+                    float t1 = -e_az + e_a0F;
+                    t1 += e_a1;
+                    t1 -= e_a0Z;
+                    float dlogF_dmu = t1 * inv_tau;
+                    float u1 = az * e_az;
+                    float u2 = a0 * e_a0F;
+                    float u3 = a1 * e_a1;
+                    float u4 = a0 * e_a0Z;
+                    float t2 = -u1 + u2;
+                    t2 += u3;
+                    t2 -= u4;
+                    float dlogF_dtau = t2 * inv_tau;
+                    dmu += A_jg * dlogF_dmu;
+                    dtau += A_jg * dlogF_dtau;
+                }
+                if (gjq != 0.0f) {
+                    float z = (float)g / (float)PROBIT_G;
+                    float az = (z - mu) / tau;
+                    float v1 = az + e_a1;
+                    v1 -= e_a0Z;
+                    float dlogf_dmu = v1 * inv_tau;
+                    float w1 = az * az;
+                    w1 -= 1.0f;
+                    float w2 = a1 * e_a1;
+                    w1 += w2;
+                    float w3 = a0 * e_a0Z;
+                    w1 -= w3;
+                    float dlogf_dtau = w1 * inv_tau;
+                    dmu += gjq * dlogf_dmu;
+                    dtau += gjq * dlogf_dtau;
+                }
+            }
+        }
+        dmu_out[b * k_max + j] = dmu;
+        float sig = probit_sigmoid(s_raw[j]);
+        draw_out[b * k_max + j] = dtau * sig;
+    }
+}
+
+// Loop14 combo, pooled-readout backward, shared-map gradients:
+//   dw_mu[i]  += sum_{b pooled} sum_{k<K} dmu[b,k]  * o_{b,k}[i]
+//   dw_tau[i] += sum_{b pooled} sum_{k<K} draw[b,k] * o_{b,k}[i]
 // Thread per i; fixed order over b then k; single writer per element.
 __global__ void option_pool_backward_dw_kernel(const float* option_pool,
                                                const int32_t* pool_ok,
                                                const int32_t* ks,
-                                               const float* dlogits,
-                                               float* dw_util,
+                                               const float* dmu,
+                                               const float* draw,
+                                               float* dw_mu,
+                                               float* dw_tau,
                                                int B, int d, int k_max) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= d) return;
-    float acc = 0.0f;
+    float acc_mu = 0.0f;
+    float acc_tau = 0.0f;
     for (int b = 0; b < B; b++) {
         if (!pool_ok[b]) continue;
         int K = ks[b];
         for (int k = 0; k < K; k++) {
-            acc += dlogits[b * k_max + k] * option_pool[(b * k_max + k) * d + i];
+            float o_i = option_pool[(b * k_max + k) * d + i];
+            acc_mu += dmu[b * k_max + k] * o_i;
+            acc_tau += draw[b * k_max + k] * o_i;
         }
     }
-    dw_util[i] += acc;
+    dw_mu[i] += acc_mu;
+    dw_tau[i] += acc_tau;
 }
 
-// Experiment A, pooled-readout backward, input gradient: scatter
-// g = dlogits[b,k] * w_util[i] / count back to every value-token position of
-// line k. Lines are disjoint spans, so each d_lnfinal element has exactly one
+// Loop14 combo, pooled-readout backward, input gradient: scatter
+//   g = (dmu[b,k] * w_mu[i] + draw[b,k] * w_tau[i]) / count
+// back to every value-token position of line k (chain through
+// o_k[i] = mean of the line's value-token states and mu_k/raw_k = shared maps
+// on o_k). Lines are disjoint spans, so each d_lnfinal element has exactly one
 // writer; the buffer is zeroed before the head backward. Fixed-order loop
 // over t ascending; no atomicAdd.
 __global__ void option_pool_backward_dh_kernel(const uint16_t* tokens,
                                                const int32_t* pool_ok,
                                                const int32_t* ks,
                                                const int32_t* pool_info,
-                                               const float* dlogits,
-                                               const float* w_util,
+                                               const float* dmu,
+                                               const float* draw,
+                                               const float* w_mu,
+                                               const float* w_tau,
                                                float* d_lnfinal,
                                                int B, int T, int d, int k_max) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;  // over B * k_max * d
@@ -593,7 +990,8 @@ __global__ void option_pool_backward_dh_kernel(const uint16_t* tokens,
     const int32_t* info = &pool_info[(b * k_max + k) * 3];
     int start = info[0], end = info[1], count = info[2];
     if (count <= 0) return;
-    float g = dlogits[b * k_max + k] * w_util[i] / (float)count;
+    float g = (dmu[b * k_max + k] * w_mu[i] + draw[b * k_max + k] * w_tau[i])
+              / (float)count;
     const uint16_t* tok = &tokens[b * T];
     for (int t = start; t < end; t++) {
         if (is_numeric_token((int)tok[t]))
@@ -1022,7 +1420,7 @@ public:
     std::vector<int> off_ln1_, off_q_, off_k_, off_v_, off_out_;
     std::vector<int> off_ln2_, off_gate_, off_up_, off_down_;
     int off_ln_final_ = 0, off_head_ = 0;
-    int off_util_ = 0;  // experiment A: shared per-option utility map [d]
+    int off_mu_ = 0, off_tau_ = 0;  // loop14 combo: shared probit maps [d]
 
     // Capacity (buffers are sized for max_B_ x max_T_; grown on demand)
     int max_B_ = 0, max_T_ = 0, max_bt_ = 0;
@@ -1051,7 +1449,8 @@ public:
     float* d_dw_partials_ = nullptr;
     // Head outputs / per-example values
     float *d_logits_ = nullptr, *d_probs_head_ = nullptr, *d_dlogits_ = nullptr,
-          *d_ex_nll_ = nullptr, *d_ex_brier_ = nullptr;
+          *d_ex_nll_ = nullptr, *d_ex_brier_ = nullptr,
+          *d_dmu_ = nullptr, *d_draw_ = nullptr;  // loop14 combo: probit stage-1 grads
     int32_t* d_decide_pos_ = nullptr;
     int32_t* d_found_ = nullptr;
     // Experiment A: option pooling
@@ -1094,6 +1493,7 @@ public:
         free_buf(d_x_final_); free_buf(d_dw_partials_);
         free_buf(d_logits_); free_buf(d_probs_head_); free_buf(d_dlogits_);
         free_buf(d_ex_nll_); free_buf(d_ex_brier_); free_buf(d_targets_);
+        free_buf(d_dmu_); free_buf(d_draw_);
         free_buf(d_option_pool_);
         if (d_pool_info_) { cudaFree(d_pool_info_); d_pool_info_ = nullptr; }
         if (d_pool_ok_) { cudaFree(d_pool_ok_); d_pool_ok_ = nullptr; }
@@ -1162,7 +1562,8 @@ public:
         }
         off_ln_final_ = off; off += d;
         off_head_ = off; off += d * k_max;
-        off_util_ = off; off += d;  // experiment A: shared utility map [d]
+        off_mu_ = off; off += d;    // loop14 combo: shared mu map [d] (loop13-A util slot)
+        off_tau_ = off; off += d;   // loop14 combo: shared tau map [d]
         num_params = off;
 
         // Host-side initialization, fixed RNG draw order (deterministic).
@@ -1191,8 +1592,10 @@ public:
         for (int i = 0; i < d; i++) host_params[off_ln_final_ + i] = 1.0f;
         for (int i = 0; i < d * k_max; i++)
             host_params[off_head_ + i] = rng.next_normal() * proj_std;
-        for (int i = 0; i < d; i++)  // experiment A: shared utility map
-            host_params[off_util_ + i] = rng.next_normal() * proj_std;
+        for (int i = 0; i < d; i++)  // loop14 combo: shared mu map takes the
+            host_params[off_mu_ + i] = rng.next_normal() * proj_std;  // loop13-A util draw sequence (bit-identical slots)
+        for (int i = 0; i < d; i++)  // loop14 combo: shared tau map, appended in fixed RNG order
+            host_params[off_tau_ + i] = rng.next_normal() * proj_std;
 
         allocate_buffer(d_params_, num_params);
         allocate_buffer(d_grads_, num_params);
@@ -1264,6 +1667,8 @@ public:
         allocate_buffer(d_logits_, (size_t)B * k_max);
         allocate_buffer(d_probs_head_, (size_t)B * k_max);
         allocate_buffer(d_dlogits_, (size_t)B * k_max);
+        allocate_buffer(d_dmu_, (size_t)B * k_max);
+        allocate_buffer(d_draw_, (size_t)B * k_max);
         allocate_buffer(d_ex_nll_, B);
         allocate_buffer(d_ex_brier_, B);
         allocate_buffer(d_targets_, (size_t)B * k_max);
@@ -1529,11 +1934,16 @@ public:
                                        d_option_pool_, d_pool_info_, d_pool_ok_,
                                        B, T, d, k_max);
 
-        // Readout head: pooled per-option utility map, [DECIDE] fallback
-        head_forward_kernel<<<B, 128, smem_rmsnorm>>>(
+        // Readout head: pooled probit quadrature aggregation (loop14 combo),
+        // [DECIDE] -> W_head softmax fallback (unchanged). The logits buffer
+        // holds logP_k for pooled examples.
+        size_t smem_head = ((size_t)d + 6 * (size_t)k_max
+                            + (size_t)k_max * (PROBIT_G + 1)) * sizeof(float);
+        head_forward_kernel<<<B, 128, smem_head>>>(
             d_lnfinal_, d_tokens_, d_lens_, d_ks_, config.decide_id,
             d_params_ + off_head_, d_option_pool_, d_pool_ok_,
-            d_params_ + off_util_, d_targets_, config.brier_aux,
+            d_params_ + off_mu_, d_params_ + off_tau_,
+            d_targets_, config.brier_aux,
             d_logits_, d_probs_head_, d_decide_pos_, d_found_,
             d_dlogits_, d_ex_nll_, d_ex_brier_, B, T, d, k_max,
             train_mode ? 1 : 0);
@@ -1566,13 +1976,22 @@ public:
         head_backward_dw_kernel<<<(d * k_max + 255) / 256, block256>>>(
             d_lnfinal_, d_decide_pos_, d_pool_ok_, d_dlogits_,
             d_grads_ + off_head_, B, T, d, k_max);
-        // Experiment A: pooled-readout backward (value scatter + utility map)
+        // Loop14 combo: pooled probit backward (stage 1: dmu/draw from
+        // dlogits; stage 2: value-token scatter; stage 3: shared-map grads)
+        size_t smem_probit_bwd = (6 * (size_t)k_max
+                                  + 2 * (size_t)k_max * (PROBIT_G + 1)
+                                  + (size_t)(PROBIT_G + 1)) * sizeof(float);
+        probit_pool_backward_kernel<<<B, 128, smem_probit_bwd>>>(
+            d_option_pool_, d_pool_ok_, d_ks_,
+            d_params_ + off_mu_, d_params_ + off_tau_, d_dlogits_,
+            d_dmu_, d_draw_, B, d, k_max);
         option_pool_backward_dh_kernel<<<(B * k_max * d + 255) / 256, block256>>>(
-            d_tokens_, d_pool_ok_, d_ks_, d_pool_info_, d_dlogits_,
-            d_params_ + off_util_, d_g_lnfinal_, B, T, d, k_max);
+            d_tokens_, d_pool_ok_, d_ks_, d_pool_info_, d_dmu_, d_draw_,
+            d_params_ + off_mu_, d_params_ + off_tau_, d_g_lnfinal_,
+            B, T, d, k_max);
         option_pool_backward_dw_kernel<<<(d + 255) / 256, block256>>>(
-            d_option_pool_, d_pool_ok_, d_ks_, d_dlogits_,
-            d_grads_ + off_util_, B, d, k_max);
+            d_option_pool_, d_pool_ok_, d_ks_, d_dmu_, d_draw_,
+            d_grads_ + off_mu_, d_grads_ + off_tau_, B, d, k_max);
 
         // --- Final RMSNorm backward ---
         rmsnorm_backward_dx_kernel<<<grid_rmsnorm, block256, smem_rmsnorm_bwd>>>(
@@ -1836,7 +2255,7 @@ public:
             adamw_seg(off_ln1_[l], d);  // ln1 weight
             adamw_seg(off_ln2_[l], d);  // ln2 weight
         }
-        adamw_seg(off_ln_final_, num_params - off_ln_final_);  // ln_final + head + util (exp A)
+        adamw_seg(off_ln_final_, num_params - off_ln_final_);  // ln_final + head + mu + tau (loop14)
 
         CUDA_CHECK(cudaDeviceSynchronize());
     }
