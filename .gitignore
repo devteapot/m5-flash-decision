@@ -18,3 +18,10 @@ pool/agent-census.json
 .agents/skills/modal/references/
 results-jev.tsv
 reviews/
+
+# Research documentation is source, not generated dataset content.
+!docs/data/
+!docs/data/**
+
+# OpenDecisions Phase 0 downloads and generated predictions are local only.
+evals/phase0/.cache/

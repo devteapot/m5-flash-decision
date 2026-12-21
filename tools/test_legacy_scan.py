@@ -527,6 +527,164 @@ class LegacyScanFixtureTest(unittest.TestCase):
         rules = {f["rule"] for f in findings_of(proc)}
         self.assertNotIn("v1-compat-api-reintroduced", rules)
 
+    def test_docs_data_scanned_root_data_excluded(self):
+        """Manager disposition option (c): the walk-mode 'data' directory
+        exclusion is narrowed to the repository-root dataset dir only.
+        (a) docs/data/ citation URLs (tensorflow.org, github.com/tensorflow,
+        github-hosted torch URLs) produce zero findings; (b) a real framework
+        reference inside docs/data/ IS found; (c) root data/ stays excluded."""
+        self.make_clean_tree()
+        legacy_text = "model_cpu.cpp eval_batch import torch\n"
+        # (c) root dataset dir: excluded even with legacy patterns inside
+        write(self.root, "data/meta.json", legacy_text)
+        write(self.root, "data/shard-0.txt", legacy_text)
+        # (a) citation URLs in the real files' shapes -> zero findings
+        write(self.root, "docs/data/pipeline-v2-design.md",
+              "7 attributes (https://www.tensorflow.org/datasets/catalog/civil_comments ;\n"
+              "https://github.com/tensorflow/datasets/blob/master/docs/catalog/civil_comments.md ;\n"
+              "mirror at https://github.com/torch/torch.github.io\n")
+        write(self.root, "docs/evals/harness-design.md",
+              "| Civil Comments | https://huggingface.co/datasets/google/civil_comments"
+              " · https://www.tensorflow.org/datasets/catalog/civil_comments |\n")
+        proc = run_scan(self.root, "--all-files", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        # docs/data/ really is scanned now (not silently pruned): list-files
+        proc = run_scan(self.root, "--all-files", "--list-files")
+        listed = proc.stdout.split()
+        self.assertIn("docs/data/pipeline-v2-design.md", listed)
+        self.assertIn("docs/evals/harness-design.md", listed)
+        self.assertNotIn("data/meta.json", listed)
+        self.assertNotIn("data/shard-0.txt", listed)
+        # (b) a real framework reference inside docs/data/ IS found
+        write(self.root, "docs/data/real-ref.md",
+              "import torch\nx = torch.nn.Module()\n")
+        proc = run_scan(self.root, "--all-files", "--json")
+        self.assertEqual(proc.returncode, 1)
+        findings = findings_of(proc)
+        hits = [f for f in findings if f["rule"] == "dl-framework"]
+        self.assertEqual({f["file"] for f in hits}, {"docs/data/real-ref.md"})
+        self.assertEqual(len(hits), 2)
+        # root data/ contributes no findings despite its legacy content
+        self.assertNotIn("data/meta.json", {f["file"] for f in findings})
+        self.assertNotIn("data/shard-0.txt", {f["file"] for f in findings})
+
+    def test_dl_framework_url_contexts_ignored(self):
+        """dl-framework ignores matches inside http(s):// and www. URL spans
+        (citation links), while real framework references in prose/code —
+        including on the same line as a URL — still fire, in both walk and
+        tracked enumeration modes."""
+        self.make_clean_tree()
+        # (d) plain non-URL references still fire (all pattern alternatives)
+        write(self.root, "notes.md",
+              "old baseline used torch.nn.Module\n"
+              "tf = tensorflow.constant(5)\n"
+              "import jax\n"
+              "jnp = jax.numpy\n")
+        proc = run_scan(self.root, "--json")
+        self.assertEqual(proc.returncode, 1)
+        hits = [f for f in findings_of(proc) if f["rule"] == "dl-framework"]
+        self.assertEqual(len(hits), 4)
+        self.assertEqual({f["file"] for f in hits}, {"notes.md"})
+        # URL-only line (https and bare www) -> ignored
+        write(self.root, "notes.md",
+              "catalog: https://www.tensorflow.org/datasets and www.torch.ch/docs\n")
+        proc = run_scan(self.root, "--json")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        # real reference AFTER a URL on the same line still fires
+        write(self.root, "notes.md",
+              "see https://www.tensorflow.org/docs then use torch.nn.Module\n")
+        proc = run_scan(self.root, "--json")
+        hits = [f for f in findings_of(proc) if f["rule"] == "dl-framework"]
+        self.assertEqual(len(hits), 1)
+        self.assertIn("torch.", hits[0]["match"])
+        # real reference BEFORE a URL still fires; the in-URL match is ignored
+        write(self.root, "notes.md",
+              "torch.nn.Module documented at https://example.com/torch.nn\n")
+        proc = run_scan(self.root, "--json")
+        hits = [f for f in findings_of(proc) if f["rule"] == "dl-framework"]
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["match"], "torch.")
+        # same semantics in tracked mode (git ls-files enumeration)
+        subprocess.run(["git", "init", "-q"], cwd=self.root, check=True)
+        subprocess.run(["git", "add", "-A"], cwd=self.root, check=True)
+        proc = run_scan(self.root, "--json")
+        report = json.loads(proc.stdout)
+        self.assertEqual(report["mode"], "tracked")
+        hits = [f for f in report["findings"] if f["rule"] == "dl-framework"]
+        self.assertEqual(len(hits), 1)
+        self.assertEqual(hits[0]["match"], "torch.")
+
+    def test_cache_dirs_excluded_cached_torch_ignored(self):
+        """Manager disposition option (a): runtime download/cache directories
+        named .cache are pruned from walk scans wherever nested. Cached
+        third-party torch code is ignored, while the SAME real framework
+        reference in evals/phase0 source OUTSIDE .cache still fires (PyTorch
+        is not authorized in project source; evals/phase0 is not allowlisted
+        as a whole)."""
+        self.make_clean_tree()
+        torch_code = "import torch\nx = torch.nn.Module()\n"
+        sha = "0123456789abcdef0123456789abcdef01234567"
+        # cached copies: root-level and nested hash-named download cache
+        write(self.root, ".cache/downloaded/predict_letters.py", torch_code)
+        write(self.root, f"evals/phase0/.cache/{sha}/predict_letters.py", torch_code)
+        proc = run_scan(self.root, "--all-files", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        proc = run_scan(self.root, "--all-files", "--list-files")
+        listed = proc.stdout.split()
+        self.assertNotIn(".cache/downloaded/predict_letters.py", listed)
+        self.assertNotIn(f"evals/phase0/.cache/{sha}/predict_letters.py", listed)
+        # the same real reference in phase0 source OUTSIDE .cache still fires
+        write(self.root, "evals/phase0/predict_letters.py", torch_code)
+        proc = run_scan(self.root, "--all-files", "--json")
+        self.assertEqual(proc.returncode, 1)
+        hits = [f for f in findings_of(proc) if f["rule"] == "dl-framework"]
+        self.assertEqual({f["file"] for f in hits},
+                         {"evals/phase0/predict_letters.py"})
+        self.assertEqual(len(hits), 2)
+
+    def test_merge_conflict_markers_fire(self):
+        """All three conflict-marker types fire in project docs and source:
+        line-start seven-< / seven-> (followed by a space) and an exact
+        seven-= line. Marker strings are constructed dynamically so this test
+        file never contains a literal marker (it is also machinery-exempt)."""
+        self.make_clean_tree()
+        LT, GT, EQ = "<" * 7, ">" * 7, "=" * 7
+        write(self.root, "docs/conflicted.md",
+              "# doc\n" + LT + " HEAD\nours\n" + EQ + "\ntheirs\n"
+              + GT + " feature-x\n")
+        write(self.root, "src/conflicted.c",
+              "int a;\n" + LT + " HEAD\n" + EQ + "\n" + GT + " other\n")
+        proc = run_scan(self.root, "--json")
+        self.assertEqual(proc.returncode, 1)
+        hits = [f for f in findings_of(proc)
+                if f["rule"] == "merge-conflict-marker"]
+        by_file = {}
+        for h in hits:
+            by_file.setdefault(h["file"], []).append(h["line"])
+        self.assertEqual(by_file.get("docs/conflicted.md"), [2, 4, 6])
+        self.assertEqual(by_file.get("src/conflicted.c"), [2, 3, 4])
+        self.assertEqual(len(hits), 6)
+
+    def test_merge_conflict_marker_clean_controls(self):
+        """Clean documentation control: markers must be line-start (or an
+        exact seven-= line) — mid-line mentions, shorter/longer equals runs,
+        and equals runs with trailing text must NOT fire."""
+        self.make_clean_tree()
+        LT, GT, EQ = "<" * 7, ">" * 7, "=" * 7
+        write(self.root, "docs/clean.md",
+              "# Title\n"
+              + "=" * 3 + "\n"          # short markdown underline
+              + "=" * 6 + "\n"          # six equals: not the exact marker
+              + "=" * 8 + "\n"          # eight equals: not exact either
+              + "text with " + LT + " inline and " + GT + " inline\n"
+              + "label: " + EQ + " trailing text\n"
+              + "normal prose\n")
+        proc = run_scan(self.root, "--json")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+        hits = [f for f in findings_of(proc)
+                if f["rule"] == "merge-conflict-marker"]
+        self.assertEqual(hits, [])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

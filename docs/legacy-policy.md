@@ -54,10 +54,12 @@ The scanner skips these paths entirely:
 | `docs/pivot-jev-style.md` | Pivot rationale / history |
 | `docs/research/` | Literature and scout briefs |
 | `docs/reflections.md` | Manager feedback log (history) |
-| `docs/interface-changes.md` | Append-only interface decision log (IC-1..IC-8); later entries supersede earlier ones, including IC-8's v2 infer restoration |
+| `docs/interface-changes.md` | Append-only interface decision log (IC-1..IC-9); later entries supersede earlier ones, including IC-8's v2 infer restoration and IC-9's active-code cleanup |
 | `m5-loop*/`, `worktrees/` | Old experiment worktrees — frozen experiment state; never rewrite |
 | `reviews/`, `swarm/`, `pool/queue/`, `pool/hold/`, `pool/claimed/`, `pool/done/`, `pool/logs/`, `pool/daemon.*`, `pool/agent-census.json` | Runtime state, not the main active path |
-| `.git/`, `node_modules/`, `build/`, `data/`, `checkpoint.bin`, `run.log`, `nohup.out`, `.nohup.out`, `__pycache__/`, `.agents/skills/modal/references/` | Git/dependency/build/data/runtime artifacts and cached provider references |
+| `.git/`, `node_modules/`, `build/`, `__pycache__/`, `checkpoint.bin`, `run.log`, `nohup.out`, `.nohup.out`, `.agents/skills/modal/references/` | Git/dependency/build/runtime artifacts and cached provider references |
+| `.cache/` directories, any depth (walk-mode pruning) | Runtime download/cache dirs holding third-party source/data (e.g. `evals/phase0/.cache/<sha>/`, a downloaded eval bundle); not active project source. This exclusion does NOT authorize DL frameworks in project source, and `evals/phase0` outside `.cache/` remains fully scanned |
+| root-level `data/` only (walk-mode pruning) | The root dataset directory; nested directories named `data` (e.g. `docs/data/`) are active documentation and are scanned |
 | Git history itself | Never rewritten; deleted files remain recoverable there |
 
 Note: `results.tsv` and `results-jev.tsv` are currently **tracked** on this
@@ -72,6 +74,13 @@ decision; until then, treat them as append-only evidence either way.
 - **`--all-files` mode:** additionally walks untracked files (runtime state
   and old worktrees stay excluded). Useful for audits before files are
   committed.
+- **Enumeration difference (by design):** tracked mode applies only the
+  file-level allowlist above; walk mode additionally prunes directories named
+  `.git`, `__pycache__`, `node_modules`, `build`, `.cache` (any depth) and the
+  root-level `data/` dataset directory only — nested `docs/data/` stays
+  scanned. Runtime download caches (`.cache/`) are third-party runtime
+  artifacts, not active project source; excluding them does not authorize DL
+  frameworks in project source.
 - **Enforcement machinery is exempt** (it must quote legacy patterns to define
   the rules): `tools/legacy_scan.py`, `tools/test_legacy_scan.py`,
   `tools/test_active_path.py`, and this file (`docs/legacy-policy.md`).
@@ -82,7 +91,7 @@ decision; until then, treat them as append-only evidence either way.
 | --- | --- | --- |
 | `legacy-model-ref` | `model_cpu` anywhere in a scanned file | Reference to the removed gridworld CPU reference model; no CPU model exists for the current target |
 | `gridworld-v1-api` | `\b(eval_batch\|num_seqs\|seq_mask)\b` | Gridworld v1 Model/Dataset API in the active path; v2 is `train_batch(uint16 tokens, lens, ks, targets)` / `eval_probs` |
-| `dl-framework` | `import/from torch\|tensorflow\|keras\|jax\|flax\|haiku\|optax`, or `torch.`/`tensorflow.`/`jax.` | Active stack must stay plain CUDA/C++ |
+| `dl-framework` | `import/from torch\|tensorflow\|keras\|jax\|flax\|haiku\|optax`, or `torch.`/`tensorflow.`/`jax.`; matches inside `http(s)://` or `www.` URL spans are ignored (citation links such as dataset-catalog URLs are not framework usage), while real references in prose/code still fire — including on the same line as a URL; scheme-less bare domains still fire | Active stack must stay plain CUDA/C++; PyTorch is not authorized in project source |
 | `cpu-fallback-build` | `CMakeLists.txt` builds `model_impl` from anything other than `src/model.cu` | No non-CUDA model may be built |
 | `cmake-fail-clearly-missing` | `CMakeLists.txt` lacks `FATAL_ERROR` | Configure must fail clearly when CUDA is unavailable, never silently build a different/legacy model |
 | `superseded-protocol` | `README.md` / `program.md` containing: `mid-pivot`, `fixed budget of 300`, `300 seconds`, `is in flight`, `about 5 minutes`, `exceeds 15 minutes`, `header row only`, `do not yet pass`, `else the CPU reference` | Superseded pre-pivot protocol text; one unambiguous active protocol only |
@@ -97,6 +106,7 @@ decision; until then, treat them as append-only evidence either way.
 | `train-time-budget-default` | `src/train.cpp` containing `time_budget_sec = 300` | The pre-pivot 300 s train default must not return; `--time-budget` is required explicitly (IC-9) |
 | `train-budget-validation-missing` | `src/train.cpp` lacking `time_budget_set` | train must track explicit budget supply and reject missing/nonpositive values during parsing (IC-9) |
 | `v1-compat-api-reintroduced` | active `src/*` containing v1 `BatchResult` fields (`loss_all`, `loss_action`, `num_tokens_*`, member `accuracy`) or a `num_params()` method call | Removed v1 compatibility APIs must not return (IC-9); prose uses of the word "accuracy" are not flagged |
+| `merge-conflict-marker` | any scanned file with a line starting with seven `<` or seven `>` (followed by a space or end-of-line), or a line of exactly seven `=` | Unresolved merge-conflict markers must never be committed to project source/docs (found and fixed in `docs/interface-changes.md` at `d57b05b`); scanner/test self-matches are handled by the machinery exemption plus dynamically constructed fixture strings |
 
 Usage:
 
@@ -227,10 +237,39 @@ The scanner is read-only: it never writes to the scanned tree (verified by
   `20261221-132526-125c64` (8-example inference) reproduced every required
   metric exactly, with exit 0 and volume saving disabled (see IC-9).
 
-## 6. Known remaining items (as of turn 8, 2026-12-21)
+### Turn 9 (guard dispositions: citation URLs, runtime caches, conflict markers)
+
+- **Citation-URL false positive (manager option (c)):** `dl-framework` now
+  ignores matches inside `http(s)://` / `www.` URL spans (`URL_SPAN_RX` +
+  `_line_match`), so dataset-catalog citations such as
+  `https://www.tensorflow.org/datasets/...` no longer fire; real framework
+  references in prose/code still fire, including on the same line as a URL.
+  Scheme-less bare domains still fire (documented boundary in the scanner).
+- **Root-only `data/` exclusion:** `data` moved from `EXCLUDED_DIR_NAMES`
+  (any depth) to `EXCLUDED_ROOT_DIRS` (root only), so `docs/data/`
+  documentation is scanned while the root dataset directory stays pruned
+  (walk mode; tracked mode unchanged).
+- **Runtime cache exclusion (manager option (a)):** `.cache` directories are
+  pruned from walk scans wherever nested — runtime download caches holding
+  third-party source/data (e.g. `evals/phase0/.cache/<sha>/`, a downloaded
+  eval bundle). `evals/phase0` is NOT allowlisted as a whole and PyTorch is
+  NOT authorized: the same real framework reference in phase0 source outside
+  `.cache/` still fires (regression-tested).
+- **Conflict-marker prevention:** new `merge-conflict-marker` rule flags
+  line-start seven-`<` / seven-`>` markers and exact seven-`=` lines in any
+  scanned file (manager found and fixed committed markers in
+  `docs/interface-changes.md` at `d57b05b`). Fixture tests construct marker
+  strings dynamically; scanner/test/policy files are machinery-exempt.
+- Scanner VERSION bumped to 3; regression tests added (scanner suite now 32
+  tests, all passing; active-path suite 23). Real-repo tracked and walk scans
+  both exit 0 with zero findings, with the untracked research docs and the
+  phase0 cache present.
+
+## 6. Known remaining items (as of turn 9, 2026-12-21)
 
 `python3 tools/legacy_scan.py --once` exits **0 with zero findings** on the
-tracked main active path (and in `--all-files` audit mode). Remaining items:
+tracked main active path (and in `--all-files` audit mode; re-verified after
+the turn-9 scanner changes, scanner VERSION 3). Remaining items:
 
 - `build/` — stale local gridworld-era CPU-fallback build artifacts (see
   section 5); recommend deleting or rebuilding on a CUDA machine. Not touched
@@ -242,10 +281,17 @@ tracked main active path (and in `--all-files` audit mode). Remaining items:
   (comment-marked in code, IC-9): they parse pre-pivot `done/` records and old
   logs; display lines prefer v2 metrics with fallback. Not to be used for new
   runs; not removed in the turn-8 pass per manager instruction.
-- **Policy/allowlist alignment:** no known mismatches remain. §2 explicitly
-  limits the `results*.tsv` exemption to root level (nested files with similar
-  names stay active), and the runtime/dependency exclusions listed there match
-  the scanner's tracked and walk-mode behavior.
+- **Policy/allowlist alignment:** §2 now documents the root-only `data/`
+  exclusion, the nested `.cache/` walk-mode pruning, and the `dl-framework`
+  URL-context ignore, matching scanner VERSION 3 behavior in both modes; the
+  `results*.tsv` exemption remains root-level only (nested files with similar
+  names stay active). No known mismatches remain.
+- **`evals/phase0/` (untracked evals-team WIP):** source outside `.cache/`
+  remains active-path and fully scanned — any real DL-framework reference
+  there fires (PyTorch is not authorized); only the `.cache/` download-cache
+  subdir is pruned in walk mode. The phase0 worker is separately adding
+  `evals/phase0/.cache/` to `.gitignore` (concurrent change, not made by this
+  role).
 
 ## 7. Recurring enforcement
 

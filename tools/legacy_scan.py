@@ -42,7 +42,7 @@ import re
 import subprocess
 import sys
 
-VERSION = 1
+VERSION = 3
 
 # ---------------------------------------------------------------------------
 # Scope: what is scanned and what is allowlisted (docs/legacy-policy.md)
@@ -81,10 +81,22 @@ EXCLUDED_FIRST_COMPONENTS = (
 )
 
 # Directory names excluded at any depth (walk mode; in tracked mode these are
-# untracked anyway).
+# untracked anyway). The repository-root dataset directory is NOT in this set:
+# it is pruned root-only via EXCLUDED_ROOT_DIRS below, so nested docs/data/
+# documentation stays scanned (manager disposition, option (c), of the
+# docs/evals citation-URL finding recorded in reviews/ALERTS.md). ".cache"
+# dirs are runtime download/cache directories holding third-party source/data
+# (e.g. evals/phase0/.cache/<sha>/), pruned wherever nested per manager
+# disposition option (a); this does NOT authorize DL frameworks in project
+# source, and evals/phase0 outside .cache/ remains fully scanned.
 EXCLUDED_DIR_NAMES = {
-    ".git", "__pycache__", "node_modules", "build", "data",
+    ".git", "__pycache__", "node_modules", "build", ".cache",
 }
+
+# Walk-mode pruning applied ONLY at the repository root (repo-relative dir path
+# with no "/"). Holds the root dataset directory; nested directories sharing
+# its name (e.g. docs/data/) are active-path docs and must be scanned.
+EXCLUDED_ROOT_DIRS = {"data"}
 
 # Repo-relative directory prefixes excluded in walk mode (gitignored runtime
 # state of the pool and skills). Mirrors docs/legacy-policy.md section 2 and
@@ -102,7 +114,9 @@ EXCLUDED_FILE_NAMES = {
 
 # ---------------------------------------------------------------------------
 # Rules: defined legacy patterns. "presence" rules fire when the pattern is
-# NOT found in a matching file that exists in the scanned set.
+# NOT found in a matching file that exists in the scanned set. "ignore_urls"
+# rules skip matches that fall inside URL spans (see URL_SPAN_RX below):
+# citation links are not framework usage.
 # ---------------------------------------------------------------------------
 
 RULES = [
@@ -127,9 +141,23 @@ RULES = [
         "paths": "*",
         "pattern": (r"^\s*(?:import|from)\s+(?:torch|tensorflow|keras|jax|flax|"
                     r"haiku|optax)\b|\b(?:torch|tensorflow|jax)\."),
+        "ignore_urls": True,
         "message": ("deep-learning framework reference; the active stack must stay "
                     "plain CUDA/C++ (Python only for data prep, runners, pool, "
-                    "monitors — no DL frameworks)"),
+                    "monitors — no DL frameworks); matches inside http(s):// or "
+                    "www. URL spans are ignored (dataset-catalog citation links "
+                    "are not framework usage)"),
+    },
+    {
+        "id": "merge-conflict-marker",
+        "paths": "*",
+        "pattern": r"^(?:<{7}|>{7})(?: |$)|^={7}$",
+        "message": ("unresolved merge-conflict marker in project source/docs "
+                    "(line-start seven-< or seven-> followed by a space or "
+                    "end-of-line, or a line of exactly seven =); resolve "
+                    "conflicts before committing — committed markers were found "
+                    "and fixed in docs/interface-changes.md at d57b05b and must "
+                    "never recur"),
     },
     {
         "id": "cpu-fallback-build",
@@ -270,6 +298,33 @@ def _compile(rule):
 
 COMPILED = [(rule, _compile(rule)) for rule in RULES]
 
+# http(s):// and bare www. URL spans. Rules setting "ignore_urls" skip matches
+# inside these spans, so dataset-catalog citations such as
+# https://www.tensorflow.org/datasets/... or
+# https://github.com/tensorflow/datasets/... do not false-positive, while real
+# framework references in prose or code (torch.nn, tensorflow.constant,
+# jax.numpy, import torch, ...) — including on the same line as a URL — still
+# fire. Boundary: scheme-less bare domains (e.g. "tensorflow.org" with no
+# https:// or www. prefix) are NOT treated as URL contexts and still fire.
+URL_SPAN_RX = re.compile(r"https?://\S+|www\.\S+")
+
+
+def _line_match(rx, line, ignore_urls=False):
+    """First match of rx on line; when ignore_urls is set, matches overlapping
+    an http(s):// or www. URL span are skipped (citation links are not code).
+    Returns a match object or None."""
+    if not ignore_urls:
+        return rx.search(line)
+    spans = [m.span() for m in URL_SPAN_RX.finditer(line)]
+    if not spans:
+        return rx.search(line)
+    for m in rx.finditer(line):
+        ms, me = m.span()
+        if any(ms < ue and me > us for us, ue in spans):
+            continue  # inside a URL citation — not a framework reference
+        return m
+    return None
+
 
 # ---------------------------------------------------------------------------
 # File enumeration
@@ -324,6 +379,9 @@ def _is_excluded_dir(rel):
     """
     name = rel.rsplit("/", 1)[-1]
     if name in EXCLUDED_DIR_NAMES:
+        return True
+    if rel in EXCLUDED_ROOT_DIRS:
+        # root dataset dir only (rel == "data"); nested docs/data/ is scanned
         return True
     return any((rel + "/").startswith(p) for p in EXCLUDED_DIR_PREFIXES)
 
@@ -417,7 +475,8 @@ def scan(root, all_files=False, list_only=False):
                     # whole-file search (pattern may span line breaks via [\s\S])
                     found = bool(rx.search(text))
                 else:
-                    found = any(rx.search(line) for line in lines)
+                    found = any(_line_match(rx, line, rule.get("ignore_urls"))
+                                for line in lines)
                 if not found:
                     findings.append({
                         "rule": rule["id"], "file": rel, "line": 0,
@@ -425,7 +484,7 @@ def scan(root, all_files=False, list_only=False):
                     })
                 continue
             for i, line in enumerate(lines, 1):
-                m = rx.search(line)
+                m = _line_match(rx, line, rule.get("ignore_urls"))
                 if m:
                     findings.append({
                         "rule": rule["id"], "file": rel, "line": i,
