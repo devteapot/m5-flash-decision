@@ -291,6 +291,18 @@ class TestGeneration(unittest.TestCase):
                          ("[SEP]", 3), ("[DECIDE]", 4)]:
             self.assertEqual(vocab[tok], idx)
 
+    def test_zero_size_split(self):
+        # reviewer-2 audit finding (non-blocking): n=0 must not crash;
+        # writes valid empty binaries and zeroed stats.
+        stats, vocab, out = self._gen(0, 42)
+        self.assertEqual(stats["n"], 0)
+        self.assertEqual(stats["max_len"], 0)
+        self.assertEqual(stats["avg_len"], 0.0)
+        self.assertEqual(stats["rowsum_err"], 0.0)
+        for fn in ["train_tokens.bin", "train_len.bin", "train_target.bin",
+                   "train_k.bin", "train_outcome.bin"]:
+            self.assertEqual(os.path.getsize(os.path.join(out, fn)), 0)
+
     def test_ablation_flags(self):
         # --no-clusters: no example draws a cluster; --no-missing: no unknowns;
         # --no-distractors: no distractor attribute; --no-hetero: fixed sigma.

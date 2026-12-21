@@ -469,9 +469,11 @@ def generate_split(name, n, seed, vocab, out_dir, flags):
     Ks.astype("<i4").tofile(os.path.join(out_dir, f"{name}_k.bin"))
     outcomes.astype("<i4").tofile(os.path.join(out_dir, f"{name}_outcome.bin"))
 
-    rowsum_err = float(np.abs(targets.sum(axis=1) - 1.0).max())
+    rowsum_err = (float(np.abs(targets.sum(axis=1) - 1.0).max()) if n
+                  else 0.0)
     stats = {"name": name, "n": n, "seed": seed, "max_len": max_len,
-             "avg_len": float(lens.mean()), "avg_k": float(Ks.mean()),
+             "avg_len": float(lens.mean()) if n else 0.0,
+             "avg_k": float(Ks.mean()) if n else 0.0,
              "rowsum_err": rowsum_err, "seconds": quad_s}
     return stats
 

@@ -83,3 +83,19 @@ Gap evidence committed on rig/pod-data; measure.py/results.json untouched
 (GO'd artifacts). Awaiting: reviewer hash-specific re-confirm pings
 (c4536e0/c050cc4/72bf59a, sent 19:37:54Z), lead's Gate-B freeze call, and
 the per-item license review target decision.
+
+## Known limitations (reviewer-2 independent audit, both non-blocking)
+
+1. **gen.py crashed on n=0 splits** (zero-size reduction in stats).
+   Fixed in the follow-up commit on rig/pod-data (guard + regression test
+   `test_zero_size_split`); the GO'd generator hash c4536e0 is unchanged —
+   the fix is a new commit on top, delta re-confirm requested.
+2. **Small-cell filter scope**: `measure.py` applies the SMALL_CELL=5 filter
+   to the license count maps only. Schema-level count maps (qtype, K
+   distribution, adapter-fact counts) are emitted in full, matching the
+   phase-0 publication precedent (phase-0 REPORT published qtype/K/family
+   counts in full). No raw text, token strings, row IDs, or group IDs are
+   ever emitted — the aggregate audit scanned results.json against all 2352
+   pinned rows: 0 raw ID matches, 0 raw text matches. measure.py is
+   deliberately NOT edited here: its sha256 is pinned in results.json
+   provenance, and the reviewer GO included exact re-run reproduction.
