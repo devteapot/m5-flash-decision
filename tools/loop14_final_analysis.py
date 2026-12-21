@@ -6,9 +6,6 @@ Compares treatment jobs (commit d9c70ed) vs the public a8eee29 reference jobs
 on identical seeds and invocation format. Facts only: per-seed deltas and
 3-seed means on val_nll / val_brier / val_kl / val_acc / val_ece. No verdict,
 no merge recommendation, no continuation decision.
-Run validity: num_steps==38400, metrics exit_code==0, local_exit==0 (worker
-process exit - independent check added pre-results after reviewer catch; no
-results had landed), commit d9c70ed.
 
 Usage: python3 tools/loop14_final_analysis.py <done_dir>
 """
@@ -50,12 +47,11 @@ def main():
             continue
         steps = tm.get("num_steps")
         exitc = tm.get("exit_code")
-        lexit = td.get("local_exit")
         commit = td.get("commit")
-        valid = (steps == 38400 and exitc == 0 and lexit == 0
+        valid = (steps == 38400 and exitc == 0 and td.get("local_exit") == 0
                  and commit == "d9c70ed")
         print(f"seed {seed}: job {tjid} commit={commit} steps={steps} exit={exitc} "
-              f"lexit={lexit} {'VALID' if valid else 'INVALID — exclude from analysis'}")
+              f"{'VALID' if valid else 'INVALID — exclude from analysis'}")
         if not valid:
             ok = False
             continue
