@@ -136,3 +136,37 @@ Backlog:
   1.106 s/step -> 2387 steps needs ~2641 s; the suggested 1500 s would have
   stayed inconclusive). If size experiments ever resume, compute budget from
   a measured step time first.
+
+## Wave 2 partial (2026-12-21, manager: main agent) — loop3 architecture probes
+
+Accepted:
+
+1. The paired-seed protocol caught 2/2 false positives this wave: window 256
+   (seed42 nll -0.018, looked like a keep) reversed at seed 123 (+0.076);
+   GeLU-at-param-parity (seed42 small gains) was worse on every metric at
+   seed 123. -> Single-seed deltas inside the 0.05 noise band are reliably
+   seed luck on this task. The "apparent keep -> paired seed-123
+   confirmation" rule stays MANDATORY for every wave.
+2. The attention-span axis is EXHAUSTED: window 64 (wave 1) and 256 (wave 2)
+   both failed paired confirmation; full-attention every-2nd (wave 1) and
+   every-4th (wave 2) both failed. Incumbent window-128 + every-3rd is a
+   robust local optimum confirmed from four directions. -> Remove attention
+   span/pattern sweeps from the active idea queue; do not retry.
+3. Post-RMSNorm trains stably but costs +0.052 nll; its only win is ECE
+   (calibration-only pattern, same as RoPE-50000 in wave 1). -> Pre-RMSNorm
+   incumbent confirmed; calibration-only wins remain discards under the
+   all-metrics rule.
+4. GeLU at EXACT param parity (d_ff 768 vs SwiGLU 512) is worse paired
+   (+0.007 mean nll, seed-123 worse on every metric). -> SwiGLU incumbent
+   confirmed at equal param count.
+
+Rejected:
+
+- Merging window-256 or GeLU on seed-42 evidence alone — rejected: both
+  reversed at seed 123 (Accepted 1).
+
+Backlog:
+
+- loop3 notes pool jobs with provider="any" run via modal_run.py regardless
+  of claiming worker (the colab-1 thread executes Modal commands for "any"
+  jobs) — documentation note for pool readers, no action.
