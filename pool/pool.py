@@ -223,6 +223,20 @@ def cmd_daemon(args):
         stop_flag.set()
 
 
+def cmd_add_worker(args):
+    """Additive worker process: claims and runs jobs WITHOUT the daemon-startup
+    stale-claim requeue (which would duplicate in-flight jobs) and WITHOUT
+    writing DAEMON_PID (stop via the process manager). Claiming uses atomic
+    os.rename, safe across processes. Grown per the reflect-loop reshape
+    mandate when the queue backs up behind the fixed daemon slots."""
+    stop_flag = threading.Event()
+    log(f"additive worker {args.worker_id} started (provider {args.provider})")
+    try:
+        worker_loop(args.worker_id, args.provider, stop_flag)
+    except KeyboardInterrupt:
+        stop_flag.set()
+
+
 def cmd_status(_args):
     def show(d, label):
         files = sorted(f for f in os.listdir(d) if f.endswith(".json"))
@@ -278,6 +292,11 @@ def main():
     d = sub.add_parser("daemon")
     d.add_argument("--modal-slots", type=int, default=2)
     d.set_defaults(fn=cmd_daemon)
+
+    aw = sub.add_parser("add-worker")
+    aw.add_argument("worker_id")
+    aw.add_argument("--provider", default="any", choices=["any", "colab", "modal"])
+    aw.set_defaults(fn=cmd_add_worker)
 
     st = sub.add_parser("status")
     st.set_defaults(fn=cmd_status)
