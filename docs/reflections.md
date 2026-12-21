@@ -897,3 +897,40 @@ Swarm reshape: grow only the five bounded roles above; keep broad metrics
 review, memory/pipeline performance, data/scaling, and documentation-publication
 roles idle until a concrete model result needs them. GPU experiment ownership
 remains with loop12 and loop13; integration remains with the integrator.
+
+## Wave 7 (2026-12-21, manager: main agent)
+Accepted: loop13-A improved NLL, Brier, and accuracy on all three screen seeds,
+but every gated interval crossed zero -> append the raw seed456 row and an
+INCONCLUSIVE / do-not-merge manager verdict at ledger L135-L136; open a new
+fixed-n confirmation hypothesis rather than merging or adding screen seeds ->
+`docs/research/loop13a-c10-preregistration.md`, manager publishes before any
+C10 submission.
+Accepted: independent metrics review rejected an unadjusted three-pair early
+look because data-dependent continuation would invalidate the final df9
+Student-t coverage -> remove every early look, early stop, and interim verdict;
+require exactly 20 fresh runs and one final 10-pair analysis -> the same
+pre-registration, reviewer GO on turn 16.
+Accepted: the reviewer requested execution binding to the reviewed document ->
+pin pre-registration SHA-256
+`a3409483d6bbe614b0c9097536f904e40e9e5eae91fc6a620f8eda16b8b08acc`
+in the C10 manifest and every job description, active.
+Accepted: a job marked `any` executed Modal even when the `colab-1` slot
+claimed it -> record the actual runner-log provider and pin every C10 job
+explicitly to Modal; do not claim Colab execution from a worker label -> job
+schema and pre-registration, active.
+Rejected: merging loop13-A from three pairs, pooling fresh runs with historical
+canonical references, or reusing seen seeds as independent confirmation.
+Rejected: changing pool routing or implementing IC-13 during active loop13-B
+and C10 execution. Provenance and the pinned base stay fixed.
+Backlog: fix `pool/pool.py` so a worker's provider resolves `any` jobs, add
+routing tests, and parse actual provider evidence before relying on the Colab
+slot for full runs.
+Backlog: enforce technical-invalidity-only reruns in the C10 manifest. Never
+rerun a valid pair because its metrics are undesirable. Apply the existing
+determinism and post-preemption fingerprint rules to every landing.
+
+Swarm reshape: the census found 33 child agents with only integrator and loop13
+running. Activate reviewer-metrics only for the independent screen and design
+review; it returned GO and is idle again. Keep the other idle roles idle. The
+integrator owns raw landings, while the manager retains fixed-n statistics,
+verdicts, reflection, and publishing. No new persistent role is justified.
