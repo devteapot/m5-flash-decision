@@ -1,0 +1,72 @@
+{
+  "schema_version": 1,
+  "updated_at": "2026-12-21T12:45:19.988Z",
+  "manager": "/root",
+  "groups": {
+    "experiments": {
+      "label": "EXPERIMENT AGENTS",
+      "description": "Design and run model, optimizer, and systems experiments"
+    },
+    "reviewers": {
+      "label": "ASYNC REVIEWERS",
+      "description": "Non-blocking correctness and performance review"
+    },
+    "integration": {
+      "label": "INTEGRATION",
+      "description": "Audit landings, metrics, and experiment verdicts"
+    },
+    "research": {
+      "label": "RESEARCH SCOUTS",
+      "description": "Literature and open-source research briefs"
+    },
+    "observability": {
+      "label": "OBSERVABILITY",
+      "description": "Evolve monitors, roster, and Rex dashboard"
+    },
+    "infrastructure": {
+      "label": "IMPLEMENTATION / INFRA",
+      "description": "Completed implementation and checkpoint roles"
+    },
+    "operations": {
+      "label": "OPERATIONS / HYGIENE",
+      "description": "Repository hygiene and active-path legacy prevention"
+    }
+  },
+  "agents": {
+    "loop1": {"group": "experiments", "enabled": false, "disposition": "complete"},
+    "loop2": {"group": "experiments", "enabled": false, "disposition": "complete"},
+    "loop3": {"group": "experiments", "enabled": false, "disposition": "complete"},
+    "loop4": {"group": "experiments", "enabled": false, "disposition": "complete"},
+    "loop5": {"group": "experiments", "enabled": false, "disposition": "complete"},
+    "loop6": {"group": "experiments", "enabled": false, "disposition": "complete"},
+    "loop7": {"group": "experiments", "enabled": false, "disposition": "complete"},
+    "loop8": {"group": "experiments", "enabled": false, "disposition": "complete"},
+    "loop9": {"group": "experiments", "enabled": true, "disposition": "active"},
+    "loop10": {"group": "experiments", "enabled": true, "disposition": "active"},
+    "loop11": {"group": "experiments", "enabled": true, "disposition": "active"},
+    "loop12": {"group": "experiments", "enabled": true, "disposition": "active"},
+    "loop13": {"group": "experiments", "enabled": true, "disposition": "active"},
+    "impl-perf": {"group": "experiments", "enabled": true, "disposition": "active"},
+    "impl-data": {"group": "infrastructure", "enabled": false, "disposition": "complete"},
+    "impl-model": {"group": "infrastructure", "enabled": false, "disposition": "complete"},
+    "impl-train": {"group": "infrastructure", "enabled": false, "disposition": "complete"},
+    "impl-docs": {"group": "infrastructure", "enabled": false, "disposition": "complete"},
+    "ckpt": {"group": "infrastructure", "enabled": false, "disposition": "complete"},
+    "reviewer-kernels": {"group": "reviewers", "enabled": true, "disposition": "active"},
+    "reviewer-metrics": {"group": "reviewers", "enabled": true, "disposition": "active"},
+    "reviewer-perf": {"group": "reviewers", "enabled": false, "disposition": "retired"},
+    "reviewer-perf-training": {"group": "reviewers", "enabled": true, "disposition": "active"},
+    "reviewer-perf-inference": {"group": "reviewers", "enabled": true, "disposition": "active"},
+    "reviewer-perf-memory": {"group": "reviewers", "enabled": true, "disposition": "active"},
+    "reviewer-perf-pipeline": {"group": "reviewers", "enabled": true, "disposition": "active"},
+    "integrator": {"group": "integration", "enabled": true, "disposition": "active"},
+    "scout-gem-arch": {"group": "research", "enabled": false, "disposition": "complete"},
+    "scout-gem-choice": {"group": "research", "enabled": false, "disposition": "complete"},
+    "scout-gem-training": {"group": "research", "enabled": false, "disposition": "complete"},
+    "obs-monitors": {"group": "observability", "enabled": false, "disposition": "retired"},
+    "obs-rex": {"group": "observability", "enabled": false, "disposition": "retired"},
+    "obs-dashboard": {"group": "observability", "enabled": true, "disposition": "active"},
+    "hygiene": {"group": "operations", "enabled": true, "disposition": "active"},
+    "legacy-guard": {"group": "operations", "enabled": true, "disposition": "active"}
+  }
+}

@@ -8,11 +8,13 @@ __pycache__/
 .nohup.out
 nohup.out
 pool/queue/
+pool/hold/
 pool/claimed/
 pool/done/
 pool/logs/
 pool/daemon.log
 pool/daemon.pid
+pool/agent-census.json
 .agents/skills/modal/references/
 results-jev.tsv
 reviews/
