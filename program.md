@@ -171,16 +171,17 @@ All runs record these secondary metrics in results-jev.tsv:
 A change is kept only if it improves val_nll without materially regressing
 val_brier, val_kl, val_acc, or val_ece.
 
-**Fixed time budget: 300 seconds of training** (wall clock, excluding build
-and data loading) for experiments that do NOT change model size. Same-size
-experiments stay directly comparable at 300 s.
-
-**Size-changing experiments (d_model, n_layers, d_ff, n_heads) run to EQUAL
-STEPS, not equal wall-clock.** Submit with `--max-steps 2387` (baseline step
-count) and a scaled `--time-budget` (1500 s or more) so the step count is
-actually reached. A run that hits its wall-clock budget below the baseline
-step count is logged `inconclusive`, never `discard` — its val_nll is not
-comparable. (Wave-1 reflection 1: d_model 384 reached only 273 steps in 300 s.)
+**Canonical budget: 38400 STEPS (step-defined, adopted 2026-12-21 after the
+budget-scaling probe — see docs/reflections.md).** Submit every experiment
+with `--max-steps 38400 --time-budget 5600` (time budget is a safety cap
+only; wall-clock per step varies by machine, so NEVER define the budget in
+seconds and never compare runs with different step counts). Reference
+metrics at 38400 steps, seed 42: val_nll 0.7437, val_brier 0.0196,
+val_kl 0.0497, val_acc 0.892, val_ece 0.0145. The old 300 s baseline
+(2387 steps, nll 0.8257) was under-trained at 0.76 epochs; the budget curve
+was still descending at 12 epochs with no overfitting turn (soft
+exact-posterior targets regularize). Bayes floor = 0.694 nats;
+val_nll = floor + val_kl.
 
 **VRAM** is a soft constraint. Modest increases are acceptable for meaningful
 gains. Do not increase memory use dramatically.

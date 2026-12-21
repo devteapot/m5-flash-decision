@@ -344,3 +344,38 @@ the two seeds completed different step counts (17386 vs 19074 at 2400s) —
 the canonical budget must be defined in STEPS (--max-steps N with
 time-budget as safety cap), never in seconds, or comparisons re-introduce
 the step confound.
+
+## Canonical budget adopted: 38400 steps (2026-12-21, manager: main agent)
+
+Accepted:
+
+1. 4800 s probe (seed 42, 38402 steps, ~12.3 epochs): val_nll 0.7437,
+   brier 0.0196, kl 0.0497, acc 0.892, ece 0.0145 — BEST RUN ON ALL METRICS
+   ever measured, and the curve is STILL descending at 12 epochs (headroom
+   above the 0.694 Bayes floor: 0.132 at 300 s -> 0.050 now). No
+   overfitting turn; soft exact-posterior targets regularize.
+2. Canonical budget moved from 300 s wall-clock to 38400 STEPS
+   (step-defined: --max-steps 38400 --time-budget 5600 as safety cap).
+   Rationale: wall-clock budgets let machines complete different step counts
+   (17386 vs 19074 at "2400 s"), re-introducing the step confound; steps are
+   the only honest unit. Seed-123 pair at 38400 steps submitted for paired
+   confirmation. program.md updated.
+3. Wave 4 plan: re-test the most promising dead axes at the new canonical
+   budget (d_model 384/L8 was NLL parity when under-trained; window 256;
+   GQA; muon_lr retune — LR interacts with budget length). All prior dead
+   axes were only tested under-trained; convergence may reorder them.
+
+Rejected:
+
+- Probing 9600 s before re-testing axes — rejected for now: axis re-tests at
+   convergence carry more information than extending the same code further;
+   a longer final-training probe can come after wave 4 (runner timeout
+   would need another raise).
+
+Backlog:
+
+- Data-scaling probe (NUM_TRAIN 50k -> 500k, prepare.py line 89, format
+   unchanged, manager-authorized): at 38400 steps the model sees each train
+   example ~12x; more data may multiply the budget gains. Test after wave 4.
+- Final-training probe at 9600 s+ for the published artifact (needs runner
+   timeout raise beyond 7200 s).
