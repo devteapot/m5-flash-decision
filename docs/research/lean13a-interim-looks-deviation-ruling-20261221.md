@@ -58,3 +58,22 @@ integrity intact, letter of pre-reg 80cd063 §6 ("no interim looks") not met.
   facts item 4 above.
 - pod-model report line 48: e3c535ff latency 1.538 (already corrected in
   ledger L150 by lead first-hand).
+
+## Waiver clarification (2026-12-21 ~23:17Z, append-only)
+
+Lead's pair-completion endorsements (board-archive line 645, 21:51:40Z pair 1;
+board line 63, 22:56:55Z pair 2) are intended as WAIVER of the pair-granularity
+interim-look restriction in pre-reg 80cd063 section 6, recorded append-only per
+the reviewer's stated condition. Compliance status (accepted from pod-model's
+first-hand timeline, verified against board archive): pair-level delta facts
+were computed and shared as pairs completed (pair 1: 21:51Z by pod-model, ops,
+lead, reviewer; pair 2: 22:56-57Z; pair 3: 23:12:13Z after all-6-done). What
+did NOT occur: no early stop (all 6 ran to full 38400), no arm dropping, no
+continuation decisions from interim metrics (all 6 fired together 20:02:39Z
+before any pair completed; nothing started/stopped/modified from pair facts;
+pair messages were observational status only), and the only gate-relevant
+analysis (analyzer 124dab2 verdict) ran once at 23:12:13Z after all six done.
+Accurate replacement for report line 35: "no gate-relevant analysis before
+all-six-done; pair-level status facts were shared as pairs completed (see
+deviation record)". Waiver covers pair-granularity status sharing only; it
+does not retroactively amend the hash-pinned pre-reg text.
