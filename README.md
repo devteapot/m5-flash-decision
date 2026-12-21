@@ -146,7 +146,8 @@ python3 modal_run.py --gpu T4 --max-steps 38400 --time-budget 7200 --seed 42
 Or train on a Colab GPU:
 
 ```bash
-python3 colab_run.py --gpu T4 --max-steps 38400 --time-budget 7200 --seed 42
+python3 colab_run.py --gpu T4 --max-steps 38400 --time-budget 7200 --seed 42 \
+  --exec-timeout 9000
 ```
 
 Or submit a run to the local GPU pool:
@@ -198,9 +199,10 @@ after the budget-scaling probe (see `docs/reflections.md`):
 
 - **Canonical budget: 38400 steps.** Submit every experiment as
   `--max-steps 38400 --time-budget 7200` — the 7200 s time budget is a safety
-  cap only (the runner timeout is 9000 s). Never define the budget in seconds
-  and never compare runs with different step counts; a run truncated below
-  38400 steps is inconclusive.
+  cap only (Modal runner timeout: 9000 s; Colab's local `--exec-timeout`
+  defaults to 3600 s, so pass `--exec-timeout 9000` for canonical runs). Never
+  define the budget in seconds and never compare runs with different step
+  counts; a run truncated below 38400 steps is inconclusive.
 - **Reference main** (commit `3244573`, pre-GQA + muon_lr 0.00125): seed 42
   val_nll 0.712889, seed 123 val_nll 0.731565, seed 456 val_nll 0.7382; paired
   mean (42+123) 0.7222, 3-seed mean 0.7275. Bayes floor = 0.694048 nats.

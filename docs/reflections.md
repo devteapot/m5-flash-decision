@@ -838,3 +838,30 @@ Backlog:
 
 Swarm reshape: no new role. The existing integrator receives the current-
 protocol append template; reviewers remain event-driven on stable hashes.
+
+## Wave 6 focused operations reflection (2026-12-21, manager: main agent)
+Accepted: the broad lean stop also idled roles with direct model value ->
+reactivate only targeted kernel correctness, one training and one inference
+performance analysis, README reproducibility checking, and an existing-log
+experiment-progress dashboard panel; each has one deliverable and no
+merge/deploy authority -> manager role messages and this log, active.
+Accepted: validator classification produced three GEM2 rows for one landing ->
+one raw diagnostic row per primary job and classifier issues reported to the
+manager instead of wording-refinement appends -> integrator-state.md, active.
+Accepted: the direct Colab quickstart omitted the local exec timeout and the
+status bullet generalized Modal's 9000 s timeout to Colab -> add an explicit
+`--exec-timeout 9000` and distinguish the two runners -> README.md, manager-
+verified with the actual parser and legacy tests.
+Rejected: continuous status documentation, adaptive dashboard layout polishing,
+and new performance harnesses while all GPU slots are occupied — these consumed
+manager attention without producing model evidence.
+Rejected: parallelizing loop13-A option-pool detection/accumulation without a
+same-instance A/B — analytic cost and landed timings are below instance noise,
+and changing fixed-order accumulation threatens the determinism prerequisite.
+Backlog: fix the validator's plural-job row classification with a regression
+test before any further GEM2 ledger publication; do not rewrite frozen rows.
+
+Swarm reshape: grow only the five bounded roles above; keep broad metrics
+review, memory/pipeline performance, data/scaling, and documentation-publication
+roles idle until a concrete model result needs them. GPU experiment ownership
+remains with loop12 and loop13; integration remains with the integrator.
