@@ -1,6 +1,6 @@
 {
   "schema_version": 1,
-  "updated_at": "2026-12-21T14:05:17.979Z",
+  "updated_at": "2026-12-21T14:06:17.993Z",
   "manager": "/root",
   "groups": {
     "experiments": {
@@ -26,6 +26,10 @@
     "data": {
       "label": "DATA TEAM",
       "description": "Real-world datasets, task design, and scalable data pipelines"
+    },
+    "scaling": {
+      "label": "SCALING ENGINEERING",
+      "description": "Model scaling laws, capacity planning, and multi-GPU CUDA/C++ systems"
     },
     "observability": {
       "label": "OBSERVABILITY",
@@ -75,6 +79,8 @@
     "evals-engineering": {"group": "evals", "enabled": true, "disposition": "active"},
     "data-research": {"group": "data", "enabled": true, "disposition": "active"},
     "data-engineering": {"group": "data", "enabled": true, "disposition": "active"},
+    "scaling-research": {"group": "scaling", "enabled": true, "disposition": "active"},
+    "scaling-systems": {"group": "scaling", "enabled": true, "disposition": "active"},
     "obs-monitors": {"group": "observability", "enabled": false, "disposition": "retired"},
     "obs-rex": {"group": "observability", "enabled": false, "disposition": "retired"},
     "obs-dashboard": {"group": "observability", "enabled": true, "disposition": "active"},
