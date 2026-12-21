@@ -100,6 +100,12 @@ LOOP FOREVER:
 
 ## Evaluation protocol
 
+- **EXACTLY EQUAL STEPS for every comparison.** Wall-clock budgets make step
+  counts jitter (baseline code: 2214 steps -> nll 0.865 vs 2384 steps ->
+  nll 0.818, i.e. ~0.05 nll per ~170 steps late in training). Always submit
+  with `--max-steps <N>` and a `--time-budget` large enough to actually reach
+  N steps, and compare only runs with identical N. A run that hits its budget
+  below N is `inconclusive`, never evidence. (Wave-1 reflection 3.)
 - Deterministic kernels are a PREREQUISITE. Two identical runs with the same
   seed must produce bit-identical val_nll. If they do not, run
   compute-sanitizer racecheck and fix the kernels before trusting any
