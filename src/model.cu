@@ -1579,7 +1579,7 @@ public:
         int d = config.d_model, ff = config.d_ff, L = config.n_layers;
 
         // --- Muon on the 2D projection matrices (q/k/v/out, gate/up/down) ---
-        const float muon_lr = 0.0025f;
+        const float muon_lr = 0.00125f;
         const float muon_momentum = 0.95f;
         for (int l = 0; l < L; l++) {
             muon_step_matrix(d_params_ + off_q_[l],    d_grads_ + off_q_[l],
