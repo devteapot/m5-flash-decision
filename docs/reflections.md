@@ -379,3 +379,19 @@ Backlog:
    example ~12x; more data may multiply the budget gains. Test after wave 4.
 - Final-training probe at 9600 s+ for the published artifact (needs runner
    timeout raise beyond 7200 s).
+
+## Wave 4 + data-scaling probe launched (2026-12-21, manager: main agent)
+
+- Wave 4 (loop7/loop8) re-tests computable axes at the 38400-step canonical
+  budget: window 256, GQA (cherry-pick of loop5 surgery), muon_lr 0.00125
+  and 0.005 (LR interacts with budget length). d_model 384/L8 re-test is
+  INFEASIBLE at 38400 steps (~1.1 s/step -> ~12 h/job > 7200 s runner
+  timeout); backlog item if the size question stays open (would need
+  timeout raise + ~12 h slot).
+- Data-scaling probe submitted (job d680ab3a, worktree m5-datascale, branch
+  datascale/probe pushed): NUM_TRAIN 50k -> 500k (prepare.py line 89,
+  manager-authorized, format unchanged), val/cal verified BIT-IDENTICAL so
+  metrics stay comparable. At 38400 steps the model sees each example 1.2x
+  (vs 12.3x at 50k) — tests whether data diversity multiplies budget gains.
+- Canonical-budget seed-123 pair (job 0752b708) still running; paired
+  confirmation of the 38400-step reference pending.
