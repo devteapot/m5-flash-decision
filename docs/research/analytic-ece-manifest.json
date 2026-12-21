@@ -1,0 +1,35 @@
+{
+  "all_pass": true,
+  "certificate_sha256": "0fcb6d2906959984badb211c53f470fdc38f494fb2465a30b5ea31539d1edc9f",
+  "files_sha256": {
+    "docs/research/analytic-ece-certificate.json": "0fcb6d2906959984badb211c53f470fdc38f494fb2465a30b5ea31539d1edc9f",
+    "docs/research/analytic-ece-protocol.md": "c67af85957d90d5c480213b182bdb03bb3e0c6b40a519a928fd30882c1bb3aa5",
+    "evals/analytic_ece.py": "876a00a2e05e4e986b120f75482932d232b32698352650ccabe1429d265f1c64",
+    "evals/certify_analytic_ece.py": "540d596db74590afb3de74f6a92b991c09d421f3f951157dd527acfa2e7ee4cc",
+    "evals/test_analytic_ece.py": "3c26826bb0e200130e4b6f3261baedae871fbe95a5cb423b63d282c524019427"
+  },
+  "frozen_parameters": {
+    "B_per_stream": 10000,
+    "analytic_values": {
+      "arm": 0.45,
+      "delta": 0.2,
+      "reference": 0.25
+    },
+    "bins": 10,
+    "reference_tol_inclusive": 1e-14,
+    "seeds": [
+      20261221,
+      20261222
+    ],
+    "sum_tol": 1e-06,
+    "tau_hit": 0.002,
+    "tau_pair": 0.004
+  },
+  "metric": "analytic_expected_hit_ece_v1",
+  "protocol": {
+    "path": "docs/research/analytic-ece-protocol.md",
+    "revision": 3,
+    "sha256": "c67af85957d90d5c480213b182bdb03bb3e0c6b40a519a928fd30882c1bb3aa5"
+  },
+  "real_data_validation_certificate": "PENDING"
+}

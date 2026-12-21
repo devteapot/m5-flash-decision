@@ -1,0 +1,511 @@
+{
+  "all_pass": true,
+  "association": {
+    "builtin_sum_or_fsum_used": false,
+    "helper": "analytic_ece.sequential_sum",
+    "rule": "sequential binary64 addition from +0.0, rounding after every operation (protocol 1A.1)"
+  },
+  "c01": {
+    "B_per_stream": 10000,
+    "K": 2,
+    "N": 2000,
+    "analytic": {
+      "arm": 0.45000000000000306,
+      "bits": {
+        "arm": "3fdccccccccccd04",
+        "delta": "3fc99999999999fe",
+        "reference": "3fd0000000000005"
+      },
+      "delta": 0.2000000000000028,
+      "deviations": {
+        "arm": 3.0531133177191805e-15,
+        "delta": 2.7755575615628914e-15,
+        "reference": 2.7755575615628914e-16
+      },
+      "draw_independent": true,
+      "frozen": {
+        "arm": 0.45,
+        "delta": 0.2,
+        "reference": 0.25
+      },
+      "max_abs_deviation": 3.0531133177191805e-15,
+      "reference": 0.2500000000000003,
+      "reference_tolerance_inclusive": 1e-14
+    },
+    "block_size": 200,
+    "blocks": 10,
+    "cross_stream": {
+      "max_diff_hit_arm": 0.0010769999999999946,
+      "max_diff_hit_ref": 0.0010769999999999946,
+      "max_diff_pair": 0.0021539999999999893,
+      "max_diff_signed_arm": 0.0010769999999999946,
+      "max_diff_signed_ref": 0.0010769999999999946
+    },
+    "diagnostics": {
+      "mean_legacy_absolute_sampled_ece": "not computed and not gated (protocol 3.3 criterion 4 explicitly does not require it; absolute sampled bin noise has a different expectation)"
+    },
+    "draw_order": "replicate-outermost, row-index-innermost; one shared uniform per row per replicate; strict cumulative u < cumulative; last-positive-class fallback",
+    "exact_target_sum_verified_pre_draw": true,
+    "frozen_expectations": {
+      "hit_arm": [
+        0.9,
+        0.8,
+        0.7,
+        0.6,
+        0.5,
+        0.4,
+        0.30000000000000004,
+        0.19999999999999996,
+        0.09999999999999998,
+        0.0
+      ],
+      "hit_ref": [
+        0.1,
+        0.2,
+        0.3,
+        0.4,
+        0.5,
+        0.6,
+        0.7,
+        0.8,
+        0.9,
+        1.0
+      ],
+      "pair": [
+        0.8,
+        0.6,
+        0.4,
+        0.2,
+        0.0,
+        -0.2,
+        -0.4,
+        -0.6,
+        -0.8,
+        -1.0
+      ],
+      "q_b": [
+        0.1,
+        0.2,
+        0.3,
+        0.4,
+        0.5,
+        0.6,
+        0.7,
+        0.8,
+        0.9,
+        1.0
+      ],
+      "signed_arm": [
+        0.0,
+        -0.09999999999999998,
+        -0.20000000000000007,
+        -0.30000000000000004,
+        -0.4,
+        -0.5,
+        -0.6,
+        -0.7000000000000001,
+        -0.8,
+        -0.9
+      ],
+      "signed_ref": [
+        -0.4,
+        -0.3,
+        -0.2,
+        -0.09999999999999998,
+        0.0,
+        0.09999999999999998,
+        0.19999999999999996,
+        0.30000000000000004,
+        0.4,
+        0.5
+      ]
+    },
+    "k_max": 2,
+    "max_standard_errors": {
+      "computed": {
+        "hit_cross_stream": 0.0005,
+        "hit_per_stream": 0.00035355339059327376,
+        "pair_cross_stream": 0.001,
+        "pair_per_stream": 0.0007071067811865475
+      },
+      "denominator": 2000000,
+      "frozen": {
+        "hit_cross_stream": 0.0005,
+        "hit_per_stream": 0.0003535533906,
+        "pair_cross_stream": 0.001,
+        "pair_per_stream": 0.0007071067812
+      }
+    },
+    "rng": "CPython random.Random(seed).random()",
+    "seeds": [
+      20261221,
+      20261222
+    ],
+    "streams": [
+      {
+        "complementarity_violations": 0,
+        "max_dev_hit_arm": 0.0008320000000000549,
+        "max_dev_hit_ref": 0.0008319999999999994,
+        "max_dev_pair": 0.0016639999999999988,
+        "max_dev_signed_arm": 0.0008320000000000549,
+        "max_dev_signed_ref": 0.0008319999999999994,
+        "mean_hit_arm": [
+          0.8998295,
+          0.800248,
+          0.700383,
+          0.600832,
+          0.5000305,
+          0.4001315,
+          0.2999545,
+          0.199934,
+          0.099692,
+          0.0
+        ],
+        "mean_hit_ref": [
+          0.1001705,
+          0.199752,
+          0.299617,
+          0.399168,
+          0.4999695,
+          0.5998685,
+          0.7000455,
+          0.800066,
+          0.900308,
+          1.0
+        ],
+        "mean_pair": [
+          0.799659,
+          0.600496,
+          0.400766,
+          0.201664,
+          6.1e-05,
+          -0.199737,
+          -0.400091,
+          -0.600132,
+          -0.800616,
+          -1.0
+        ],
+        "replicates": 10000,
+        "seed": 20261221
+      },
+      {
+        "complementarity_violations": 0,
+        "max_dev_hit_arm": 0.0006939999999999724,
+        "max_dev_hit_ref": 0.0006940000000000279,
+        "max_dev_pair": 0.0013880000000000003,
+        "max_dev_signed_arm": 0.0006939999999999724,
+        "max_dev_signed_ref": 0.0006940000000000279,
+        "mean_hit_arm": [
+          0.9001005,
+          0.800099,
+          0.699306,
+          0.599893,
+          0.499769,
+          0.400247,
+          0.3000155,
+          0.2000615,
+          0.100097,
+          0.0
+        ],
+        "mean_hit_ref": [
+          0.0998995,
+          0.199901,
+          0.300694,
+          0.400107,
+          0.500231,
+          0.599753,
+          0.6999845,
+          0.7999385,
+          0.899903,
+          1.0
+        ],
+        "mean_pair": [
+          0.800201,
+          0.600198,
+          0.398612,
+          0.199786,
+          -0.000462,
+          -0.199506,
+          -0.399969,
+          -0.599877,
+          -0.799806,
+          -1.0
+        ],
+        "replicates": 10000,
+        "seed": 20261222
+      }
+    ],
+    "tolerances": {
+      "reference_tol_inclusive": 1e-14,
+      "tau_hit": 0.002,
+      "tau_pair": 0.004
+    }
+  },
+  "cpython_version": "3.14.8",
+  "criteria": {
+    "acceptance_fixtures": true,
+    "c1_hit_cross_stream": true,
+    "c1_hit_per_stream": true,
+    "c2_pair_cross_stream": true,
+    "c2_pair_per_stream": true,
+    "c3_analytic_values": true,
+    "c4_signed_gaps_cross_stream": true,
+    "c4_signed_gaps_per_stream": true,
+    "complementarity": true,
+    "exact_target_sums": true
+  },
+  "fixtures": [
+    {
+      "accept": "exact_positive_zero",
+      "bits": "0000000000000000",
+      "id": "F01",
+      "k_max": 4,
+      "outcome": "value",
+      "pass": true,
+      "value": 0.0
+    },
+    {
+      "accept": "exact_positive_zero",
+      "bits": "0000000000000000",
+      "id": "F02",
+      "k_max": 2,
+      "outcome": "value",
+      "pass": true,
+      "value": 0.0
+    },
+    {
+      "abs_deviation": 5.551115123125783e-17,
+      "accept": "reference",
+      "bits": "3fc999999999999c",
+      "expected": 0.2,
+      "id": "F03",
+      "k_max": 3,
+      "outcome": "value",
+      "pass": true,
+      "value": 0.20000000000000007
+    },
+    {
+      "abs_deviation": 0.0,
+      "accept": "reference",
+      "bits": "3fc999999999999a",
+      "expected": 0.2,
+      "id": "F04",
+      "k_max": 2,
+      "outcome": "value",
+      "pass": true,
+      "value": 0.2
+    },
+    {
+      "abs_deviation": 5.551115123125783e-17,
+      "accept": "reference",
+      "bits": "3fd0239e0d5b4501",
+      "expected": 0.25217391304347825,
+      "id": "F05",
+      "k_max": 2,
+      "outcome": "value",
+      "pass": true,
+      "value": 0.2521739130434782
+    },
+    {
+      "abs_deviation": 5.551115123125783e-17,
+      "accept": "reference",
+      "bits": "3fd3333333333334",
+      "expected": 0.3,
+      "id": "F06",
+      "k_max": 2,
+      "outcome": "value",
+      "pass": true,
+      "value": 0.30000000000000004
+    },
+    {
+      "abs_deviation": 5.551115123125783e-17,
+      "accept": "reference",
+      "bits": "3fd6666666666665",
+      "expected": 0.35,
+      "id": "F07",
+      "k_max": 2,
+      "outcome": "value",
+      "pass": true,
+      "value": 0.3499999999999999
+    },
+    {
+      "abs_deviation": 1.1102230246251565e-16,
+      "accept": "reference",
+      "bits": "3fefffffffffffff",
+      "expected": 1.0,
+      "id": "F08",
+      "k_max": 2,
+      "outcome": "value",
+      "pass": true,
+      "value": 0.9999999999999999
+    },
+    {
+      "accept": "error",
+      "bits": null,
+      "error": "N=0 is undefined for certification (error, not measured zero)",
+      "id": "F09:N=0",
+      "k_max": 2,
+      "outcome": "error",
+      "pass": true
+    },
+    {
+      "accept": "error",
+      "bits": null,
+      "error": "row 0: option-count mismatch (len(p)=2 != len(t)=3)",
+      "id": "F09:option-count-mismatch",
+      "k_max": 2,
+      "outcome": "error",
+      "pass": true
+    },
+    {
+      "accept": "error",
+      "bits": null,
+      "error": "row 0: abs(sum(p)-1)=1.0 > 1e-06",
+      "id": "F09:all-zero-P",
+      "k_max": 2,
+      "outcome": "error",
+      "pass": true
+    },
+    {
+      "accept": "error",
+      "bits": null,
+      "error": "row 0: abs(sum(t)-1)=1.0 > 1e-06",
+      "id": "F09:all-zero-T",
+      "k_max": 2,
+      "outcome": "error",
+      "pass": true
+    },
+    {
+      "accept": "error",
+      "bits": null,
+      "error": "row 0: p[0]=-0.1 is negative (no tolerance)",
+      "id": "F09:negative-entry",
+      "k_max": 2,
+      "outcome": "error",
+      "pass": true
+    },
+    {
+      "accept": "error",
+      "bits": null,
+      "error": "row 0: p[0]=nan is not finite",
+      "id": "F09:non-finite-entry",
+      "k_max": 2,
+      "outcome": "error",
+      "pass": true
+    },
+    {
+      "abs_deviation": 2.7755575615628914e-17,
+      "accept": "reference",
+      "bits": "3fcffffbce4217d4",
+      "expected": 0.2499995,
+      "id": "F10",
+      "k_max": 2,
+      "outcome": "value",
+      "pass": true,
+      "value": 0.24999950000000004
+    },
+    {
+      "accept": "error",
+      "bits": null,
+      "error": "row 0: abs(sum(p)-1)=1.9999999998354667e-06 > 1e-06",
+      "id": "F10:rejected-P-sum",
+      "k_max": 2,
+      "outcome": "error",
+      "pass": true
+    },
+    {
+      "accept": "error",
+      "bits": null,
+      "error": "row 0: abs(sum(t)-1)=2.0000000000575113e-06 > 1e-06",
+      "id": "F10:rejected-T-sum",
+      "k_max": 2,
+      "outcome": "error",
+      "pass": true
+    },
+    {
+      "accept": "error",
+      "bits": null,
+      "error": "row 0: p[0]=-1e-12 is negative (no tolerance)",
+      "id": "F10:rejected-negative",
+      "k_max": 2,
+      "outcome": "error",
+      "pass": true
+    },
+    {
+      "accept": "exact_positive_zero",
+      "bits": "0000000000000000",
+      "id": "F11A",
+      "k_max": 8,
+      "outcome": "value",
+      "pass": true,
+      "stored_as": "float32",
+      "value": 0.0
+    },
+    {
+      "accept": "exact_positive_zero",
+      "bits": "0000000000000000",
+      "id": "F11B",
+      "k_max": 16,
+      "outcome": "value",
+      "pass": true,
+      "stored_as": "float32",
+      "value": 0.0
+    },
+    {
+      "accept": "error",
+      "bits": null,
+      "error": "row 0: abs(sum(p)-1)=1.9073486328125e-06 > 1e-06",
+      "id": "F11C",
+      "k_max": 16,
+      "outcome": "error",
+      "pass": true,
+      "stored_as": "float32"
+    },
+    {
+      "accept": "error",
+      "bits": null,
+      "error": "row 0: abs(sum(t)-1)=0.000500023365020752 > 1e-06",
+      "id": "F12A",
+      "k_max": 2,
+      "outcome": "error",
+      "pass": true,
+      "stored_as": "float32"
+    },
+    {
+      "accept": "error",
+      "bits": null,
+      "error": "row 0: t[0]=-4.999999987376214e-07 is negative (no tolerance)",
+      "id": "F12B",
+      "k_max": 2,
+      "outcome": "error",
+      "pass": true,
+      "stored_as": "float32"
+    }
+  ],
+  "implementation_sha256": {
+    "evals/analytic_ece.py": "876a00a2e05e4e986b120f75482932d232b32698352650ccabe1429d265f1c64",
+    "evals/certify_analytic_ece.py": "540d596db74590afb3de74f6a92b991c09d421f3f951157dd527acfa2e7ee4cc",
+    "evals/test_analytic_ece.py": "3c26826bb0e200130e4b6f3261baedae871fbe95a5cb423b63d282c524019427"
+  },
+  "metric": "analytic_expected_hit_ece_v1",
+  "notes": [
+    "Revision 3 acceptance (1A.2): F01/F02/F11A/F11B require exact +0.0 (bits 0000000000000000); F03-F08/F10/C01 use inclusive absolute reference tolerance 1e-14; invalid fixtures must error. No expected value or tolerance was tuned after output.",
+    "All sums use the pinned sequential binary64 association from +0.0 (analytic_ece.sequential_sum); builtin sum()/math.fsum/compensated summation are not used (protocol 1A.1).",
+    "Criterion 4 signed bin gaps are the criterion-1 hit rates shifted by the exact constant confidence, so tau_hit applies; cross-stream signed differences equal the hit-rate differences.",
+    "Mean legacy absolute sampled ECE is neither computed nor gated (protocol 3.3 criterion 4).",
+    "First-adoption interval method remains seed-level paired Student-t only; no M1/bootstrap is implemented or adopted (protocol 1.4, 4).",
+    "The independent blinded real-data validation certificate (protocol 1B, 4.5) is PENDING; synthetic success does not authorize adoption, train.cpp integration, a fresh panel, or any model-arm evaluation.",
+    "No model arm, checkpoint, C10 material, or external dataset was evaluated; all inputs are frozen synthetic fixtures."
+  ],
+  "protocol": {
+    "path": "docs/research/analytic-ece-protocol.md",
+    "revision": 3,
+    "sha256": "c67af85957d90d5c480213b182bdb03bb3e0c6b40a519a928fd30882c1bb3aa5"
+  },
+  "python_implementation": "CPython",
+  "real_data_validation_certificate": {
+    "note": "independent blinded real-data validation on authorized non-C10, non-preferred-arm validation probabilities; synthetic success does not authorize adoption, train.cpp integration, a fresh panel, or model-arm evaluation",
+    "required_by": "protocol section 1B and section 4 item 5",
+    "status": "PENDING"
+  }
+}
