@@ -12,6 +12,8 @@
 #     ledger.py (bottom-left)  swarm.sh (bottom-right)
 #   window "alerts":
 #     alerts.sh (top) + tail -f of the newest reviews/*-findings.md (bottom)
+#   window "experiments":  training.py (full window) — live training curves
+#   window "topology":     topology.py (full window) — swarm topology map
 #
 # Every monitor block runs a small wait-and-exec wrapper: while
 # tools/monitor/<script> is missing the block prints
@@ -22,9 +24,14 @@
 # Usage:
 #   tools/monitor/start-dashboard.sh                # create; no-op if running
 #   tools/monitor/start-dashboard.sh --rebuild      # destroy + recreate
+#   tools/monitor/start-dashboard.sh --update       # add only MISSING new
+#       windows/panes to the existing session (experiments + topology);
+#       preserves the session ID and all current panes; safe to re-run;
+#       never kills or rebuilds anything
 #   tools/monitor/start-dashboard.sh --restart-pane LABEL
-#       Close the pane labeled LABEL (pool|jobs|ledger|swarm|alerts|findings)
-#       and recreate it in the same position with its monitor command — use
+#       Close the pane labeled LABEL
+#       (pool|jobs|ledger|swarm|alerts|findings|training|topology) and
+#       recreate it in the same position with its monitor command — use
 #       after a monitor script was fixed or replaced while its pane ran.
 set -euo pipefail
 
@@ -32,19 +39,28 @@ ROOT="/home/carlid/dev/m5-flash-decision"
 MON_DIR="$ROOT/tools/monitor"
 LABEL="m5-swarm-dashboard"
 REBUILD=0
+UPDATE=0
 RESTART_PANE=""
 while [ $# -gt 0 ]; do
   case "$1" in
     --rebuild) REBUILD=1 ;;
+    --update) UPDATE=1 ;;
     --restart-pane)
       shift
       [ $# -gt 0 ] || { echo "error: --restart-pane needs a LABEL" >&2; exit 2; }
       RESTART_PANE="$1"
       ;;
-    *) echo "error: unknown option '$1' (want --rebuild or --restart-pane LABEL)" >&2; exit 2 ;;
+    *) echo "error: unknown option '$1' (want --rebuild, --update, or --restart-pane LABEL)" >&2; exit 2 ;;
   esac
   shift
 done
+
+if [ "$UPDATE" = 1 ] && [ "$REBUILD" = 1 ]; then
+  echo "error: --update and --rebuild are mutually exclusive" >&2; exit 2
+fi
+if [ -n "$RESTART_PANE" ] && { [ "$UPDATE" = 1 ] || [ "$REBUILD" = 1 ]; }; then
+  echo "error: --restart-pane cannot be combined with --update or --rebuild" >&2; exit 2
+fi
 
 command -v rex >/dev/null 2>&1 || { echo "error: rex not found on PATH" >&2; exit 1; }
 command -v jq  >/dev/null 2>&1 || { echo "error: jq not found on PATH" >&2; exit 1; }
@@ -87,18 +103,102 @@ LEDGER_CMD=$(wait_exec ledger.py python3)
 SWARM_CMD=$(wait_exec swarm.sh bash)
 ALERTS_CMD=$(wait_exec alerts.sh bash)
 FINDINGS_CMD=$(findings_cmd)
+TRAINING_CMD=$(wait_exec training.py python3)
+TOPOLOGY_CMD=$(wait_exec topology.py python3)
 
 # --- existing session? -------------------------------------------------------
 existing=$(rex ls --json | jq -r --arg l "$LABEL" '.sessions[] | select(.label == $l) | .session_id' | head -1 || true)
+
+# Lookup helpers (take the session ID as $1 so they work in every branch).
+block_id_by_label() {
+  rex block ls -s "$1" --json | jq -r --arg l "$2" '.blocks[] | select(.label == $l) | .block_id' | head -1
+}
+window_id_by_label() {
+  rex window ls -s "$1" --json | jq -r --arg l "$2" '.windows[] | select(.label == $l) | .window_id' | head -1
+}
+
+# --- update an existing session: add only missing new windows/panes ----------
+# Idempotent and non-destructive: the session ID and every current pane are
+# preserved; nothing is killed or rebuilt. Safe to run repeatedly.
+if [ "$UPDATE" = 1 ]; then
+  [ -n "$existing" ] || { echo "error: session '$LABEL' does not exist — run $0 first" >&2; exit 1; }
+  SESSION=$existing
+  added=0
+  # add_window WINNAME BLOCKLABEL CMD
+  add_window() {
+    local winname="$1" blocklabel="$2" cmd="$3" win anchor created
+    if [ -n "$(block_id_by_label "$SESSION" "$blocklabel")" ]; then
+      echo "  pane '$blocklabel' already present — skipping"
+      return 0
+    fi
+    win=$(window_id_by_label "$SESSION" "$winname")
+    if [ -z "$win" ]; then
+      # Normal case: create the window + its full-window pane in one step.
+      created=$(rex run -s "$SESSION" -c "$ROOT" --keep-open --focus=false --label "$blocklabel" --json -- bash -c "$cmd")
+      win=$(printf '%s' "$created" | jq -er '.window_id')
+      rex window rename -s "$SESSION" "$win" "$winname" >/dev/null
+      echo "  added window '$winname' with pane '$blocklabel' ($win)"
+      added=$((added + 1))
+      return 0
+    fi
+    # Degraded case: window exists but the pane is missing — anchor on an
+    # existing block in that window (the pane then shares the window).
+    anchor=$(rex block ls -s "$SESSION" -w "$win" --json | jq -r '.blocks[0].block_id // empty')
+    if [ -z "$anchor" ]; then
+      echo "  warning: window '$winname' exists but has no block to anchor pane '$blocklabel' — skipping (use --rebuild)" >&2
+      return 0
+    fi
+    rex split -s "$SESSION" -b "$anchor" --split=below --ratio 50 --keep-open --focus=false --label "$blocklabel" --json -- bash -c "$cmd" >/dev/null
+    echo "  added pane '$blocklabel' to existing window '$winname' (shares the window; --rebuild gives the clean full-window layout)"
+    added=$((added + 1))
+  }
+  echo "updating session '$LABEL' ($SESSION): adding only missing windows/panes —"
+  echo "the session ID and all current panes are preserved."
+  add_window experiments training "$TRAINING_CMD"
+  add_window topology   topology "$TOPOLOGY_CMD"
+  mon_win=$(window_id_by_label "$SESSION" monitors)
+  if [ -n "$mon_win" ]; then
+    rex focus -s "$SESSION" "$mon_win" >/dev/null
+  fi
+  echo "update complete: $added addition(s); session $SESSION and all existing panes unchanged"
+  exit 0
+fi
 
 # --- restart a single pane ---------------------------------------------------
 if [ -n "$RESTART_PANE" ]; then
   [ -n "$existing" ] || { echo "error: session '$LABEL' does not exist — run $0 first" >&2; exit 1; }
   SESSION=$existing
-  block_id_by_label() {
-    rex block ls -s "$SESSION" --json | jq -r --arg l "$1" '.blocks[] | select(.label == $l) | .block_id' | head -1
+
+  # restart_solo LABEL WINNAME CMD — for full-window panes (training,
+  # topology): split a replacement off the old block, then close the old
+  # block so the new pane keeps the window. Uses only rex split + rex block
+  # close (the same primitives as the grid panes below).
+  restart_solo() {
+    local label="$1" winname="$2" cmd="$3" win block anchor
+    win=$(window_id_by_label "$SESSION" "$winname")
+    [ -n "$win" ] || { echo "error: window '$winname' not found in '$LABEL'" >&2; exit 1; }
+    block=$(block_id_by_label "$SESSION" "$label")
+    if [ -n "$block" ]; then
+      anchor=$block
+    else
+      anchor=$(rex block ls -s "$SESSION" -w "$win" --json | jq -r '.blocks[0].block_id // empty')
+      [ -n "$anchor" ] || { echo "error: window '$winname' has no block to anchor on — use --rebuild" >&2; exit 1; }
+      echo "note: pane '$label' was missing; recreating it in window '$winname'" >&2
+    fi
+    rex split -s "$SESSION" -b "$anchor" --split=below --ratio 50 --keep-open --focus=false --label "$label" --json -- bash -c "$cmd" | jq -er '.block_ids[0]' >/dev/null
+    if [ -n "$block" ]; then
+      rex block close -s "$SESSION" "$block" >/dev/null
+    fi
+    echo "restarted pane '$label' in session '$LABEL' ($SESSION, window '$winname')"
+    echo "note: if the pane does not fill its window afterwards, focus it and run 'rex zoom' (or use --rebuild)"
   }
-  BLOCK=$(block_id_by_label "$RESTART_PANE")
+
+  case "$RESTART_PANE" in
+    training) restart_solo training experiments "$TRAINING_CMD"; exit 0 ;;
+    topology) restart_solo topology topology "$TOPOLOGY_CMD"; exit 0 ;;
+  esac
+
+  BLOCK=$(block_id_by_label "$SESSION" "$RESTART_PANE")
   [ -n "$BLOCK" ] || { echo "error: no block labeled '$RESTART_PANE' in '$LABEL'" >&2; exit 1; }
   # recipe: anchor pane, split direction, ratio = share for the NEW block.
   case "$RESTART_PANE" in
@@ -108,9 +208,9 @@ if [ -n "$RESTART_PANE" ]; then
     swarm)    anchor=jobs;     dir=below; ratio=40; cmd=$SWARM_CMD ;;
     alerts)   anchor=findings; dir=above; ratio=50; cmd=$ALERTS_CMD ;;
     findings) anchor=alerts;   dir=below; ratio=50; cmd=$FINDINGS_CMD ;;
-    *) echo "error: unknown pane '$RESTART_PANE' (want pool|jobs|ledger|swarm|alerts|findings)" >&2; exit 2 ;;
+    *) echo "error: unknown pane '$RESTART_PANE' (want pool|jobs|ledger|swarm|alerts|findings|training|topology)" >&2; exit 2 ;;
   esac
-  ANCHOR=$(block_id_by_label "$anchor")
+  ANCHOR=$(block_id_by_label "$SESSION" "$anchor")
   [ -n "$ANCHOR" ] || { echo "error: anchor pane '$anchor' not found" >&2; exit 1; }
   rex block close -s "$SESSION" "$BLOCK" >/dev/null
   rex split -s "$SESSION" -b "$ANCHOR" --split="$dir" --ratio "$ratio" --keep-open --focus=false --label "$RESTART_PANE" --json -- bash -c "$cmd" | jq -er '.block_ids[0]' >/dev/null
@@ -125,6 +225,7 @@ if [ -n "$existing" ]; then
     echo "attach: open Rex.app (connected to this server) and select '$LABEL',"
     echo "        or have an agent run: rex -C <client> do session.select session_id=$existing"
     echo "rebuild: $0 --rebuild"
+    echo "add missing new windows/panes (keeps session + panes): $0 --update"
     echo "restart one pane: $0 --restart-pane LABEL"
     exit 0
   fi
@@ -155,6 +256,18 @@ ALERTS=$(printf '%s' "$alerts_created" | jq -er '.block_ids[0]')
 rex window rename -s "$SESSION" "$WIN_ALERTS" alerts >/dev/null
 FINDINGS=$(rex split -s "$SESSION" -b "$ALERTS" --split=below --ratio 50 --keep-open --focus=false --label findings --json -- bash -c "$FINDINGS_CMD" | jq -er '.block_ids[0]')
 
+# --- window 3 "experiments": training.py, full window -------------------------
+exp_created=$(rex run -s "$SESSION" -c "$ROOT" --keep-open --focus=false --label training --json -- bash -c "$TRAINING_CMD")
+WIN_EXP=$(printf '%s' "$exp_created" | jq -er '.window_id')
+TRAINING=$(printf '%s' "$exp_created" | jq -er '.block_ids[0]')
+rex window rename -s "$SESSION" "$WIN_EXP" experiments >/dev/null
+
+# --- window 4 "topology": topology.py, full window ----------------------------
+topo_created=$(rex run -s "$SESSION" -c "$ROOT" --keep-open --focus=false --label topology --json -- bash -c "$TOPOLOGY_CMD")
+WIN_TOPO=$(printf '%s' "$topo_created" | jq -er '.window_id')
+TOPOLOGY=$(printf '%s' "$topo_created" | jq -er '.block_ids[0]')
+rex window rename -s "$SESSION" "$WIN_TOPO" topology >/dev/null
+
 # --- finish ------------------------------------------------------------------
 # Make "monitors" the active window, then warn if any block is still owned by
 # a client (an owned pane ignores resize requests from other clients).
@@ -165,10 +278,14 @@ if [ -n "$owned" ]; then
 fi
 
 echo "created session '$LABEL' ($SESSION)"
-echo "  window monitors ($WIN_MON): pool=$POOL jobs=$JOBS ledger=$LEDGER swarm=$SWARM"
-echo "  window alerts   ($WIN_ALERTS): alerts=$ALERTS findings=$FINDINGS"
+echo "  window monitors    ($WIN_MON): pool=$POOL jobs=$JOBS ledger=$LEDGER swarm=$SWARM"
+echo "  window alerts      ($WIN_ALERTS): alerts=$ALERTS findings=$FINDINGS"
+echo "  window experiments ($WIN_EXP): training=$TRAINING"
+echo "  window topology    ($WIN_TOPO): topology=$TOPOLOGY"
 echo "attach: open Rex.app on your device (connected to this server) and select '$LABEL'."
 echo "verify: rex capture -s '$LABEL' -b jobs --trim | head -20"
+echo "        rex capture -s '$LABEL' -b training --trim | head -20"
+echo "        rex capture -s '$LABEL' -b topology --trim | head -20"
 
 # Non-fatal convenience checks.
 if rex actions 2>/dev/null | grep -q '^m5_status'; then
