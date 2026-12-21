@@ -42,6 +42,11 @@ DONE = os.path.join(POOL_DIR, "done")
 LOGS = os.path.join(POOL_DIR, "logs")
 DAEMON_PID = os.path.join(POOL_DIR, "daemon.pid")
 
+# Concrete execution providers. A job/worker provider label is only meaningful
+# if it resolves to one of these; anything else fails closed.
+VALID_PROVIDERS = ("any", "colab", "modal")
+CONCRETE_PROVIDERS = ("colab", "modal")
+
 
 def ensure_dirs():
     """Create the queue state directories on demand.
@@ -83,6 +88,10 @@ def log(msg):
 
 def submit(args):
     ensure_dirs()
+    # Fail closed: reject an invalid provider before the job enters the queue.
+    if args.provider not in VALID_PROVIDERS:
+        raise SystemExit(f"invalid provider {args.provider!r}; "
+                         f"expected one of {sorted(VALID_PROVIDERS)}")
     job = {
         "id": uuid.uuid4().hex[:8],
         "worktree": os.path.abspath(args.worktree),
@@ -115,13 +124,86 @@ def parse_metrics(log_path):
     return out
 
 
-def run_job(job, worker_id):
+def resolve_provider(job_provider, worker_provider):
+    """Resolve the CONCRETE execution provider for a job, failing closed.
+
+    An explicit job choice ('colab'/'modal') is pinned and returned as-is; a
+    concrete worker label that contradicts the pin is a mismatch and fails
+    closed rather than running on the wrong provider. A job marked 'any'
+    inherits the claiming worker's concrete provider, so a colab worker label
+    never causes Modal execution and a modal label never causes Colab
+    execution. Anything invalid or unresolvable raises ValueError before the
+    job is submitted to a runner.
+    """
+    jp = str(job_provider).strip().lower() if job_provider is not None else "any"
+    wp = str(worker_provider).strip().lower() if worker_provider is not None else ""
+    if jp not in VALID_PROVIDERS:
+        raise ValueError(f"invalid job provider: {job_provider!r}")
+    if jp in CONCRETE_PROVIDERS:
+        # pinned; a concrete, contradictory worker label must not override it
+        if wp in CONCRETE_PROVIDERS and wp != jp:
+            raise ValueError(f"provider mismatch: job pinned to {jp!r} "
+                             f"but claimed by {wp!r} worker")
+        return jp
+    # jp == "any": inherit the claiming worker's concrete provider
+    if wp in CONCRETE_PROVIDERS:
+        return wp
+    raise ValueError(f"unresolved provider: 'any' job claimed by worker "
+                     f"with provider {worker_provider!r}")
+
+
+# Actual-provider markers emitted by the runner scripts themselves. Worker
+# labels are NOT evidence of the provider a job actually ran on; only these
+# runner-emitted log markers are. Each marker is unique to one runner:
+#   colab_run.py prints "=== REMOTE EXIT: N ===" and "running on Colab session"
+#   modal_run.py  prints "REMOTE_EXIT_CODE=N", "[modal] ..." and "running on Modal"
+PROVIDER_MARKERS = {
+    "colab": [
+        re.compile(r"^=== REMOTE EXIT: \d+ ===", re.M),
+        re.compile(r"running on Colab session", re.M),
+        re.compile(r"Colab session", re.M),
+    ],
+    "modal": [
+        re.compile(r"^REMOTE_EXIT_CODE=\d+", re.M),
+        re.compile(r"^\[modal\]", re.M),
+        re.compile(r"running on Modal", re.M),
+    ],
+}
+
+
+def detect_actual_provider(log_path):
+    """Determine the provider a job ACTUALLY ran on from its runner log.
+
+    Parses runner-emitted markers only; worker labels are not evidence.
+    Returns 'colab' or 'modal' when exactly one provider's markers are
+    present. Returns None (fail closed) when markers are absent or conflict
+    (markers from both providers present).
+    """
+    try:
+        with open(log_path, errors="replace") as f:
+            text = f.read()
+    except OSError:
+        return None
+    hits = set()
+    for provider, rxs in PROVIDER_MARKERS.items():
+        if any(rx.search(text) for rx in rxs):
+            hits.add(provider)
+    if len(hits) == 1:
+        return hits.pop()
+    return None  # absent (0) or conflicting (>1) -> fail closed
+
+
+def run_job(job, worker_id, worker_provider=None):
     """Execute one job to completion. Returns the result dict."""
     ensure_dirs()
     jid = job["id"]
     log_path = os.path.join(LOGS, jid + ".log")
     wt = job["worktree"]
-    provider = job["provider"]
+    # Resolve the concrete execution provider up front. Explicit job choices
+    # stay pinned; an 'any' job inherits the claiming worker's actual provider
+    # (a colab worker label never causes Modal execution, and vice versa).
+    # Invalid/unresolved providers raise here, before any runner is submitted.
+    provider = resolve_provider(job.get("provider", "any"), worker_provider)
     log(f"[{worker_id}] job {jid} start: {job['desc']} on {provider}")
 
     try:
@@ -201,7 +283,7 @@ def worker_loop(worker_id, provider, stop_flag):
                 continue  # another worker got it first
             claimed_one = True
             try:
-                run_job(job, worker_id)
+                run_job(job, worker_id, provider)
             except Exception as e:
                 log(f"[{worker_id}] job {job['id']} FAILED: {e}")
                 with open(os.path.join(DONE, job["id"] + ".json"), "w") as f:
