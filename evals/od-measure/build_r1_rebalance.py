@@ -25,7 +25,7 @@ import od_data_rebalance as rb
 import realnl_training_producer as prod
 
 SRC_DATA_DIR = "/home/carlid/dev/m5-rig/wt/lead-realnl-run/data"
-ROWS_JSONL = str(WT_ROOT / "data" / "licensed-rows.jsonl")
+ROWS_JSONL = str(WT_ROOT / "private" / "licensed-rows.jsonl")
 OD_JSONL = "/home/carlid/dev/m5-flash-decision/evals/phase0/.cache/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/opendecisions.jsonl"
 SOURCE_SHA256 = "44aa2a8d96f8eb68a61f7e52a2acaecb77669295ad6d62a83e447dc1c7e4e5a7"
 OUT_DIR = str(WT_ROOT / "data" / "r1-rebalanced")
