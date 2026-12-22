@@ -339,35 +339,69 @@ class TestH1LocalFailClosed(unittest.TestCase):
         over.update(self.SMALL_ARCH)
         return make_args(**over)
 
-    def _meta_info(self, root, vocab_size=180, k_max=8, roles=True,
-                   role_image="a" * 64, max_seq_len=256):
-        """Write a minimal valid meta.json+vocab.json and return the validated
-        meta_info from colab_run.load_and_validate_meta."""
+    def _build_vocab(self, vocab_size, k_max):
+        """Realistic vocab containing every token derive_roles requires:
+        [PAD]/[UNK]/[CLS]/[SEP]/[DECIDE], 'option', ':', '1'..str(k_max) and
+        numeric spellings ('-', '.', '0'-'9'); IDs contiguous from 0."""
+        tokens = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[DECIDE]", "option", ":"]
+        tokens += [str(k) for k in range(1, k_max + 1)]
+        tokens += ["-", ".", "0", "1", "2", "3", "4", "5", "6", "7", "8", "9"]
+        seen, uniq = set(), []
+        for t in tokens:
+            if t not in seen:
+                seen.add(t)
+                uniq.append(t)
+        i = 0
+        while len(uniq) < vocab_size:
+            t = f"tok{i}"
+            if t not in seen:
+                seen.add(t)
+                uniq.append(t)
+            i += 1
+        if len(uniq) > vocab_size:
+            raise ValueError("vocab_size too small for required tokens")
+        return {t: idx for idx, t in enumerate(uniq)}
+
+    def _meta_info(self, root, vocab_size=180, k_max=8, role_image=None,
+                   max_seq_len=256):
+        """Write a fully contract-valid meta.json+vocab.json (option_roles =
+        vocab-derived via colab_run.derive_roles, optionally with overridden
+        role_image for mismatch tests) and return load_and_validate_meta's
+        result."""
         data = root / "data"
         data.mkdir(parents=True, exist_ok=True)
-        vocab = {f"t{i}": i for i in range(vocab_size)}
+        vocab = self._build_vocab(vocab_size, k_max)
         (data / "vocab.json").write_text(json.dumps(vocab))
+        roles = colab_run.derive_roles(vocab, k_max)
+        if role_image is not None:
+            roles["role_image_sha256"] = role_image
         meta = {"vocab_size": vocab_size, "max_seq_len": max_seq_len,
-                "k_max": k_max, "pad_id": 0, "sep_id": 3, "decide_id": 4}
-        if roles:
-            meta["option_roles"] = {"role_image_sha256": role_image}
+                "k_max": k_max, "pad_id": 0,
+                "sep_id": roles["sep_id"], "decide_id": roles["decide_id"],
+                "option_roles": roles}
         (data / "meta.json").write_text(json.dumps(meta))
         return colab_run.load_and_validate_meta(str(data))
 
     def _legacy_meta_info(self, root, k_max=8):
-        """Roles-absent pinned-V162 meta; patches the legacy vocab-sha constant
-        to this fake vocab so the pinned-legacy path is exercised hermetically."""
+        """Roles-absent pinned-V162 meta with a realistic vocab; patches BOTH
+        legacy constants to this fake vocab's sha/derived image so the pinned
+        legacy path is exercised hermetically."""
         data = root / "data"
         data.mkdir(parents=True, exist_ok=True)
-        vocab = {f"t{i}": i for i in range(162)}
+        vocab = self._build_vocab(162, k_max)
         vocab_bytes = json.dumps(vocab).encode()
         (data / "vocab.json").write_bytes(vocab_bytes)
-        sha = hashlib.sha256(vocab_bytes).hexdigest()
-        old = colab_run.LEGACY_V162_VOCAB_SHA256
-        colab_run.LEGACY_V162_VOCAB_SHA256 = sha
-        self.addCleanup(setattr, colab_run, "LEGACY_V162_VOCAB_SHA256", old)
+        vocab_sha = hashlib.sha256(vocab_bytes).hexdigest()
+        derived = colab_run.derive_roles(vocab, k_max)
+        old_v = colab_run.LEGACY_V162_VOCAB_SHA256
+        old_r = colab_run.LEGACY_V162_ROLE_IMAGE_SHA256
+        colab_run.LEGACY_V162_VOCAB_SHA256 = vocab_sha
+        colab_run.LEGACY_V162_ROLE_IMAGE_SHA256 = derived["role_image_sha256"]
+        self.addCleanup(setattr, colab_run, "LEGACY_V162_VOCAB_SHA256", old_v)
+        self.addCleanup(setattr, colab_run, "LEGACY_V162_ROLE_IMAGE_SHA256", old_r)
         meta = {"vocab_size": 162, "max_seq_len": 256, "k_max": k_max,
-                "pad_id": 0, "sep_id": 3, "decide_id": 4}  # no option_roles
+                "pad_id": 0, "sep_id": derived["sep_id"],
+                "decide_id": derived["decide_id"]}  # no option_roles
         (data / "meta.json").write_text(json.dumps(meta))
         return colab_run.load_and_validate_meta(str(data))
 
@@ -398,9 +432,10 @@ class TestH1LocalFailClosed(unittest.TestCase):
     def test_valid_checkpoint_passes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            mi = self._meta_info(root)  # role image "a"*64, V180/k8
+            mi = self._meta_info(root)  # V180/k8, vocab-derived role image
             ckpt = root / "ck.bin"
-            self._write_ckpt(ckpt, fingerprint="a" * 64, num_params=2184)
+            self._write_ckpt(ckpt, fingerprint=mi["expected_fingerprint"],
+                             num_params=2184)
             colab_run.validate_local_checkpoint(str(ckpt), mi, self._args())
 
     def test_bad_magic_rejected(self):
@@ -444,7 +479,7 @@ class TestH1LocalFailClosed(unittest.TestCase):
     def test_fingerprint_mismatch_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            mi = self._meta_info(root, role_image="a" * 64)
+            mi = self._meta_info(root)  # derived role image D
             ckpt = root / "ck.bin"
             self._write_ckpt(ckpt, fingerprint="b" * 64, num_params=2184)
             with self.assertRaises(SystemExit):
@@ -457,7 +492,8 @@ class TestH1LocalFailClosed(unittest.TestCase):
             root = Path(tmp)
             mi = self._meta_info(root)  # expects 2184 for small arch
             ckpt = root / "ck.bin"
-            self._write_ckpt(ckpt, fingerprint="a" * 64, num_params=4, payload=16)
+            self._write_ckpt(ckpt, fingerprint=mi["expected_fingerprint"],
+                             num_params=4, payload=16)
             with self.assertRaises(SystemExit):
                 colab_run.validate_local_checkpoint(str(ckpt), mi, self._args())
 
@@ -492,16 +528,21 @@ class TestH1LocalFailClosed(unittest.TestCase):
                 colab_run.validate_local_checkpoint(str(raw), mi, self._args())
 
     def test_raw_roles_absent_nonlegacy_vocab_rejected(self):
-        # V162 meta without option_roles but vocab is NOT the pinned legacy image.
+        # V162 meta without option_roles whose vocab is valid in shape but is
+        # NOT the pinned legacy image (constants unpatched in this test).
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            data = self._write_meta_raw(
-                root, json.dumps({"vocab_size": 162, "max_seq_len": 256,
-                                  "k_max": 8, "pad_id": 0, "sep_id": 3,
-                                  "decide_id": 4}),
-                vocab_obj={f"t{i}": i for i in range(162)}, vocab_size=162)
+            data = root / "data"
+            data.mkdir()
+            vocab = self._build_vocab(162, 8)
+            (data / "vocab.json").write_text(json.dumps(vocab))
+            derived = colab_run.derive_roles(vocab, 8)
+            meta = {"vocab_size": 162, "max_seq_len": 256, "k_max": 8,
+                    "pad_id": 0, "sep_id": derived["sep_id"],
+                    "decide_id": derived["decide_id"]}  # no option_roles
+            (data / "meta.json").write_text(json.dumps(meta))
             with self.assertRaises(SystemExit):
-                colab_run.load_and_validate_meta(data)
+                colab_run.load_and_validate_meta(str(data))
 
     # Finding 4: derived legacy fingerprint validated when option_roles absent.
 
@@ -549,21 +590,35 @@ class TestH1LocalFailClosed(unittest.TestCase):
 
     def test_role_image_non_string_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
-            meta = {"vocab_size": 180, "max_seq_len": 256, "k_max": 8,
-                    "pad_id": 0, "sep_id": 3, "decide_id": 4,
-                    "option_roles": {"role_image_sha256": 123}}
-            data = self._write_meta_raw(Path(tmp), json.dumps(meta))
+            root = Path(tmp)
+            vocab = self._build_vocab(180, 8)
+            roles = colab_run.derive_roles(vocab, 8)
+            roles["role_image_sha256"] = 123  # wrong type, all else valid
+            data = root / "data"
+            data.mkdir()
+            (data / "vocab.json").write_text(json.dumps(vocab))
+            (data / "meta.json").write_text(json.dumps({
+                "vocab_size": 180, "max_seq_len": 256, "k_max": 8, "pad_id": 0,
+                "sep_id": roles["sep_id"], "decide_id": roles["decide_id"],
+                "option_roles": roles}))
             with self.assertRaises(SystemExit):
-                colab_run.load_and_validate_meta(data)
+                colab_run.load_and_validate_meta(str(data))
 
     def test_role_image_missing_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
-            meta = {"vocab_size": 180, "max_seq_len": 256, "k_max": 8,
-                    "pad_id": 0, "sep_id": 3, "decide_id": 4,
-                    "option_roles": {}}
-            data = self._write_meta_raw(Path(tmp), json.dumps(meta))
+            root = Path(tmp)
+            vocab = self._build_vocab(180, 8)
+            roles = colab_run.derive_roles(vocab, 8)
+            del roles["role_image_sha256"]  # missing, all else valid
+            data = root / "data"
+            data.mkdir()
+            (data / "vocab.json").write_text(json.dumps(vocab))
+            (data / "meta.json").write_text(json.dumps({
+                "vocab_size": 180, "max_seq_len": 256, "k_max": 8, "pad_id": 0,
+                "sep_id": roles["sep_id"], "decide_id": roles["decide_id"],
+                "option_roles": roles}))
             with self.assertRaises(SystemExit):
-                colab_run.load_and_validate_meta(data)
+                colab_run.load_and_validate_meta(str(data))
 
     def test_max_seq_len_boundary(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -641,6 +696,88 @@ class TestH1LocalFailClosed(unittest.TestCase):
                 ' "option_roles": {"role_image_sha256": "' + "a" * 64 + '"}}')
             with self.assertRaises(SystemExit):
                 colab_run.load_and_validate_meta(data)
+
+    # --- vocab-derived role parity (lead 14:17:24Z residual + r2 finding 4) ---
+
+    def test_derive_roles_roundtrip(self):
+        vocab = self._build_vocab(64, 4)
+        roles = colab_run.derive_roles(vocab, 4)
+        colab_run.validate_roles(roles, 64, 4, roles["sep_id"], roles["decide_id"])
+        self.assertEqual(roles["version"], 1)
+        self.assertEqual(roles["vocab_size"], 64)
+        self.assertEqual(len(roles["option_keyword_ids"]), 1)
+        self.assertEqual(len(roles["colon_ids"]), 1)
+        self.assertEqual(len(roles["option_number_ids"]), 4)
+        self.assertTrue(roles["numeric_value_ids"])
+        self.assertEqual(
+            roles["role_image_sha256"],
+            hashlib.sha256(colab_run.canonical_role_json(roles).encode("utf-8")).hexdigest())
+
+    def test_derive_roles_missing_required_token_rejected(self):
+        with self.assertRaises(SystemExit):
+            colab_run.derive_roles({"a": 0, "b": 1}, 2)  # no [SEP] etc.
+
+    def test_parse_roles_unknown_field_rejected(self):
+        vocab = self._build_vocab(64, 4)
+        roles = colab_run.derive_roles(vocab, 4)
+        roles["unknown_field"] = 1  # lead repro: unknown_field accepted before
+        with self.assertRaises(SystemExit):
+            colab_run.parse_roles(roles)
+
+    def test_parse_roles_missing_field_rejected(self):
+        vocab = self._build_vocab(64, 4)
+        roles = colab_run.derive_roles(vocab, 4)
+        del roles["version"]
+        with self.assertRaises(SystemExit):
+            colab_run.parse_roles(roles)
+
+    def test_parse_roles_option_number_ids_wrong_type_rejected(self):
+        vocab = self._build_vocab(64, 4)
+        roles = colab_run.derive_roles(vocab, 4)
+        roles["option_number_ids"] = ["1"]  # lead repro: wrong type
+        with self.assertRaises(SystemExit):
+            colab_run.parse_roles(roles)
+
+    def test_validate_roles_numeric_value_ids_empty_rejected(self):
+        vocab = self._build_vocab(64, 4)
+        roles = colab_run.derive_roles(vocab, 4)
+        roles["numeric_value_ids"] = []  # lead repro: empty accepted before
+        with self.assertRaises(SystemExit):
+            colab_run.validate_roles(roles, 64, 4, roles["sep_id"], roles["decide_id"])
+
+    def test_validate_roles_self_hash_mismatch_rejected(self):
+        vocab = self._build_vocab(64, 4)
+        roles = colab_run.derive_roles(vocab, 4)
+        roles["role_image_sha256"] = "0" * 64  # tampered
+        with self.assertRaises(SystemExit):
+            colab_run.validate_roles(roles, 64, 4, roles["sep_id"], roles["decide_id"])
+
+    def test_validate_roles_unsorted_numeric_ids_rejected(self):
+        vocab = self._build_vocab(64, 4)
+        roles = colab_run.derive_roles(vocab, 4)
+        roles["numeric_value_ids"] = list(reversed(roles["numeric_value_ids"]))
+        with self.assertRaises(SystemExit):
+            colab_run.validate_roles(roles, 64, 4, roles["sep_id"], roles["decide_id"])
+
+    def test_expect_same_mismatch_rejected(self):
+        # Self-consistent roles (hash recomputed) that diverge from the
+        # vocab-derived contract must fail the expect_same comparison.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / "data"
+            data.mkdir()
+            vocab = self._build_vocab(64, 4)
+            (data / "vocab.json").write_text(json.dumps(vocab))
+            roles = colab_run.derive_roles(vocab, 4)
+            roles["option_keyword_ids"] = [vocab["[PAD]"]]  # diverge from derived
+            roles["role_image_sha256"] = hashlib.sha256(
+                colab_run.canonical_role_json(roles).encode("utf-8")).hexdigest()
+            meta = {"vocab_size": 64, "max_seq_len": 256, "k_max": 4,
+                    "pad_id": 0, "sep_id": roles["sep_id"],
+                    "decide_id": roles["decide_id"], "option_roles": roles}
+            (data / "meta.json").write_text(json.dumps(meta))
+            with self.assertRaises(SystemExit):
+                colab_run.load_and_validate_meta(str(data))
 
 
 if __name__ == "__main__":

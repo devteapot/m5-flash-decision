@@ -38,6 +38,7 @@ Notes:
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import subprocess
@@ -323,9 +324,21 @@ def _json_no_dupes(pairs):
 
 
 def _strict_int(value, field: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int):
-        _preflight_fail(f"{field} must be an integer (got {type(value).__name__})")
-    return value
+    """Mirror src/option_roles.h strict_int: JSON numbers must be finite,
+    integral, and within int32 range (integral floats like 1.0 accepted)."""
+    if isinstance(value, bool):
+        _preflight_fail(f"field '{field}' must be a 32-bit integer")
+    if isinstance(value, int):
+        if not -(2 ** 31) <= value <= 2 ** 31 - 1:
+            _preflight_fail(f"field '{field}' must be a 32-bit integer")
+        return value
+    if isinstance(value, float):
+        if (not math.isfinite(value) or value != int(value)
+                or not -(2 ** 31) <= value <= 2 ** 31 - 1):
+            _preflight_fail(f"field '{field}' must be a 32-bit integer")
+        return int(value)
+    _preflight_fail(f"field '{field}' must be a 32-bit integer "
+                    f"(got {type(value).__name__})")
 
 
 def _get_int(root: dict, keys, name: str, required: bool, default: int) -> int:
@@ -337,24 +350,233 @@ def _get_int(root: dict, keys, name: str, required: bool, default: int) -> int:
     return default
 
 
+def _reject_json_constant(name):
+    _preflight_fail(f"invalid JSON constant {name!r}")
+
+
+def _required(mapping: dict, key: str):
+    if key not in mapping:
+        _preflight_fail(f"missing required field '{key}'")
+    return mapping[key]
+
+
+def _strict_int_list(value, field: str) -> list:
+    """Mirror src/option_roles.h strict_int_list."""
+    if not isinstance(value, list):
+        _preflight_fail(f"field '{field}' must be an array")
+    return [_strict_int(v, f"{field}[{i}]") for i, v in enumerate(value)]
+
+
+def _strict_int_map(value, field: str) -> dict:
+    """Mirror src/option_roles.h strict_int_map."""
+    if not isinstance(value, dict):
+        _preflight_fail(f"field '{field}' must be an object")
+    out = {}
+    for k, v in value.items():
+        if k in out:
+            _preflight_fail(f"duplicate key in '{field}'")
+        out[k] = _strict_int(v, f"{field}.{k}")
+    return out
+
+
+def _numeric_spelling(token: str) -> bool:
+    """Mirror src/option_roles.h:255 numeric_spelling."""
+    if token in ("-", "."):
+        return True
+    if not token:
+        return False
+    return all("0" <= c <= "9" for c in token)
+
+
+def _vocab_id(vocab: dict, token: str, role: str) -> int:
+    """Mirror src/option_roles.h vocab_id."""
+    if token not in vocab:
+        _preflight_fail(f"required token {token!r} missing for {role}")
+    return vocab[token]
+
+
+def canonical_role_json(roles: dict) -> str:
+    """Port of src/option_roles.h:410 canonical_role_json, which documents
+    itself as byte-compatible with Python json.dumps(payload, sort_keys=True,
+    separators=(",", ":")) for the version-1 integer-only contract."""
+    payload = {
+        "colon_ids": roles["colon_ids"],
+        "decide_id": roles["decide_id"],
+        "numeric_value_ids": roles["numeric_value_ids"],
+        "option_keyword_ids": roles["option_keyword_ids"],
+        "option_number_ids": roles["option_number_ids"],
+        "option_number_values": roles["option_number_values"],
+        "sep_id": roles["sep_id"],
+        "version": roles["version"],
+        "vocab_size": roles["vocab_size"],
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"),
+                      ensure_ascii=False)
+
+
+def derive_roles(vocab: dict, k_max: int) -> dict:
+    """Port of src/option_roles.h:511 derive_roles: derive the expected
+    option-roles contract from vocab.json."""
+    if not 1 <= k_max <= 4096:
+        _preflight_fail(f"invalid k_max for role derivation: {k_max}")
+    roles = {
+        "version": 1,
+        "vocab_size": len(vocab),
+        "sep_id": _vocab_id(vocab, "[SEP]", "sep_id"),
+        "decide_id": _vocab_id(vocab, "[DECIDE]", "decide_id"),
+        "option_keyword_ids": [_vocab_id(vocab, "option", "option_keyword_ids")],
+        "colon_ids": [_vocab_id(vocab, ":", "colon_ids")],
+        "option_number_ids": {},
+        "option_number_values": {},
+        "numeric_value_ids": [],
+    }
+    for k in range(1, k_max + 1):
+        token = str(k)
+        tid = _vocab_id(vocab, token, f"option_number_ids.{token}")
+        roles["option_number_ids"][token] = tid
+        roles["option_number_values"][str(tid)] = k
+    for token, tid in vocab.items():
+        if _numeric_spelling(token):
+            roles["numeric_value_ids"].append(tid)
+    roles["numeric_value_ids"].sort()
+    roles["role_image_sha256"] = hashlib.sha256(
+        canonical_role_json(roles).encode("utf-8")).hexdigest()
+    return roles
+
+
+def _lowercase_sha256(fp) -> bool:
+    """Mirror src/option_roles.h:424 lowercase_sha256."""
+    return (isinstance(fp, str) and len(fp) == 64
+            and all(c in "0123456789abcdef" for c in fp))
+
+
+def _validate_id(tid, vocab_size: int, field: str) -> None:
+    """Mirror src/option_roles.h:432 validate_id."""
+    if isinstance(tid, bool) or not isinstance(tid, int) or not 0 <= tid < vocab_size:
+        _preflight_fail(f"{field}={tid} out of range [0, {vocab_size})")
+
+
+def validate_roles(roles: dict, expected_vocab: int = 0, expected_k_max: int = 0,
+                   expected_sep: int = -2, expected_decide: int = -2) -> None:
+    """Port of src/option_roles.h:438 validate_roles."""
+    vocab_size = expected_vocab if expected_vocab > 0 else roles["vocab_size"]
+    if not 1 <= vocab_size <= 65536:
+        _preflight_fail(f"vocab_size outside uint16 interface [1, 65536]: {vocab_size}")
+    if roles["version"] != 1:
+        _preflight_fail("unsupported or missing version (expected 1)")
+    if roles["vocab_size"] != vocab_size:
+        _preflight_fail("vocab_size mismatch")
+    _validate_id(roles["sep_id"], vocab_size, "sep_id")
+    _validate_id(roles["decide_id"], vocab_size, "decide_id")
+    if expected_sep >= 0 and roles["sep_id"] != expected_sep:
+        _preflight_fail("sep_id/root mismatch")
+    if expected_decide >= 0 and roles["decide_id"] != expected_decide:
+        _preflight_fail("decide_id/root mismatch")
+    if len(roles["option_keyword_ids"]) != 1:
+        _preflight_fail("option_keyword_ids must contain exactly one ID in contract v1")
+    if len(roles["colon_ids"]) != 1:
+        _preflight_fail("colon_ids must contain exactly one ID in contract v1")
+    _validate_id(roles["option_keyword_ids"][0], vocab_size, "option_keyword_ids[0]")
+    _validate_id(roles["colon_ids"][0], vocab_size, "colon_ids[0]")
+    k_max = expected_k_max if expected_k_max > 0 else len(roles["option_number_ids"])
+    if not 1 <= k_max <= 4096:
+        _preflight_fail(f"invalid option-number count: {k_max}")
+    if (len(roles["option_number_ids"]) != k_max
+            or len(roles["option_number_values"]) != k_max):
+        _preflight_fail(f"option-number count does not match k_max={k_max}")
+    number_ids, number_values = set(), set()
+    for k in range(1, k_max + 1):
+        key = str(k)
+        if key not in roles["option_number_ids"]:
+            _preflight_fail(f"missing or noncanonical option_number_ids key '{key}'")
+        tid = roles["option_number_ids"][key]
+        _validate_id(tid, vocab_size, f"option_number_ids.{key}")
+        if tid in number_ids:
+            _preflight_fail("duplicate option-number token ID")
+        number_ids.add(tid)
+        inv = str(tid)
+        if (inv not in roles["option_number_values"]
+                or roles["option_number_values"][inv] != k):
+            _preflight_fail(f"option_number_values is not the exact inverse "
+                            f"for option {key}")
+        if roles["option_number_values"][inv] in number_values:
+            _preflight_fail("duplicate option-number numeric value")
+        number_values.add(roles["option_number_values"][inv])
+    if not roles["numeric_value_ids"]:
+        _preflight_fail("numeric_value_ids is empty")
+    previous = -1
+    for i, tid in enumerate(roles["numeric_value_ids"]):
+        _validate_id(tid, vocab_size, f"numeric_value_ids[{i}]")
+        if tid <= previous:
+            _preflight_fail("numeric_value_ids must be sorted and duplicate-free")
+        previous = tid
+    if not _lowercase_sha256(roles["role_image_sha256"]):
+        _preflight_fail("role_image_sha256 missing or malformed")
+    computed = hashlib.sha256(
+        canonical_role_json(roles).encode("utf-8")).hexdigest()
+    if computed != roles["role_image_sha256"]:
+        _preflight_fail(f"role_image_sha256 mismatch: expected {computed}")
+    if roles.get("legacy_pinned") and (
+            vocab_size != 162
+            or roles["role_image_sha256"] != LEGACY_V162_ROLE_IMAGE_SHA256):
+        _preflight_fail("legacy_pinned requires the exact pinned V=162 role image")
+
+
+_ROLE_FIELDS = ("version", "vocab_size", "sep_id", "decide_id",
+                "option_keyword_ids", "colon_ids", "option_number_ids",
+                "option_number_values", "numeric_value_ids", "role_image_sha256")
+
+
+def parse_roles(value) -> dict:
+    """Port of src/option_roles.h:533 parse_roles: strict types, required
+    fields, and unknown-field rejection (lead 14:17:24Z residual)."""
+    if not isinstance(value, dict):
+        _preflight_fail("option_roles must be an object")
+    for k in value:
+        if k not in _ROLE_FIELDS:
+            _preflight_fail(f"unknown field '{k}'")
+    roles = {
+        "version": _strict_int(_required(value, "version"), "version"),
+        "vocab_size": _strict_int(_required(value, "vocab_size"), "vocab_size"),
+        "sep_id": _strict_int(_required(value, "sep_id"), "sep_id"),
+        "decide_id": _strict_int(_required(value, "decide_id"), "decide_id"),
+        "option_keyword_ids": _strict_int_list(
+            _required(value, "option_keyword_ids"), "option_keyword_ids"),
+        "colon_ids": _strict_int_list(_required(value, "colon_ids"), "colon_ids"),
+        "option_number_ids": _strict_int_map(
+            _required(value, "option_number_ids"), "option_number_ids"),
+        "option_number_values": _strict_int_map(
+            _required(value, "option_number_values"), "option_number_values"),
+        "numeric_value_ids": _strict_int_list(
+            _required(value, "numeric_value_ids"), "numeric_value_ids"),
+    }
+    if "role_image_sha256" not in value:
+        _preflight_fail("missing required field 'role_image_sha256'")
+    fp = value["role_image_sha256"]
+    if not isinstance(fp, str):
+        _preflight_fail("role_image_sha256 must be a string")
+    roles["role_image_sha256"] = fp
+    return roles
+
+
 def load_and_validate_meta(data_dir: str) -> dict:
     """Mirror src/common.h load_meta + src/option_roles.h load_roles/parse_vocab
     fail-closed behavior LOCALLY (reviewer-2 findings 2 and 4): parse and
     schema/type/range-validate meta.json and vocab.json before any session.
     Returns derived expectations used by validate_local_checkpoint.
-    Scope note: for roles-present metas the remote additionally re-derives the
-    full option_roles contract from vocab.json (expect_same field-by-field);
-    that derivation remains a remote gate. Locally we strictly validate the
-    explicit role_image_sha256 field and resolve the roles-absent case to the
-    pinned legacy constants exactly as the remote decoder does (derivation is
-    deterministic from the pinned vocab, so the vocab-sha check is equivalent).
+    Full parity (reviewer-2 finding 4 + lead 14:17:24Z residual): derive_roles,
+    parse_roles, validate_roles and the field-by-field expect_same contract are
+    ported from src/option_roles.h, so the vocab-derived roles contract is
+    enforced locally for both roles-present and roles-absent (pinned legacy)
+    metas.
     """
     meta_path = os.path.join(data_dir, "meta.json")
     vocab_path = os.path.join(data_dir, "vocab.json")
     try:
         with open(meta_path, "rb") as f:
             meta = json.loads(f.read().decode("utf-8"),
-                              object_pairs_hook=_json_no_dupes)
+                              object_pairs_hook=_json_no_dupes,
+                              parse_constant=_reject_json_constant)
     except SystemExit:
         raise
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
@@ -397,7 +619,8 @@ def load_and_validate_meta(data_dir: str) -> dict:
         with open(vocab_path, "rb") as f:
             vocab_bytes = f.read()
         vocab = json.loads(vocab_bytes.decode("utf-8"),
-                           object_pairs_hook=_json_no_dupes)
+                           object_pairs_hook=_json_no_dupes,
+                           parse_constant=_reject_json_constant)
     except SystemExit:
         raise
     except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
@@ -423,26 +646,32 @@ def load_and_validate_meta(data_dir: str) -> dict:
                         f"({len(vocab)} != {vocab_size})")
     vocab_sha = hashlib.sha256(vocab_bytes).hexdigest()
 
-    roles = meta.get("option_roles")
-    if roles is not None:
-        if not isinstance(roles, dict):
-            _preflight_fail("meta.json option_roles must be an object")
-        role_image = roles.get("role_image_sha256")
-        if (not isinstance(role_image, str) or len(role_image) != 64
-                or any(c not in "0123456789abcdef" for c in role_image)):
-            _preflight_fail("meta.json option_roles.role_image_sha256 must be a "
-                            "64-char lowercase hex string")
-        expected_fingerprint = role_image
-        legacy_pinned = False
-    else:
-        # Roles-absent: the remote accepts ONLY the pinned V=162 legacy image
-        # (src/option_roles.h:576-584). Derivation is deterministic from the
-        # pinned vocab, so the vocab-sha check is equivalent locally.
-        if vocab_size != 162 or vocab_sha != LEGACY_V162_VOCAB_SHA256:
+    # Full vocab-derived role parity (reviewer-2 finding 4 + lead 14:17:24Z
+    # residual): derive the expected contract from vocab.json and require the
+    # meta's option_roles to match it field-by-field (expect_same), exactly as
+    # src/option_roles.h load_roles does.
+    expected = derive_roles(vocab, k_max)
+    roles_value = meta.get("option_roles")
+    if roles_value is None:
+        # Pinned legacy path only (src/option_roles.h:576-584).
+        if (vocab_sha != LEGACY_V162_VOCAB_SHA256
+                or expected["role_image_sha256"] != LEGACY_V162_ROLE_IMAGE_SHA256):
             _preflight_fail("missing option_roles and vocab is not the pinned "
                             "V=162 legacy image")
-        expected_fingerprint = LEGACY_V162_ROLE_IMAGE_SHA256
+        actual = dict(expected)
+        actual["legacy_pinned"] = True
+        validate_roles(actual, vocab_size, k_max, sep_id, decide_id)
+        expected_fingerprint = actual["role_image_sha256"]
         legacy_pinned = True
+    else:
+        actual = parse_roles(roles_value)
+        validate_roles(actual, vocab_size, k_max, sep_id, decide_id)
+        for field in _ROLE_FIELDS:
+            if actual[field] != expected[field]:
+                _preflight_fail(f"option_roles.{field} does not match "
+                                f"vocab.json-derived contract")
+        expected_fingerprint = actual["role_image_sha256"]
+        legacy_pinned = False
 
     return {
         "vocab_size": vocab_size, "max_seq_len": max_seq_len, "k_max": k_max,
