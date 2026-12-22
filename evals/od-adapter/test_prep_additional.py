@@ -189,6 +189,121 @@ class TestAdditionalPrep(unittest.TestCase):
         self.assertEqual(report["coverage"]["oov_unique_tokens"], 0)
         self.assertNotIn("zzextra", json.dumps(report, sort_keys=True))
 
+    def test_plain_mismatch_fails_before_output(self):
+        other_items = [{
+            "id": "synthetic-plain-other",
+            "state": "zzother state",
+            "question": {
+                "type": "choice",
+                "instructions": "zzother instructions",
+                "criteria": {"z": "zzother description"},
+            },
+            "labels": ["z"],
+            "expected": "z",
+            "tier": "synthetic",
+        }]
+        other_counts = dict(synthetic_counts(other_items))
+        self.assertNotEqual(other_counts, self.actual_counts)
+        counts_path = self.root / "plain-mismatch.json"
+        write_json(counts_path, other_counts)
+        out = self.root / "plain-mismatch-out"
+        result = run_format(
+            self.items_path, out, "--emit-option-roles",
+            "--expand-counts", counts_path,
+            "--vocab-target", len(SPECIAL_TOKENS) + len(other_counts),
+            "--require-full-coverage", "--max-seq-len", 512)
+        self.assertNotEqual(result.returncode, 0,
+                            result.stdout + result.stderr)
+        self.assertIn("count", result.stderr.lower())
+        self.assert_no_outputs(out)
+
+    def test_empty_counts_fail_even_without_full_coverage(self):
+        items_sha = hashlib.sha256(self.items_path.read_bytes()).hexdigest()
+        cases = (
+            ("plain", {}),
+            ("structured", {
+                "schema": "od-token-counts-v1",
+                "source_data_sha256": items_sha,
+                "source_rows": len(self.items),
+                "counts": {},
+            }),
+        )
+        for name, payload in cases:
+            with self.subTest(name=name):
+                counts_path = self.root / f"empty-{name}.json"
+                write_json(counts_path, payload)
+                out = self.root / f"empty-{name}-out"
+                result = run_format(
+                    self.items_path, out, "--emit-option-roles",
+                    "--expand-counts", counts_path,
+                    "--vocab-target", len(SPECIAL_TOKENS), "--max-seq-len", 512)
+                self.assertNotEqual(result.returncode, 0,
+                                    result.stdout + result.stderr)
+                self.assertIn("empty", result.stderr.lower())
+                self.assert_no_outputs(out)
+
+    def test_real_od_structured_manifest_gate(self):
+        target = len(SPECIAL_TOKENS) + len(self.actual_counts)
+
+        def run(counts_path, out, *flags):
+            return run_format(
+                self.items_path, out, "--emit-option-roles",
+                "--expand-counts", counts_path, "--vocab-target", target,
+                "--require-full-coverage", "--max-seq-len", 512, *flags)
+
+        plain_path = self.root / "plain-exact.json"
+        write_json(plain_path, self.actual_counts)
+        for flag in ("--real-od", "--require-structured-manifest"):
+            with self.subTest(flag=flag):
+                out = self.root / f"gate-{flag[2:]}-out"
+                result = run(plain_path, out, flag)
+                self.assertNotEqual(result.returncode, 0,
+                                    result.stdout + result.stderr)
+                self.assertIn("structured", result.stderr.lower())
+                self.assert_no_outputs(out)
+
+        missing_path = self.root / "missing-provenance.json"
+        write_json(missing_path, {
+            "schema": "od-token-counts-v1", "counts": self.actual_counts,
+        })
+        for name, flags in (("default", ()), ("real-od", ("--real-od",))):
+            with self.subTest(missing_provenance=name):
+                out = self.root / f"missing-{name}-out"
+                result = run(missing_path, out, *flags)
+                self.assertNotEqual(result.returncode, 0,
+                                    result.stdout + result.stderr)
+                self.assertIn("source_data_sha256", result.stderr)
+                self.assert_no_outputs(out)
+
+    def test_source_provenance_report_distinguishes_unverified_input(self):
+        target = len(SPECIAL_TOKENS) + len(self.actual_counts)
+        items_sha = hashlib.sha256(self.items_path.read_bytes()).hexdigest()
+        plain_path = self.root / "plain-report.json"
+        write_json(plain_path, self.actual_counts)
+        plain_out = self.root / "plain-report-out"
+        result = run_format(
+            self.items_path, plain_out, "--emit-option-roles",
+            "--expand-counts", plain_path, "--vocab-target", target,
+            "--require-full-coverage", "--max-seq-len", 512)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        report = json.loads((plain_out / "format_report.json").read_text())
+        self.assertFalse(report["source_provenance_verified"])
+        self.assertIsNone(report["source_data_sha256"])
+        self.assertIsNone(report["source_rows"])
+        self.assertEqual(report["items_sha256"], items_sha)
+
+        structured_path = self.write_counts("verified-report.json", self.actual_counts)
+        verified_out = self.root / "verified-report-out"
+        result = run_format(
+            self.items_path, verified_out, "--emit-option-roles",
+            "--expand-counts", structured_path, "--vocab-target", target,
+            "--require-full-coverage", "--real-od", "--max-seq-len", 512)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        report = json.loads((verified_out / "format_report.json").read_text())
+        self.assertTrue(report["source_provenance_verified"])
+        self.assertEqual(report["source_data_sha256"], items_sha)
+        self.assertEqual(report["source_rows"], len(self.items))
+
 
 if __name__ == "__main__":
     unittest.main()

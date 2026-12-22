@@ -3,8 +3,9 @@
 Eval-only infrastructure for OpenDecisions-schema data. The pipeline supports
 local inference and aggregate scoring; it never authorizes training on OD rows or
 publication of raw/converted OD data. Expanded-vocab, P1, and verbatim-span paths
-are explicit opt-ins for local-eval **preparation**. Expanded execution needs the
-direct session scope. Real-OD counts, vocabs, predictions, and binaries must
+are explicit opt-ins for local-eval **preparation**. Expanded execution needs
+the direct session scope, a compatible checkpoint, exact-HEAD review, and the
+applicable insertion GO. Real-OD counts, vocabs, predictions, and binaries must
 remain in ignored local-eval storage and are not committed by this branch.
 
 ## Pipeline
@@ -74,7 +75,7 @@ unless the direct session scope expressly authorizes that step.
 		--items "$IGNORED/items.jsonl" --out "$IGNORED/expanded" \
 		--vocab "$IGNORED/base-vocab.json" \
 		--expand-counts "$IGNORED/counts.json" --vocab-target 34282 \
-		--require-full-coverage --emit-option-roles \
+		--require-full-coverage --real-od --emit-option-roles \
 		--p1-truncate --max-seq-len 1024
 ```
 
@@ -85,8 +86,9 @@ current V180 vocab; V162 uses 34,280 and a fresh frequency-built vocab uses
 The processing order is supplied vocab → ranked expansion → missing role tokens
 → newly computed `option_roles` and `role_image_sha256`.
 
-`--expand-counts` accepts either a plain `{token: positive_integer}` object or a
-local manifest with this shape:
+`--expand-counts` accepts a plain `{token: positive_integer}` object only for
+synthetic controls. Real-OD input requires a structured local manifest with
+this shape:
 
 ```json
 	{
@@ -97,17 +99,24 @@ local manifest with this shape:
 	}
 ```
 
-Duplicate JSON keys, non-single-token keys (apart from declared specials), and
-non-positive/non-integer counts fail closed. Appended tokens are ordered by
-`(-occurrence_count, blake2b-128 token hash)`; token spelling breaks the
-otherwise negligible hash-collision tie. Existing IDs and specials 0..4 never
-move. Count files can contain token strings and must stay in ignored storage.
+Both source fields are mandatory in structured manifests, and empty counts fail
+closed in every mode. Duplicate JSON keys, non-single-token keys (apart from
+declared specials), and non-positive/non-integer counts also fail closed.
+Appended tokens use `(-occurrence_count, blake2b-128 token hash)` ordering;
+token spelling breaks the otherwise negligible hash-collision tie. Existing IDs
+and specials 0..4 never move. Count files can contain token strings and must
+stay in ignored storage.
 
 `--require-full-coverage` recomputes counts from the actual item text, requires
 every actual token to have its exact supplied count, and fails before binary
 output if any actual token remains OOV. Extra superset count tokens are allowed
-and reported separately. Structured `source_data_sha256` and `source_rows`
-values must match the items file; mismatches fail before output.
+and reported separately. For real-OD expansion, use `--real-od` (alias
+`--require-structured-manifest`) together with full coverage. The gate rejects
+plain objects and requires structured `source_data_sha256` and `source_rows`
+values to match the items file exactly; mismatches fail before output.
+`source_provenance_verified` is true only after that binding. Otherwise the
+report keeps source fields null and never substitutes `items_sha256` for an
+unverified source.
 `--p1-truncate` keeps the state-token prefix and drops only the suffix.
 Instructions, every option line, all specials, and final `[DECIDE]` stay
 token-identical. If the non-state portion alone exceeds T, the row is infeasible
@@ -215,8 +224,8 @@ Run all adapter tests:
 	python3 -m unittest discover -s evals/od-adapter -p 'test_*.py' -v
 ```
 
-The suite discovers 101 tests. In the synthetic/no-cache verification run, 93
-tests pass and the 8 pre-existing licensed-cache tests skip. The 29 expanded-
+The suite discovers 105 tests. In the synthetic/no-cache verification run, 97
+tests pass and the 8 pre-existing licensed-cache tests skip. The 33 expanded-
 infrastructure tests are synthetic and need no cache; a cached run must
 separately pass those 8.
 
@@ -231,9 +240,11 @@ separately pass those 8.
   expansion, uint16 bounds, P1 and independent census cross-checks, exact
   verbatim spans, aggregate reports, strict runner pre-flight, and fail-before-
   model/output behavior.
-- `test_prep_additional.py` has 5 synthetic tests for the 96-case legacy and
+- `test_prep_additional.py` has 9 synthetic tests for the 96-case legacy and
   384-case P1 matrix, full-state guard scanning, incomplete/empty/mismatched
-  count rejection, source SHA/row provenance binding, and superset reporting.
+  count rejection (including plain input without full-coverage mode), source
+  SHA/row provenance binding, the real-OD structured-manifest gate, explicit
+  verified/unverified report fields, and superset reporting.
 - `option_roles_cpu_test.cpp` and `seq_len_cpu_test.cpp` check the C++ metadata,
   sequence pre-flight, and boundary contracts with `-Wall -Wextra -Werror`.
 
@@ -248,7 +259,7 @@ sanity, not model quality.
 ## Files
 
 - `format.py` converts OpenDecisions-schema items to A1 binary input and emits
-  optional expansion/P1 aggregate provenance.
+  expansion/P1 aggregate reports with explicit source-provenance status.
 - `adapter.py` maps position probabilities to scorer labels.
 - `option_roles_cpu_test.cpp` and `seq_len_cpu_test.cpp` test C++ consumers and
   sequence guards without CUDA.

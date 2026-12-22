@@ -622,42 +622,55 @@ def _validate_token_counts(counts: dict[str, int]) -> None:
             )
 
 
-def load_token_counts_json(path: str | Path) -> tuple[dict[str, int], dict]:
-    """Load synthetic/local-eval token counts with duplicate-key rejection.
+def load_token_counts_json(
+        path: str | Path, *, require_structured: bool = False
+) -> tuple[dict[str, int], dict]:
+    """Load token counts with duplicate-key and provenance validation.
 
-    A plain {token: count} object is accepted for synthetic fixtures. Local
-    producers may wrap counts as {schema, source_data_sha256, source_rows,
-    counts}; provenance is hash/count-only. Count files can contain token
-    strings and must remain in the ignored local-eval cache, never in git.
+    Plain {token: count} objects are synthetic controls only. Structured
+    manifests require both source_data_sha256 and source_rows; real-OD callers
+    must set require_structured. Empty counts never silently degrade expansion.
+    Count files can contain token strings and must remain in ignored storage.
     """
     with open(path, encoding="utf-8") as handle:
         payload = json.load(handle, object_pairs_hook=_json_object_without_duplicate_keys)
     provenance = {}
-    if isinstance(payload, dict) and isinstance(payload.get("counts"), dict):
+    structured = isinstance(payload, dict) and isinstance(payload.get("counts"), dict)
+    if structured:
         allowed = {"schema", "source_data_sha256", "source_rows", "counts"}
         unknown = sorted(set(payload) - allowed)
         if unknown:
             raise ValueError(f"OD token-count manifest unknown fields: {unknown}")
         if payload.get("schema") != "od-token-counts-v1":
             raise ValueError("OD token-count manifest requires schema od-token-counts-v1")
+        if "source_data_sha256" not in payload or "source_rows" not in payload:
+            raise ValueError(
+                "OD token-count manifest requires source_data_sha256 and source_rows"
+            )
         counts = payload["counts"]
-        source_sha = payload.get("source_data_sha256")
-        if source_sha is not None and (
-                not isinstance(source_sha, str)
+        source_sha = payload["source_data_sha256"]
+        if (not isinstance(source_sha, str)
                 or re.fullmatch(r"[0-9a-f]{64}", source_sha) is None):
             raise ValueError("OD token-count source_data_sha256 is malformed")
-        source_rows = payload.get("source_rows")
-        if source_rows is not None and (
-                isinstance(source_rows, bool) or not isinstance(source_rows, int)
+        source_rows = payload["source_rows"]
+        if (isinstance(source_rows, bool) or not isinstance(source_rows, int)
                 or source_rows < 0):
             raise ValueError("OD token-count source_rows must be a non-negative integer")
         provenance = {
+            "structured": True,
             "source_data_sha256": source_sha,
             "source_rows": source_rows,
         }
     else:
+        if require_structured:
+            raise ValueError(
+                "OD real-OD token counts require a structured manifest with "
+                "source_data_sha256 and source_rows"
+            )
         counts = payload
     _validate_token_counts(counts)
+    if not counts:
+        raise ValueError("OD token counts must not be empty")
     return dict(counts), provenance
 
 
@@ -850,6 +863,7 @@ def build_metadata(split_meta: dict, vocab: dict[str, int],
 
 def _main_new_mode(args: argparse.Namespace, items: list[dict]) -> int:
     """Safe opt-in expansion/P1 path; legacy main remains byte-compatible."""
+    require_structured = getattr(args, "require_structured_manifest", False)
     if not (1 <= args.max_seq_len <= MAX_SEQ_LEN_LIMIT):
         raise ValueError(f"invalid --max-seq-len {args.max_seq_len}")
     items_sha256 = hashlib.sha256(Path(args.items).read_bytes()).hexdigest()
@@ -869,10 +883,14 @@ def _main_new_mode(args: argparse.Namespace, items: list[dict]) -> int:
     actual_counts = None
     count_binding = None
     counts_provenance = {}
+    source_sha = None
+    source_rows = None
+    source_provenance_verified = False
     counts_sha256 = None
     content_expanded_vocab_size = None
     if args.expand_counts:
-        counts, counts_provenance = load_token_counts_json(args.expand_counts)
+        counts, counts_provenance = load_token_counts_json(
+            args.expand_counts, require_structured=require_structured)
         counts_sha256 = hashlib.sha256(
             Path(args.expand_counts).read_bytes()).hexdigest()
         source_sha = counts_provenance.get("source_data_sha256")
@@ -882,6 +900,13 @@ def _main_new_mode(args: argparse.Namespace, items: list[dict]) -> int:
         source_rows = counts_provenance.get("source_rows")
         if source_rows is not None and source_rows != len(items):
             raise ValueError("OD token-count source_rows does not match items")
+        source_provenance_verified = bool(
+            counts_provenance.get("structured", False)
+            and source_sha == items_sha256
+            and source_rows == len(items)
+        )
+        if require_structured and not source_provenance_verified:
+            raise ValueError("OD real-OD token-count source provenance is not verified")
         actual_counts = _counts_from_items(items)
         count_binding = _count_binding_report(counts, actual_counts)
         if args.require_full_coverage and not count_binding["actual_count_match"]:
@@ -937,10 +962,9 @@ def _main_new_mode(args: argparse.Namespace, items: list[dict]) -> int:
         "aggregate_only": True,
         "raw_text_or_ids_emitted": False,
         "items_sha256": items_sha256,
-        "source_data_sha256": (
-            counts_provenance.get("source_data_sha256") or items_sha256
-        ),
-        "source_rows": counts_provenance.get("source_rows"),
+        "source_data_sha256": source_sha if source_provenance_verified else None,
+        "source_rows": source_rows if source_provenance_verified else None,
+        "source_provenance_verified": source_provenance_verified,
         "base_vocab_sha256": hashlib.sha256(base_vocab_bytes).hexdigest(),
         "base_vocab_size": len(base_vocab),
         "output_vocab_sha256": output_vocab_sha256,
@@ -978,11 +1002,15 @@ def main() -> int:
     parser.add_argument("--emit-option-roles", action="store_true",
                         help="emit role-complete vocab and option_roles metadata")
     parser.add_argument("--expand-counts",
-                        help="local/synthetic token-count JSON; ranked vocab expansion")
+                        help="token-count JSON for ranked vocab expansion")
     parser.add_argument("--vocab-target", type=int,
                         help="target size before missing role-token append")
     parser.add_argument("--require-full-coverage", action="store_true",
-                        help="fail if any counted token remains OOV after expansion")
+                        help="fail if any actual item token remains OOV after expansion")
+    parser.add_argument("--require-structured-manifest", "--real-od",
+                        dest="require_structured_manifest", action="store_true",
+                        help=("require verified source SHA/rows in a structured "
+                              "count manifest (real-OD gate)"))
     parser.add_argument("--p1-truncate", action="store_true",
                         help="keep state prefix; preserve instructions/options/specials")
     args = parser.parse_args()
@@ -995,6 +1023,8 @@ def main() -> int:
         parser.error("--vocab-target requires --expand-counts")
     if args.require_full_coverage and not args.expand_counts:
         parser.error("--require-full-coverage requires --expand-counts")
+    if args.require_structured_manifest and not args.expand_counts:
+        parser.error("--require-structured-manifest/--real-od requires --expand-counts")
 
     items = []
     with open(args.items) as f:
