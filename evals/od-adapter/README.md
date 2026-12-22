@@ -103,17 +103,22 @@ non-positive/non-integer counts fail closed. Appended tokens are ordered by
 otherwise negligible hash-collision tie. Existing IDs and specials 0..4 never
 move. Count files can contain token strings and must stay in ignored storage.
 
-`--require-full-coverage` fails before binary output if any counted token remains
-OOV. `--p1-truncate` keeps the state-token prefix and drops only the suffix.
+`--require-full-coverage` recomputes counts from the actual item text, requires
+every actual token to have its exact supplied count, and fails before binary
+output if any actual token remains OOV. Extra superset count tokens are allowed
+and reported separately. Structured `source_data_sha256` and `source_rows`
+values must match the items file; mismatches fail before output.
+`--p1-truncate` keeps the state-token prefix and drops only the suffix.
 Instructions, every option line, all specials, and final `[DECIDE]` stay
 token-identical. If the non-state portion alone exceeds T, the row is infeasible
 and fails before output. The pre-SEP role hazard guard runs on the full item,
 even when P1 would remove the candidate.
 
-New mode writes `format_report.json` with aggregate counts, coverage, split
-truncation statistics, item/count/vocab SHA256 values, and append count. It emits
-no raw text, row IDs, token strings, or row-level spans. Generated vocabs and
-binaries remain untracked. P1 is infrastructure, not a quality or Gate-C clearance.
+New mode writes `format_report.json` with aggregate counts, actual and supplied
+coverage, count-binding differences, split truncation statistics, item/count/
+vocab SHA256 values, and append count. It emits no raw text, row IDs, token
+strings, or row-level spans. Generated vocabs and binaries remain untracked. P1
+is infrastructure, not a quality or Gate-C clearance.
 
 Convert model position probabilities to scorer predictions:
 
@@ -210,9 +215,10 @@ Run all adapter tests:
 	python3 -m unittest discover -s evals/od-adapter -p 'test_*.py' -v
 ```
 
-The suite discovers 96 tests. In the synthetic/no-cache verification run, 88
-tests pass and the 8 pre-existing licensed-cache tests skip. The 24 new tests
-are synthetic and need no cache; a cached run must separately pass those 8.
+The suite discovers 101 tests. In the synthetic/no-cache verification run, 93
+tests pass and the 8 pre-existing licensed-cache tests skip. The 29 expanded-
+infrastructure tests are synthetic and need no cache; a cached run must
+separately pass those 8.
 
 - `test_format.py` has 42 tests for tokenization, A1 layout, binary output,
   vocabulary handling, legacy byte preservation, role metadata, fail-closed
@@ -225,6 +231,9 @@ are synthetic and need no cache; a cached run must separately pass those 8.
   expansion, uint16 bounds, P1 and independent census cross-checks, exact
   verbatim spans, aggregate reports, strict runner pre-flight, and fail-before-
   model/output behavior.
+- `test_prep_additional.py` has 5 synthetic tests for the 96-case legacy and
+  384-case P1 matrix, full-state guard scanning, incomplete/empty/mismatched
+  count rejection, source SHA/row provenance binding, and superset reporting.
 - `option_roles_cpu_test.cpp` and `seq_len_cpu_test.cpp` check the C++ metadata,
   sequence pre-flight, and boundary contracts with `-Wall -Wextra -Werror`.
 
@@ -243,8 +252,9 @@ sanity, not model quality.
 - `adapter.py` maps position probabilities to scorer labels.
 - `option_roles_cpu_test.cpp` and `seq_len_cpu_test.cpp` test C++ consumers and
   sequence guards without CUDA.
-- `test_format.py`, `test_adapter.py`, `test_e2e.py`, and
-  `test_expanded_infrastructure.py` contain the test suites.
+- `test_format.py`, `test_adapter.py`, `test_e2e.py`,
+  `test_expanded_infrastructure.py`, and `test_prep_additional.py` contain the
+  test suites.
 - `REAL-NL-TRAINING-PLAN.md` is a plan only; it is not a training GO.
 
 ## Historical real-model evidence

@@ -42,7 +42,7 @@ measurements cover 2,352 pinned rows at
 | Area | Contract |
 |---|---|
 | Vocab | Preserve specials 0..4 and every supplied ID. Append contiguous uint16 IDs by `(-occurrence_count, blake2b-128 token hash)`, then append missing existing role tokens. Recompute `option_roles` and its fingerprint from the actual output vocab. |
-| Coverage | `--require-full-coverage` fails before output when counted tokens remain OOV. Reports contain counts and hashes, not token strings or row IDs. |
+| Coverage | `--require-full-coverage` recomputes actual item-text counts, requires exact supplied counts for those tokens, validates structured source SHA/rows, and fails before output on any actual OOV. Extra superset tokens and binding differences are aggregate-reported; no token strings or row IDs are emitted. |
 | Sequence | Optional P1 keeps the state prefix and drops only the suffix. Instructions, options, specials, and final `[DECIDE]` remain token-identical. Non-state-only overflow is fatal. |
 | Verbatim roles | Exact option ID/description spans and order come from pinned `options()` and use existing span-scoped role IDs. Normalization is only for disjointness hashes, never role text or span IDs. |
 | Runtime | `--strict-seq-len` rejects requested T above metadata, overlong rows, and missing final `[DECIDE]` before model initialization, including `cal` for strict temperature fitting. Dataset/meta width mismatches fail closed. Legacy non-strict behavior remains separate. |

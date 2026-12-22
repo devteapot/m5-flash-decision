@@ -45,7 +45,8 @@ New opt-in flags:
   --expand-counts PATH --vocab-target V --emit-option-roles
       Rank appended tokens by (-count, blake2b-128), then append missing roles.
   --require-full-coverage
-      Fail before output if any counted token remains OOV.
+      Fail before output unless counts match actual item text and every actual
+      token is covered. Structured source SHA/row provenance must match items.
   --p1-truncate
       Keep the state prefix/drop suffix only; preserve instructions, options,
       specials, and final [DECIDE]. Non-state-only overflow remains fatal.
@@ -69,6 +70,7 @@ use remain separate gates.
 from __future__ import annotations
 
 import argparse
+from collections import Counter
 import hashlib
 import importlib.util
 import json
@@ -151,6 +153,15 @@ def _item_texts(item: dict):
     yield str(item["question"]["instructions"])
     for opt in options(item["question"]):
         yield opt["description"]
+
+
+def _counts_from_items(items: list[dict]) -> dict[str, int]:
+    """Recompute actual A1 token counts for count-binding and coverage checks."""
+    counts = Counter()
+    for item in items:
+        for text in _item_texts(item):
+            counts.update(tokenize(text))
+    return dict(counts)
 
 
 def _text_token_ids(text: str, vocab: dict[str, int]) -> list[int]:
@@ -705,6 +716,36 @@ def vocab_coverage_report(counts: dict[str, int], vocab: dict[str, int]) -> dict
     }
 
 
+def _count_binding_report(supplied: dict[str, int],
+                          actual: dict[str, int]) -> dict:
+    """Compare count provenance with actual item text using counts only.
+
+    Extra supplied tokens are allowed for superset vocab construction and are
+    reported separately. Every actual token must be present with its exact
+    count before full-coverage mode can succeed.
+    """
+    _validate_token_counts(supplied)
+    _validate_token_counts(actual)
+    content = {token: count for token, count in supplied.items()
+               if token not in SPECIAL_TOKENS}
+    missing = set(actual) - set(content)
+    extra = set(content) - set(actual)
+    mismatched = {token for token in set(actual) & set(content)
+                  if actual[token] != content[token]}
+    return {
+        "actual_count_match": not missing and not mismatched,
+        "exact_manifest_match": not missing and not mismatched and not extra,
+        "missing_unique_tokens": len(missing),
+        "missing_occurrences": sum(actual[token] for token in missing),
+        "count_mismatched_unique_tokens": len(mismatched),
+        "count_mismatch_occurrences": sum(
+            abs(actual[token] - content[token]) for token in mismatched),
+        "extra_unique_tokens": len(extra),
+        "extra_occurrences": sum(content[token] for token in extra),
+        "special_count_entries_ignored": len(supplied) - len(content),
+    }
+
+
 def _vocab_json_bytes(vocab: dict[str, int]) -> bytes:
     """Canonical bytes for new-mode vocab output and its provenance hash."""
     return json.dumps(vocab, ensure_ascii=False).encode("utf-8")
@@ -825,6 +866,8 @@ def _main_new_mode(args: argparse.Namespace, items: list[dict]) -> int:
 
     vocab = dict(base_vocab)
     counts = None
+    actual_counts = None
+    count_binding = None
     counts_provenance = {}
     counts_sha256 = None
     content_expanded_vocab_size = None
@@ -832,6 +875,23 @@ def _main_new_mode(args: argparse.Namespace, items: list[dict]) -> int:
         counts, counts_provenance = load_token_counts_json(args.expand_counts)
         counts_sha256 = hashlib.sha256(
             Path(args.expand_counts).read_bytes()).hexdigest()
+        source_sha = counts_provenance.get("source_data_sha256")
+        if source_sha is not None and source_sha != items_sha256:
+            raise ValueError(
+                "OD token-count source_data_sha256 does not match items")
+        source_rows = counts_provenance.get("source_rows")
+        if source_rows is not None and source_rows != len(items):
+            raise ValueError("OD token-count source_rows does not match items")
+        actual_counts = _counts_from_items(items)
+        count_binding = _count_binding_report(counts, actual_counts)
+        if args.require_full_coverage and not count_binding["actual_count_match"]:
+            raise ValueError(
+                "OD token counts do not match actual item text: "
+                f"{count_binding['missing_unique_tokens']} missing unique tokens "
+                "and "
+                f"{count_binding['count_mismatched_unique_tokens']} "
+                "count-mismatched unique tokens"
+            )
         vocab = expand_vocab(vocab, counts, args.vocab_target)
         content_expanded_vocab_size = len(vocab)
 
@@ -841,12 +901,14 @@ def _main_new_mode(args: argparse.Namespace, items: list[dict]) -> int:
         vocab = complete_option_roles_vocab(vocab)
         roles = build_option_roles(vocab)
     coverage = None
+    supplied_coverage = None
     if counts is not None:
-        coverage = vocab_coverage_report(counts, vocab)
+        coverage = vocab_coverage_report(actual_counts, vocab)
+        supplied_coverage = vocab_coverage_report(counts, vocab)
         if args.require_full_coverage and coverage["oov_unique_tokens"]:
             raise ValueError(
-                "OD expanded vocab full-coverage requirement failed: "
-                f"{coverage['oov_unique_tokens']} unique tokens and "
+                "OD expanded vocab full-coverage requirement failed for actual "
+                f"item text: {coverage['oov_unique_tokens']} unique tokens and "
                 f"{coverage['oov_occurrences']} occurrences remain OOV"
             )
 
@@ -888,6 +950,8 @@ def _main_new_mode(args: argparse.Namespace, items: list[dict]) -> int:
         "vocab_target": args.vocab_target,
         "content_expanded_vocab_size": content_expanded_vocab_size,
         "coverage": coverage,
+        "supplied_count_coverage": supplied_coverage,
+        "count_binding": count_binding,
         "split": split_report,
     }
     if args.expand_counts:
