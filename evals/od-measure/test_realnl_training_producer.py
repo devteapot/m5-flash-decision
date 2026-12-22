@@ -149,6 +149,34 @@ def make_giant_dataset(n, g, od_count=8):
     return rows, [make_od_row(500 + k) for k in range(od_count)]
 
 
+def make_short_od_row():
+    """Short OD reference row (stream alpha 16) for the MED-10 regression."""
+    state = " ".join(wword(7000000 + j) for j in range(6))
+    instr = " ".join(wword(7000000 + 400000 + j) for j in range(2))
+    criteria = {"odopa": " ".join(wword(7000000 + 500000 + j) for j in range(3)),
+                "odopb": " ".join(wword(7000000 + 510000 + j) for j in range(3))}
+    return {"id": "odwvv9000", "state": state,
+            "question": {"type": "choice", "instructions": instr, "criteria": criteria},
+            "group": "gwvv9000", "labels": list(criteria), "expected": "odopa"}
+
+
+def make_word_edit_twin(od_row):
+    """External row identical to od_row except ONE word in an option
+    description — lead's MED-10 reproduction at 4f07d85 (stack audit PASS,
+    all 12 channels 0, insufficient 0, quarantined 0, eligible 1)."""
+    desc = od_row["question"]["criteria"]["odopa"].split()
+    desc[1] = qword(8000000)
+    return {"id": "rowqzx9000", "group_id": "gqzx9000", "family": "syntheticqzx",
+            "source_dataset": "synthetic/qzx", "source_license": "mit",
+            "target_origin": "human", "state": od_row["state"], "state_is_json": False,
+            "question": od_row["question"]["instructions"],
+            "options": [{"id": "odopa", "description": " ".join(desc)},
+                        {"id": "odopb",
+                         "description": od_row["question"]["criteria"]["odopb"]}],
+            "qtype": "choice", "label": 0, "target_distribution": [0.5, 0.5],
+            "source_ref": "{}"}
+
+
 def read_bins(out_dir, split, max_seq_len=1024):
     out = Path(out_dir)
     n = (out / ("%s_len.bin" % split)).stat().st_size // 4
@@ -379,6 +407,33 @@ class StrictValidationTests(ProducerTestCase):
     def test_row_not_dict(self):
         self.assertInvalid([1, 2], "row_not_dict")
         self.assertInvalid("row", "row_not_dict")
+
+    def test_med3_null_fields_rejected(self):
+        row = make_ext_row(1)
+        row["state"] = None
+        self.assertInvalid(row, "state_not_string")
+        row = make_ext_row(1)
+        row["question"] = None
+        self.assertInvalid(row, "instructions_not_string")
+        row = make_ext_row(1)
+        row["qtype"] = None
+        ok, reason = prod.strict_validate_row(row)
+        self.assertFalse(ok)
+        self.assertIn(reason, ("missing_qtype", "invalid_qtype"))
+
+    def test_med4_int_string_id_collision_rejected(self):
+        # convert_row's str() coercion would collapse int 3 and string "3"
+        # into one criteria key (reviewer-data MED-4a); the strict validator
+        # rejects the non-string id before conversion.
+        row = make_ext_row(1)
+        row["options"] = [{"id": 3, "description": "x"},
+                          {"id": "3", "description": "y"}]
+        self.assertInvalid(row, "invalid_option_id")
+        # non-vacuous control: the unguarded converter really does collapse them
+        coerced = prod.db.convert_row(row)
+        self.assertEqual(coerced["option_ids"], ["3", "3"])
+        item = prod.db.to_model_item(coerced)
+        self.assertEqual(len(item["question"]["criteria"]), 1)
 
     def test_invalid_rows_excluded_with_reason_counts(self):
         rows, od_rows = make_small_dataset()
@@ -1173,7 +1228,14 @@ class MetadataTests(ProducerTestCase):
         targets = manifest["targets"]
         self.assertEqual(targets["external_qtype_counts"],
                          {"choice": 20, "noul": 20, "score": 20})
-        self.assertEqual(targets["target_origin_counts"], {"human": 30, "model": 30})
+        # reviewer-data MED-7: target_origin values are hashed + small-cell
+        # suppressed, never emitted raw.
+        self.assertEqual(targets["target_origin_counts_sha128"],
+                         {prod.measure.h128("human"): 30,
+                          prod.measure.h128("model"): 30})
+        self.assertFalse(targets["target_origin_raw_values_emitted"])
+        self.assertEqual(targets["target_origin_small_cell_suppressed"],
+                         {"small_cell": 5, "suppressed_origins": 0, "suppressed_rows": 0})
         self.assertEqual(targets["label_eq_target_argmax"], 30)
         self.assertEqual(targets["label_ne_target_argmax"], 30)
         plan = self.plan(rows, od_rows)
@@ -1184,6 +1246,208 @@ class MetadataTests(ProducerTestCase):
     def test_argmax_tie_rule_first_max_wins(self):
         self.assertEqual(prod._argmax_first([0.5, 0.5]), 0)
         self.assertEqual(prod._argmax_first([0.1, 0.9, 0.0]), 1)
+
+
+class ReviewFindingsTests(ProducerTestCase):
+    """Regression tests for the reviewer-data 4f07d85 findings applicable to
+    this producer (seats/reviewer-data-4f07d85-review.md). Base-stack files
+    owned by the lead line are out of this seat's scope; every finding that
+    propagates into this producer's guarantees is closed here or disclosed
+    with aggregate diagnostics in the manifest."""
+
+    def test_med10_word_edit_near_duplicate_quarantined(self):
+        od_row = make_short_od_row()
+        twin = make_word_edit_twin(od_row)
+        entry, reason = prod.validate_and_convert(twin, 0)
+        self.assertIsNone(reason)
+        alpha = prod._stream_alpha_count(entry["converted"])
+        self.assertGreaterEqual(alpha, 12)          # stack does NOT flag it
+        self.assertLess(alpha, prod.EXTENDED_INSUFFICIENT_ALPHA)  # evasion band
+        self.assertFalse(entry["keys"]["insufficient_evidence"])
+        # Non-vacuous control: the stack audit alone misses the twin exactly
+        # as lead reproduced at 4f07d85 (PASS, all 12 channels 0, insufficient
+        # 0, quarantined 0, eligible 1).
+        report, details = prod.external._audit_details(
+            [twin], [od_row], component_cap=1.0,
+            external_key_fn=prod.db.decisionbank_key_fn)
+        self.assertEqual(report["status"], "PASS")
+        self.assertTrue(all(v == 0 for v in report["direct_match_rows"].values()))
+        self.assertEqual(report["blocking_match_rows"], 0)
+        self.assertEqual(report["insufficient_evidence_rows"], 0)
+        self.assertEqual(report["quarantined_rows"], 0)
+        self.assertEqual(details["eligible"], [0])
+        # The producer's supplementary guard catches it end to end.
+        rows, od_rows = make_small_dataset()
+        rows.append(twin)
+        od_rows.append(od_row)
+        plan = self.plan(rows, od_rows)
+        twin_pos = [i for i, e in enumerate(plan["deduped"])
+                    if e["row"]["id"] == twin["id"]][0]
+        self.assertNotIn(twin_pos, plan["members"])
+        self.assertEqual(plan["supplementary_guard"]["newly_quarantined_rows"], 1)
+        manifest = self.produce(rows, od_rows)
+        self.assertEqual(manifest["status"], "ISSUES")  # never a silent PASS
+        guard = manifest["supplementary_guards"]["extended_insufficient_evidence"]
+        self.assertEqual(guard["newly_quarantined_rows"], 1)
+        self.assertEqual(guard["extended_short_rows"], 1)
+        self.assertEqual(manifest["exclusions"]["supplementary_quarantined_rows"], 1)
+        self.assertEqual(manifest["exclusions"]["final_members"], len(rows) - 1)
+        self.assertTrue(self.out_dir().exists())
+
+    def test_extended_threshold_boundary_and_stack_contract(self):
+        e23, _ = prod.validate_and_convert(make_ext_row(301, state_words=9), 0)
+        e24, _ = prod.validate_and_convert(make_ext_row(302, state_words=10), 0)
+        e11, _ = prod.validate_and_convert(
+            make_ext_row(303, state_words=8, instr_words=1, desc_words=1), 0)
+        e12, _ = prod.validate_and_convert(
+            make_ext_row(304, state_words=9, instr_words=1, desc_words=1), 0)
+        self.assertEqual(prod._stream_alpha_count(e23["converted"]), 23)
+        self.assertEqual(prod._stream_alpha_count(e24["converted"]), 24)
+        self.assertEqual(prod._stream_alpha_count(e11["converted"]), 11)
+        self.assertEqual(prod._stream_alpha_count(e12["converted"]), 12)
+        # stack contract: insufficient_evidence == (alpha < 12)
+        self.assertTrue(e11["keys"]["insufficient_evidence"])
+        self.assertFalse(e12["keys"]["insufficient_evidence"])
+        self.assertFalse(e23["keys"]["insufficient_evidence"])
+        # the supplementary guard closes the 12..23 gap the stack leaves unvetted
+        entries = [e11, e12, e23, e24]
+        uf = prod.measure.UnionFind(len(entries))
+        details = {"union_find": uf, "eligible": list(range(len(entries)))}
+        extended_short, newly, roots = prod.supplementary_quarantine(entries, details)
+        self.assertEqual(extended_short, {0, 1, 2})   # alpha 11, 12, 23 all < 24
+        self.assertEqual(newly, {0, 1, 2})
+        self.assertNotIn(3, extended_short)           # alpha 24 is vetted
+
+    def test_med7_target_origin_hashed_and_small_cell_suppressed(self):
+        rows, od_rows = make_small_dataset()
+        for i, row in enumerate(rows):
+            if i < 5:
+                row["target_origin"] = "humanqzx"      # 5 rows: emitted as hash
+            elif i < 7:
+                row["target_origin"] = "modelqzx999"   # 2 rows: small-cell suppressed
+            elif i == 7:
+                row["target_origin"] = None             # -> "unknown", suppressed
+            # rows 8..19 keep the default "human" (12 rows: emitted as hash)
+        manifest = self.produce(rows, od_rows)
+        self.assertEqual(manifest["status"], "PASS")
+        text = (self.out_dir() / "manifest.json").read_text()
+        self.assertNotIn("humanqzx", text)
+        self.assertNotIn("modelqzx999", text)
+        targets = manifest["targets"]
+        self.assertFalse(targets["target_origin_raw_values_emitted"])
+        self.assertEqual(targets["target_origin_counts_sha128"],
+                         {prod.measure.h128("humanqzx"): 5,
+                          prod.measure.h128("human"): 12})
+        self.assertEqual(targets["target_origin_small_cell_suppressed"],
+                         {"small_cell": 5, "suppressed_origins": 2, "suppressed_rows": 3})
+        self.assertNotIn("human", json.dumps(targets))
+
+    def test_med2_status_precedence_blocked_over_issues(self):
+        rows, od_rows = make_small_dataset()
+        bad = make_ext_row(901)
+        del bad["qtype"]                       # exclusion counts (ISSUES-class)
+        short = make_ext_row(902, state_words=1, instr_words=1, desc_words=1)
+        od = od_rows[0]
+        twin = make_ext_row(903, state=od["state"],
+                            question=od["question"]["instructions"],
+                            options=[{"id": k, "description": v}
+                                     for k, v in od["question"]["criteria"].items()],
+                            targets=[0.5, 0.5])  # blocking condition
+        rows.extend([bad, short, twin])
+        manifest = self.produce(rows, od_rows)
+        self.assertEqual(manifest["status"], "BLOCKED")
+        self.assertIn("od_disjointness_blocking", manifest["blocking_reasons"])
+        self.assertFalse(self.out_dir().exists())
+
+    def test_status_always_explicit_and_fail_closed(self):
+        scenarios = []
+        rows, od_rows = make_small_dataset()
+        scenarios.append(self.produce(rows, od_rows, out_dir=self.out_dir("s1")))
+        rows2, od2 = make_small_dataset()
+        rows2.append(make_ext_row(910, state_words=1, instr_words=1, desc_words=1))
+        scenarios.append(self.produce(rows2, od2, out_dir=self.out_dir("s2")))
+        giant_rows, god = make_giant_dataset(100, 46)
+        scenarios.append(self.produce(giant_rows, god, out_dir=self.out_dir("s3")))
+        for m in scenarios:
+            self.assertIn("status", m)
+            self.assertIn(m["status"], ("PASS", "ISSUES", "BLOCKED"))
+
+    def test_med6_cli_od_pin_enforced(self):
+        rows, od_rows = make_small_dataset()
+        rows_path = self.tmp / "rows.jsonl"
+        rows_path.write_text("".join(json.dumps(r) + "\n" for r in rows))
+        od_path = self.tmp / "od.jsonl"
+        od_path.write_text("".join(json.dumps(r) + "\n" for r in od_rows))
+        src = hashlib.sha256(rows_path.read_bytes()).hexdigest()
+        base_args = ["--rows-jsonl", str(rows_path), "--od-jsonl", str(od_path),
+                     "--source-sha256", src, "--out-dir", str(self.out_dir("pin")),
+                     "--no-require-ignored"]
+        # overriding the pinned OD sha is rejected
+        with self.assertRaises(ValueError):
+            prod.main(base_args + ["--od-sha256", "0" * 64])
+        # without the explicit synthetic opt-in, a non-pinned OD file fails closed
+        with self.assertRaises(ValueError):
+            prod.main(base_args)
+        # the explicit synthetic opt-in works
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            rc = prod.main(base_args + ["--allow-synthetic-od"])
+        self.assertEqual(rc, 0)
+
+    def test_low4_cli_malformed_jsonl_line_clear_error(self):
+        rows, od_rows = make_small_dataset()
+        rows_path = self.tmp / "bad_rows.jsonl"
+        rows_path.write_text(json.dumps(rows[0]) + "\n{not json\n")
+        od_path = self.tmp / "od.jsonl"
+        od_path.write_text("".join(json.dumps(r) + "\n" for r in od_rows))
+        src = hashlib.sha256(rows_path.read_bytes()).hexdigest()
+        with self.assertRaises(ValueError) as ctx:
+            prod.main(["--rows-jsonl", str(rows_path), "--od-jsonl", str(od_path),
+                       "--source-sha256", src, "--out-dir", str(self.out_dir("bad")),
+                       "--no-require-ignored", "--allow-synthetic-od"])
+        self.assertIn("line 2", str(ctx.exception))
+
+    def test_low2_none_group_rows_not_collapsed(self):
+        row_a = make_ext_row(920)
+        row_a["group_id"] = None
+        row_b = make_ext_row(921)
+        row_b["group_id"] = None
+        ka = prod.db.decisionbank_key_fn(row_a)
+        kb = prod.db.decisionbank_key_fn(row_b)
+        self.assertIsNone(ka["group"])
+        self.assertIsNone(kb["group"])
+        od_rows = [make_od_row(500 + k) for k in range(4)]
+        _, details = prod.external._audit_details(
+            [row_a, row_b], od_rows, component_cap=1.0,
+            external_key_fn=prod.db.decisionbank_key_fn)
+        uf = details["union_find"]
+        self.assertNotEqual(uf.find(0), uf.find(1))  # not collapsed into one group
+        # non-vacuous control: the stack's group_id-only split DOES collapse them
+        split_report = prod.db.compute_group_disjoint_split([row_a, row_b])
+        self.assertEqual(split_report["total_groups"], 1)
+
+    def test_manifest_disclosures_cap_shingle_od_side(self):
+        rows, od_rows = make_small_dataset()
+        short_od = make_od_row(
+            960, state_words=4, instr_words=2,
+            criteria={"odopa": wword(9600001) + " " + wword(9600002),
+                      "odopb": wword(9600003) + " " + wword(9600004)})
+        od_rows = od_rows + [short_od]
+        manifest = self.produce(rows, od_rows)
+        self.assertEqual(manifest["status"], "PASS")
+        audit = manifest["disjointness_audit"]
+        self.assertEqual(audit["shingle_width"], 12)
+        self.assertEqual(audit["shingle_token_filter"], "unicode-isalpha")
+        counter = audit["frozen_default_cap_counterfactual"]
+        self.assertEqual(counter["used_cap"], 1.0)
+        self.assertEqual(counter["frozen_cap"], 0.05)
+        self.assertEqual(counter["would_block_at_frozen_cap"],
+                         counter["biggest_component_rows"] > counter["frozen_cap_rows"])
+        self.assertIn("od_reference_canonical_sha256", manifest["source"])
+        self.assertFalse(manifest["source"]["od_reference_pin_verified"])  # rows mode
+        limits = manifest["supplementary_guards"]["known_limitations"]
+        self.assertEqual(limits["od_reference_rows_below_extended_threshold"], 1)
+        self.assertIn("residual_multi_edit_evasion", limits)
 
 
 # ---------------------------------------------------------------------------
@@ -1225,10 +1489,14 @@ class EndToEndTests(ProducerTestCase):
                 "--source-sha256", src,
                 "--out-dir", str(out),
                 "--no-require-ignored",
+                "--allow-synthetic-od",
             ])
         self.assertEqual(rc, 0)
         self.assertEqual(json.loads(buf.getvalue())["status"], "PASS")
         self.assertTrue((out / "manifest.json").exists())
+        # Synthetic opt-in is recorded, not silent.
+        written = json.loads((out / "manifest.json").read_text())
+        self.assertFalse(written["source"]["od_reference_pin_verified"])
 
     def test_cli_rejects_mismatched_source_pin(self):
         rows, od_rows = make_small_dataset()

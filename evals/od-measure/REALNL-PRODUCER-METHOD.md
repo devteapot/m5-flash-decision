@@ -75,10 +75,58 @@ raw/converted data commits. `training_authorized` remains `false`.
 
 ## Verified at commit time
 
-- `python3 -m unittest discover -s evals/od-measure -p 'test_*.py'`: 161 ran, OK
-  (85 base + 76 new producer tests).
+- `python3 -m unittest discover -s evals/od-measure -p 'test_*.py'`: 172 ran, OK
+  (85 base + 87 new producer tests).
 - `python3 -m unittest discover -s evals/od-adapter -p 'test_*.py'`: 109 ran,
   OK (8 cache skips) — matches base evidence, no regressions.
+
+## Reviewer-data 4f07d85 review response (seats/reviewer-data-4f07d85-review.md)
+
+Applicable findings closed in this producer, each with a regression test:
+
+- **MED-10 word-edit evasion** (reproduced by lead at 4f07d85): supplementary
+  fail-closed quarantine for rows with < 2× shingle width (24) stream isalpha
+  tokens, whole union-find component. Single-word-edit evasion is closed at all
+  lengths (streams < 24 quarantined; longer streams always retain an edit-free
+  12-window matching an otherwise-identical OD row). The regression test
+  reproduces lead's exact stack result (PASS, all 12 channels 0, insufficient 0,
+  quarantined 0, eligible 1) as a non-vacuous control, then asserts the producer
+  excludes the twin with ISSUES status — never a silent PASS. Residual
+  multi-edit evasion is disclosed in manifest `known_limitations`.
+- **MED-1 cap posture**: brief-mandated cap=1.0 kept with documentation; the
+  manifest now records the frozen 0.05 counterfactual (`would_block_at_frozen_cap`)
+  so the cap posture is verifiable from the artifact.
+- **MED-2 status precedence**: fail-closed by construction (default BLOCKED,
+  blocking overwrites); test proves BLOCKED wins over ISSUES-class conditions.
+- **MED-3/MED-4 null/duplicate validation**: the strict validator already
+  rejects null state/question/qtype, non-string ids (including int-vs-string
+  collisions), duplicate ids, and empty payloads; proof mismatches BLOCK. New
+  explicit tests with non-vacuous unguarded-converter controls.
+- **MED-5/MED-6 publish guards**: no-clobber, ignored-dir, atomic rename, and
+  pre-publish audit of manifest + detached record were already present; the CLI
+  now pins the OD reference to the in-code constant (overrides rejected;
+  explicit `--allow-synthetic-od` opt-in for tests, recorded in the manifest)
+  and refuses malformed JSONL lines with line-numbered errors.
+- **MED-7 raw target_origin keys**: values emitted only as blake2b-128 hashes
+  with SMALL_CELL=5 suppression; raw values never emitted.
+- **HIGH-1/HIGH-2 reproducible artifacts**: the manifest records code hashes of
+  every consumed module, canonical rows/OD-reference digests, the OD
+  pin-verified flag, output file SHA/bytes, and the detached audit record; a
+  determinism test proves byte-identical reproduction.
+- **LOW-2/4/5/9/12/13**: null group_ids never collapse in the producer path
+  (test with stack control); malformed lines refused with line numbers; status
+  default is fail-closed BLOCKED with an enum invariant test; mask overlap
+  documented in the exclusions note; shingle alpha-only filter disclosed;
+  OD-side short-row count disclosed in `known_limitations`.
+
+Out of this seat's scope (base-stack files owned by the lead/realnl-producer
+line, not modified here): the recorded-artifact claims in
+REALNL-DATA-RESULTS.json / REALNL-DATA-REPORT.md (HIGH-1, HIGH-2, MED-8,
+MED-9) and fixes inside decisionbank_pipeline.py / external_disjoint.py / the
+compat wrappers themselves (MED-1..MED-6 at their call sites, LOW-1/3/7/8/10/
+11/14/15). These do not propagate into this producer — its validator fronts the
+converter, and its status logic and publish discipline are independent — and
+the inherited residuals are disclosed in the manifest as listed above.
 
 ## Baseline-shape finding (lead facts: biggest=27085, quarantined=2117,
 ## insufficient=54, blocking=0)

@@ -50,7 +50,12 @@ Pipeline (all in memory until atomic publication):
    co-assignment keeps whole components intact. Any blocking_match_rows>0 or
    cap excess is BLOCKED with no output. The final member set is
    details["eligible"] intersected with the feasibility mask; every
-   exclusion count is reported.
+   exclusion count is reported. On top of the stack mask, a supplementary
+   fail-closed guard (reviewer-data MED-10, reproduced by lead) quarantines
+   the whole component of any row whose concatenated A1 stream has fewer than
+   2x the shingle width isalpha tokens — the band where a single word edit
+   evades every fixed-width 12-gram window — counted separately and never
+   silently passed.
 
 4. Component-intact final splits (brief item 4). Only feasible eligible
    members are assigned, by whole details["union_find"] roots, using
@@ -152,6 +157,17 @@ COMPONENT_CAP_DOC = (
     "components intact across splits. Any blocking_match_rows>0 or cap excess "
     "is BLOCKED with no output."
 )
+
+# Producer-side supplementary fail-closed guard (reviewer-data MED-10). The
+# stack's insufficient-evidence threshold (< VERBATIM_SHINGLE_TOKENS stream
+# isalpha tokens) leaves the 12..23-token band unvetted by the fixed-width
+# 12-gram shingle channels: with L stream tokens there are L-11 windows and a
+# single word edit sits inside up to 12 of them, so one edit evades every
+# window exactly when L-11 <= 12 (L <= 23). Quarantine any row whose
+# concatenated A1 stream has fewer than 2x the shingle width isalpha tokens
+# (whole union-find component, mirroring the stack's insufficient-evidence
+# semantics), counted separately in the manifest.
+EXTENDED_INSUFFICIENT_ALPHA = 2 * measure.VERBATIM_SHINGLE_TOKENS
 
 CHANNEL_SEPARATION_DOC = (
     "Raw state/question/source guard texts are consumed ONLY inside the "
@@ -259,6 +275,36 @@ def _format_side_length(item):
     for opt in format_mod.options(item["question"]):
         n += len(format_mod.tokenize(opt["description"])) + 1
     return n + 1
+
+
+def _stream_alpha_count(converted):
+    """Isalpha token count of the concatenated A1 content stream; mirrors
+    external_disjoint._keys_from_parts exactly (same parts, same tokenizer)."""
+    stream = "\n".join([converted["state_text"], converted["instructions"],
+                        *converted["option_lines"]])
+    return sum(1 for token in measure.tokenize(stream) if token.isalpha())
+
+
+def _od_stream_alpha_count(row):
+    """Same stream alpha count for an OD-schema reference row (row_parts)."""
+    state, instructions, option_lines, _ = measure.row_parts(row)
+    stream = "\n".join([state, instructions, *option_lines])
+    return sum(1 for token in measure.tokenize(stream) if token.isalpha())
+
+
+def supplementary_quarantine(deduped, details):
+    """Producer-side MED-10 guard. Returns (extended_short, newly_quarantined,
+    newly_quarantined_roots): rows below EXTENDED_INSUFFICIENT_ALPHA stream
+    isalpha tokens, the stack-eligible rows removed by quarantining their
+    whole union-find component, and those components."""
+    union_find = details["union_find"]
+    extended_short = {i for i, entry in enumerate(deduped)
+                      if _stream_alpha_count(entry["converted"]) < EXTENDED_INSUFFICIENT_ALPHA}
+    extended_roots = {union_find.find(i) for i in extended_short}
+    stack_eligible = set(details["eligible"])
+    newly = {i for i in stack_eligible if union_find.find(i) in extended_roots}
+    newly_roots = {union_find.find(i) for i in newly}
+    return extended_short, newly, newly_roots
 
 
 def validate_and_convert(row, index):
@@ -517,7 +563,26 @@ def plan_training_set(rows, od_rows, *, source_sha256,
             component_cap_exceeded=audit_report["component_cap_exceeded"],
             direct_match_rows=audit_report["direct_match_rows"])
 
-    eligible = set(details["eligible"])
+    # Producer-side supplementary fail-closed guard (reviewer-data MED-10,
+    # reproduced by lead at 4f07d85): the stack audit alone returns PASS with
+    # zero matches for a one-word-edit near-duplicate in a short row. Rows
+    # below EXTENDED_INSUFFICIENT_ALPHA stream isalpha tokens cannot be fully
+    # vetted by the fixed-width shingle channels; their whole component is
+    # quarantined on top of the stack mask.
+    stack_eligible = set(details["eligible"])
+    extended_short, newly_quarantined, newly_roots = supplementary_quarantine(
+        deduped, details)
+    eligible = stack_eligible - newly_quarantined
+    supplementary_guard = {
+        "extended_insufficient_alpha_threshold": EXTENDED_INSUFFICIENT_ALPHA,
+        "extended_short_rows": len(extended_short),
+        "newly_quarantined_rows": len(newly_quarantined),
+        "newly_quarantined_components": len(newly_roots),
+        "rationale": ("reviewer-data MED-10: a single word edit evades every "
+                      "fixed-width 12-gram window exactly when the stream has "
+                      "<= 23 isalpha tokens; fail-closed whole-component "
+                      "quarantine below 2x the shingle width"),
+    }
     members = [i for i in range(len(deduped)) if i in eligible and i in feasible]
     if not members:
         raise ProducerBlocked("no_feasible_eligible_rows")
@@ -579,6 +644,7 @@ def plan_training_set(rows, od_rows, *, source_sha256,
         "leaks": leaks,
         "informational": informational,
         "component_stats": component_stats,
+        "supplementary_guard": supplementary_guard,
         "invalid_reasons": dict(invalid_reasons),
         "duplicates_removed": duplicates_removed,
         "feasibility_reasons": dict(feasibility_reasons),
@@ -726,12 +792,19 @@ def produce_training_set(rows, od_rows, *, source_sha256, out_dir,
     details = plan["details"]
 
     # Status is fixed before the manifest bytes are hashed and audited, so the
-    # published manifest carries the final verdict.
-    manifest["status"] = ("ISSUES" if audit_report["status"] == "REVIEW_REQUIRED"
-                          else "PASS")
+    # published manifest carries the final verdict. Precedence is fail-closed:
+    # BLOCKED (any blocking condition) > ISSUES (non-blocking review flags) >
+    # PASS; no exclusion count can mask a blocking condition (reviewer-data
+    # MED-2 analog — proven by test_status_precedence_blocked_over_issues).
+    review_required = (audit_report["status"] == "REVIEW_REQUIRED"
+                       or plan["supplementary_guard"]["newly_quarantined_rows"] > 0)
+    manifest["status"] = "ISSUES" if review_required else "PASS"
     manifest["blocking_reasons"] = []
 
     manifest["canonical_rows_sha256"] = _canonical_rows_sha256(rows)
+    manifest["source"]["od_reference_canonical_sha256"] = _canonical_rows_sha256(od_rows)
+    manifest["source"]["od_reference_pin_verified"] = bool(
+        od_source_path is not None and od_source_sha256 == db.OD_JSONL_SHA256)
     manifest["validation"] = {
         "contract": (
             "state string; state_is_json consistent bool (true: parseable JSON, "
@@ -795,20 +868,65 @@ def produce_training_set(rows, od_rows, *, source_sha256, out_dir,
         "insufficient_evidence_rows": audit_report["insufficient_evidence_rows"],
         "quarantined_rows": audit_report["quarantined_rows"],
         "eligible_rows": plan["eligible_count"],
+        "shingle_width": audit_report["shingle_width"],
+        "shingle_token_filter": audit_report["shingle_token_filter"],
+        "frozen_default_cap_counterfactual": {
+            "frozen_cap": measure.COMPONENT_CAP,
+            "frozen_cap_rows": measure.COMPONENT_CAP * audit_report["external_rows"],
+            "biggest_component_rows": audit_report["biggest_component_rows"],
+            "would_block_at_frozen_cap": bool(
+                audit_report["biggest_component_rows"]
+                > measure.COMPONENT_CAP * audit_report["external_rows"]),
+            "used_cap": plan["component_cap"],
+            "note": ("the brief mandates component_cap=1.0 with documentation; "
+                     "the frozen 0.05 counterfactual is recorded so the cap "
+                     "posture is verifiable from this manifest (reviewer-data "
+                     "MED-1 / HIGH-1 cap evidence)"),
+        },
     }
     manifest["exclusions"] = {
         "invalid_rows": sum(plan["invalid_reasons"].values()),
         "duplicate_rows": plan["duplicates_removed"],
         "quarantined_rows": len(deduped) - plan["eligible_count"],
+        "supplementary_quarantined_rows": plan["supplementary_guard"]["newly_quarantined_rows"],
         "k_over_max": plan["feasibility_reasons"].get("k_over_max", 0),
         "over_t": plan["feasibility_reasons"].get("over_t", 0),
         "role_guard_reject": plan["feasibility_reasons"].get("role_guard_reject", 0),
         "final_members": len(members),
-        "note": ("per-mask counts over the deduped strict-valid set; quarantine and "
-                 "feasibility masks are independent, so a row can appear in both; "
-                 "final members = eligible intersect feasible"),
+        "note": ("per-mask counts over the deduped strict-valid set; quarantine "
+                 "(stack + supplementary), feasibility masks are independent, so "
+                 "a row can appear in several counts; final members = eligible "
+                 "intersect feasible (reviewer-data LOW-9 overlap disclosure)"),
     }
     manifest["channel_separation"] = CHANNEL_SEPARATION_DOC
+
+    od_short_rows = sum(1 for row in od_rows
+                        if _od_stream_alpha_count(row) < EXTENDED_INSUFFICIENT_ALPHA)
+    manifest["supplementary_guards"] = {
+        "extended_insufficient_evidence": plan["supplementary_guard"],
+        "known_limitations": {
+            "residual_multi_edit_evasion": (
+                "rows with >= %d stream isalpha tokens can still evade the "
+                "fixed-width %d-gram shingle channels when multiple edits are "
+                "spaced so that every window contains an edit (inherent to "
+                "fixed-width verbatim shingling; reviewer-data MED-10 "
+                "addendum); single-word-edit evasion is closed at all "
+                "lengths: streams < %d tokens are quarantined, and longer "
+                "streams always retain an edit-free %d-window that matches an "
+                "otherwise-identical OD row" % (
+                    EXTENDED_INSUFFICIENT_ALPHA, measure.VERBATIM_SHINGLE_TOKENS,
+                    EXTENDED_INSUFFICIENT_ALPHA, measure.VERBATIM_SHINGLE_TOKENS)),
+            "od_side_short_rows": (
+                "the stack computes insufficient_evidence over external rows "
+                "only; OD reference rows below the extended threshold leave "
+                "both shingle channels vacuous on the OD side for those rows "
+                "(reviewer-data LOW-13)"),
+            "od_reference_rows_below_extended_threshold": od_short_rows,
+            "shingle_token_filter": (
+                "unicode-isalpha only; non-alpha verbatim overlap is invisible "
+                "to shingle channels (reviewer-data LOW-12)"),
+        },
+    }
 
     split = plan["split"]
     roots = split["roots"]
@@ -845,8 +963,19 @@ def produce_training_set(rows, od_rows, *, source_sha256, out_dir,
     }
 
     member_entries = [deduped[i] for i in members]
-    target_origin_counts = Counter(
-        str(entry["row"].get("target_origin", "unknown")) for entry in member_entries)
+    # reviewer-data MED-7: target_origin is free text; never emit raw values as
+    # dict keys. Emit blake2b-128 hashes only, with small-cell suppression
+    # (measure.SMALL_CELL convention) so low-count values are not emitted at all.
+    origin_counts = Counter()
+    for entry in member_entries:
+        value = entry["row"].get("target_origin")
+        origin_counts[value if isinstance(value, str) else "unknown"] += 1
+    small_cell = measure.SMALL_CELL
+    hashed_origins = {}
+    for value, count in origin_counts.items():
+        if count >= small_cell:
+            key = measure.h128(value)
+            hashed_origins[key] = hashed_origins.get(key, 0) + count
     label_eq = 0
     label_ne = 0
     for entry in member_entries:
@@ -856,7 +985,13 @@ def produce_training_set(rows, od_rows, *, source_sha256, out_dir,
         else:
             label_ne += 1
     manifest["targets"] = {
-        "target_origin_counts": dict(sorted(target_origin_counts.items())),
+        "target_origin_counts_sha128": hashed_origins,
+        "target_origin_raw_values_emitted": False,
+        "target_origin_small_cell_suppressed": {
+            "small_cell": small_cell,
+            "suppressed_origins": sum(1 for c in origin_counts.values() if c < small_cell),
+            "suppressed_rows": sum(c for c in origin_counts.values() if c < small_cell),
+        },
         "label_eq_target_argmax": label_eq,
         "label_ne_target_argmax": label_ne,
         "argmax_tie_rule": "first max index wins",
@@ -1001,8 +1136,7 @@ def produce_training_set(rows, od_rows, *, source_sha256, out_dir,
         if not published:
             shutil.rmtree(staging, ignore_errors=True)
 
-    manifest["status"] = ("ISSUES" if audit_report["status"] == "REVIEW_REQUIRED"
-                          else "PASS")
+    manifest["status"] = "ISSUES" if review_required else "PASS"
     manifest["manifest_sha256"] = hashlib.sha256(manifest_bytes).hexdigest()
     manifest["aggregate_output_audit"] = audit
     manifest["output_dir"] = str(out_dir)
@@ -1013,14 +1147,21 @@ def produce_training_set(rows, od_rows, *, source_sha256, out_dir,
 # CLI (lead-run only; never executed against real data in tests)
 # ---------------------------------------------------------------------------
 def _read_jsonl(path):
+    """Fail-closed JSONL reader: any malformed line refuses the whole input
+    with a clear line-numbered error (reviewer-data LOW-4 analog)."""
     rows = []
     with open(path, "r", encoding="utf-8") as handle:
         for line_number, line in enumerate(handle, start=1):
             if not line.strip():
                 continue
-            value = json.loads(line)
+            try:
+                value = json.loads(line)
+            except json.JSONDecodeError as exc:
+                raise ValueError(
+                    "malformed JSONL line %d in %s: %s" % (line_number, path, exc))
             if not isinstance(value, dict):
-                raise ValueError(f"JSONL row {line_number} is not an object")
+                raise ValueError(
+                    "JSONL line %d in %s is not an object" % (line_number, path))
             rows.append(value)
     return rows
 
@@ -1032,7 +1173,11 @@ def main(argv=None):
     parser.add_argument("--od-jsonl", required=True,
                         help="pinned OD reference JSONL (ignored storage)")
     parser.add_argument("--od-sha256", default=None,
-                        help="verify the OD JSONL SHA-256 and audit via source_path mode")
+                        help="OD jsonl SHA-256; must equal the pinned constant "
+                             "(overrides rejected, reviewer-data MED-6 analog)")
+    parser.add_argument("--allow-synthetic-od", action="store_true",
+                        help="explicit opt-in to skip pinned OD verification "
+                             "(synthetic tests only; recorded in the manifest)")
     parser.add_argument("--source-sha256", required=True,
                         help="64-hex pin; must equal the SHA-256 of --rows-jsonl")
     parser.add_argument("--out-dir", required=True,
@@ -1049,12 +1194,21 @@ def main(argv=None):
             f"--source-sha256 does not match --rows-jsonl: {actual_rows_sha}")
     rows = _read_jsonl(rows_path)
     od_rows = _read_jsonl(args.od_jsonl)
-    od_source_path = None
-    od_source_sha256 = None
-    if args.od_sha256:
-        expanded.verify_file_sha256(args.od_jsonl, args.od_sha256)
+    if args.allow_synthetic_od:
+        # Explicit synthetic opt-in: no pin verification, rows-mode audit.
+        od_source_path = None
+        od_source_sha256 = None
+    else:
+        # reviewer-data MED-6 analog: the OD reference is pinned to the
+        # in-code constant; CLI overrides are rejected, and the file is always
+        # verified against the pin before use.
+        if args.od_sha256 is not None and args.od_sha256 != db.OD_JSONL_SHA256:
+            raise ValueError(
+                "OD reference is pinned: --od-sha256 must equal %s (or pass "
+                "--allow-synthetic-od for synthetic tests)" % db.OD_JSONL_SHA256)
+        expanded.verify_file_sha256(args.od_jsonl, db.OD_JSONL_SHA256)
         od_source_path = args.od_jsonl
-        od_source_sha256 = args.od_sha256
+        od_source_sha256 = db.OD_JSONL_SHA256
     manifest = produce_training_set(
         rows, od_rows, source_sha256=args.source_sha256, out_dir=args.out_dir,
         vocab_target=args.vocab_target, max_seq_len=args.max_seq_len,
