@@ -1,0 +1,571 @@
+diff --git a/evals/od-adapter/format.py b/evals/od-adapter/format.py
+index 3f178ea..b66785e 100644
+--- a/evals/od-adapter/format.py
++++ b/evals/od-adapter/format.py
+@@ -87,12 +87,41 @@ SEP_ID = 3
+ DECIDE_ID = 4
+ SPECIAL_TOKENS = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[DECIDE]"]
+ K_MAX = 8
++# Model-side cap for the readout head width: src/model.h kOptionPoolMaxK = 16
++# (CudaModel::init fail-closed guard, src/model.cu "k_max > 16 exceeds the
++# option-pool shared-span capacity"). k_max above this cap cannot be trained
++# or evaluated by the current model, so the format layer rejects it too.
++K_MAX_MODEL_CAP = 16
+ UINT16_VOCAB_MAX = 65536
+ MAX_SEQ_LEN_LIMIT = 65535
+ P1_TRUNCATION_SIDE = "prefix"
+-OPTION_ROLE_TOKENS = ("option", ":", "-", ".",
+-                      *(str(k) for k in range(1, K_MAX + 1)))
+-OPTION_NUMBER_TOKENS = frozenset(str(k) for k in range(1, K_MAX + 1))
++
++
++def _checked_k_max(k_max: int) -> int:
++    """Fail closed unless k_max is an int within the model readout capacity."""
++    if (isinstance(k_max, bool) or not isinstance(k_max, int)
++            or not (1 <= k_max <= K_MAX_MODEL_CAP)):
++        raise ValueError(
++            f"k_max {k_max!r} outside [1, {K_MAX_MODEL_CAP}] "
++            "(model cap: src/model.h kOptionPoolMaxK)")
++    return k_max
++
++
++def option_role_tokens(k_max: int) -> tuple[str, ...]:
++    """Vocab tokens a k_max-wide readout head requires (option numbers 1..k_max)."""
++    k_max = _checked_k_max(k_max)
++    return ("option", ":", "-", ".",
++            *(str(k) for k in range(1, k_max + 1)))
++
++
++def option_number_tokens(k_max: int) -> frozenset:
++    """Option-number tokens for a k_max-wide readout head."""
++    k_max = _checked_k_max(k_max)
++    return frozenset(str(k) for k in range(1, k_max + 1))
++
++
++OPTION_ROLE_TOKENS = option_role_tokens(K_MAX)
++OPTION_NUMBER_TOKENS = option_number_tokens(K_MAX)
+ _ASCII_NUMERIC_RE = re.compile(r"[0-9]+")
+ 
+ # Reuse the generator-owned contract without adding its NumPy dependency to the
+@@ -301,14 +330,15 @@ def validate_verbatim_option_lines(item: dict, vocab: dict[str, int],
+ 
+ def a1_option_spans(item: dict, ids: list[int], valid_len: int,
+                     vocab: dict[str, int], roles: dict,
+-                    *, truncate_state: bool = False) -> list[dict]:
++                    *, truncate_state: bool = False,
++                    k_max: int = K_MAX) -> list[dict]:
+     """Return exact option ID/description spans using the existing role contract.
+ 
+     Span positions come from pinned options(), never a first-colon scan or a
+     normalized/disjointness key. Hashes cover exact UTF-8 text and emitted
+     uint16 IDs; callers must reduce them to aggregates before publication.
+     """
+-    validate_option_roles(roles, vocab)
++    validate_option_roles(roles, vocab, k_max)
+     validate_verbatim_option_lines(
+         item, vocab, ids, valid_len, truncate_state=truncate_state)
+     instruction_ids = _text_token_ids(
+@@ -361,19 +391,21 @@ def a1_option_spans(item: dict, ids: list[int], valid_len: int,
+     return spans
+ 
+ 
+-def validate_a1_state_for_option_roles(item: dict) -> None:
++def validate_a1_state_for_option_roles(item: dict, *,
++                                        k_max: int = K_MAX) -> None:
+     """Reject pre-SEP header candidates instead of risking silent pooled activation.
+ 
+     Role-complete producers call this before writing output. Plain prose and all
+     text after the first SEP retain the ordinary A1 [DECIDE] fallback path.
+     """
++    number_tokens = option_number_tokens(k_max)
+     tokens = tokenize(state_text(item["state"]))
+     for index, token in enumerate(tokens):
+         if token != "option":
+             continue
+         next_token = tokens[index + 1] if index + 1 < len(tokens) else None
+         after_next = tokens[index + 2] if index + 2 < len(tokens) else None
+-        candidate = (next_token == ":" or next_token in OPTION_NUMBER_TOKENS
++        candidate = (next_token == ":" or next_token in number_tokens
+                      or after_next == ":")
+         if candidate:
+             raise ValueError(
+@@ -390,23 +422,25 @@ def build_split(items: list[dict], vocab: dict[str, int], max_seq_len: int,
+                 validate_k_bounds: bool = False,
+                 p1_truncation: bool = False,
+                 validate_verbatim: bool | None = None,
+-                emit_format_report: bool = False) -> dict:
++                emit_format_report: bool = False,
++                k_max: int = K_MAX) -> dict:
+     """Build binary format files for one split. Returns meta dict.
+ 
+     Legacy defaults preserve the historical bytes and fail-closed overflow.
+     Role-complete producers (`validate_k_bounds=True`) also validate exact
+     verbatim option spans unless explicitly overridden. P1 and aggregate
+     reporting are separate opt-ins; no report contains raw text, row IDs, or
+-    token strings.
++    token strings. k_max widens the readout row width (default 8 preserves
++    legacy bytes; cap 16 per src/model.h kOptionPoolMaxK).
+     """
++    k_max = _checked_k_max(k_max)
+     if validate_verbatim is None:
+         validate_verbatim = validate_k_bounds
+-    roles = build_option_roles(vocab) if validate_verbatim else None
++    roles = build_option_roles(vocab, k_max) if validate_verbatim else None
+     out = Path(out_dir)
+     out.mkdir(parents=True, exist_ok=True)
+ 
+     n = len(items)
+-    k_max = K_MAX  # model readout head width
+     tokens = []
+     lens = []
+     ks = []
+@@ -428,7 +462,7 @@ def build_split(items: list[dict], vocab: dict[str, int], max_seq_len: int,
+ 
+     for idx, item in enumerate(items):
+         if validate_k_bounds:
+-            validate_a1_state_for_option_roles(item)
++            validate_a1_state_for_option_roles(item, k_max=k_max)
+         if p1_truncation or validate_verbatim or emit_format_report:
+             ids, valid_len, stats = format_a1_tokens_stats(
+                 item, vocab, max_seq_len, truncate_state=p1_truncation)
+@@ -441,7 +475,7 @@ def build_split(items: list[dict], vocab: dict[str, int], max_seq_len: int,
+         if validate_verbatim:
+             spans = a1_option_spans(
+                 item, ids, valid_len, vocab, roles,
+-                truncate_state=p1_truncation)
++                truncate_state=p1_truncation, k_max=k_max)
+             report["verbatim_rows_validated"] += 1
+             report["verbatim_option_spans"] += len(spans)
+             for span in spans:
+@@ -457,7 +491,7 @@ def build_split(items: list[dict], vocab: dict[str, int], max_seq_len: int,
+             )
+         ks.append(k)
+ 
+-        # Target distribution (K_MAX floats, zero-padded beyond K)
++        # Target distribution (k_max floats, zero-padded beyond K)
+         if targets is not None:
+             t = list(targets[idx]) + [0.0] * (k_max - len(targets[idx]))
+         else:
+@@ -504,12 +538,14 @@ def build_split(items: list[dict], vocab: dict[str, int], max_seq_len: int,
+ 
+ 
+ def build_vocab(items: list[dict], extra_specials: list[str] | None = None,
+-                include_option_roles: bool = False) -> dict[str, int]:
++                include_option_roles: bool = False,
++                k_max: int = K_MAX) -> dict[str, int]:
+     """Build a vocab from items' text content. Special tokens get IDs 0-4.
+ 
+     The default preserves the legacy vocab. Opt-in role emission appends missing
+     role tokens in fixed order after content and extra specials without remapping
+-    existing IDs.
++    existing IDs. k_max widens the required option-number token set (default 8
++    preserves legacy bytes; 16 unlocks K>8 rows pending model capacity).
+     """
+     vocab = {tok: i for i, tok in enumerate(SPECIAL_TOKENS)}
+     next_id = len(SPECIAL_TOKENS)
+@@ -533,7 +569,7 @@ def build_vocab(items: list[dict], extra_specials: list[str] | None = None,
+             next_id += 1
+ 
+     if include_option_roles:
+-        for tok in OPTION_ROLE_TOKENS:
++        for tok in option_role_tokens(k_max):
+             if tok not in vocab:
+                 vocab[tok] = next_id
+                 next_id += 1
+@@ -585,11 +621,12 @@ def _validate_od_vocab(vocab: dict[str, int]) -> None:
+         raise ValueError("OD vocab exceeds the uint16 token interface")
+ 
+ 
+-def complete_option_roles_vocab(vocab: dict[str, int]) -> dict[str, int]:
++def complete_option_roles_vocab(vocab: dict[str, int],
++                                k_max: int = K_MAX) -> dict[str, int]:
+     """Reuse a compatible supplied vocab or append only missing role tokens."""
+     _validate_od_vocab(vocab)
+     completed = dict(vocab)
+-    for token in OPTION_ROLE_TOKENS:
++    for token in option_role_tokens(k_max):
+         if token in completed:
+             continue
+         if len(completed) >= UINT16_VOCAB_MAX:
+@@ -845,6 +882,7 @@ def build_metadata(split_meta: dict, vocab: dict[str, int],
+     """Add complete root and generator-compatible role metadata to split stats."""
+     if not isinstance(split_meta, dict):
+         raise ValueError("OD split metadata must be an object")
++    k_max = _checked_k_max(k_max)
+     _validate_od_vocab(vocab)
+     meta = dict(split_meta)
+     meta.update({
+@@ -864,6 +902,7 @@ def build_metadata(split_meta: dict, vocab: dict[str, int],
+ def _main_new_mode(args: argparse.Namespace, items: list[dict]) -> int:
+     """Safe opt-in expansion/P1 path; legacy main remains byte-compatible."""
+     require_structured = getattr(args, "require_structured_manifest", False)
++    k_max = _checked_k_max(getattr(args, "k_max", K_MAX))
+     if not (1 <= args.max_seq_len <= MAX_SEQ_LEN_LIMIT):
+         raise ValueError(f"invalid --max-seq-len {args.max_seq_len}")
+     items_sha256 = hashlib.sha256(Path(args.items).read_bytes()).hexdigest()
+@@ -875,7 +914,7 @@ def _main_new_mode(args: argparse.Namespace, items: list[dict]) -> int:
+         base_vocab_bytes = _vocab_json_bytes(base_vocab)
+     else:
+         base_vocab = build_vocab(
+-            items, include_option_roles=args.emit_option_roles)
++            items, include_option_roles=args.emit_option_roles, k_max=k_max)
+         base_vocab_bytes = _vocab_json_bytes(base_vocab)
+ 
+     vocab = dict(base_vocab)
+@@ -916,8 +955,8 @@ def _main_new_mode(args: argparse.Namespace, items: list[dict]) -> int:
+     roles = None
+     if args.emit_option_roles:
+         # Contract order: supplied vocab -> ranked expansion -> missing roles.
+-        vocab = complete_option_roles_vocab(vocab)
+-        roles = build_option_roles(vocab)
++        vocab = complete_option_roles_vocab(vocab, k_max)
++        roles = build_option_roles(vocab, k_max)
+     coverage = None
+     supplied_coverage = None
+     if counts is not None:
+@@ -949,13 +988,14 @@ def _main_new_mode(args: argparse.Namespace, items: list[dict]) -> int:
+         p1_truncation=args.p1_truncate,
+         validate_verbatim=args.emit_option_roles,
+         emit_format_report=True,
++        k_max=k_max,
+     )
+     split_report = meta.pop("format_report")
+     if roles is not None:
+-        meta = build_metadata(meta, vocab, roles=roles)
++        meta = build_metadata(meta, vocab, k_max=k_max, roles=roles)
+     else:
+         meta["vocab_size"] = len(vocab)
+-        meta["k_max"] = K_MAX
++        meta["k_max"] = k_max
+         meta["pad_id"] = PAD_ID
+         meta["decide_id"] = DECIDE_ID
+ 
+@@ -1019,6 +1059,10 @@ def main() -> int:
+                               "zero-OOV verification (real-OD gate)"))
+     parser.add_argument("--p1-truncate", action="store_true",
+                         help="keep state prefix; preserve instructions/options/specials")
++    parser.add_argument("--k-max", type=int, default=K_MAX,
++                        help=("readout head width / target row width "
++                              f"(default {K_MAX}; cap {K_MAX_MODEL_CAP} per "
++                              "src/model.h kOptionPoolMaxK; 16 unlocks K>8 rows)"))
+     args = parser.parse_args()
+     if args.expand_counts is not None and not args.expand_counts.strip():
+         parser.error("--expand-counts must not be empty")
+@@ -1044,6 +1088,7 @@ def main() -> int:
+     if new_mode:
+         return _main_new_mode(args, items)
+ 
++    k_max = _checked_k_max(args.k_max)
+     if args.vocab:
+         if args.emit_option_roles:
+             vocab = load_vocab_json(args.vocab)
+@@ -1052,7 +1097,8 @@ def main() -> int:
+             with open(args.vocab) as f:
+                 vocab = json.load(f)
+     else:
+-        vocab = build_vocab(items, include_option_roles=args.emit_option_roles)
++        vocab = build_vocab(items, include_option_roles=args.emit_option_roles,
++                            k_max=k_max)
+         if not args.emit_option_roles:
+             # Legacy default: this write occurs before build_split creates out.
+             with open(Path(args.out) / "vocab.json", "w") as f:
+@@ -1061,22 +1107,23 @@ def main() -> int:
+     if args.emit_option_roles:
+         if not (1 <= args.max_seq_len <= MAX_SEQ_LEN_LIMIT):
+             raise ValueError(f"invalid --max-seq-len {args.max_seq_len}")
+-        vocab = complete_option_roles_vocab(vocab)
+-        roles = build_option_roles(vocab)
++        vocab = complete_option_roles_vocab(vocab, k_max)
++        roles = build_option_roles(vocab, k_max)
+         for item in items:
+-            validate_a1_state_for_option_roles(item)
++            validate_a1_state_for_option_roles(item, k_max=k_max)
+         meta = build_split(items, vocab, args.max_seq_len, args.split, args.out,
+-                           validate_k_bounds=True)
+-        meta = build_metadata(meta, vocab, roles=roles)
++                           validate_k_bounds=True, k_max=k_max)
++        meta = build_metadata(meta, vocab, k_max=k_max, roles=roles)
+         with open(Path(args.out) / "vocab.json", "w", encoding="utf-8") as f:
+             # Raw UTF-8 keeps token spellings aligned with the minimal C++ JSON
+             # parser, which replaces non-ASCII \u escapes with '?'.
+             json.dump(vocab, f, ensure_ascii=False)
+     else:
+         # Keep the legacy metadata fields, insertion order, and K behavior.
+-        meta = build_split(items, vocab, args.max_seq_len, args.split, args.out)
++        meta = build_split(items, vocab, args.max_seq_len, args.split, args.out,
++                           k_max=k_max)
+         meta["vocab_size"] = len(vocab)
+-        meta["k_max"] = 8
++        meta["k_max"] = k_max
+         meta["pad_id"] = PAD_ID
+         meta["decide_id"] = DECIDE_ID
+ 
+diff --git a/evals/od-adapter/test_kmax16.py b/evals/od-adapter/test_kmax16.py
+new file mode 100644
+index 0000000..564057d
+--- /dev/null
++++ b/evals/od-adapter/test_kmax16.py
+@@ -0,0 +1,263 @@
++#!/usr/bin/env python3
++"""
++evals/od-adapter/test_kmax16.py — k_max16 readout-head format contract tests.
++
++Pod-arch arm B (k_max16 readout head to unlock K>8 rows). SYNTHETIC items
++only; no OD rows, IDs, or text. Verifies the default-preserving k_max
++parameterization of format.py:
++  - default k_max=8 is byte-identical to explicit k_max=8 (legacy preserved)
++  - k_max=16 packs build: meta k_max=16, target row width 16, K=16 accepted
++  - fail-closed: K=17 rows rejected at k_max=16; k_max outside [1,16] rejected
++    (model cap src/model.h kOptionPoolMaxK=16, src/model.cu init guard)
++  - vocab contract: role tokens "1".."16" required/appended at k_max=16;
++    build_option_roles(vocab, 16) fails closed when "16" is missing
++  - CLI --k-max 16 end-to-end on a synthetic items file
++
++Run: python3 evals/od-adapter/test_kmax16.py
++"""
++
++from __future__ import annotations
++
++import json
++import struct
++import subprocess
++import sys
++import tempfile
++import unittest
++from pathlib import Path
++
++sys.path.insert(0, str(Path(__file__).parent))
++from format import (  # noqa: E402
++    K_MAX, K_MAX_MODEL_CAP, _checked_k_max, build_metadata, build_option_roles,
++    build_split, build_vocab, complete_option_roles_vocab, option_number_tokens,
++    option_role_tokens, options,
++)
++
++FORMAT_PY = Path(__file__).with_name("format.py")
++
++
++def make_score_item(n_options: int, item_id: str = "syn-k16") -> dict:
++    """Synthetic score-type item with n_options levels (NOT real OD data)."""
++    criteria = [f"level {i}: synthetic criterion text {i}" for i in range(n_options)]
++    return {
++        "id": item_id,
++        "state": f"Synthetic state prose for {item_id}; no option headers here.",
++        "question": {
++            "type": "score",
++            "instructions": "Rate the synthetic task difficulty.",
++            "criteria": criteria,
++        },
++        "labels": [str(i) for i in range(n_options)],
++        "expected": "0",
++        "tier": "standard",
++    }
++
++
++def vocab_with_numbers(upto: int) -> dict[str, int]:
++    """Minimal valid OD vocab: specials 0-4 + content tokens + '1'..str(upto)."""
++    vocab = {"[PAD]": 0, "[UNK]": 1, "[CLS]": 2, "[SEP]": 3, "[DECIDE]": 4}
++    next_id = 5
++    for tok in ("Synthetic", "state", "prose", "for", "no", "option", "headers",
++                "here", "Rate", "the", "task", "difficulty", "level", ":",
++                "criterion", "text", "syn-k16", ".", ";"):
++        if tok not in vocab:
++            vocab[tok] = next_id
++            next_id += 1
++    for i in range(16):
++        tok = str(i)
++        if tok not in vocab:
++            vocab[tok] = next_id
++            next_id += 1
++    for k in range(1, upto + 1):
++        tok = str(k)
++        if tok not in vocab:
++            vocab[tok] = next_id
++            next_id += 1
++    # contiguous ids required by _validate_od_vocab
++    assert sorted(vocab.values()) == list(range(len(vocab)))
++    return vocab
++
++
++class CheckedKMaxTest(unittest.TestCase):
++    def test_cap_matches_model_header(self):
++        # src/model.h: inline constexpr int kOptionPoolMaxK = 16;
++        self.assertEqual(K_MAX_MODEL_CAP, 16)
++        self.assertEqual(K_MAX, 8)
++
++    def test_accepts_1_through_16(self):
++        for k in (1, 8, 9, 16):
++            self.assertEqual(_checked_k_max(k), k)
++
++    def test_rejects_out_of_range_and_non_int(self):
++        for bad in (0, -1, 17, 100, True, False, 8.0, "16", None):
++            with self.assertRaises(ValueError):
++                _checked_k_max(bad)
++
++    def test_option_number_tokens_scale(self):
++        self.assertEqual(option_number_tokens(8), frozenset(str(k) for k in range(1, 9)))
++        self.assertEqual(option_number_tokens(16), frozenset(str(k) for k in range(1, 17)))
++        self.assertIn("16", option_role_tokens(16))
++        self.assertNotIn("16", option_role_tokens(8))
++        with self.assertRaises(ValueError):
++            option_role_tokens(17)
++
++
++class VocabContractTest(unittest.TestCase):
++    def test_build_vocab_default8_vs_16(self):
++        items = [make_score_item(4)]
++        v8 = build_vocab(items, include_option_roles=True)          # default k_max=8
++        v8_explicit = build_vocab(items, include_option_roles=True, k_max=8)
++        self.assertEqual(v8, v8_explicit)                            # legacy identical
++        self.assertNotIn("16", v8)
++        v16 = build_vocab(items, include_option_roles=True, k_max=16)
++        for k in range(1, 17):
++            self.assertIn(str(k), v16)
++        # existing ids unchanged; only appends
++        for tok, vid in v8.items():
++            self.assertEqual(v16[tok], vid)
++
++    def test_complete_option_roles_vocab_appends_9_to_16(self):
++        base = vocab_with_numbers(8)
++        self.assertNotIn("16", base)
++        completed = complete_option_roles_vocab(base, 16)
++        for k in range(9, 17):
++            self.assertIn(str(k), completed)
++        for tok, vid in base.items():
++            self.assertEqual(completed[tok], vid)
++        # default remains 8-wide
++        completed8 = complete_option_roles_vocab(base)
++        self.assertNotIn("16", completed8)
++
++    def test_build_option_roles_fail_closed_on_missing_16(self):
++        vocab = vocab_with_numbers(8)  # has '1'..'15' but not '16'
++        # format.py wraps the generator's RuntimeError in ValueError (fail-closed)
++        with self.assertRaises(ValueError):
++            build_option_roles(vocab, 16)
++        roles = build_option_roles(vocab)  # default 8 still works
++        self.assertEqual(roles["option_number_ids"].get("8") is not None, True)
++        full = vocab_with_numbers(16)
++        roles16 = build_option_roles(full, 16)
++        self.assertIn("16", roles16["option_number_ids"])
++        self.assertEqual(roles16["option_number_values"][str(roles16["option_number_ids"]["16"])], 16)
++
++
++class BuildSplitKMaxTest(unittest.TestCase):
++    def _build(self, items, vocab, k_max=None, validate_k_bounds=True):
++        tmp = tempfile.TemporaryDirectory()
++        self.addCleanup(tmp.cleanup)
++        kwargs = dict(validate_k_bounds=validate_k_bounds)
++        if k_max is not None:
++            kwargs["k_max"] = k_max
++        meta = build_split(items, vocab, 1024, "val", tmp.name, **kwargs)
++        return meta, Path(tmp.name)
++
++    def test_default8_byte_identical_to_explicit8(self):
++        items = [make_score_item(4, "syn-a"), make_score_item(3, "syn-b")]
++        vocab = vocab_with_numbers(8)
++        meta_d, out_d = self._build(items, vocab, k_max=None)
++        meta_e, out_e = self._build(items, vocab, k_max=8)
++        for name in ("val_tokens.bin", "val_len.bin", "val_k.bin",
++                     "val_target.bin", "val_outcome.bin"):
++            self.assertEqual((out_d / name).read_bytes(), (out_e / name).read_bytes(),
++                             f"{name} differs between default and explicit k_max=8")
++        self.assertEqual(meta_d["k_max"] if "k_max" in meta_d else 8, 8)
++
++    def test_kmax16_accepts_k16_row_width_16(self):
++        items = [make_score_item(16)]
++        vocab = vocab_with_numbers(16)
++        meta, out = self._build(items, vocab, k_max=16)
++        self.assertEqual(len(options(items[0]["question"])), 16)
++        # target bin: 1 row x 16 float32
++        target_bytes = (out / "val_target.bin").read_bytes()
++        self.assertEqual(len(target_bytes), 16 * 4)
++        vals = struct.unpack("<16f", target_bytes)
++        self.assertAlmostEqual(sum(vals), 1.0, places=5)
++        self.assertAlmostEqual(vals[0], 1.0 / 16, places=5)
++        # k bin records K=16
++        k_bytes = (out / "val_k.bin").read_bytes()
++        self.assertEqual(struct.unpack("<i", k_bytes)[0], 16)
++
++    def test_kmax16_rejects_k17_row(self):
++        items = [make_score_item(17)]
++        vocab = vocab_with_numbers(16)
++        with self.assertRaises(ValueError):
++            self._build(items, vocab, k_max=16)
++
++    def test_kmax17_rejected_fail_closed(self):
++        items = [make_score_item(4)]
++        vocab = vocab_with_numbers(16)
++        with self.assertRaises(ValueError):
++            self._build(items, vocab, k_max=17)
++
++    def test_default8_still_rejects_k9_row(self):
++        # legacy behavior preserved: K>8 rows rejected at default width
++        items = [make_score_item(9)]
++        vocab = vocab_with_numbers(16)
++        with self.assertRaises(ValueError):
++            self._build(items, vocab, k_max=None)
++
++    def test_metadata_kmax16_roundtrip(self):
++        items = [make_score_item(16)]
++        vocab = vocab_with_numbers(16)
++        meta, _ = self._build(items, vocab, k_max=16)
++        roles = build_option_roles(vocab, 16)
++        full = build_metadata(meta, vocab, k_max=16, roles=roles)
++        self.assertEqual(full["k_max"], 16)
++        self.assertIn("16", full["option_roles"]["option_number_ids"])
++        with self.assertRaises(ValueError):
++            build_metadata(meta, vocab, k_max=17, roles=roles)
++
++
++class CliKMaxTest(unittest.TestCase):
++    def test_cli_kmax16_end_to_end(self):
++        with tempfile.TemporaryDirectory() as td:
++            td = Path(td)
++            items_path = td / "items.jsonl"
++            with open(items_path, "w") as f:
++                f.write(json.dumps(make_score_item(16)) + "\n")
++            out = td / "out"
++            proc = subprocess.run(
++                [sys.executable, str(FORMAT_PY), "--items", str(items_path),
++                 "--out", str(out), "--split", "val", "--k-max", "16",
++                 "--emit-option-roles"],
++                capture_output=True, text=True, timeout=120)
++            self.assertEqual(proc.returncode, 0, proc.stderr)
++            meta = json.loads((out / "meta.json").read_text())
++            self.assertEqual(meta["k_max"], 16)
++            self.assertIn("16", meta["option_roles"]["option_number_ids"])
++            target_bytes = (out / "val_target.bin").read_bytes()
++            self.assertEqual(len(target_bytes), 16 * 4)
++
++    def test_cli_kmax17_fails_closed(self):
++        with tempfile.TemporaryDirectory() as td:
++            td = Path(td)
++            items_path = td / "items.jsonl"
++            with open(items_path, "w") as f:
++                f.write(json.dumps(make_score_item(4)) + "\n")
++            proc = subprocess.run(
++                [sys.executable, str(FORMAT_PY), "--items", str(items_path),
++                 "--out", str(td / "out"), "--split", "val", "--k-max", "17"],
++                capture_output=True, text=True, timeout=120)
++            self.assertNotEqual(proc.returncode, 0)
++
++    def test_cli_default_kmax8_unchanged(self):
++        with tempfile.TemporaryDirectory() as td:
++            td = Path(td)
++            items_path = td / "items.jsonl"
++            with open(items_path, "w") as f:
++                f.write(json.dumps(make_score_item(4)) + "\n")
++            out = td / "out"
++            out.mkdir()  # legacy CLI writes vocab.json before build_split creates out
++            proc = subprocess.run(
++                [sys.executable, str(FORMAT_PY), "--items", str(items_path),
++                 "--out", str(out), "--split", "val"],
++                capture_output=True, text=True, timeout=120)
++            self.assertEqual(proc.returncode, 0, proc.stderr)
++            meta = json.loads((out / "meta.json").read_text())
++            self.assertEqual(meta["k_max"], 8)
++            # target row width = k_max (8), zero-padded beyond K=4
++            self.assertEqual(len((out / "val_target.bin").read_bytes()), 8 * 4)
++
++
++if __name__ == "__main__":
++    unittest.main()
