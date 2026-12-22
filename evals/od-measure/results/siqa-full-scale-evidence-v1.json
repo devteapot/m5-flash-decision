@@ -1,0 +1,365 @@
+{
+  "adaptation": {
+    "adapted_rows": 33410,
+    "input_rows": 33410,
+    "skip_reasons": {}
+  },
+  "aggregate_only": true,
+  "aggregate_output_audit": {
+    "artifacts": [
+      "manifest.json"
+    ],
+    "example_text_included": false,
+    "long_text_min_characters": 20,
+    "method": "Artifact text scanned against pinned raw JSONL lines, row/group IDs, dictionary keys and values, generated A1 option spans, and verbatim Unicode-isalpha token shingles; only aggregate match counts are emitted.",
+    "ok": true,
+    "raw_group_id_matches": 0,
+    "raw_item_id_matches": 0,
+    "raw_jsonl_row_matches": 0,
+    "raw_line_mode": "reserialized-legacy-rows",
+    "raw_long_text_matches": 0,
+    "raw_rows_included": false,
+    "rows_scanned": 2352,
+    "source_sha256_verified": false,
+    "verbatim_shingle_token_filter": "unicode-isalpha",
+    "verbatim_shingle_tokens": 12,
+    "verbatim_token_shingle_matches": 0
+  },
+  "code_hashes": {
+    "external_disjoint.py": "6898654d31d6aa36d54bb4d8089c68ab099c2bff8fe9653938e5f26c591eb447",
+    "external_source_adapters.py": "9c12894a0a6551c3e2e2e9dd50963345af09e2071b231572122447446bf8bd9c",
+    "realnl_training_producer.py": "2a40c4c09a342669133673f4a8a0df75376b1575f95fae3a37a2132ee6ae6da7",
+    "siqa_full_scale_probe.py": "a72455c3f1e2be06d536401880f3fdb5d1af91e5de217de32ab0000f6433fa0b"
+  },
+  "component_cap": 0.05,
+  "component_cap_frozen": true,
+  "decisionbank_k9_16_reference": {
+    "artifact": "/home/carlid/dev/m5-rig/wt/pod-corpora/evals/od-measure/results/kmax16-plan-evidence-v1.json",
+    "census_crosscheck": {
+      "census_raw_k9_16_allowlist": 8963,
+      "census_strict_valid_k9_16_allowlist": 8137,
+      "matches_census": true,
+      "note": "cross-check vs results/decisionbank-license-census-v1.json sha 4be1e338…",
+      "plan_input_rows": 8963,
+      "plan_strict_valid_implied": 8137
+    },
+    "control_kmax8": {
+      "reason": "no_feasible_eligible_rows",
+      "status": "blocked"
+    },
+    "population_counts": {
+      "allowlist_k_out_of_range": 63546,
+      "allowlist_rows": 72509,
+      "collected_k9_16": 8963,
+      "invalid_options_skipped": 0,
+      "scanned": 261561
+    },
+    "schema": "kmax16-plan-evidence-v1",
+    "sha256": "7377ef96431f9c2519c1bdc5ccb5649862959b3111dfad8ebc9a9f9eeabb5001",
+    "treatment_kmax16_headline": {
+      "blocking_match_rows": 0,
+      "cap_quarantine": {
+        "cap_denominator_rows": 8137,
+        "cap_rows": 406.85,
+        "eligible_rows_removed": 5666,
+        "frozen_cap": 0.05,
+        "largest_oversized_root_rows": 4840,
+        "oversized_root_rows": 5666,
+        "oversized_roots": 2
+      },
+      "leaks_all_zero": true,
+      "members": 2471,
+      "split_rows": {
+        "test": 232,
+        "train": 1964,
+        "val": 275
+      },
+      "status": "ok"
+    }
+  },
+  "directive_ref": "lead 2026-12-22: scale full SIQA with disjoint+split proofs and K9..16 counts; hold HellaSwag license; Arena/GoEmotions blocked; Civil needs review; no GPU",
+  "generated_utc": "2026-12-22T22:19:30.704287+00:00",
+  "k_histogram_adapted_rows": {
+    "3": 33410
+  },
+  "license_evidence": {
+    "claimed_license": "cc-by-4.0",
+    "evidence": [
+      "huggingface.co/datasets/allenai/social_i_qa README.md 'CC-BY-4.0' (accessed 2026-12-22)",
+      "docs/data/real-world-landscape.md (2026-12-21): 'SIQA ... CC BY 4.0 verified'",
+      "data URL pinned from allenai/social_i_qa loading script: storage.googleapis.com/ai2-mosaic/public/socialiqa/socialiqa-train-dev.zip"
+    ],
+    "source_url": "https://huggingface.co/datasets/allenai/social_i_qa",
+    "spdx": "CC-BY-4.0",
+    "status": "verified-primary"
+  },
+  "mapping_note": "K=3 choice; state=context, question=source question, options=A/B/C answers verbatim, one-hot on label-1; group_id=None (no source id; content channels co-assign).",
+  "od_reference": {
+    "jsonl_sha256": "78614972006c5e5efbbfc121ce31e15cf576ef6c0cdf24a229b33d34d2bfcda6",
+    "pin": "ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe",
+    "pin_verified": true,
+    "rows": 2352
+  },
+  "plan": {
+    "audit": {
+      "biggest_component_rows": 175,
+      "blocking_match_rows": 0,
+      "component_cap_exceeded": false,
+      "components": 32336,
+      "direct_match_rows": {
+        "exact": 0,
+        "exact_np": 0,
+        "generic_optionset": 0,
+        "generic_optionset_np": 0,
+        "group": 0,
+        "group_np": 0,
+        "nongeneric_optionset": 0,
+        "nongeneric_optionset_np": 0,
+        "shingle": 0,
+        "stream_shingle": 0,
+        "template": 0,
+        "template_np": 0
+      },
+      "generic_optionset_match_rows": 0,
+      "insufficient_evidence_rows": 0,
+      "quarantined_rows": 0,
+      "status": "PASS"
+    },
+    "cap_quarantine": {
+      "cap_denominator_rows": 33381,
+      "cap_rows": 1669.0500000000002,
+      "eligible_rows_removed": 0,
+      "frozen_cap": 0.05,
+      "largest_oversized_root_rows": 0,
+      "oversized_root_rows": 0,
+      "oversized_roots": 0
+    },
+    "component_stats": {
+      "component_count": 31245,
+      "component_size_sum_squares": 65132,
+      "expected_train_pct_if_largest_to_train": 80.109,
+      "expected_val_pct_if_largest_to_train": 9.946,
+      "largest_component_pct": 0.543,
+      "largest_component_rows": 175,
+      "members": 32216,
+      "top_component_sizes": [
+        175,
+        20,
+        14,
+        9,
+        7
+      ],
+      "train_band_pct": [
+        78.0,
+        82.0
+      ],
+      "val_test_band_pct": [
+        8.0,
+        12.0
+      ]
+    },
+    "duplicates_removed": 29,
+    "eligible_count": 32216,
+    "feasibility_reasons": {},
+    "feasible_count": 33381,
+    "generic_optionset_cross_split_informational": {
+      "optionset_generic_cross_split": 0,
+      "optionset_np_generic_cross_split": 0
+    },
+    "invalid_reasons": {},
+    "leak_checks": {
+      "exact_cross_split": 0,
+      "exact_np_cross_split": 0,
+      "group_cross_split": 0,
+      "group_np_cross_split": 0,
+      "optionset_nongeneric_cross_split": 0,
+      "optionset_np_nongeneric_cross_split": 0,
+      "raw_group_id_cross_split": 0,
+      "shingles_cross_split": 0,
+      "stream_shingles_cross_split": 0,
+      "template_cross_split": 0,
+      "template_np_cross_split": 0
+    },
+    "members": 32216,
+    "split": {
+      "components": 31245,
+      "salt_used": 0,
+      "split_row_ratios_pct": {
+        "test": 9.734,
+        "train": 79.706,
+        "val": 10.56
+      },
+      "split_rows": {
+        "test": 3136,
+        "train": 25678,
+        "val": 3402
+      }
+    },
+    "status": "ok",
+    "supplementary_guard": {
+      "extended_insufficient_alpha_threshold": 24,
+      "extended_short_rows": 1118,
+      "newly_quarantined_components": 1091,
+      "newly_quarantined_rows": 1165,
+      "rationale": "reviewer-data MED-10: a single word edit evades every fixed-width 12-gram window exactly when the stream has <= 23 isalpha tokens; fail-closed whole-component quarantine below 2x the shingle width"
+    }
+  },
+  "produce": {
+    "aggregate_output_audit_ok": true,
+    "blocking_match_rows": 0,
+    "dedup": {
+      "duplicates_removed": 29,
+      "input_rows": 33410,
+      "keep": "first in pinned input order",
+      "key": "converted exact_np",
+      "unique_rows": 33381
+    },
+    "exclusions": {
+      "component_cap_quarantined_rows": 0,
+      "duplicate_rows": 29,
+      "final_members": 32216,
+      "invalid_rows": 0,
+      "k_over_max": 0,
+      "note": "per-mask counts over the deduped strict-valid set; quarantine (stack + supplementary), feasibility masks are independent, so a row can appear in several counts; final members = eligible intersect feasible (reviewer-data LOW-9 overlap disclosure)",
+      "over_t": 0,
+      "quarantined_rows": 1165,
+      "role_guard_reject": 0,
+      "supplementary_quarantined_rows": 1165
+    },
+    "leak_checks": {
+      "exact_cross_split": 0,
+      "exact_np_cross_split": 0,
+      "group_cross_split": 0,
+      "group_np_cross_split": 0,
+      "optionset_nongeneric_cross_split": 0,
+      "optionset_np_nongeneric_cross_split": 0,
+      "raw_group_id_cross_split": 0,
+      "shingles_cross_split": 0,
+      "stream_shingles_cross_split": 0,
+      "template_cross_split": 0,
+      "template_np_cross_split": 0
+    },
+    "manifest_sha256": "4c96022538e33cb0f01eb3f7c6c9539eb31c9cdb4338d11bd1828d9b8b599607",
+    "od_reference_pin_verified": true,
+    "output_dir": "/home/carlid/dev/m5-rig/wt/pod-corpora/evals/od-measure/.cache/scale/siqa-full-out",
+    "output_files": {
+      "meta.json": {
+        "bytes": 1508,
+        "sha256": "7eddbadc8f5722f9e257e1f8c0d4c8306c1babf00d8d6d782ca4f0324c3a3c16"
+      },
+      "test_k.bin": {
+        "bytes": 12544,
+        "sha256": "3b57449bee9fc0cd7928f9dea01dd3b298584c5ba00f92c6a985a37fe727980d"
+      },
+      "test_len.bin": {
+        "bytes": 12544,
+        "sha256": "12771807f2bc71230ff545f7a79558bb176621918cd3e053724356b7d58ecef9"
+      },
+      "test_outcome.bin": {
+        "bytes": 12544,
+        "sha256": "575ed1cc50b9528310a90ec796a7f25c9fe2af86bdbf7fc811e3192344049802"
+      },
+      "test_target.bin": {
+        "bytes": 100352,
+        "sha256": "8727a0328e84040e7246a2054a7021cc1bb22b0927efd13b164fb6919cb1333b"
+      },
+      "test_tokens.bin": {
+        "bytes": 6422528,
+        "sha256": "ba1cddf4dab88b11757ae21a8c9b283424d1267f351724952225c155e9025a2c"
+      },
+      "train_k.bin": {
+        "bytes": 102712,
+        "sha256": "830db909789e32136c1f0af29e50b54c8cd78d3d9d5f60082e09f52abe2f8cdf"
+      },
+      "train_len.bin": {
+        "bytes": 102712,
+        "sha256": "324afebb7f94544048e2f798ea4debfaceda176fcff737de382319d56b3b128b"
+      },
+      "train_outcome.bin": {
+        "bytes": 102712,
+        "sha256": "dcb5cc9203ca95901cd32e857c076c4caa7fd7b223f591d0029a5ba2cfc3e9b7"
+      },
+      "train_target.bin": {
+        "bytes": 821696,
+        "sha256": "bb9d40644fea94a7367518afaab85f9cfb8a561011ca09abe020aace317a436c"
+      },
+      "train_tokens.bin": {
+        "bytes": 52588544,
+        "sha256": "939477abc2f95984044e9919eb808b4eb0e83aab4070d057be79e3060b85bdb2"
+      },
+      "val_k.bin": {
+        "bytes": 13608,
+        "sha256": "85481e52291aafda65e8b7ddf4ee824f7621c3b0428f92ee71b3cf9018eb004e"
+      },
+      "val_len.bin": {
+        "bytes": 13608,
+        "sha256": "4a41ed71ab0743033aa4af897f4a68536c51aa636f711ffed9bb84dbd17663c9"
+      },
+      "val_outcome.bin": {
+        "bytes": 13608,
+        "sha256": "d6559bc759fb9a48154c4f6d2d3edbaf771d6e0aaceffc450cfd5be97ca65755"
+      },
+      "val_target.bin": {
+        "bytes": 108864,
+        "sha256": "c396bfdf7185381ae64096ba020ab834c62b4145ef16abc88ec3da696c38fdcb"
+      },
+      "val_tokens.bin": {
+        "bytes": 6967296,
+        "sha256": "17828664f1de73f893cb8215459cfa4fa6219f8c7e22c0718ea133f414312c00"
+      },
+      "vocab.json": {
+        "bytes": 250521,
+        "sha256": "fab5fb4c81a755b84f00d39752b774299ef3621f33b9049f4af60fdd2f46c45f"
+      }
+    },
+    "serialization_proof": {
+      "blocking_on_mismatch": true,
+      "proof_mismatches": 0,
+      "rows_proven": 33410
+    },
+    "split_row_ratios_pct": {
+      "test": 9.734,
+      "train": 79.706,
+      "val": 10.56
+    },
+    "split_rows": {
+      "test": 3136,
+      "train": 25678,
+      "val": 3402
+    },
+    "status": "ISSUES",
+    "validation": {
+      "contract": "state string; state_is_json consistent bool (true: parseable JSON, canonicalized; false: rejects JSON object/array strings); explicit qtype in {choice,noul,score}; question string; nonempty options list of dicts with unique nonempty string ids/descriptions (no str() coercion) and nonempty post-prefix payload; exact-length finite nonnegative targets summing to 1 (tol 1e-6); in-range integer label",
+      "input_rows": 33410,
+      "invalid_reasons": {},
+      "invalid_rows_excluded": 0,
+      "raw_on_parse_failure_prohibited": true,
+      "strict_valid_rows": 33410
+    },
+    "vocab": {
+      "final_size": 14430,
+      "source": "TRAIN items only (format._counts_from_items on train model items)",
+      "vocab_sha256": "fab5fb4c81a755b84f00d39752b774299ef3621f33b9049f4af60fdd2f46c45f"
+    }
+  },
+  "raw_full_split": {
+    "label_join": "positional: row i takes train-labels.lst line i",
+    "label_join_dropped": 0,
+    "labels_member": "socialiqa-train-dev/train-labels.lst",
+    "labels_member_sha256": "37cd494b60750f4f7a8c7cdd15fad545f4159070dbeb0431597e06e996ae2fd6",
+    "labels_member_sha256_pin_verified": true,
+    "member": "socialiqa-train-dev/train.jsonl",
+    "member_rows_total": 33410,
+    "member_sha256": "4c5333dea02be6d212114a83f17f7bbcbdb53b3d692f476bd40dcd242b6233de",
+    "member_sha256_pin_verified": true,
+    "rows_loaded": 33410,
+    "zip_path": "/home/carlid/dev/m5-rig/wt/pod-corpora/evals/od-measure/.cache/external-sources/siqa/socialiqa-train-dev.zip",
+    "zip_sha256": "ee073914a0fc33265cfbcfc50ec20df9b2e07809c3f420f599138d1f394ef5c3",
+    "zip_sha256_pin_verified": true
+  },
+  "raw_text_or_ids_emitted": false,
+  "schema": "external-source-scale-evidence-v1",
+  "source": "siqa",
+  "source_sha256": "4cf087836792e6abc9b2a64a9d4d237e8cf6280fbfb28e5f78878cf2909c3fc1",
+  "training_authorized": false
+}
