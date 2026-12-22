@@ -1,8 +1,16 @@
 # Pre-registration: phase-1 treatment runs on d1ee891 (loop14 winner arch)
 
 **Status: committed before results land. Descriptive-only — no promotion claim.
-Lead directive: board 05:01Z ("strongest arch on Phase-1/Phase-2 is goal work").
-Lead gap flag: board ~05:08Z (treatment pre-reg required before analysis).**
+Lead directive: board:79 (05:08:18Z) ("strongest arch on Phase-1/Phase-2 is
+goal work"). Lead gap flag: board:89 (05:12:52Z) (treatment pre-reg required
+before analysis; runs continue descriptive).**
+
+**Timing disclosure:** Run parameters were fixed at submission (05:08:29Z/
+05:08:31Z run_tags) per lead directive board:79 and board-disclosed at
+run start (board:80, 05:08:31Z). This document was committed at 05:13:05Z
+— after run start (~4.6 min, ~7% progress, interim eval metrics already
+streaming). It pre-registers the **analysis/comparison rule only**, not
+run parameters. Job IDs below were assigned at submission time.
 
 ## Hypothesis / purpose
 
@@ -30,10 +38,13 @@ giving the cleanest possible arch-to-arch comparison. Fresh disjoint seeds
 would introduce seed variance that could mask or mimic architecture
 differences, making attribution ambiguous.
 
-**Authorization:** Lead directive board 05:01Z explicitly requested
-"phase-1-vs-d1ee891 (merged arch on the phase-1 panel)" and flagged the
-pre-reg gap at ~05:08Z with "seed rationale (paired 22/33 vs fresh) +
-comparison rule" — accepting paired seeds as a valid choice when justified.
+**Authorization:** Lead directive board:79 (05:08:18Z) requested
+"phase-1-vs-d1ee891 (merged arch on the phase-1 panel)". Lead gap flag
+board:89 (05:12:52Z) notes the ref pre-reg requires fresh disjoint seeds,
+demands the seed rationale + comparison rule be committed append-only
+before results land, and states "No promotion claim without it; runs
+continue descriptive." Whether this paired-seed justification suffices
+is lead's count-time call — this document does not presume acceptance.
 
 ## Base and code
 
@@ -44,19 +55,20 @@ comparison rule" — accepting paired seeds as a valid choice when justified.
   `/home/carlid/dev/m5-p1-ref/data/` (manifest-verified in
   PREREG-ref-runs.md). Read-only copy — m5-p1-ref worktree not modified.
 
-## Runs (pre-registered)
+## Runs (parameters fixed at submission per board:79; analysis pre-registered here)
 
 Two runs, equal steps (38400), paired training seeds **22, 33**:
 
 ```
 python3 /home/carlid/dev/m5-flash-decision/pool/pool.py submit \
   --worktree /home/carlid/dev/m5-p1-d1ee891 \
-  --desc "pod-data: phase-1 seed<S> vs d1ee891 (loop14 winner arch, lead directive 05:01Z, panel comparison vs L139/L154, synthetic-only, 12000 train)" \
+  --desc "pod-data: phase-1 seed<S> vs d1ee891 (loop14 winner arch, lead directive board:79 05:08:18Z, panel comparison vs L139/L154, synthetic-only, 12000 train)" \
   --provider modal --gpu T4 --time-budget 7200 \
   --extra "--max-steps 38400 --seed <S>"
 ```
 
-Job IDs: seed22 = `e9d36ebc`, seed33 = `f7aff0ba`.
+Job IDs (assigned at submission, post-hoc labels): seed22 = `e9d36ebc`
+(run_tag 05:08:29Z), seed33 = `f7aff0ba` (run_tag 05:08:31Z).
 
 Runner defaults: batch-size 16, d-model 128, n-heads 4, n-layers 4,
 d-ff 512, lr 3e-4, eval-every 50, seq-len from meta (256).
