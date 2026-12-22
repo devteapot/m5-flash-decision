@@ -526,6 +526,127 @@ class ParentAbTest(unittest.TestCase):
                     self.assertNotIn(line, parent_lines)
 
 
+V1_SHA = 'ff6f156ccb326b68f495bd64c632e244a2e49718'
+
+# Driver compiled against the PRE-FIX (ff6f156) harness: calls the v1 mirror
+# (signature: pool_ok_enforcement_fires(const int32_t*, int B, int a1_mode)).
+V1_DRIVER = r'''
+#define main rr_v1_harness_main
+#include "tools/role_row_fallback_cpu_test.cpp"
+#undef main
+#include <cstdio>
+int main() {
+    // Early-plus-final-D fallback row (P S D S P S D, K=2): A1 pool_ok=0.
+    int32_t pool_ok = 0;
+    const bool early_d = pool_ok_enforcement_fires(&pool_ok, 1, 1);
+    // Missing-D fallback row: identical pool state under a1_mode=1.
+    const bool missing_d = pool_ok_enforcement_fires(&pool_ok, 1, 1);
+    std::printf("early_d_fires=%d missing_d_fires=%d\n",
+                early_d ? 1 : 0, missing_d ? 1 : 0);
+    return 0;
+}
+'''
+
+# Driver compiled against the CURRENT harness: calls the v3 mirror
+# (pool_ok, found, decide_pos, valid_len, opt_in, a1_mode).
+V3_DRIVER = r'''
+#define main rr_v3_harness_main
+#include "tools/role_row_fallback_cpu_test.cpp"
+#undef main
+#include <cstdio>
+int main() {
+    // Early-D (first D at pos 2, valid_len 7) -> must fire.
+    const bool early_d = pool_ok_enforcement_fires(0, 1, 2, 7, true, 1);
+    // Missing-D (found=0, last-position fallback) -> must fire.
+    const bool missing_d = pool_ok_enforcement_fires(0, 0, 6, 7, true, 1);
+    // Unambiguous final-D fallback row -> must NOT fire (allowed).
+    const bool final_d = pool_ok_enforcement_fires(0, 1, 6, 7, true, 1);
+    // Pooled row -> must NOT fire (position-independent readout).
+    const bool pooled = pool_ok_enforcement_fires(1, 1, 2, 7, true, 1);
+    std::printf("early_d_fires=%d missing_d_fires=%d final_d_fires=%d pooled_fires=%d\n",
+                early_d ? 1 : 0, missing_d ? 1 : 0, final_d ? 1 : 0,
+                pooled ? 1 : 0);
+    return 0;
+}
+'''
+
+
+def build_driver(driver_src: str, include_dir: Path, out: Path) -> None:
+    """Compile a mirror driver against one version's harness source."""
+    drv = out.parent / (out.name + '.cpp')
+    drv.write_text(driver_src)
+    for cxx in ['clang++', 'g++']:
+        if not shutil.which(cxx):
+            continue
+        cmd = [cxx, '-std=c++17', '-O1', '-Wall', '-Wextra', '-Werror',
+               '-I', str(include_dir), str(drv), '-o', str(out)]
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        if r.returncode == 0:
+            return
+    raise RuntimeError(f'driver build failed against {include_dir}')
+
+
+class PreFixNegativeReproTest(unittest.TestCase):
+    """Pre-fix negative repros (lead fix brief SHA f66db3d1…): the early-D and
+    missing-D negative cases must NOT be caught on ff6f156 (the gap reproduces
+    on the pre-fix code) and MUST be caught on the fix; the later-batch copy
+    condition must likewise be absent on ff6f156 and present on the fix."""
+
+    def test_prefix_negative_repros_fail_on_v1_pass_on_fix(self):
+        with tempfile.TemporaryDirectory(prefix='rr-prefix-') as tmp:
+            root = Path(tmp)
+            v1 = root / 'v1'
+            v1.mkdir()
+            archive = subprocess.run(
+                ['git', '-C', str(REPO), 'archive', V1_SHA, 'src',
+                 'tools/role_row_fallback_cpu_test.cpp'],
+                capture_output=True, check=True).stdout
+            subprocess.run(['tar', '-x', '-C', str(v1)], input=archive,
+                           check=True)
+            # Pre-fix driver: the v1 mirror never fires at a1_mode=1, so the
+            # early-D and missing-D violations are NOT caught (gap reproduces).
+            v1_exe = root / 'v1_driver'
+            build_driver(V1_DRIVER, v1, v1_exe)
+            r1 = subprocess.run([str(v1_exe)], capture_output=True, text=True,
+                                 timeout=60)
+            self.assertEqual(r1.returncode, 0, r1.stderr)
+            m1 = dict(re.findall(r'(\w+)=(\d+)', r1.stdout))
+            self.assertEqual(m1.get('early_d_fires'), '0',
+                             'pre-fix ff6f156 must NOT catch the early-D row '
+                             '(gap reproduces)')
+            self.assertEqual(m1.get('missing_d_fires'), '0',
+                             'pre-fix ff6f156 must NOT catch the missing-D row '
+                             '(gap reproduces)')
+            # Fix driver: the current mirror catches both and allows only the
+            # unambiguous final-D fallback row and pooled rows.
+            v3_exe = root / 'v3_driver'
+            build_driver(V3_DRIVER, REPO, v3_exe)
+            r3 = subprocess.run([str(v3_exe)], capture_output=True, text=True,
+                                 timeout=60)
+            self.assertEqual(r3.returncode, 0, r3.stderr)
+            m3 = dict(re.findall(r'(\w+)=(\d+)', r3.stdout))
+            self.assertEqual(m3.get('early_d_fires'), '1',
+                             'fix must catch the early-D row')
+            self.assertEqual(m3.get('missing_d_fires'), '1',
+                             'fix must catch the missing-D row')
+            self.assertEqual(m3.get('final_d_fires'), '0',
+                             'fix must allow the unambiguous final-D row')
+            self.assertEqual(m3.get('pooled_fires'), '0',
+                             'fix must allow pooled rows')
+            # Later-batch copy condition: absent on ff6f156 (later A1 batches
+            # unchecked), present on the fix (every batch copied/checked).
+            v1_model = subprocess.run(
+                ['git', '-C', str(REPO), 'show',
+                 f'{V1_SHA}:src/model.cu'],
+                capture_output=True, text=True, check=True).stdout
+            self.assertIn('!eval_pool_reported_ || enforce_pool_ok_zero',
+                          v1_model)
+            self.assertNotIn('role_row_opt_in || a1_mode', v1_model)
+            cur_model = (REPO / 'src' / 'model.cu').read_text()
+            self.assertIn('if (!eval_pool_reported_ || role_row_opt_in || a1_mode)',
+                          cur_model)
+
+
 class CliEnforcementTest(unittest.TestCase):
     """infer.cpp/train.cpp CLI enforcement via a stub create_model."""
 
