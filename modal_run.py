@@ -218,7 +218,8 @@ def build_command(args) -> str:
                 f"--seq-len {args.seq_len} "
                 f"--d-model {args.d_model} --n-heads {args.n_heads} "
                 f"--n-layers {args.n_layers} --d-ff {args.d_ff} "
-                f"--seed {args.seed}")
+                f"--seed {args.seed}"
+                + (" --a1-pool" if args.a1_pool else ""))
     train = (f"./build/train --data data --time-budget {args.time_budget} "
              f"--batch-size {args.batch_size} --seq-len {args.seq_len} "
              f"--d-model {args.d_model} --n-heads {args.n_heads} "
@@ -226,6 +227,7 @@ def build_command(args) -> str:
              f"--lr {args.lr} --seed {args.seed} --eval-every {args.eval_every} "
                         + (f"--max-steps {args.max_steps} " if args.max_steps > 0 else "")
                         + ("--strict-seq-len " if args.strict_seq_len else "")
+                        + ("--a1-pool " if args.a1_pool else "")
                         + args.train_args + " "
              f"--output checkpoint.bin")
     return build + " && " + train
@@ -382,6 +384,10 @@ def build_parser() -> argparse.ArgumentParser:
                              "runtime row truncation or missing final [DECIDE] "
                              "before model init (required for the T=1024 no-P1 "
                              "real-NL launch shape)")
+    parser.add_argument("--a1-pool", action="store_true",
+                        help="Forward --a1-pool to ./build/train|infer: opt-in A1 "
+                             "post-SEP option-line pooling readout (O-arm runtime "
+                             "flag; not checkpoint-bound; must match train/eval)")
     parser.add_argument("--train-args", default="")
     parser.add_argument("--eval-every", type=int, default=50, help="Print train metrics every N steps")
     parser.add_argument("--keep", action="store_true",

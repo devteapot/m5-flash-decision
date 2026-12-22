@@ -42,6 +42,9 @@ struct InferArgs {
     int n_layers = 4;
     int d_ff = 512;
     uint64_t seed = 42;     // init seed; parameters are overwritten by load()
+    // O-arm (od-readout): opt-in A1 post-SEP option-line pooling readout mode.
+    // Runtime flag only (not checkpoint-bound); must match the training run.
+    bool a1_pool = false;
 };
 
 void parse_args(int argc, char** argv, InferArgs& args) {
@@ -63,11 +66,12 @@ void parse_args(int argc, char** argv, InferArgs& args) {
         else if (a == "--n-layers") args.n_layers = std::stoi(next());
         else if (a == "--d-ff") args.d_ff = std::stoi(next());
         else if (a == "--seed") args.seed = std::stoull(next());
+        else if (a == "--a1-pool") args.a1_pool = true;
         else if (a == "--help" || a == "-h") {
             std::printf(
                 "usage: infer [--data DIR] [--checkpoint PATH] [--split NAME]\n"
                 "             [--num-examples N] [--seq-len T] [--strict-seq-len] [--eval-only] [--seed S]\n"
-                "             [--d-model D] [--n-heads H] [--n-layers L] [--d-ff F]\n"
+                "             [--d-model D] [--n-heads H] [--n-layers L] [--d-ff F] [--a1-pool]\n"
                 "defaults: --data data --checkpoint checkpoint.bin --split val\n"
                 "          --num-examples 16 (0 = whole split) --seq-len 0 (meta)\n"
                 "          --strict-seq-len rejects T above meta, row truncation,\n"
@@ -175,15 +179,16 @@ int main(int argc, char** argv) {
     cfg.n_layers = args.n_layers;
     cfg.d_ff = args.d_ff;
     cfg.brier_aux = 0.0f;
+    cfg.a1_pool = args.a1_pool ? 1 : 0;
 
     Model* model = create_model();  // exits cleanly if no CUDA device is present
     model->init(cfg, args.seed);
     std::printf("role_image_sha256: %s\n", cfg.option_roles.role_image_sha256.c_str());
     std::printf("vocab_sha256: %s\n", cfg.vocab_sha256.c_str());
     std::printf("model: d_model=%d n_heads=%d n_layers=%d d_ff=%d k_max=%d "
-                "params=%d device=%s\n",
+                "params=%d device=%s a1_pool=%d\n",
                 cfg.d_model, cfg.n_heads, cfg.n_layers, cfg.d_ff, cfg.k_max,
-                model->num_params, model->device_name().c_str());
+                model->num_params, model->device_name().c_str(), cfg.a1_pool);
     try {
         model->load(args.checkpoint);
         std::printf("loaded checkpoint: %s\n", args.checkpoint.c_str());

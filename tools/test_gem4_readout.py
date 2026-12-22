@@ -324,6 +324,47 @@ class TestGeneratorContract(unittest.TestCase):
         self.assertIn('model diagnostic: %s_pool_ok=%d/%d\\n', model_cu)
         self.assertNotIn("__shared__ int s_start[8];", model_cu)
 
+    def test_a1_pool_arm_wiring(self):
+        """O-arm (od-readout): --a1-pool runtime flag wiring invariants."""
+        model_h = (REPO / "src" / "model.h").read_text()
+        model_cu = (REPO / "src" / "model.cu").read_text()
+        train_cpp = (REPO / "src" / "train.cpp").read_text()
+        infer_cpp = (REPO / "src" / "infer.cpp").read_text()
+        modal = (REPO / "modal_run.py").read_text()
+        colab = (REPO / "colab_run.py").read_text()
+        # Config field exists, defaults to 0, and is explicitly NOT checkpoint-bound.
+        self.assertIn("int a1_pool = 0;", model_h)
+        self.assertIn("NOT", model_h)
+        # Kernel signature carries the mode + decide id; launch sites pass them.
+        self.assertIn("int a1_mode, int decide_id,", model_cu)
+        self.assertIn("device_roles_, a1_pool_, config.decide_id,", model_cu)
+        self.assertIn("device_roles_, a1_pool_, B, T, d, k_max);", model_cu)
+        # Init validates and stores the flag.
+        self.assertIn('if (cfg.a1_pool != 0 && cfg.a1_pool != 1)', model_cu)
+        self.assertIn("a1_pool_ = cfg.a1_pool;", model_cu)
+        # A1 detection branch exists and fails closed on missing second SEP /
+        # missing final [DECIDE] / K mismatch.
+        self.assertIn("if (a1_mode) {", model_cu)
+        self.assertIn("if (ok && n != ks[b]) ok = 0;", model_cu)
+        self.assertIn("(int)tok[len - 1] != decide_id", model_cu)
+        # Forward pool and backward scatter honor the mode.
+        self.assertIn("if (a1_mode || option_role_numeric_token(roles, (int)tok[t]))",
+                      model_cu)
+        # CLI flags in both binaries.
+        self.assertIn('"--a1-pool"', train_cpp)
+        self.assertIn('"--a1-pool"', infer_cpp)
+        self.assertIn("cfg.a1_pool = args.a1_pool ? 1 : 0;", train_cpp)
+        self.assertIn("cfg.a1_pool = args.a1_pool ? 1 : 0;", infer_cpp)
+        # Runners forward the flag for both train and infer.
+        self.assertIn('"--a1-pool", action="store_true"', modal)
+        self.assertIn('"--a1-pool", action="store_true"', colab)
+        self.assertIn('("--a1-pool " if args.a1_pool else "")', modal)
+        self.assertIn('("--a1-pool " if args.a1_pool else "")', colab)
+        self.assertIn('(" --a1-pool" if args.a1_pool else "")', modal)
+        # The flag must not enter the checkpoint-bound role image.
+        roles_h = (REPO / "src" / "option_roles.h").read_text()
+        self.assertNotIn("a1_pool", roles_h)
+
     def test_phase1_write_meta_emits_valid_contract(self):
         with tempfile.TemporaryDirectory() as tmp:
             vocab = phase1.build_vocab()

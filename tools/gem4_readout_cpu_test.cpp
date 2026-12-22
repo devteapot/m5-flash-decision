@@ -289,6 +289,255 @@ static std::vector<float> backward_scatter(const PoolResult& pool,
     return grad;
 }
 
+// ---------------------------------------------------------------------------
+// O-arm (od-readout): CPU ports of option_pool_kernel's a1_mode branches.
+// A1 layout: [CLS] state [SEP] instr [SEP] (optline [SEP])*K [DECIDE].
+// Option lines are SEP-delimited spans AFTER the second SEP, position-indexed
+// (span j -> option j); every span token is pooled (no numeric-mask gate).
+// ---------------------------------------------------------------------------
+
+static std::vector<float> hidden_states(size_t tokens, int d);  // defined below
+
+static PoolResult a1_pool_detect(const OptionRoleView& roles, int decide_id,
+                                 const std::vector<uint16_t>& tokens, int K,
+                                 int capacity) {
+    PoolResult result = empty_pool(1, capacity);
+    const int T = (int)tokens.size();
+    int n = 0;
+    int ok = 1;
+    std::vector<int> starts(capacity), ends(capacity), counts(capacity);
+    int sep1 = option_role_find_sep(roles, tokens.data(), T);
+    int sep2 = -1;
+    if (sep1 >= 0) {
+        for (int t = sep1 + 1; t < T; t++) {
+            if ((int)tokens[t] == roles.sep_id) { sep2 = t; break; }
+        }
+    }
+    if (sep2 < 0 || T < 1 || (int)tokens[T - 1] != decide_id) {
+        ok = 0;
+    } else {
+        int start = sep2 + 1;
+        for (int t = sep2 + 1; t < T; t++) {
+            if ((int)tokens[t] != roles.sep_id) continue;
+            if (n >= capacity || n >= kOptionPoolMaxK) { ok = 0; break; }
+            if (t <= start) { ok = 0; break; }  // empty span
+            starts[n] = start;
+            ends[n] = t;
+            counts[n] = t - start;
+            n++;
+            start = t + 1;
+        }
+        if (ok && start < T - 1) ok = 0;  // tokens between last SEP and [DECIDE]
+        if (ok && n != K) ok = 0;
+        if (ok && n < 1) ok = 0;
+    }
+    result.ok = ok;
+    result.nlines = n;
+    for (int j = 0; j < capacity; j++) {
+        if (j < n) {
+            result.info[j] = {starts[j], ends[j], counts[j]};
+            for (int t = starts[j]; t < ends[j]; t++) result.positions[j].push_back(t);
+        } else {
+            result.info[j] = {0, 0, 0};
+        }
+    }
+    return result;
+}
+
+// CPU port of the a1_mode forward pooling loop: mean over EVERY span token.
+static void a1_pooled_values(PoolResult& result, const std::vector<float>& lnfinal,
+                             int d) {
+    for (int j = 0; j < (int)result.info.size(); j++) {
+        const int start = result.info[j][0], end = result.info[j][1];
+        const int count = result.info[j][2];
+        for (int i = 0; i < d; i++) {
+            float* out = &result.values[j * d + i];
+            if (j < result.nlines && count > 0) {
+                float acc = 0.0f;
+                for (int t = start; t < end; t++) acc += lnfinal[(size_t)t * d + i];
+                *out = acc / (float)count;
+            } else {
+                *out = 0.0f;
+            }
+        }
+    }
+}
+
+// CPU port of the a1_mode option_pool_backward_dh_kernel scatter: gradient
+// reaches EVERY span token (matching the forward pool), divisor = span length.
+static std::vector<float> a1_backward_scatter(const PoolResult& pool, int T, int K,
+                                              int d) {
+    std::vector<float> grad((size_t)T * d, 0.0f);
+    const int capacity = (int)pool.info.size();
+    std::vector<float> dmu(capacity), draw(capacity);
+    std::vector<float> w_mu(d), w_tau(d);
+    for (int k = 0; k < capacity; k++) {
+        dmu[k] = 0.07f * (k + 1);
+        draw[k] = -0.03f * (k + 2);
+    }
+    for (int i = 0; i < d; i++) {
+        w_mu[i] = 0.11f * (i + 1);
+        w_tau[i] = -0.05f * (i + 2);
+    }
+    if (!pool.ok) return grad;
+    for (int k = 0; k < K && k < capacity; k++) {
+        const int start = pool.info[k][0], end = pool.info[k][1];
+        const int count = pool.info[k][2];
+        if (count <= 0) continue;
+        for (int i = 0; i < d; i++) {
+            const float g = (dmu[k] * w_mu[i] + draw[k] * w_tau[i]) / (float)count;
+            for (int t = start; t < end; t++) grad[(size_t)t * d + i] += g;
+        }
+    }
+    return grad;
+}
+
+// First `count` token ids that play no role in the span-scoped contract.
+static std::vector<int> content_ids(const MetaInfo& meta, int count) {
+    std::set<int> excluded = {meta.pad_id, meta.unk_id, meta.cls_id,
+                              meta.sep_id, meta.decide_id};
+    const auto& roles = meta.option_roles;
+    for (int id : roles.numeric_value_ids) excluded.insert(id);
+    for (int id : roles.option_keyword_ids) excluded.insert(id);
+    for (int id : roles.colon_ids) excluded.insert(id);
+    for (const auto& item : roles.option_number_ids) excluded.insert(item.second);
+    std::vector<int> ids;
+    for (int id = 0; id < meta.vocab_size && (int)ids.size() < count; id++) {
+        if (!excluded.count(id)) ids.push_back(id);
+    }
+    check((int)ids.size() == count, "enough content ids for A1 fixtures");
+    return ids;
+}
+
+static void test_a1_mode(const fs::path& root) {
+    const MetaInfo meta = load_meta((root / "v180").string());
+    const OptionRoleImage image(meta.option_roles, meta.vocab_size, meta.k_max,
+                                meta.sep_id, meta.decide_id);
+    const OptionRoleView& roles = image.view;
+    const int cap = meta.k_max;
+    check(cap == 8, "v180 fixture k_max is 8");
+    const std::vector<int> c = content_ids(meta, 8);
+    const int CLS = meta.cls_id >= 0 ? meta.cls_id : c[0];
+    const int SEP = meta.sep_id, DEC = meta.decide_id;
+    const int d = 3;
+
+    // Well-formed A1 row, K=2: [CLS] s s [SEP] i [SEP] a b [SEP] c [SEP] [DECIDE]
+    const std::vector<uint16_t> seq = {
+        (uint16_t)CLS, (uint16_t)c[0], (uint16_t)c[1], (uint16_t)SEP,
+        (uint16_t)c[2], (uint16_t)SEP,
+        (uint16_t)c[3], (uint16_t)c[4], (uint16_t)SEP,
+        (uint16_t)c[5], (uint16_t)SEP,
+        (uint16_t)DEC,
+    };
+    const int T = (int)seq.size();
+    auto pool = a1_pool_detect(roles, DEC, seq, 2, cap);
+    check(pool.ok == 1, "A1 well-formed row activates pooled readout");
+    check(pool.nlines == 2, "A1 span count equals K");
+    check(pool.info[0][0] == 6 && pool.info[0][1] == 8 && pool.info[0][2] == 2,
+          "A1 span 0 is position-indexed [6,8)");
+    check(pool.info[1][0] == 9 && pool.info[1][1] == 10 && pool.info[1][2] == 1,
+          "A1 span 1 is position-indexed [9,10)");
+    check(pool.positions[0] == std::vector<int>({6, 7}) &&
+          pool.positions[1] == std::vector<int>({9}),
+          "A1 positions cover every span token");
+
+    // Forward pool: mean over ALL span tokens (no numeric gate).
+    const std::vector<float> hidden = hidden_states(T, d);
+    auto with_values = pool;
+    with_values.values.assign((size_t)cap * d, 0.0f);
+    a1_pooled_values(with_values, hidden, d);
+    for (int i = 0; i < d; i++) {
+        const float expect0 = (hidden[6 * d + i] + hidden[7 * d + i]) / 2.0f;
+        const float expect1 = hidden[9 * d + i];
+        check(std::fabs(with_values.values[0 * d + i] - expect0) < 1e-6f,
+              "A1 pool 0 means every span token");
+        check(std::fabs(with_values.values[1 * d + i] - expect1) < 1e-6f,
+              "A1 pool 1 means every span token");
+    }
+
+    // Backward scatter reaches every span token with divisor = span length.
+    const std::vector<float> grad = a1_backward_scatter(pool, T, 2, d);
+    for (int i = 0; i < d; i++) {
+        const float g0 = (0.07f * 1 * (0.11f * (i + 1)) + -0.03f * 2 * (-0.05f * (i + 2))) / 2.0f;
+        const float g1 = (0.07f * 2 * (0.11f * (i + 1)) + -0.03f * 3 * (-0.05f * (i + 2))) / 1.0f;
+        check(std::fabs(grad[6 * d + i] - g0) < 1e-6f &&
+              std::fabs(grad[7 * d + i] - g0) < 1e-6f,
+              "A1 backward scatters to every span-0 token");
+        check(std::fabs(grad[9 * d + i] - g1) < 1e-6f,
+              "A1 backward scatters to every span-1 token");
+        check(grad[0 * d + i] == 0.0f && grad[4 * d + i] == 0.0f &&
+              grad[11 * d + i] == 0.0f,
+              "A1 backward leaves non-span positions untouched");
+    }
+
+    // Fail-closed cases (each keeps the incumbent pool_ok=0 fallback).
+    auto expect_fallback = [&](const std::vector<uint16_t>& s, int K,
+                               const std::string& label) {
+        auto p = a1_pool_detect(roles, DEC, s, K, cap);
+        check(p.ok == 0, label);
+    };
+    expect_fallback(seq, 3, "A1 K mismatch falls back");  // K=3 vs 2 spans
+    {  // empty span: two consecutive SEPs after sep2
+        std::vector<uint16_t> s = seq;
+        s.insert(s.begin() + 9, (uint16_t)SEP);
+        expect_fallback(s, 2, "A1 empty span falls back");
+    }
+    {  // missing final [DECIDE]
+        std::vector<uint16_t> s = seq;
+        s.back() = (uint16_t)c[6];
+        expect_fallback(s, 2, "A1 missing [DECIDE] falls back");
+    }
+    {  // only one SEP (no second SEP)
+        std::vector<uint16_t> s = {(uint16_t)CLS, (uint16_t)c[0], (uint16_t)SEP,
+                                   (uint16_t)c[1], (uint16_t)DEC};
+        expect_fallback(s, 1, "A1 missing second SEP falls back");
+    }
+    {  // trailing tokens between last SEP and [DECIDE]
+        std::vector<uint16_t> s = seq;
+        s.insert(s.end() - 1, (uint16_t)c[7]);
+        expect_fallback(s, 2, "A1 trailing tokens before [DECIDE] fall back");
+    }
+    {  // more spans than capacity (k_max=8)
+        std::vector<uint16_t> s = {(uint16_t)CLS, (uint16_t)c[0], (uint16_t)SEP,
+                                   (uint16_t)c[1], (uint16_t)SEP};
+        for (int k = 0; k < 9; k++) {
+            s.push_back((uint16_t)c[2]);
+            s.push_back((uint16_t)SEP);
+        }
+        s.push_back((uint16_t)DEC);
+        expect_fallback(s, 9, "A1 over-capacity spans fall back");
+    }
+    {  // canonical pre-SEP header grammar is NOT scanned in A1 mode
+        const int kw = roles.option_keyword_ids[0];
+        const int colon = roles.colon_ids[0];
+        int num = -1;
+        for (const auto& item : meta.option_roles.option_number_ids)
+            if (item.first == "1") num = item.second;
+        check(num >= 0, "role number token available");
+        check(!meta.option_roles.numeric_value_ids.empty(), "numeric token available");
+        const int numeric = meta.option_roles.numeric_value_ids[0];
+        // Canonical row: pre-SEP "option 1 :" header + numeric value span,
+        // single SEP, no second SEP -> canonical activates, A1 must not.
+        std::vector<uint16_t> canon = {(uint16_t)CLS, (uint16_t)kw, (uint16_t)num,
+                                       (uint16_t)colon, (uint16_t)numeric,
+                                       (uint16_t)SEP, (uint16_t)DEC};
+        auto p = a1_pool_detect(roles, DEC, canon, 1, cap);
+        check(p.ok == 0, "A1 mode does not scan pre-SEP canonical headers");
+        auto canon_pool = generalized_pool(roles, canon, 1, d, cap);
+        check(canon_pool.ok == 1, "canonical mode activates on its own grammar");
+    }
+
+    // Mode isolation on the well-formed A1 row: the incumbent canonical scan
+    // must NOT activate on A1 layout (documents the measured pool_ok=0 baseline).
+    auto canon = generalized_pool(roles, seq, 2, d, cap);
+    check(canon.ok == 0, "canonical mode stays pool_ok=0 on A1 layout");
+
+    // Backward scatter with ok=0 returns zero gradients (fallback path).
+    auto fallback_pool = a1_pool_detect(roles, DEC, seq, 3, cap);
+    const std::vector<float> zero_grad = a1_backward_scatter(fallback_pool, T, 3, d);
+    for (float g : zero_grad) check(g == 0.0f, "A1 fallback backward is zero");
+}
+
 static std::vector<float> hidden_states(size_t tokens, int d) {
     std::vector<float> values(tokens * d);
     for (size_t i = 0; i < values.size(); i++)
@@ -678,6 +927,7 @@ int main(int argc, char** argv) {
         test_v162(root);
         test_v180_and_bounds(root);
         test_k16(root);
+        test_a1_mode(root);
         test_large_vocab_and_checked_arithmetic();
         test_permutation(root);
         test_bad_metadata(root);

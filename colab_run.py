@@ -282,6 +282,10 @@ def build_parser() -> argparse.ArgumentParser:
                              "runtime row truncation or missing final [DECIDE] "
                              "before model init (required for the T=1024 no-P1 "
                              "real-NL launch shape)")
+    parser.add_argument("--a1-pool", action="store_true",
+                        help="Forward --a1-pool to ./build/train: opt-in A1 post-SEP "
+                             "option-line pooling readout (O-arm runtime flag; not "
+                             "checkpoint-bound; must match train/eval)")
     parser.add_argument("--train-args", default="")
     parser.add_argument("--session", default="m5-train", help="Colab session name")
     parser.add_argument("--keep-session", action="store_true",
@@ -332,6 +336,7 @@ def build_run_command(args) -> str:
         f"--lr {args.lr} --seed {args.seed} "
         + (f"--max-steps {args.max_steps} " if args.max_steps > 0 else "")
         + ("--strict-seq-len " if args.strict_seq_len else "")
+        + ("--a1-pool " if args.a1_pool else "")
         + args.train_args + " --output checkpoint.bin"
     )
 

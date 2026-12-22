@@ -24,6 +24,12 @@ struct ModelConfig {
     int sep_id = -1;         // Gem4: state-boundary token id; required at init
     int decide_id = 0;       // v2: DECIDE token id (readout position)
     float brier_aux = 0.0f;  // v2: auxiliary Brier loss weight (0 = off)
+    int a1_pool = 0;        // O-arm runtime readout mode: 1 = A1 post-SEP option-line
+                            // pooling (position-indexed, all span tokens); 0 = incumbent
+                            // canonical pre-SEP header scan. Runtime flag only: NOT
+                            // checkpoint-bound (checkpoint identity binds role+vocab+
+                            // num_params). Train and eval must use the same value;
+                            // arm manifests record it. Default 0 is bit-identical.
     OptionRoles option_roles;  // validated MetaInfo role image; required at init
     std::string vocab_sha256;  // exact vocab.json bytes; required at init/checkpoint
 
