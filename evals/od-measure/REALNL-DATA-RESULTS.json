@@ -1,0 +1,263 @@
+{
+  "aggregate_only": true,
+  "base_commit": "fafdbaadb3730fc7b40211c0bf05bab5f46b0f70",
+  "converter_diagnostics": {
+    "converter": "unified convert_row() — single source of truth for all stages",
+    "description": "Aggregate converter diagnostics for lead-reported issues",
+    "id_eq_desc_rows": 60696,
+    "invalid_rows": 0,
+    "json_parse_failures": 0,
+    "json_state_rows": 428,
+    "option_level_prefix_counts": {
+      "by_qtype": {
+        "choice": {
+          "already_prefixed": 13848,
+          "total_options": 262752
+        },
+        "noul": {
+          "already_prefixed": 0,
+          "total_options": 30508
+        },
+        "score": {
+          "already_prefixed": 42821,
+          "total_options": 42821
+        }
+      },
+      "description": "Options already starting with 'id: ' prefix (lead addendum: prefix exactly once)",
+      "total_already_prefixed": 56669,
+      "total_options": 336081
+    },
+    "qtype_distribution": {
+      "choice": 49178,
+      "noul": 15254,
+      "score": 8077
+    },
+    "valid_rows": 72509
+  },
+  "decisionbank_pin": "fbeee67758966fe78bfb008b28fc771924c0bc71",
+  "format_options_proof": {
+    "description": "Proof: format.options() descriptions == converter option_lines",
+    "format_options_matches": 72509,
+    "format_options_mismatches": 0,
+    "invalid_rows_excluded": 0,
+    "match_rate_pct": 100.0,
+    "mismatch_reasons": {},
+    "proof_method": "to_model_item() → format.options() → compare descriptions to option_lines",
+    "total_rows": 72509,
+    "valid_rows": 72509
+  },
+  "group_disjoint_split": {
+    "description": "Deterministic group_id-disjoint split; no random row split",
+    "group_disjoint": true,
+    "method": "BLAKE2b(fbeee6775896…:group_id) mod 10000 → train/val/test",
+    "random_row_split": false,
+    "split_groups": {
+      "test": 5578,
+      "train": 45218,
+      "val": 5689
+    },
+    "split_row_ratios_pct": {
+      "test": 9.805,
+      "train": 80.009,
+      "val": 10.186
+    },
+    "split_rows": {
+      "test": 7009,
+      "train": 57191,
+      "val": 7281
+    },
+    "total_groups": 56485,
+    "total_rows": 71481
+  },
+  "k8_initial_subset": {
+    "converter": "unified convert_row() — single source of truth",
+    "description": "K<=8 initial training subset (current model K_MAX=8)",
+    "initial_training_subset_pct": 85.507,
+    "initial_training_subset_rows": 61121,
+    "k8_excluded_rows": 8963,
+    "k8_exclusion_reason": "K>8 pending K16 integration (per lead ruling)",
+    "k8_subset_rows": 62518,
+    "k8_t1024_excluded_rows": 1397,
+    "k8_t1024_exclusion_reason": "sequence length > T1024",
+    "k8_t1024_subset_rows": 61121,
+    "k_max": 8,
+    "t_max": 1024,
+    "total_allowlist_rows": 71481
+  },
+  "license_filter": {
+    "allowed_label_counts": {
+      "apache-2.0": 43193,
+      "cc-by-3.0": 2094,
+      "cc-by-4.0": 12564,
+      "cc0-1.0": 2094,
+      "mit": 12564
+    },
+    "allowed_rows": 72509,
+    "allowlist": [
+      "apache-2.0",
+      "cc-by-3.0",
+      "cc-by-4.0",
+      "cc0-1.0",
+      "mit"
+    ],
+    "allowlist_exact_labels_only": true,
+    "count_matches_expected": true,
+    "excluded_label_count": 23,
+    "expected_allowed_rows": 72509,
+    "total_rows_scanned": 261561
+  },
+  "normalized_dedup": {
+    "dedup_rate_pct": 1.418,
+    "description": "Exact normalized dedup via punctuation-insensitive exact_np keys",
+    "duplicate_rows_removed": 1028,
+    "input_rows": 72509,
+    "unique_rows": 71481
+  },
+  "od_disjointness": {
+    "biggest_component_rows": 27085,
+    "blocking_match_rows": 0,
+    "components": 12837,
+    "direct_match_rows": {
+      "exact": 0,
+      "exact_np": 0,
+      "generic_optionset": 0,
+      "generic_optionset_np": 0,
+      "group": 0,
+      "group_np": 0,
+      "nongeneric_optionset": 0,
+      "nongeneric_optionset_np": 0,
+      "shingle": 0,
+      "stream_shingle": 0,
+      "template": 0,
+      "template_np": 0
+    },
+    "external_rows": 72509,
+    "generic_optionsets_external": 35,
+    "generic_optionsets_od": 0,
+    "insufficient_evidence_rows": 54,
+    "med1_fixes": {
+      "concatenated_guard_stream_shingles": true,
+      "fail_closed_insufficient_evidence": true,
+      "punctuation_insensitive_secondary_keys": true
+    },
+    "od_rows": 2352,
+    "quarantined_rows": 2117,
+    "schema": "external-disjointness-audit-v2",
+    "status": "REVIEW_REQUIRED",
+    "unquarantined_rows_before_approval": 70392
+  },
+  "od_jsonl_sha256": "78614972006c5e5efbbfc121ce31e15cf576ef6c0cdf24a229b33d34d2bfcda6",
+  "od_pin": "ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe",
+  "od_verification": {
+    "actual": "78614972006c5e5efbbfc121ce31e15cf576ef6c0cdf24a229b33d34d2bfcda6",
+    "expected": "78614972006c5e5efbbfc121ce31e15cf576ef6c0cdf24a229b33d34d2bfcda6",
+    "status": "VERIFIED"
+  },
+  "raw_text_or_ids_emitted": false,
+  "schema": "realnl-data-aggregate-manifest-v4",
+  "seat": "realnl-data",
+  "shard_verification": {
+    "all_verified": true,
+    "shards": {
+      "train-00000-of-00006.jsonl": {
+        "bytes": 66010452,
+        "sha256": "cc114a021bfb190ba347837d824be1a6c4bc66baffa16193128243484aa237fc",
+        "status": "VERIFIED"
+      },
+      "train-00001-of-00006.jsonl": {
+        "bytes": 67427558,
+        "sha256": "58d1cbd0ab933a6e1d4b024797e36977f3fb3e44955ced8a3fc5c0dfb91251a3",
+        "status": "VERIFIED"
+      },
+      "train-00002-of-00006.jsonl": {
+        "bytes": 66941467,
+        "sha256": "f2e73a854d18fe85ac561d03f6be0f9a9249cdd669f09fa42fe64d1cebe87179",
+        "status": "VERIFIED"
+      },
+      "train-00003-of-00006.jsonl": {
+        "bytes": 66787215,
+        "sha256": "81f52d0ed41262a8ff103484640a349fa07868348e81eaf4defc446577ce1fde",
+        "status": "VERIFIED"
+      },
+      "train-00004-of-00006.jsonl": {
+        "bytes": 168487331,
+        "sha256": "1a694f38c4b4e059467e18cfba482703492afd4d6b45550b4257acc1be4f236e",
+        "status": "VERIFIED"
+      },
+      "train-00005-of-00006.jsonl": {
+        "bytes": 97560079,
+        "sha256": "f4802401f7ef7d38b5413d11578e15f16625ec40e67f3574aa95a181a3b8fa91",
+        "status": "VERIFIED"
+      }
+    }
+  },
+  "status": "REVIEW_REQUIRED",
+  "t1024_feasibility": {
+    "converter": "unified convert_row() — single source of truth",
+    "converter_diagnostics": {
+      "json_parse_failures": 0,
+      "json_state_rows": 428
+    },
+    "coverage_pct": 85.618,
+    "k_distribution": {
+      "10": 6063,
+      "11": 287,
+      "12": 223,
+      "13": 163,
+      "14": 84,
+      "15": 35,
+      "16": 1701,
+      "2": 28827,
+      "3": 3013,
+      "4": 11809,
+      "5": 8684,
+      "6": 4771,
+      "7": 2592,
+      "8": 3850,
+      "9": 407
+    },
+    "k_max": 8,
+    "layout": "[CLS] state [SEP] instructions [SEP] (option [SEP])*K [DECIDE]",
+    "length_stats": {
+      "max": 4075,
+      "mean": 207.5078679888014,
+      "min": 18,
+      "p50": 111.0,
+      "p95": 715.0,
+      "p99": 1373.0
+    },
+    "rows_evaluated": 72509,
+    "rows_feasible_t1024_kmax": 62081,
+    "rows_infeasible_t1024_or_kmax": 10428,
+    "rows_invalid_targets": 0,
+    "rows_missing_targets": 0,
+    "rows_over_kmax": 8963,
+    "rows_over_t1024": 1678,
+    "t_max": 1024,
+    "tokenizer": "prepare regex (measure.tokenize)"
+  },
+  "target_origin_aggregates": {
+    "counts": {
+      "50% Jeff 1.0 teachers (Qwen3.6-27B, Qwen3.5-122B-A10B) + 50% Qwen3.8-27B": 2094,
+      "50% annotator distribution + 50% Qwen3.8-27B": 2094,
+      "50% annotator fractions + 50% Qwen3.8-27B": 2094,
+      "50% decider label (dataset, code or decider's teacher) + 50% Qwen3.8-27B": 66227
+    },
+    "description": "Aggregate row counts by target_origin field",
+    "distinct_origins": 4
+  },
+  "training_authorized": false,
+  "validation": {
+    "description": "Fail-closed validation: invalid JSON/options excluded (lead addendum)",
+    "invalid_reasons": {},
+    "invalid_rows_excluded": 0,
+    "raw_on_parse_failure_prohibited": true,
+    "total_allowlist_rows": 72509,
+    "valid_rows": 72509
+  },
+  "vocab_policy": {
+    "external_only": true,
+    "note": "Training vocab must be built from the approved external source. OD-derived vocabs (e.g. V34282 from the OD census) must never be used for training.",
+    "od_derived_vocab_prohibited_for_training": true
+  }
+}
