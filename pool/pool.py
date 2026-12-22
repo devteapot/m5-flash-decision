@@ -170,6 +170,39 @@ def run_job(job, worker_id):
     return result
 
 
+def queue_candidates(provider):
+    """Return eligible queue filenames in submitted-FIFO claim order.
+
+    Jobs are ordered by their "submitted" timestamp (oldest first), falling
+    back to the queue file's mtime when the field is absent (legacy or
+    manually renamed entries), with the filename as a deterministic
+    tie-break. Provider filtering matches worker_loop semantics exactly;
+    unreadable or invalid job files are skipped.
+    """
+    cands = []
+    for fname in os.listdir(QUEUE):
+        if not fname.endswith(".json"):
+            continue
+        src = os.path.join(QUEUE, fname)
+        try:
+            with open(src) as f:
+                job = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            continue
+        want = job.get("provider", "any")
+        if want != "any" and want != provider:
+            continue
+        submitted = job.get("submitted")
+        if not isinstance(submitted, (int, float)):
+            try:
+                submitted = os.path.getmtime(src)
+            except OSError:
+                submitted = float("inf")
+        cands.append((submitted, fname))
+    cands.sort()
+    return [fname for _, fname in cands]
+
+
 def worker_loop(worker_id, provider, stop_flag):
     """Claim and run jobs until stopped. provider 'any' takes everything."""
     ensure_dirs()
@@ -177,22 +210,15 @@ def worker_loop(worker_id, provider, stop_flag):
     os.makedirs(my_claimed, exist_ok=True)
     while not stop_flag.is_set():
         claimed_one = False
-        for fname in sorted(os.listdir(QUEUE)):
+        for fname in queue_candidates(provider):
             if stop_flag.is_set():
                 break
-            if not fname.endswith(".json"):
-                continue
             src = os.path.join(QUEUE, fname)
             try:
                 with open(src) as f:
                     job = json.load(f)
             except (OSError, json.JSONDecodeError):
                 continue
-            want = job.get("provider", "any")
-            if want != "any" and want != provider:
-                continue
-            if provider == "any" and want == "any":
-                pass
             # atomic claim
             dst = os.path.join(my_claimed, fname)
             try:
