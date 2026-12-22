@@ -228,8 +228,13 @@ def main(argv):
         # path segments before the app id, as in the reference production log).
         # Whitespace/end required immediately after the captured id (od-review-4
         # fix): trailing /extra or ?query suffixes yield zero matches and fail
-        # closed with app_id_count_not_one.
-        app_ids = set(re.findall(r'https://modal\.com/apps/[^/\s]+/[^/\s]+/(ap-[A-Za-z0-9]+)(?=\s|$)', log))
+        # closed with app_id_count_not_one. Start-or-whitespace required
+        # immediately BEFORE https:// (lead prefix-edge fix, evidence
+        # SHA5912ec3c): (?<!\S) rejects prefixed/embedded forms like
+        # xhttps://, https://evil.example/?next=https:// and (https:// while
+        # still accepting the exact production URL after a space, at line
+        # start, or at string start.
+        app_ids = set(re.findall(r'(?<!\S)https://modal\.com/apps/[^/\s]+/[^/\s]+/(ap-[A-Za-z0-9]+)(?=\s|$)', log))
         require(len(app_ids) == 1, 'app_id_count_not_one')
         app_id = app_ids.pop()
         collected['app_id'] = app_id

@@ -193,6 +193,13 @@ def test_p1_fail_closed():
     run_case('app URL query suffix', 'app_id_count_not_one',
              log_mut=lambda log, fx: log.replace(
                  f'/main/{base.APP_ID}\n', f'/main/{base.APP_ID}?foo=bar\n'))
+
+    # hostile prefixes BEFORE https:// (lead prefix-edge evidence SHA5912ec3c)
+    # plus string-start positive control
+    def run_prefix(fx, log_mut):
+        fx.write_p1(log_mut=log_mut)
+        return run_p1(fx, fx.pins_json_p1())
+    base.check_prefix_attacks('p1', P1Fixture, run_prefix, RESULT_REL, DEST_REL)
     run_case('data manifest mismatch', 'data_manifest_mismatch',
              done_mut=lambda d, fx: d.update(data_manifest_sha256='0' * 64))
     run_case('extra mismatch', 'extra_mismatch',

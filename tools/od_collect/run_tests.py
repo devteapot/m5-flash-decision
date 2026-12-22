@@ -370,6 +370,68 @@ def test_modal_exact_real_url():
         fx.cleanup()
 
 
+# Hostile-prefix app-URL attacks (lead prefix-edge evidence
+# logs/lead-od-collect-fix-prefix-edge-tests.json SHA5912ec3c7af4f73757d15cdca07eb2a3fefbbdba05073b28d872c8907423caaf:
+# on bbd11b1 all three returned collector PASS and copied the synthetic
+# destination). Prefix-only mutations: the exact real URL (app id + clean
+# whitespace suffix) is preserved; only the bytes BEFORE https:// are
+# hostile. The fix requires start-or-whitespace before https:// ((?<!\S)).
+PREFIX_ATTACKS = {
+    'prefixed scheme xhttps': 'x',
+    'embedded in evil query': 'https://evil.example/?next=',
+    'parenthesis prefix': '(',
+}
+
+
+def _prefix_attack_log_mut(prefix):
+    clean = f'https://modal.com/apps/carlid-dev/main/{APP_ID}'
+
+    def mut(log, fx):
+        assert clean in log
+        return log.replace(clean, prefix + clean)
+    return mut
+
+
+def check_prefix_attacks(suite, fixture_factory, run_case, result_rel, dest_rel):
+    """Hostile-prefix fail-closed negatives + start-boundary positive control
+    for the Modal app-URL regex, shared by all four Modal collector suites
+    (general/P1/B1/P2). run_case(fx, log_mut) must write the fixture with the
+    mutated log, run the collector, and return the completed proc."""
+    for label, prefix in PREFIX_ATTACKS.items():
+        fx = fixture_factory(f'{suite}-prefix-{label.replace(" ", "-")}')
+        try:
+            proc = run_case(fx, _prefix_attack_log_mut(prefix))
+            expect_fail(f'{suite}: app URL {label} fails closed, no copy',
+                        proc, fx, result_rel, 'app_id_count_not_one',
+                        lambda fx=fx: not (fx.root / dest_rel).exists())
+        finally:
+            fx.cleanup()
+
+    # Positive control: the byte-exact real production URL as the very first
+    # bytes of the log (start-of-string boundary) must still be accepted
+    # end-to-end; guards the start-or-whitespace semantics against a
+    # whitespace-only lookbehind regression rejecting string-start URLs.
+    fx = fixture_factory(f'{suite}-prefix-start-positive')
+    try:
+        clean_real = f'https://modal.com/apps/carlid-dev/main/{REAL_APP_ID}'
+        clean_syn = f'https://modal.com/apps/carlid-dev/main/{APP_ID}'
+
+        def mut(log, fx):
+            assert clean_syn in log
+            return clean_real + '\n' + log.replace(clean_syn, '')
+
+        proc = run_case(fx, mut)
+        res_path = fx.root / result_rel
+        res = json.loads(res_path.read_text()) if res_path.is_file() else {}
+        ok = (proc.returncode == 0 and res.get('verdict') == 'PASS'
+              and res.get('modal_app_id') == REAL_APP_ID
+              and (fx.root / dest_rel).is_file())
+        check(f'{suite}: exact real URL at string start still PASS', ok,
+              (proc.stdout.strip() + proc.stderr.strip())[:300])
+    finally:
+        fx.cleanup()
+
+
 def test_modal_fail_closed():
     result_rel = 'logs/lead-o1-p0-repeat-collection-result.json'
 
@@ -456,6 +518,16 @@ def test_modal_fail_closed():
     run_case('app URL query suffix', 'app_id_count_not_one',
              write_kwargs={'log_mut': lambda log, fx: log.replace(
                  f'/main/{APP_ID}\n', f'/main/{APP_ID}?foo=bar\n')})
+
+    # hostile prefixes BEFORE https:// (lead prefix-edge evidence SHA5912ec3c:
+    # xhttps://, evil-query-embedded and (-prefixed URLs all returned PASS on
+    # bbd11b1 and copied the synthetic dest); plus string-start positive
+    def run_prefix(fx, log_mut):
+        fx.write_p0(log_mut=log_mut)
+        pins = fx.pins_json(checkpoint_sha256=fx.ckpt_sha)
+        return run_collector(MODAL_COLLECTOR, *modal_argv(fx, pins))
+    check_prefix_attacks('modal', Fixture, run_prefix, result_rel,
+                         'checkpoints/f7910343.bin')
     run_case('inconsistent local marker', 'local_marker_mismatch',
              write_kwargs={'log_mut': lambda log, fx: log.replace(
                  f'local  size={CKPT_SIZE} sha256={fx.ckpt_sha}',

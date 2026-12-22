@@ -267,6 +267,13 @@ def test_b1_fail_closed():
     run_case('app URL query suffix', 'app_id_count_not_one',
              log_mut=lambda log, fx: log.replace(
                  f'/main/{base.APP_ID}\n', f'/main/{base.APP_ID}?foo=bar\n'))
+
+    # hostile prefixes BEFORE https:// (lead prefix-edge evidence SHA5912ec3c)
+    # plus string-start positive control
+    def run_prefix(fx, log_mut):
+        fx.write_b1(log_mut=log_mut)
+        return run_b1(fx, fx.pins_json_b1())
+    base.check_prefix_attacks('b1', B1Fixture, run_prefix, RESULT_REL, DEST_REL)
     run_case('commit prefix mismatch', 'commit_prefix_mismatch',
              done_mut=lambda d, fx: d.update(commit='aaaaaaa'))
     # exact-prefix regression for the HEAD pin correction (lead-b1-runstart-identity.json):
