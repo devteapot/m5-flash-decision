@@ -74,7 +74,7 @@ RESET; never submitted.**
 
 | Rank | Arm | Change surface | Hypothesis | Expected information gain | Readiness (CPU evidence) |
 | --- | --- | --- | --- | --- | --- |
-| **1** | **B: k_max16 readout head** | data/meta `k_max=16` + format (handed to pod-oov); **zero model code change** | Unlocks K 9..16 rows excluded "pending K16 integration (per lead ruling)" (`evals/od-measure/decisionbank_pipeline.py:603,622`) | **Highest**: opens an entire excluded row population; only arm that changes the addressable task space | **Model side READY** (§3.1 host proof, retained in this branch). Format side **exported to pod-oov (owner)** as `docs/research/pod-arch-kmax16-format-handoff.patch`; blocked on pod-corpora/pod-oov data contract |
+| **1** | **B: k_max16 readout head** | data/meta `k_max=16` + format (**landed on rig/main as `a3987d5`**); **zero model code change** | Unlocks K 9..16 rows excluded "pending K16 integration (per lead ruling)" (`evals/od-measure/decisionbank_pipeline.py:603,622`); census: **8,137 strict-valid rows, gt16:0** | **Highest**: opens an entire excluded row population; only arm that changes the addressable task space | **Training path implemented + tested on CPU** (§3.5: synthetic k_max=16 pack through train.cpp's exact host path, 22 checks ASan-clean, fail-closed controls); model-side layout proof §3.1. Blocked for GPU run only on SIQA/vocab/role pins + lead routing (§3.5 blockers) |
 | **2** | **C: probit/Brier objective** | **zero code change**: `--brier-aux {0.25, 0.5}` (train.cpp:96,117,475 → model.cu:809-810) | Score competence = 0.0 and NMAE ratio ≥ 1 on every 2x2 cell; proper-scoring pressure is the most direct attack on the success criterion | **High**: targets the exact zero metric; cheapest possible arm. Risk: `brier_aux 1.0` was a dead axis on synthetic v162 — OD score rows are a different regime, genuine re-test | **READY**: plumbing verified §3.3; pre-registered weights {0.25, 0.5} vs bfd reference, equal steps |
 | **3** | **E: iterative [DECIDE] readout** | new CUDA kernels in `src/model.cu` (~150 lines, gem-arch Gem 2 re-mapped, §3.4) | Fixed-R recurrent refinement of the readout state before emission; untried structural leap | **Moderate-high** as a pure architecture probe; gem-arch predicted −0.002..−0.010 nll on synthetic | **Tool gate verified** §3.4 (clang CUDA host-syntax PASS on current model.cu); kernel implementation not started; needs lead routing for GPU build |
 | **4** | **D: C2-deep capacity** | **zero code change**: `--n-layers 8` (train.cpp:94,471-474; infer.cpp:222-225 mirror) | More depth for the K-way coupling integral | **Low-moderate**: size changes are a documented dead axis on synthetic v162; OD regime differs | **READY**: §3.2 host proof — all 5 pinned probe configs exact-match current `compute_layout`; C2-deep = 3,920,768 params, init deterministic |
@@ -204,6 +204,56 @@ clean, 37 checks): **all five pinned probe configs from
   shared across R=3 iterations + step emb) — inside envelope; latency impact to be
   measured on the routed build (O1 batch-1 latency reference ≈ 4.5 ms from the 2x2
   external metrics, not the synthetic 1.5 ms envelope).
+
+### 3.5 Arm B — k_max16 readout-TRAINING path, implemented + tested on CPU (NEW, answers lead's directive)
+
+Lead asked (~22:20Z): implement/test the actual k_max16 readout-training path or report
+the concrete blocker; do not treat docs+layout tests as a GPU-ready arm. Response: the
+training path is **config-driven end-to-end, so the implementable CPU surface is the
+pack→meta→dataset→config→layout chain** — now implemented and tested end-to-end on a
+synthetic pack; the remaining untested link (CUDA kernel execution) is blocker-listed below.
+
+**Implemented:** `tools/kmax16_train_path_cpu_test.cpp` + driver
+`tools/test_kmax16_train_path.py`. The driver builds a **synthetic k_max=16 pack with the
+LANDED format.py CLI** (`--k-max 16 --emit-option-roles`, rig/main `a3987d5`; items with
+K=16/10/2, synthetic only — no OD rows), then the C++ test replicates **train.cpp's exact
+pre-init host path** (src/train.cpp:378-402, 470-475):
+
+1. `load_meta(dir)` — meta.json + vocab.json parse, k_max range check, vocab_sha256
+   recompute, and `option_roles_detail::load_roles` **role-contract validation at
+   k_max=16** (fail-closed) — common.h:376.
+2. `Dataset::load(dir, split, meta.k_max)` — target row width must equal meta k_max,
+   K ∈ [1,16], target rows sum to 1 over first K and are zero beyond K — common.h:457.
+3. `model_config_from_meta(meta)` — cfg.k_max=16 flows from pack meta into the model config.
+4. `param_init::compute_layout(cfg)` — head block widens to `[d,16]`;
+   num_params(16) − num_params(8) = d·8.
+
+**Test evidence (22 checks, ASan+UBSan clean via clang++, synthetic pack V=49):**
+```
+load_meta: k_max=16 vocab_size=49 vocab_sha256=ce9c756149a9… role_image_sha256=bf041a09b1da… option_numbers=1..16 OK
+Dataset::load: train N=3 val N=3 k_max=16 max_K=16 target_width=16 validated (rows sum to 1 over first K)
+model_config_from_meta + compute_layout: cfg.k_max=16 head=[128,16] num_params=928000 (delta vs k_max=8: 1024 = d*8) init cap kOptionPoolMaxK=16 OK
+KMAX16_TRAIN_PATH_OK checks=22
+```
+Negative controls (inside the 22 checks + driver): `Dataset::load` at expected_k_max=8 on
+the k_max=16 pack **fails closed** (width binding); format.py CLI `--k-max 17` **fails
+closed** (landed cap).
+
+**Concrete blockers for the actual GPU training run (the one untested link — CUDA kernel
+execution at k_max=16):**
+1. **GPU held by lead** until SIQA/vocab/role pins are ready (lead directive ~22:05Z) — no
+   routing GO exists; no GPU job has ever been submitted from this seat.
+2. **No CUDA toolkit on this seat** — `src/model.cu` cannot be compiled locally
+   (CMakeLists.txt fails closed without nvcc, by design); kernel execution at k_max=16
+   (init guard, head/probit smem at runtime, option-pool spans to 16) can only be verified
+   on a routed GPU build. Host-side formula proof stands (§3.1: smem 17,344/34,308 B).
+3. **Real training data pins not landed**: SIQA/K9..16 + OOV vocab/role pins are still with
+   pod-corpora/pod-oov (8,137 K9..16 rows census'd @f0ba7c0). The synthetic pack above
+   validates the path mechanics; a real arm needs the pinned packs.
+
+**What this evidence does NOT claim:** no GPU run, no kernel execution, no training result,
+no quality claim. It proves the data→config→layout training path is implemented, wired, and
+fail-closed at k_max=16 on CPU; the GPU build + pinned packs are the remaining steps.
 
 ## 4. Standing design requirements (all arms)
 
