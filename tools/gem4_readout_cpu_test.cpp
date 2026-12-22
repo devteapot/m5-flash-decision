@@ -609,54 +609,56 @@ static void test_checkpoints(const fs::path& root) {
     const MetaInfo v180 = load_meta((root / "v180").string());
     const MetaInfo v162 = load_meta((root / "v162").string());
     const std::vector<float> params = {1.0f, -2.5f, 3.25f, 8.0f};
+    const auto ctx180 = checkpoint_context_from_meta(v180, params.size());
     const auto encoded = option_roles_detail::encode_checkpoint(
-        v180.option_roles.role_image_sha256, params.size(),
-        params.data(), params.size() * sizeof(float));
+        ctx180, params.data(), params.size() * sizeof(float));
     const auto encoded_again = option_roles_detail::encode_checkpoint(
-        v180.option_roles.role_image_sha256, params.size(),
-        params.data(), params.size() * sizeof(float));
-    check(encoded == encoded_again, "checkpoint encoding/fingerprint stability");
-    const auto payload = option_roles_detail::decode_checkpoint(
-        encoded, v180.option_roles.role_image_sha256, params.size(), false);
-    check(!payload.legacy_raw && payload.size == params.size() * sizeof(float) &&
+        ctx180, params.data(), params.size() * sizeof(float));
+    check(encoded == encoded_again, "checkpoint encoding/identity stability");
+    const auto payload = option_roles_detail::decode_checkpoint(encoded, ctx180);
+    check(!payload.legacy_raw && !payload.legacy_role_only &&
+          payload.size == params.size() * sizeof(float) &&
           std::memcmp(payload.data, params.data(), payload.size) == 0,
           "checkpoint roundtrip payload");
     expect_throw([&] {
         option_roles_detail::decode_checkpoint(
-            encoded, v162.option_roles.role_image_sha256, params.size(), true);
-    }, "checkpoint role fingerprint mismatch rejected");
+            encoded, checkpoint_context_from_meta(v162, params.size(), true));
+    }, "checkpoint role/vocab identity mismatch rejected");
+    auto cross_vocab = ctx180;
+    cross_vocab.vocab_sha256[0] = cross_vocab.vocab_sha256[0] == '0' ? '1' : '0';
+    expect_throw([&] {
+        option_roles_detail::decode_checkpoint(encoded, cross_vocab);
+    }, "same-role cross-vocab checkpoint rejected");
     auto tampered = encoded;
     tampered[12] ^= 1;
     expect_throw([&] {
-        option_roles_detail::decode_checkpoint(
-            tampered, v180.option_roles.role_image_sha256, params.size(), false);
-    }, "tampered checkpoint fingerprint rejected");
+        option_roles_detail::decode_checkpoint(tampered, ctx180);
+    }, "tampered checkpoint identity rejected");
     auto truncated = encoded;
     truncated.pop_back();
     expect_throw([&] {
-        option_roles_detail::decode_checkpoint(
-            truncated, v180.option_roles.role_image_sha256, params.size(), false);
+        option_roles_detail::decode_checkpoint(truncated, ctx180);
     }, "truncated checkpoint rejected");
 
     std::vector<uint8_t> raw(params.size() * sizeof(float));
     std::memcpy(raw.data(), params.data(), raw.size());
     expect_throw([&] {
-        option_roles_detail::decode_checkpoint(
-            raw, v180.option_roles.role_image_sha256, params.size(), false);
+        option_roles_detail::decode_checkpoint(raw, ctx180);
     }, "raw non-pinned checkpoint rejected");
     const auto legacy = option_roles_detail::decode_checkpoint(
-        raw, v162.option_roles.role_image_sha256, params.size(), true);
+        raw, checkpoint_context_from_meta(v162, params.size(), true));
     check(legacy.legacy_raw && legacy.size == raw.size(),
-          "raw checkpoint allowed only by exact pinned V162 fingerprint");
+          "raw checkpoint allowed only by exact pinned V162 identity");
     expect_throw([&] {
         option_roles_detail::decode_checkpoint(
-            raw, v162.option_roles.role_image_sha256, params.size(), false);
+            raw, checkpoint_context_from_meta(v162, params.size(), false));
     }, "raw V162 checkpoint rejected without explicit pinned allowance");
 
+    auto overflow = ctx180;
+    overflow.num_params = std::numeric_limits<uint64_t>::max();
     expect_throw([&] {
         option_roles_detail::encode_checkpoint(
-            v180.option_roles.role_image_sha256,
-            std::numeric_limits<uint64_t>::max(), params.data(), params.size() * sizeof(float));
+            overflow, params.data(), params.size() * sizeof(float));
     }, "checkpoint parameter-count overflow rejected");
 
     ModelConfig cfg = model_config_from_meta(v180);

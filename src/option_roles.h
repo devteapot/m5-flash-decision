@@ -26,6 +26,10 @@ static constexpr const char* kLegacyV162VocabSha256 =
     "6694770a6dc46ea67fb407b25598acbf9bf65e2e48755c7da209eda9d036ab9a";
 static constexpr const char* kLegacyV162RoleImageSha256 =
     "95b408ac11581e3bce3416ae2b1f02c5f29ce1d3ef87d9073e809e9bbd4066e4";
+static constexpr const char* kPinnedV180VocabSha256 =
+    "50ac3558ab206b32ce888828980cfb2cf04277d6d7212fe4c011b28a507677dc";
+static constexpr const char* kPinnedV180RoleImageSha256 =
+    "c37cc58c197fb514d0b9d0527e0c4a6afc3d0435327a984a56b36399ebadf03b";
 
 [[noreturn]] inline void fail(const std::string& message) {
     throw std::runtime_error("option_roles: " + message);
@@ -697,12 +701,21 @@ inline bool validate_sequence_spans(const OptionRoleView& roles,
 }
 
 // ---------------------------------------------------------------------------
-// Checkpoint provenance. New checkpoints carry the role fingerprint; raw
-// float-only checkpoints are accepted only for the exact pinned V=162 image.
+// Checkpoint provenance. New checkpoints bind the exact role image AND the
+// exact vocab.json bytes. Role-only headers remain readable only for the two
+// explicitly pinned legacy identities; raw float-only loads are pinned-V162 only.
 // ---------------------------------------------------------------------------
 
 static constexpr std::array<uint8_t, 8> kCheckpointMagic =
     {'M', '5', 'C', 'K', 'P', 'T', '1', 0};
+
+struct CheckpointContext {
+    int vocab_size = 0;
+    uint64_t num_params = 0;
+    std::string role_image_sha256;
+    std::string vocab_sha256;
+    bool allow_pinned_v162_raw = false;
+};
 
 inline void append_u32(std::vector<uint8_t>& out, uint32_t value) {
     for (int i = 0; i < 4; i++) out.push_back((uint8_t)(value >> (8 * i)));
@@ -732,12 +745,40 @@ inline size_t checked_checkpoint_payload_size(uint64_t num_params) {
     return checked_array_bytes((size_t)num_params, sizeof(float), "checkpoint payload");
 }
 
-inline std::vector<uint8_t> encode_checkpoint(const std::string& fingerprint,
-                                              uint64_t num_params,
+inline std::string checkpoint_identity_sha256(const std::string& role_image_sha256,
+                                              const std::string& vocab_sha256) {
+    if (!lowercase_sha256(role_image_sha256)) fail("invalid checkpoint role image SHA256");
+    if (!lowercase_sha256(vocab_sha256)) fail("invalid checkpoint vocab SHA256");
+    return sha256_hex(std::string("m5-checkpoint-identity-v1\n") +
+                      role_image_sha256 + "\n" + vocab_sha256);
+}
+
+inline std::string checkpoint_identity_sha256(const CheckpointContext& ctx) {
+    if (ctx.vocab_size <= 0 || ctx.vocab_size > 65536)
+        fail("checkpoint vocab size outside uint16 contract");
+    return checkpoint_identity_sha256(ctx.role_image_sha256, ctx.vocab_sha256);
+}
+
+inline bool pinned_legacy_role_checkpoint(const CheckpointContext& ctx) {
+    return (ctx.vocab_size == 162 &&
+            ctx.vocab_sha256 == kLegacyV162VocabSha256 &&
+            ctx.role_image_sha256 == kLegacyV162RoleImageSha256) ||
+           (ctx.vocab_size == 180 &&
+            ctx.vocab_sha256 == kPinnedV180VocabSha256 &&
+            ctx.role_image_sha256 == kPinnedV180RoleImageSha256);
+}
+
+inline bool pinned_v162_raw_checkpoint(const CheckpointContext& ctx) {
+    return ctx.allow_pinned_v162_raw && ctx.vocab_size == 162 &&
+           ctx.vocab_sha256 == kLegacyV162VocabSha256 &&
+           ctx.role_image_sha256 == kLegacyV162RoleImageSha256;
+}
+
+inline std::vector<uint8_t> encode_checkpoint(const CheckpointContext& ctx,
                                               const void* payload,
                                               size_t payload_bytes) {
-    if (!lowercase_sha256(fingerprint)) fail("invalid checkpoint role fingerprint");
-    const size_t expected = checked_checkpoint_payload_size(num_params);
+    const std::string identity = checkpoint_identity_sha256(ctx);
+    const size_t expected = checked_checkpoint_payload_size(ctx.num_params);
     if (expected != payload_bytes) fail("checkpoint parameter/payload size mismatch");
     if (payload_bytes && !payload) fail("null checkpoint payload");
     std::vector<uint8_t> out;
@@ -745,8 +786,8 @@ inline std::vector<uint8_t> encode_checkpoint(const std::string& fingerprint,
     out.reserve(checked_add_size(header, payload_bytes, "checkpoint"));
     out.insert(out.end(), kCheckpointMagic.begin(), kCheckpointMagic.end());
     append_u32(out, 64);
-    out.insert(out.end(), fingerprint.begin(), fingerprint.end());
-    append_u64(out, num_params);
+    out.insert(out.end(), identity.begin(), identity.end());
+    append_u64(out, ctx.num_params);
     append_u64(out, payload_bytes);
     const uint8_t* bytes = (const uint8_t*)payload;
     if (payload_bytes) out.insert(out.end(), bytes, bytes + payload_bytes);
@@ -757,22 +798,20 @@ struct CheckpointPayload {
     const uint8_t* data = nullptr;
     size_t size = 0;
     bool legacy_raw = false;
+    bool legacy_role_only = false;
 };
 
 inline CheckpointPayload decode_checkpoint(const std::vector<uint8_t>& data,
-                                           const std::string& current_fingerprint,
-                                           uint64_t current_num_params,
-                                           bool allow_pinned_v162_raw) {
-    const size_t expected_payload = checked_checkpoint_payload_size(current_num_params);
+                                           const CheckpointContext& ctx) {
+    const std::string expected_identity = checkpoint_identity_sha256(ctx);
+    const size_t expected_payload = checked_checkpoint_payload_size(ctx.num_params);
     const bool has_magic = data.size() >= kCheckpointMagic.size() &&
         std::equal(kCheckpointMagic.begin(), kCheckpointMagic.end(), data.begin());
     if (!has_magic) {
-        if (data.size() == expected_payload && allow_pinned_v162_raw &&
-            current_fingerprint == kLegacyV162RoleImageSha256) {
-            return {data.data(), data.size(), true};
-        }
+        if (data.size() == expected_payload && pinned_v162_raw_checkpoint(ctx))
+            return {data.data(), data.size(), true, false};
         if (data.size() == expected_payload)
-            fail("checkpoint lacks role_image_sha256 (raw load is pinned-V162 only)");
+            fail("checkpoint lacks bound identity (raw load is exact pinned-V162 only)");
         fail("checkpoint size mismatch or invalid header");
     }
     size_t offset = 8;
@@ -783,16 +822,19 @@ inline CheckpointPayload decode_checkpoint(const std::vector<uint8_t>& data,
     offset += 64;
     const uint64_t num_params = read_u64(data, offset); offset += 8;
     const uint64_t payload_size = read_u64(data, offset); offset += 8;
-    if (!lowercase_sha256(fingerprint)) fail("malformed checkpoint role fingerprint");
-    if (fingerprint != current_fingerprint)
-        fail("checkpoint role_image_sha256 mismatch: checkpoint=" + fingerprint +
-             " current=" + current_fingerprint);
-    if (num_params != current_num_params) fail("checkpoint parameter count mismatch");
+    if (!lowercase_sha256(fingerprint)) fail("malformed checkpoint identity fingerprint");
+    const bool current_identity = fingerprint == expected_identity;
+    const bool legacy_role_only = !current_identity && pinned_legacy_role_checkpoint(ctx) &&
+        fingerprint == ctx.role_image_sha256;
+    if (!current_identity && !legacy_role_only)
+        fail("checkpoint role/vocab identity mismatch: checkpoint=" + fingerprint +
+             " current=" + expected_identity);
+    if (num_params != ctx.num_params) fail("checkpoint parameter count mismatch");
     if (payload_size != expected_payload || payload_size > std::numeric_limits<size_t>::max())
         fail("checkpoint payload size mismatch");
     if (offset > data.size() || data.size() - offset != (size_t)payload_size)
         fail("checkpoint truncated or trailing payload bytes");
-    return {data.data() + offset, (size_t)payload_size, false};
+    return {data.data() + offset, (size_t)payload_size, false, legacy_role_only};
 }
 
 }  // namespace option_roles_detail

@@ -174,6 +174,7 @@ int main(int argc, char** argv) {
     Model* model = create_model();  // exits cleanly if no CUDA device is present
     model->init(cfg, args.seed);
     std::printf("role_image_sha256: %s\n", cfg.option_roles.role_image_sha256.c_str());
+    std::printf("vocab_sha256: %s\n", cfg.vocab_sha256.c_str());
     std::printf("model: d_model=%d n_heads=%d n_layers=%d d_ff=%d k_max=%d "
                 "params=%d device=%s\n",
                 cfg.d_model, cfg.n_heads, cfg.n_layers, cfg.d_ff, cfg.k_max,

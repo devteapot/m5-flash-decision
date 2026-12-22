@@ -196,15 +196,18 @@ Raw hand-built C++ metadata can bypass the Python checks. That path remains a
 documented hazard. Use the generator or the role-complete CLI instead. No
 universal A1 activation or legacy-A1 safety claim applies.
 
-Current model code uses a 92-byte checkpoint header and role-aware metadata
-checks. At the canonical architecture, `num_params = 1,051,008 + 128 * V`
-(including final norm, readout, and both shared mu/tau maps). The current
-role-aware file size is `92 + 4 * num_params` bytes. Pinned legacy raw V162
-checkpoints remain headerless. The header binds the role fingerprint,
-parameter count, and payload size, but **not** `MetaInfo.vocab_sha256`.
-Same-size vocab content swaps with identical role tables therefore remain an
-open provenance issue; expanded execution is blocked pending contract review.
-Historical checkpoint sizes below do not describe current checkpoints.
+Current model code uses a 92-byte checkpoint header and bound role/vocab
+identity checks. At the canonical Gem4 L=4 architecture,
+`num_params = 920,704 + 128 * V` (including final norm, readout, shared mu/tau
+maps, and appended SSM parameters). The file size is `92 + 4 * num_params`
+bytes. New saves bind `SHA256("m5-checkpoint-identity-v1\\n" || role_image ||
+"\\n" || vocab_sha256)`, parameter count, and payload size. Same-size vocab
+content swaps with identical role tables now fail closed. Role-only headers
+are accepted only for the exact pinned V162/V180 role+vocab identities;
+headerless raw loads require the exact pinned V162 identity and explicit gate.
+Pre-Gem4 checkpoints have different parameter counts and require their pinned
+old runtime; they do not load into the Gem4 layout. Historical checkpoint sizes
+below do not describe current checkpoints.
 
 Pod-data's expanded eval-only producer intentionally omits `target/outcome`
 files. The current C++ `Dataset::load` and infer metrics still require them, so

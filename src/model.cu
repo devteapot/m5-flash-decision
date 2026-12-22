@@ -1812,6 +1812,8 @@ public:
         if (cfg.decide_id < 0 || cfg.decide_id >= V)
             fail("decide_id out of range [0, vocab_size)");
         if (T > 65535) fail("max_seq_len > 65535 exceeds grid limits");
+        if (!option_roles_detail::lowercase_sha256(config.vocab_sha256))
+            fail("vocab_sha256 missing or malformed");
         init_role_image(cfg);  // recomputes/validates the fingerprint before any run
 
         // Parameter layout + host init: single source of truth in
@@ -2695,18 +2697,16 @@ public:
         CUDA_CHECK(cudaMemcpy(host_params.data(), d_params_, payload_bytes,
                               cudaMemcpyDeviceToHost));
         const auto bytes = option_roles_detail::encode_checkpoint(
-            config.option_roles.role_image_sha256, num_params,
+            checkpoint_context_from_config(config, num_params),
             host_params.data(), payload_bytes);
         write_bytes(path, bytes.data(), bytes.size());
     }
 
     void load(const std::string& path) override {
         auto data = read_bytes(path);
-        const bool allow_pinned_raw = config.vocab_size == 162 &&
-            config.option_roles.role_image_sha256 ==
-                option_roles_detail::kLegacyV162RoleImageSha256;
         const auto payload = option_roles_detail::decode_checkpoint(
-            data, config.option_roles.role_image_sha256, num_params, allow_pinned_raw);
+            data, checkpoint_context_from_config(config, num_params,
+                                                 config.vocab_size == 162));
         CUDA_CHECK(cudaMemcpy(d_params_, payload.data, payload.size,
                               cudaMemcpyHostToDevice));
     }

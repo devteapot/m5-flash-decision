@@ -25,14 +25,14 @@ struct ModelConfig {
     int decide_id = 0;       // v2: DECIDE token id (readout position)
     float brier_aux = 0.0f;  // v2: auxiliary Brier loss weight (0 = off)
     OptionRoles option_roles;  // validated MetaInfo role image; required at init
+    std::string vocab_sha256;  // exact vocab.json bytes; required at init/checkpoint
 
     int d_head() const { return d_model / n_heads; }
 
-    // Parameter count is computed by the model itself in init() (token embedding
-    // [vocab, d] + encoder layers + final RMSNorm + readout head [d, k_max] +
-    // shared mu/tau maps [d] each) and exposed as Model::num_params; train.cpp
-    // reads model->num_params.
-    // The old v1 config-side formula lived here and was removed (IC-9).
+    // Parameter count comes from param_init::compute_layout in model init:
+    // token embedding + encoder layers + final RMSNorm + readout head + shared
+    // mu/tau maps + appended Gem4 SSM parameters. The old config-side formula
+    // was removed (IC-9); checkpoint loads also require this exact count.
 };
 
 inline ModelConfig model_config_from_meta(const MetaInfo& meta) {
@@ -44,7 +44,30 @@ inline ModelConfig model_config_from_meta(const MetaInfo& meta) {
     cfg.sep_id = meta.sep_id;
     cfg.decide_id = meta.decide_id;
     cfg.option_roles = meta.option_roles;
+    cfg.vocab_sha256 = meta.vocab_sha256;
     return cfg;
+}
+
+inline option_roles_detail::CheckpointContext checkpoint_context_from_config(
+    const ModelConfig& cfg, uint64_t num_params, bool allow_pinned_v162_raw = false) {
+    option_roles_detail::CheckpointContext ctx;
+    ctx.vocab_size = cfg.vocab_size;
+    ctx.num_params = num_params;
+    ctx.role_image_sha256 = cfg.option_roles.role_image_sha256;
+    ctx.vocab_sha256 = cfg.vocab_sha256;
+    ctx.allow_pinned_v162_raw = allow_pinned_v162_raw;
+    return ctx;
+}
+
+inline option_roles_detail::CheckpointContext checkpoint_context_from_meta(
+    const MetaInfo& meta, uint64_t num_params, bool allow_pinned_v162_raw = false) {
+    option_roles_detail::CheckpointContext ctx;
+    ctx.vocab_size = meta.vocab_size;
+    ctx.num_params = num_params;
+    ctx.role_image_sha256 = meta.option_roles.role_image_sha256;
+    ctx.vocab_sha256 = meta.vocab_sha256;
+    ctx.allow_pinned_v162_raw = allow_pinned_v162_raw;
+    return ctx;
 }
 
 // Results from a training batch (v2 fields; the unused v1 compatibility fields

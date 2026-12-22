@@ -615,7 +615,9 @@ class TestSeqLenCpp(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("CHECKPOINT_EXPANDED_OK", result.stdout)
         self.assertIn("vocab=130", result.stdout)
-        self.assertIn("num_params=1067648", result.stdout)
+        # Canonical Gem4 V130: incumbent 1,067,648 plus the reviewed -130,304
+        # scan/SSM layout delta (three scan layers, r=32, d=128).
+        self.assertIn("num_params=937344", result.stdout)
         self.assertIn("mask_words=3", result.stdout)
         self.assertIn(roles["role_image_sha256"], result.stdout)
         self.assertIn(vocab_sha256, result.stdout)
