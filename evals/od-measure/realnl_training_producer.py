@@ -43,19 +43,22 @@ Pipeline (all in memory until atomic publication):
 3. Deterministic dedup and real quarantine mask (brief item 3). Dedup by the
    converted exact_np key, keeping the first row in pinned input order.
    external_disjoint._audit_details is called directly (audit_external
-   discards the details this producer needs). component_cap=1.0 is used only
-   with this documentation: the fractional cap can never trigger at 1.0
-   (biggest component <= n = cap_rows), quarantine comes solely from
-   OD-touching and insufficient-evidence components, and union-find
-   co-assignment keeps whole components intact. Any blocking_match_rows>0 or
-   cap excess is BLOCKED with no output. The final member set is
-   details["eligible"] intersected with the feasibility mask; every
-   exclusion count is reported. On top of the stack mask, a supplementary
-   fail-closed guard (reviewer-data MED-10, reproduced by lead) quarantines
-   the whole component of any row whose concatenated A1 stream has fewer than
-   2x the shingle width isalpha tokens — the band where a single word edit
-   evades every fixed-width 12-gram window — counted separately and never
-   silently passed.
+   discards the details this producer needs) with the frozen
+   component_cap=measure.COMPONENT_CAP (0.05, lead ruling 15:29:35 — any
+   other value is refused). Any blocking_match_rows>0 is
+   BLOCKED with no output. An oversized root (size > 0.05*n) is NOT a hard
+   block: every oversized root is quarantined in full as
+   component_cap_quarantine with aggregate root/row counts, and the member
+   mask is details["eligible"] minus oversized roots. Union-find
+   co-assignment keeps whole components intact. On top of the stack mask, a
+   supplementary fail-closed guard (reviewer-data MED-10, reproduced by
+   lead) quarantines the whole component of any row whose concatenated A1
+   stream has fewer than 2x the shingle width isalpha tokens — the band
+   where a single word edit evades every fixed-width 12-gram window —
+   counted separately and never silently passed. The root audit channel
+   (including the req-3b near-duplicate candidate+verification channel) is
+   owned by pod-data per the lead ownership ruling 15:39:01/15:39:59; this
+   writer integrates only the exact reviewed root SHA lead selects.
 
 4. Component-intact final splits (brief item 4). Only feasible eligible
    members are assigned, by whole details["union_find"] roots, using
@@ -151,11 +154,14 @@ SPLIT_TARGETS = (("train", 80.0), ("val", 10.0), ("test", 10.0))
 HEX64_RE = re.compile(r"[0-9a-f]{64}")
 
 COMPONENT_CAP_DOC = (
-    "component_cap=1.0: the fractional cap can never trigger at 1.0 (biggest "
-    "component <= n = cap_rows); quarantine comes solely from OD-touching and "
-    "insufficient-evidence components; union-find co-assignment keeps whole "
-    "components intact across splits. Any blocking_match_rows>0 or cap excess "
-    "is BLOCKED with no output."
+    "component_cap is FROZEN at measure.COMPONENT_CAP=0.05 (lead ruling "
+    "15:29:35; brief req 3/4/6). Any other value is refused with ValueError. "
+    "An oversized root (size > 0.05 * deduped audit rows) is quarantined in "
+    "full as component_cap_quarantine with aggregate root/row counts — it is "
+    "NOT a hard block; the member mask is details[\"eligible\"] minus "
+    "oversized roots. OD blocking matches (blocking_match_rows>0) remain a "
+    "hard BLOCK with no output. Union-find co-assignment keeps whole "
+    "components intact across splits."
 )
 
 # Producer-side supplementary fail-closed guard (reviewer-data MED-10). The
@@ -508,7 +514,7 @@ def verify_split_leaks(details, members, split_of, rows):
 def plan_training_set(rows, od_rows, *, source_sha256,
                       max_seq_len=DEFAULT_MAX_SEQ_LEN, k_max=DEFAULT_K_MAX,
                       split_tol_pp=SPLIT_TOL_PP, max_salts=MAX_SALTS,
-                      component_cap=1.0, generic_max=GENERIC_MAX):
+                      component_cap=measure.COMPONENT_CAP, generic_max=GENERIC_MAX):
     """Validation -> proofs -> feasibility -> dedup -> quarantine audit ->
     component-intact split -> leak verification. In memory only.
 
@@ -521,8 +527,10 @@ def plan_training_set(rows, od_rows, *, source_sha256,
         raise ValueError("rows must be a non-empty list of raw row dicts")
     if not isinstance(od_rows, list) or not od_rows:
         raise ValueError("od_rows must be a non-empty list of pinned OD reference rows")
-    if not 0 < component_cap <= 1:
-        raise ValueError("component_cap must be in (0, 1]")
+    if component_cap != measure.COMPONENT_CAP:
+        raise ValueError(
+            "component_cap is frozen at measure.COMPONENT_CAP=%r (lead ruling "
+            "15:29:35); got %r" % (measure.COMPONENT_CAP, component_cap))
 
     invalid_reasons = Counter()
     entries = []
@@ -548,7 +556,9 @@ def plan_training_set(rows, od_rows, *, source_sha256,
             feasibility_reasons[reason] += 1
 
     # Real quarantine mask: call _audit_details directly (audit_external
-    # discards the details). component_cap=1.0 — see COMPONENT_CAP_DOC.
+    # discards the details). component_cap is frozen at 0.05 (lead ruling
+    # 15:29:35). Root-audit channel internals (req-3b similarity) are
+    # pod-data-owned; this writer consumes only the report/details contract.
     audit_report, details = external._audit_details(
         [entry["row"] for entry in deduped], od_rows,
         generic_max=generic_max, component_cap=component_cap,
@@ -556,12 +566,29 @@ def plan_training_set(rows, od_rows, *, source_sha256,
     for position, entry in enumerate(deduped):
         if details["keys"][position] != entry["keys"]:
             raise ProducerBlocked("audit_key_contract_violation", position=position)
-    if audit_report["blocking_match_rows"] > 0 or audit_report["component_cap_exceeded"]:
+    if audit_report["blocking_match_rows"] > 0:
         raise ProducerBlocked(
             "od_disjointness_blocking",
             blocking_match_rows=audit_report["blocking_match_rows"],
-            component_cap_exceeded=audit_report["component_cap_exceeded"],
             direct_match_rows=audit_report["direct_match_rows"])
+
+    # Cap ruling (lead 15:29:35): an oversized root is quarantined in full,
+    # never a hard block. Aggregate counts only; the member mask subtracts
+    # eligible rows whose union-find root is oversized.
+    cap_rows = component_cap * len(deduped)
+    components = details["components"]
+    oversized_roots = {root for root, members in components.items()
+                       if len(members) > cap_rows}
+    oversized_rows = {i for root in oversized_roots for i in components[root]}
+    cap_quarantine = {
+        "frozen_cap": component_cap,
+        "cap_denominator_rows": len(deduped),
+        "cap_rows": cap_rows,
+        "oversized_roots": len(oversized_roots),
+        "oversized_root_rows": len(oversized_rows),
+        "largest_oversized_root_rows": max(
+            (len(components[root]) for root in oversized_roots), default=0),
+    }
 
     # Producer-side supplementary fail-closed guard (reviewer-data MED-10,
     # reproduced by lead at 4f07d85): the stack audit alone returns PASS with
@@ -572,7 +599,9 @@ def plan_training_set(rows, od_rows, *, source_sha256,
     stack_eligible = set(details["eligible"])
     extended_short, newly_quarantined, newly_roots = supplementary_quarantine(
         deduped, details)
-    eligible = stack_eligible - newly_quarantined
+    cap_removed = stack_eligible & oversized_rows
+    cap_quarantine["eligible_rows_removed"] = len(cap_removed)
+    eligible = stack_eligible - newly_quarantined - cap_removed
     supplementary_guard = {
         "extended_insufficient_alpha_threshold": EXTENDED_INSUFFICIENT_ALPHA,
         "extended_short_rows": len(extended_short),
@@ -645,6 +674,7 @@ def plan_training_set(rows, od_rows, *, source_sha256,
         "informational": informational,
         "component_stats": component_stats,
         "supplementary_guard": supplementary_guard,
+        "cap_quarantine": cap_quarantine,
         "invalid_reasons": dict(invalid_reasons),
         "duplicates_removed": duplicates_removed,
         "feasibility_reasons": dict(feasibility_reasons),
@@ -749,7 +779,7 @@ def produce_training_set(rows, od_rows, *, source_sha256, out_dir,
                          vocab_target=DEFAULT_VOCAB_TARGET,
                          max_seq_len=DEFAULT_MAX_SEQ_LEN, k_max=DEFAULT_K_MAX,
                          split_tol_pp=SPLIT_TOL_PP, max_salts=MAX_SALTS,
-                         component_cap=1.0, generic_max=GENERIC_MAX,
+                         component_cap=measure.COMPONENT_CAP, generic_max=GENERIC_MAX,
                          require_ignored=True,
                          od_source_path=None, od_source_sha256=None):
     """Full producer (brief items 5-6): plan, train-only vocab, strict T=1024
@@ -796,7 +826,12 @@ def produce_training_set(rows, od_rows, *, source_sha256, out_dir,
     # BLOCKED (any blocking condition) > ISSUES (non-blocking review flags) >
     # PASS; no exclusion count can mask a blocking condition (reviewer-data
     # MED-2 analog — proven by test_status_precedence_blocked_over_issues).
+    # Review flags: stack REVIEW_REQUIRED, any oversized-root cap
+    # quarantine, any supplementary-guard quarantine. The stack's own
+    # cap-driven BLOCKED status is NOT a producer hard block (cap ruling):
+    # it surfaces here as ISSUES via the cap_quarantine flag.
     review_required = (audit_report["status"] == "REVIEW_REQUIRED"
+                       or plan["cap_quarantine"]["oversized_roots"] > 0
                        or plan["supplementary_guard"]["newly_quarantined_rows"] > 0)
     manifest["status"] = "ISSUES" if review_required else "PASS"
     manifest["blocking_reasons"] = []
@@ -870,25 +905,21 @@ def produce_training_set(rows, od_rows, *, source_sha256, out_dir,
         "eligible_rows": plan["eligible_count"],
         "shingle_width": audit_report["shingle_width"],
         "shingle_token_filter": audit_report["shingle_token_filter"],
-        "frozen_default_cap_counterfactual": {
-            "frozen_cap": measure.COMPONENT_CAP,
-            "frozen_cap_rows": measure.COMPONENT_CAP * audit_report["external_rows"],
-            "biggest_component_rows": audit_report["biggest_component_rows"],
-            "would_block_at_frozen_cap": bool(
-                audit_report["biggest_component_rows"]
-                > measure.COMPONENT_CAP * audit_report["external_rows"]),
-            "used_cap": plan["component_cap"],
-            "note": ("the brief mandates component_cap=1.0 with documentation; "
-                     "the frozen 0.05 counterfactual is recorded so the cap "
-                     "posture is verifiable from this manifest (reviewer-data "
-                     "MED-1 / HIGH-1 cap evidence)"),
-        },
+        "component_cap_frozen": True,
+        "component_cap_quarantine": plan["cap_quarantine"],
+        "stack_status_note": (
+            "status is the stack audit verdict; with the frozen 0.05 cap the "
+            "stack reports BLOCKED whenever the biggest component exceeds "
+            "cap_rows, but per the lead cap ruling an oversized root is "
+            "quarantined (component_cap_quarantine), not a producer hard "
+            "block — only blocking_match_rows>0 hard-blocks this producer"),
     }
     manifest["exclusions"] = {
         "invalid_rows": sum(plan["invalid_reasons"].values()),
         "duplicate_rows": plan["duplicates_removed"],
         "quarantined_rows": len(deduped) - plan["eligible_count"],
         "supplementary_quarantined_rows": plan["supplementary_guard"]["newly_quarantined_rows"],
+        "component_cap_quarantined_rows": plan["cap_quarantine"]["eligible_rows_removed"],
         "k_over_max": plan["feasibility_reasons"].get("k_over_max", 0),
         "over_t": plan["feasibility_reasons"].get("over_t", 0),
         "role_guard_reject": plan["feasibility_reasons"].get("role_guard_reject", 0),
@@ -910,10 +941,16 @@ def produce_training_set(rows, od_rows, *, source_sha256, out_dir,
                 "fixed-width %d-gram shingle channels when multiple edits are "
                 "spaced so that every window contains an edit (inherent to "
                 "fixed-width verbatim shingling; reviewer-data MED-10 "
-                "addendum); single-word-edit evasion is closed at all "
-                "lengths: streams < %d tokens are quarantined, and longer "
-                "streams always retain an edit-free %d-window that matches an "
-                "otherwise-identical OD row" % (
+                "addendum; lead long repro: 58 alpha, edits every 10 tokens, "
+                "all channels 0, PASS). Single-word-edit evasion is closed "
+                "at all lengths by this writer: streams < %d tokens are "
+                "quarantined, and longer streams always retain an edit-free "
+                "%d-window that matches an otherwise-identical OD row. "
+                "Multi-edit/long-row near-duplicate coverage is the "
+                "req-3b root-channel responsibility (pod-data-owned per "
+                "lead ownership ruling 15:39:01/15:39:59); this writer "
+                "integrates only the exact reviewed root SHA lead selects, "
+                "so the long-repro residual remains OPEN until then" % (
                     EXTENDED_INSUFFICIENT_ALPHA, measure.VERBATIM_SHINGLE_TOKENS,
                     EXTENDED_INSUFFICIENT_ALPHA, measure.VERBATIM_SHINGLE_TOKENS)),
             "od_side_short_rows": (
@@ -951,6 +988,7 @@ def produce_training_set(rows, od_rows, *, source_sha256, out_dir,
                        "member component distribution; first salt within "
                        "tolerance wins; none -> BLOCKED with component_stats"),
             "searched_salts": plan["max_salts"] + 1,
+            "salts_tried": split["salt"] + 1,
             "salt_used": split["salt"],
             "ratios_within_tolerance": True,
         },
@@ -1146,24 +1184,32 @@ def produce_training_set(rows, od_rows, *, source_sha256, out_dir,
 # ---------------------------------------------------------------------------
 # CLI (lead-run only; never executed against real data in tests)
 # ---------------------------------------------------------------------------
-def _read_jsonl(path):
-    """Fail-closed JSONL reader: any malformed line refuses the whole input
-    with a clear line-numbered error (reviewer-data LOW-4 analog)."""
+def _parse_jsonl_bytes(data, path_label):
+    """Fail-closed JSONL parser over an already-read byte buffer: any
+    malformed line refuses the whole input with a clear line-numbered error
+    (reviewer-data LOW-4 analog)."""
     rows = []
-    with open(path, "r", encoding="utf-8") as handle:
-        for line_number, line in enumerate(handle, start=1):
-            if not line.strip():
-                continue
-            try:
-                value = json.loads(line)
-            except json.JSONDecodeError as exc:
-                raise ValueError(
-                    "malformed JSONL line %d in %s: %s" % (line_number, path, exc))
-            if not isinstance(value, dict):
-                raise ValueError(
-                    "JSONL line %d in %s is not an object" % (line_number, path))
-            rows.append(value)
+    for line_number, raw in enumerate(data.splitlines(), start=1):
+        if not raw.strip():
+            continue
+        try:
+            value = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+            raise ValueError(
+                "malformed JSONL line %d in %s: %s" % (line_number, path_label, exc))
+        if not isinstance(value, dict):
+            raise ValueError(
+                "JSONL line %d in %s is not an object" % (line_number, path_label))
+        rows.append(value)
     return rows
+
+
+def _read_jsonl_single_buffer(path):
+    """Read the file exactly ONCE; return (rows, sha256 of those exact
+    bytes). The hashed bytes are exactly the parsed bytes — no TOCTOU window
+    between pin verification and parsing (reviewer-data iter_rows analog)."""
+    data = Path(path).read_bytes()
+    return _parse_jsonl_bytes(data, path), hashlib.sha256(data).hexdigest()
 
 
 def main(argv=None):
@@ -1188,12 +1234,11 @@ def main(argv=None):
     args = parser.parse_args(argv)
 
     rows_path = Path(args.rows_jsonl)
-    actual_rows_sha = expanded.sha256_file(rows_path)
+    rows, actual_rows_sha = _read_jsonl_single_buffer(rows_path)
     if actual_rows_sha != args.source_sha256:
         raise ValueError(
             f"--source-sha256 does not match --rows-jsonl: {actual_rows_sha}")
-    rows = _read_jsonl(rows_path)
-    od_rows = _read_jsonl(args.od_jsonl)
+    od_rows, od_actual_sha = _read_jsonl_single_buffer(args.od_jsonl)
     if args.allow_synthetic_od:
         # Explicit synthetic opt-in: no pin verification, rows-mode audit.
         od_source_path = None
@@ -1201,12 +1246,16 @@ def main(argv=None):
     else:
         # reviewer-data MED-6 analog: the OD reference is pinned to the
         # in-code constant; CLI overrides are rejected, and the file is always
-        # verified against the pin before use.
+        # verified against the pin before use (single-buffer: the verified
+        # bytes are exactly the parsed bytes).
         if args.od_sha256 is not None and args.od_sha256 != db.OD_JSONL_SHA256:
             raise ValueError(
                 "OD reference is pinned: --od-sha256 must equal %s (or pass "
                 "--allow-synthetic-od for synthetic tests)" % db.OD_JSONL_SHA256)
-        expanded.verify_file_sha256(args.od_jsonl, db.OD_JSONL_SHA256)
+        if od_actual_sha != db.OD_JSONL_SHA256:
+            raise ValueError(
+                "OD jsonl sha256 mismatch: got %s, pinned %s"
+                % (od_actual_sha, db.OD_JSONL_SHA256))
         od_source_path = args.od_jsonl
         od_source_sha256 = db.OD_JSONL_SHA256
     manifest = produce_training_set(

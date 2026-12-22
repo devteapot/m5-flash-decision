@@ -117,10 +117,13 @@ def make_od_row(i, *, criteria=None, state_words=14, instr_words=6):
     }
 
 
-def make_pass_dataset(n_components=10, rows_per_component=6, od_count=8):
-    """60 rows in 10 group-id components; distinct lengths per row.
+def make_pass_dataset(n_components=20, rows_per_component=6, od_count=8):
+    """120 rows in 20 group-id components; distinct lengths per row.
 
-    Empirically verified to satisfy the 80/10/10 +/-2pp split (salt found).
+    20 components put every component at exactly 5% of n, so the frozen
+    component_cap=0.05 (cap_rows = 0.05 * n_deduped; oversized means
+    strictly greater) does not quarantine them. Empirically verified to
+    satisfy the 80/10/10 +/-2pp split (salt found).
     """
     rows = []
     idx = 0
@@ -134,8 +137,9 @@ def make_pass_dataset(n_components=10, rows_per_component=6, od_count=8):
 
 
 def make_small_dataset(od_count=8):
-    """20 rows in 10 components of 2; empirically verified splittable."""
-    return make_pass_dataset(n_components=10, rows_per_component=2, od_count=od_count)
+    """40 rows in 20 components of 2 (exactly 5% each, at the frozen cap
+    boundary); empirically verified splittable."""
+    return make_pass_dataset(n_components=20, rows_per_component=2, od_count=od_count)
 
 
 def make_giant_dataset(n, g, od_count=8):
@@ -147,6 +151,22 @@ def make_giant_dataset(n, g, od_count=8):
         gid = "gqzxgiant" if i < g else None
         rows.append(make_ext_row(i, gid=gid, state_words=20 + i))
     return rows, [make_od_row(500 + k) for k in range(od_count)]
+
+
+def pad_singletons(rows, min_n=20, start=900000):
+    """Append disjoint singleton filler rows until len(rows) >= min_n so the
+    frozen 0.05 cap (cap_rows = 0.05 * n_deduped >= 1 once n >= 20) does not
+    quarantine singleton components on tiny hand-built synthetic sets.
+    Fillers have unique ids/words/group_ids, the default feasible shape
+    (K=2, T well under 1024), and stream alpha 34 >= the 24 supplementary
+    threshold, so they never match OD rows, each other, or the guards.
+    Returns a new list; od_rows are unchanged."""
+    rows = list(rows)
+    i = start
+    while len(rows) < min_n:
+        rows.append(make_ext_row(i))
+        i += 1
+    return rows
 
 
 def make_short_od_row():
@@ -616,7 +636,7 @@ class DedupTests(ProducerTestCase):
         manifest = self.produce(rows, od_rows)
         self.assertEqual(manifest["status"], "PASS")
         self.assertEqual(manifest["dedup"]["duplicates_removed"], 1)
-        self.assertEqual(manifest["exclusions"]["final_members"], 60)
+        self.assertEqual(manifest["exclusions"]["final_members"], 120)
 
     def test_exact_duplicates_removed(self):
         rows, od_rows = make_pass_dataset()
@@ -715,13 +735,22 @@ class AuditTests(ProducerTestCase):
             manifest["disjointness_audit"]["generic_optionset_match_rows"], 1)
         self.assertEqual(manifest["exclusions"]["final_members"], len(rows) - 1)
 
-    def test_component_cap_documented_and_never_triggers_at_one(self):
+    def test_component_cap_frozen_at_005_with_quarantine_records(self):
         rows, od_rows = make_small_dataset()
-        manifest = self.produce(rows, od_rows, component_cap=1.0)
-        self.assertEqual(manifest["status"], "PASS")
-        self.assertEqual(manifest["disjointness_audit"]["component_cap"], 1.0)
-        self.assertFalse(manifest["disjointness_audit"]["component_cap_exceeded"])
-        self.assertIn("whole", manifest["disjointness_audit"]["component_cap_documentation"])
+        manifest = self.produce(rows, od_rows)
+        audit = manifest["disjointness_audit"]
+        self.assertEqual(audit["component_cap"], 0.05)
+        self.assertTrue(audit["component_cap_frozen"])
+        self.assertIn("FROZEN", audit["component_cap_documentation"])
+        capq = audit["component_cap_quarantine"]
+        self.assertEqual(capq["frozen_cap"], 0.05)
+        self.assertEqual(capq["cap_denominator_rows"], len(rows))
+        self.assertEqual(capq["cap_rows"], 0.05 * len(rows))
+        self.assertEqual(capq["oversized_roots"], 0)
+        # any non-frozen cap value is refused (lead ruling 15:29:35)
+        for bad in (1.0, 0, 1.5, 0.5, 0.05 + 1e-9):
+            with self.assertRaises(ValueError):
+                self.produce(rows, od_rows, component_cap=bad, out_dir=self.out_dir("bad"))
 
     def test_audit_called_via_details_not_report_only(self):
         rows, od_rows = make_small_dataset()
@@ -757,7 +786,7 @@ class SplitTests(ProducerTestCase):
         for comp, splits in component_splits.items():
             self.assertEqual(len(splits), 1,
                              "component %s crossed splits: %s" % (comp, splits))
-        self.assertEqual(len(component_splits), 10)
+        self.assertEqual(len(component_splits), 20)
 
     def test_split_manifest_fields(self):
         rows, od_rows = make_pass_dataset()
@@ -766,20 +795,23 @@ class SplitTests(ProducerTestCase):
         self.assertGreaterEqual(split["salt_used"], 0)
         self.assertLessEqual(split["salt_used"], 100)
         self.assertEqual(split["tolerance_pp"], 2.0)
-        self.assertEqual(split["components"], 10)
-        self.assertEqual(sum(split["split_rows"].values()), 60)
+        self.assertEqual(split["components"], 20)
+        self.assertEqual(sum(split["split_rows"].values()), 120)
         for s, target in (("train", 80.0), ("val", 10.0), ("test", 10.0)):
             self.assertLessEqual(abs(split["split_row_ratios_pct"][s] - target), 2.0)
         self.assertTrue(all(v == 0 for v in split["leak_checks"].values()))
         self.assertFalse(split["group_id_only_report_split_used_for_training"])
 
     def test_no_salt_satisfying_tolerance_blocks_and_publishes_nothing(self):
-        # 5 singleton components: val/test ratios cannot land within 2pp.
-        rows = [make_ext_row(i, state_words=20 + i) for i in range(5)]
-        od_rows = [make_od_row(500 + k) for k in range(4)]
+        # 23 equal 6-row components (n=138, each 4.3% < the frozen 5% cap, so
+        # nothing is cap-quarantined): the only count triple inside the train
+        # and val bands is (18, 2, 3), which puts test at 18/138 = 13.04% >
+        # 12% band edge — so NO whole-root salt can satisfy 80/10/10 +/-2pp.
+        rows, od_rows = make_pass_dataset(n_components=23, rows_per_component=6)
         manifest = self.produce(rows, od_rows)
         self.assertEqual(manifest["status"], "BLOCKED")
         self.assertIn("no_split_salt_within_tolerance", manifest["blocking_reasons"])
+        self.assertEqual(manifest["blocking_details"]["searched_salts"], 101)
         self.assertFalse(self.out_dir().exists())
         leftovers = [p for p in self.tmp.iterdir() if p.name.startswith(".realnl-staging-")]
         self.assertEqual(leftovers, [])
@@ -851,48 +883,53 @@ class SplitFeasibilityProofTests(ProducerTestCase):
     blocking OD matches 0). Quarantined rows never enter the split math, so
     the split-critical shape is the member component size distribution."""
 
-    def test_giant_component_baseline_shape_blocks_cleanly(self):
-        # Giant = 46% of members, replicating biggest=27085 of ~59k members.
-        # E[train] = 80 + 0.2*46 = 89.2% > 82% band edge, and E[val] = 5.4% <
-        # 8% band edge, so no whole-root salt can satisfy 80/10/10 +/-2pp.
+    def test_giant_component_cap_quarantined_not_blocked(self):
+        # Giant = 46% of rows, replicating biggest=27085 of ~59k members.
+        # Under the frozen 0.05 cap ruling (lead 15:29:35) an oversized root
+        # is quarantined in full — NOT a hard block and NOT a salt failure:
+        # it never enters the split math; the run publishes ISSUES with
+        # aggregate quarantine counts while the remainder splits cleanly.
         rows, od_rows = make_giant_dataset(100, 46)
         manifest = self.produce(rows, od_rows)
-        self.assertEqual(manifest["status"], "BLOCKED")
-        self.assertIn("no_split_salt_within_tolerance", manifest["blocking_reasons"])
-        details = manifest["blocking_details"]
-        self.assertEqual(details["searched_salts"], 101)
-        stats = details["component_stats"]
-        self.assertEqual(stats["members"], 100)
-        self.assertEqual(stats["largest_component_rows"], 46)
-        self.assertEqual(stats["largest_component_pct"], 46.0)
-        self.assertEqual(stats["component_count"], 55)
-        self.assertEqual(stats["expected_train_pct_if_largest_to_train"], 89.2)
-        self.assertGreater(stats["expected_train_pct_if_largest_to_train"],
-                           stats["train_band_pct"][1])
-        self.assertLess(stats["expected_val_pct_if_largest_to_train"],
-                        stats["val_test_band_pct"][0])
-        self.assertFalse(self.out_dir().exists())
-        leftovers = [p for p in self.tmp.iterdir() if p.name.startswith(".realnl-staging-")]
-        self.assertEqual(leftovers, [])
+        self.assertEqual(manifest["status"], "ISSUES")
+        self.assertEqual(manifest["blocking_reasons"], [])
+        capq = manifest["disjointness_audit"]["component_cap_quarantine"]
+        self.assertEqual(capq["frozen_cap"], 0.05)
+        self.assertEqual(capq["cap_denominator_rows"], 100)
+        self.assertEqual(capq["cap_rows"], 5.0)
+        self.assertEqual(capq["oversized_roots"], 1)
+        self.assertEqual(capq["oversized_root_rows"], 46)
+        self.assertEqual(capq["largest_oversized_root_rows"], 46)
+        self.assertEqual(capq["eligible_rows_removed"], 46)
+        self.assertEqual(manifest["exclusions"]["component_cap_quarantined_rows"], 46)
+        stats = manifest["split"]["component_stats"]
+        self.assertEqual(stats["members"], 54)
+        self.assertEqual(stats["largest_component_rows"], 1)
+        for s, target in (("train", 80.0), ("val", 10.0), ("test", 10.0)):
+            self.assertLessEqual(
+                abs(manifest["split"]["split_row_ratios_pct"][s] - target), 2.0)
+        self.assertTrue(self.out_dir().exists())  # ISSUES still publishes, masked
 
     def test_moderate_giant_salt_proof_succeeds_before_binaries(self):
-        # Giant = 6% of members: E[train] = 81.2% inside the band, so the
-        # deterministic salt search finds a feasible salt in the plan stage.
-        rows, od_rows = make_giant_dataset(100, 6)
+        # Giant = 3% of members (under the frozen 5% cap, so NOT quarantined):
+        # E[train] = 80.6% inside the band, so the deterministic salt search
+        # finds a feasible salt in the plan stage.
+        rows, od_rows = make_giant_dataset(200, 6)
         manifest = self.produce(rows, od_rows)
         self.assertEqual(manifest["status"], "PASS")
         split = manifest["split"]
         proof = split["salt_feasibility_proof"]
         self.assertIn("before any binary", proof["stage"])
         self.assertEqual(proof["searched_salts"], 101)
+        self.assertEqual(proof["salts_tried"], proof["salt_used"] + 1)
         self.assertTrue(proof["ratios_within_tolerance"])
         self.assertEqual(proof["salt_used"], split["salt_used"])
         self.assertGreaterEqual(proof["salt_used"], 0)
         self.assertLessEqual(proof["salt_used"], 100)
         stats = split["component_stats"]
-        self.assertEqual(stats["members"], 100)
+        self.assertEqual(stats["members"], 200)
         self.assertEqual(stats["largest_component_rows"], 6)
-        self.assertEqual(stats["largest_component_pct"], 6.0)
+        self.assertEqual(stats["largest_component_pct"], 3.0)
         self.assertLessEqual(stats["expected_train_pct_if_largest_to_train"],
                              stats["train_band_pct"][1])
         for s, target in (("train", 80.0), ("val", 10.0), ("test", 10.0)):
@@ -904,12 +941,12 @@ class SplitFeasibilityProofTests(ProducerTestCase):
         rows, od_rows = make_pass_dataset()
         manifest = self.produce(rows, od_rows)
         stats = manifest["split"]["component_stats"]
-        self.assertEqual(stats["members"], 60)
-        self.assertEqual(stats["component_count"], 10)
+        self.assertEqual(stats["members"], 120)
+        self.assertEqual(stats["component_count"], 20)
         self.assertEqual(stats["largest_component_rows"], 6)
-        self.assertEqual(stats["largest_component_pct"], 10.0)
+        self.assertEqual(stats["largest_component_pct"], 5.0)
         self.assertEqual(len(stats["top_component_sizes"]), 5)
-        self.assertEqual(stats["component_size_sum_squares"], 10 * 36)
+        self.assertEqual(stats["component_size_sum_squares"], 20 * 36)
         self.assertIn("salt_feasibility_proof", manifest["split"])
 
     def test_eligible_mask_path_never_calls_plan_external_split(self):
@@ -1227,17 +1264,17 @@ class MetadataTests(ProducerTestCase):
         self.assertEqual(manifest["status"], "PASS")
         targets = manifest["targets"]
         self.assertEqual(targets["external_qtype_counts"],
-                         {"choice": 20, "noul": 20, "score": 20})
+                         {"choice": 40, "noul": 40, "score": 40})
         # reviewer-data MED-7: target_origin values are hashed + small-cell
         # suppressed, never emitted raw.
         self.assertEqual(targets["target_origin_counts_sha128"],
-                         {prod.measure.h128("human"): 30,
-                          prod.measure.h128("model"): 30})
+                         {prod.measure.h128("human"): 60,
+                          prod.measure.h128("model"): 60})
         self.assertFalse(targets["target_origin_raw_values_emitted"])
         self.assertEqual(targets["target_origin_small_cell_suppressed"],
                          {"small_cell": 5, "suppressed_origins": 0, "suppressed_rows": 0})
-        self.assertEqual(targets["label_eq_target_argmax"], 30)
-        self.assertEqual(targets["label_ne_target_argmax"], 30)
+        self.assertEqual(targets["label_eq_target_argmax"], 60)
+        self.assertEqual(targets["label_ne_target_argmax"], 60)
         plan = self.plan(rows, od_rows)
         for pos in plan["members"]:
             entry = plan["deduped"][pos]
@@ -1327,7 +1364,7 @@ class ReviewFindingsTests(ProducerTestCase):
                 row["target_origin"] = "modelqzx999"   # 2 rows: small-cell suppressed
             elif i == 7:
                 row["target_origin"] = None             # -> "unknown", suppressed
-            # rows 8..19 keep the default "human" (12 rows: emitted as hash)
+            # rows 8..39 keep the default "human" (32 rows: emitted as hash)
         manifest = self.produce(rows, od_rows)
         self.assertEqual(manifest["status"], "PASS")
         text = (self.out_dir() / "manifest.json").read_text()
@@ -1337,7 +1374,7 @@ class ReviewFindingsTests(ProducerTestCase):
         self.assertFalse(targets["target_origin_raw_values_emitted"])
         self.assertEqual(targets["target_origin_counts_sha128"],
                          {prod.measure.h128("humanqzx"): 5,
-                          prod.measure.h128("human"): 12})
+                          prod.measure.h128("human"): 32})
         self.assertEqual(targets["target_origin_small_cell_suppressed"],
                          {"small_cell": 5, "suppressed_origins": 2, "suppressed_rows": 3})
         self.assertNotIn("human", json.dumps(targets))
@@ -1438,11 +1475,13 @@ class ReviewFindingsTests(ProducerTestCase):
         audit = manifest["disjointness_audit"]
         self.assertEqual(audit["shingle_width"], 12)
         self.assertEqual(audit["shingle_token_filter"], "unicode-isalpha")
-        counter = audit["frozen_default_cap_counterfactual"]
-        self.assertEqual(counter["used_cap"], 1.0)
+        counter = audit["component_cap_quarantine"]
+        self.assertEqual(audit["component_cap"], 0.05)
+        self.assertTrue(audit["component_cap_frozen"])
         self.assertEqual(counter["frozen_cap"], 0.05)
-        self.assertEqual(counter["would_block_at_frozen_cap"],
-                         counter["biggest_component_rows"] > counter["frozen_cap_rows"])
+        self.assertEqual(counter["cap_denominator_rows"], len(rows))
+        self.assertEqual(counter["cap_rows"], 0.05 * len(rows))
+        self.assertEqual(counter["oversized_roots"], 0)
         self.assertIn("od_reference_canonical_sha256", manifest["source"])
         self.assertFalse(manifest["source"]["od_reference_pin_verified"])  # rows mode
         limits = manifest["supplementary_guards"]["known_limitations"]

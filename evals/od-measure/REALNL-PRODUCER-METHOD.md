@@ -28,11 +28,15 @@ raw/converted data commits. `training_authorized` remains `false`.
    lengths, vocab, and binaries consume only canonical converted parts.
 3. **Dedup + quarantine**: dedup by converted `exact_np`, first in pinned
    order. `external_disjoint._audit_details` called directly (not
-   `audit_external`). `component_cap=1.0` documented: the fractional cap can
-   never trigger at 1.0; quarantine comes only from OD-touching and
-   insufficient-evidence components; union-find keeps whole components intact.
-   `blocking_match_rows>0` or cap excess → BLOCKED, no output. Members =
-   `eligible` ∩ feasible; every exclusion count reported.
+   `audit_external`). `component_cap` is **frozen at 0.05** (lead ruling
+   15:29:35; any other value is refused with ValueError). An oversized root
+   (size > 0.05 × deduped audit rows) is **quarantined in full** as
+   `component_cap_quarantine` with aggregate root/row counts — never a hard
+   block, never waived into the member set; members = `eligible` minus
+   oversized roots ∩ feasible. `blocking_match_rows>0` remains a hard BLOCK
+   with no output. Union-find keeps whole components intact; every exclusion
+   count (including cap denominator and oversized root/row counts) is
+   reported in the manifest.
 4. **Component-intact split**: whole `union_find` roots assigned by
    BLAKE2b(`source_sha256`:salt:stable_component_hash) mod 10000 (stable
    component hash = BLAKE2b-128 over sorted `exact_np` of all deduped root
@@ -93,9 +97,14 @@ Applicable findings closed in this producer, each with a regression test:
   quarantined 0, eligible 1) as a non-vacuous control, then asserts the producer
   excludes the twin with ISSUES status — never a silent PASS. Residual
   multi-edit evasion is disclosed in manifest `known_limitations`.
-- **MED-1 cap posture**: brief-mandated cap=1.0 kept with documentation; the
-  manifest now records the frozen 0.05 counterfactual (`would_block_at_frozen_cap`)
-  so the cap posture is verifiable from the artifact.
+- **MED-1 cap posture**: landed as the lead's frozen-cap ruling (15:29:35,
+  brief req 3/4/6): `component_cap=0.05` on the exact deduped audit input,
+  whole oversized-root quarantine (`component_cap_quarantine` with cap
+  denominator + oversized root/row counts in the manifest), cap excess never
+  blocks or includes rows, OD blocking matches still hard-BLOCK. Non-frozen
+  cap values are refused; tests cover the frozen record, the refusal, the
+  exact-at-cap boundary (not oversized), and a 46%-giant quarantine with
+  clean remainder split (ISSUES, counts verified).
 - **MED-2 status precedence**: fail-closed by construction (default BLOCKED,
   blocking overwrites); test proves BLOCKED wins over ISSUES-class conditions.
 - **MED-3/MED-4 null/duplicate validation**: the strict validator already
@@ -119,30 +128,36 @@ Applicable findings closed in this producer, each with a regression test:
   documented in the exclusions note; shingle alpha-only filter disclosed;
   OD-side short-row count disclosed in `known_limitations`.
 
-Out of this seat's scope (base-stack files owned by the lead/realnl-producer
-line, not modified here): the recorded-artifact claims in
-REALNL-DATA-RESULTS.json / REALNL-DATA-REPORT.md (HIGH-1, HIGH-2, MED-8,
-MED-9) and fixes inside decisionbank_pipeline.py / external_disjoint.py / the
-compat wrappers themselves (MED-1..MED-6 at their call sites, LOW-1/3/7/8/10/
-11/14/15). These do not propagate into this producer — its validator fronts the
-converter, and its status logic and publish discipline are independent — and
-the inherited residuals are disclosed in the manifest as listed above.
+Out of this seat's scope (base-stack files owned by the lead line / pod-data
+per the lead ownership ruling 15:39:01/15:39:59, not modified here): fixes
+inside decisionbank_pipeline.py / external_disjoint.py / measure.py / the
+compat wrappers themselves, and the req-3b near-duplicate candidate +
+verification root channel (pod-data-owned; this writer integrates only the
+exact reviewed root SHA the lead selects — the long-repro residual, 58 alpha
+with edits every 10 tokens, remains OPEN until then and is disclosed in
+manifest `known_limitations`). The stale REALNL-DATA-REPORT.md /
+REALNL-DATA-RESULTS.json artifacts (wrong hashes/provenance, HIGH-1/HIGH-2/
+MED-8/MED-9) are REMOVED per lead order 15:36:32/15:38:55; no historical
+REPORT/RESULTS are landed. These do not propagate into this producer — its
+validator fronts the converter, and its status logic and publish discipline
+are independent — and the inherited residuals are disclosed in the manifest
+as listed above.
 
-## Baseline-shape finding (lead facts: biggest=27085, quarantined=2117,
-## insufficient=54, blocking=0)
+## Baseline-shape finding under the frozen cap (lead facts: biggest=27085,
+## quarantined=2117, insufficient=54, blocking=0)
 
-With biggest component 27,085 of ~71,481 deduped rows, if the giant is mostly
-feasible+eligible it is ~46% of the ~59k estimated members
-(eligible 69,364 ∩ feasible ~61,121). Under independent per-root hashing
-(P(train)=0.8), E[train] = 80% + 0.2×46% ≈ 89% > the 82% band edge and
-E[val] = E[test] ≈ 5.4% < the 8% band edge, so the brief's whole-root salt
-rule cannot satisfy 80/10/10 ±2pp unless the giant component is mostly
-infeasible/quarantined or the remaining components are few and large.
-Synthetic replication (giant = 46% of 100 members) deterministically BLOCKs
-`no_split_salt_within_tolerance` with the component stats attached; a 6%
-giant finds a salt (ratios 81/9/10). The producer therefore proves feasibility
-on the actual distribution pre-binaries and fails cleanly with proof
-artifacts; whether the real run passes depends on the giant's feasible
-fraction, which only the lead run can measure. Output is written only into
-the seat-private ignored `wt/realnl-producer/data/` (symlink-isolation
-guarded by test).
+With biggest component 27,085 of ~71,481 deduped rows (~38% > the frozen 5%
+cap), the lead's 15:29:35 cap ruling quarantines that giant root in full
+before any split math: it never enters the member set, so the old
+E[train] ≈ 89% salt-infeasibility argument is moot for oversized roots —
+the run proceeds on the cap-compliant remainder with ISSUES status and
+aggregate quarantine counts (synthetic replication: 46% giant of 100 rows →
+1 oversized root / 46 rows quarantined, 54 singletons split cleanly within
+bands). The no-salt BLOCKED path is still proven with a cap-compliant
+adversarial shape (23 equal 6-row components, n=138: the only in-band count
+triple (18,2,3) puts test at 13.04% > 12%, so no whole-root salt can satisfy
+80/10/10 ±2pp). The producer proves feasibility on the actual distribution
+pre-binaries and fails cleanly with proof artifacts; whether the real run
+passes depends on the post-quarantine component distribution, which only the
+lead run can measure. Output is written only into the seat-private ignored
+`wt/realnl-producer/data/` (symlink-isolation guarded by test).
