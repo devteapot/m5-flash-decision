@@ -177,28 +177,61 @@ __global__ void rope_kernel(float* q, float* k, int B, int T, int H, int dh,
     k[base + 1] = k0 * s + k1 * c;
 }
 
-// Attention scores: scores[bh,t1,t2] = q·k * (1/sqrt(dh)) if the position pair
-// is valid, else -inf. BIDIRECTIONAL: valid = t1 < len && t2 < len &&
-// (window < 0 || |t1-t2| <= window). window = -1 for full-attention layers.
+// Attention scores: scores[bh,t1,t2] = scale * sum_i q[b,t1,h,i] * k[b,t2,h,i],
+// with -INFINITY at masked pairs. BIDIRECTIONAL: valid = t1 < len && t2 < len
+// && (window < 0 || |t1-t2| <= window). window = -1 for full-attention layers.
+//
+// P8: tiled shared-memory version, same treatment as P7 attn_dprobs. The
+// original thread-per-(t1,t2) layout varies t2 fastest across lanes, so the
+// k load strides d floats between adjacent lanes (32 separate 32-byte
+// sectors per warp instruction for 128 bytes of useful data). This version
+// computes 16x16 (t1,t2) tiles per block, loading the q/k tiles through
+// shared memory padded to dh+1 floats (bank-conflict free) with fully
+// coalesced global reads. Each thread keeps its own dot product over
+// i = 0..dh-1 in the original order plus the original mask and scale
+// expressions, so results are bit-identical.
+// block: (16, 16). grid: (ceil(T/16), ceil(T/16), B*H).
+// Dynamic shared memory: 2 * 16 * (dh+1) floats.
 __global__ void attn_scores_kernel(const float* q, const float* k, float* scores,
                                    const int32_t* lens, int B, int T, int H, int dh,
                                    int window) {
-    int t2 = blockIdx.x * blockDim.x + threadIdx.x;
-    int t1 = blockIdx.y * blockDim.y + threadIdx.y;
+    extern __shared__ float smem[];
+    const int stride = dh + 1;
+    float* q_s = smem;               // [16][stride] q tile, rows are t1
+    float* k_s = smem + 16 * stride; // [16][stride] k tile, rows are t2
+    int t1_base = blockIdx.y * 16;
+    int t2_base = blockIdx.x * 16;
     int bh = blockIdx.z;  // b * H + h
-    if (t1 >= T || t2 >= T) return;
     int b = bh / H;
     int h = bh % H;
     int d = H * dh;
-    int len = lens[b];
+    int r = threadIdx.y;  // t1 offset within tile
+    int c = threadIdx.x;  // t2 offset within tile
+
+    int tid = threadIdx.y * blockDim.x + threadIdx.x;
+    int tile_elems = 16 * dh;
+    for (int idx = tid; idx < tile_elems; idx += 256) {
+        int rr = idx / dh;
+        int ii = idx % dh;
+        q_s[rr * stride + ii] = (t1_base + rr < T)
+            ? q[(b * T + t1_base + rr) * d + h * dh + ii] : 0.0f;
+        k_s[rr * stride + ii] = (t2_base + rr < T)
+            ? k[(b * T + t2_base + rr) * d + h * dh + ii] : 0.0f;
+    }
+    __syncthreads();
+
+    int t1 = t1_base + r;
+    int t2 = t2_base + c;
+    if (t1 >= T || t2 >= T) return;
     float* s = &scores[bh * T * T];
+    int len = lens[b];
     if (t1 >= len || t2 >= len || (window >= 0 && abs(t1 - t2) > window)) {
         s[t1 * T + t2] = -INFINITY;
         return;
     }
     float sum = 0.0f;
     for (int i = 0; i < dh; i++) {
-        sum += q[(b * T + t1) * d + h * dh + i] * k[(b * T + t2) * d + h * dh + i];
+        sum += q_s[r * stride + i] * k_s[c * stride + i];
     }
     float scale = 1.0f / sqrtf((float)dh);
     s[t1 * T + t2] = sum * scale;
@@ -560,26 +593,58 @@ __global__ void silu_backward_kernel(const float* x, const float* dy, float* dx,
     dx[i] = dy[i] * s * (1.0f + x[i] * (1.0f - s));
 }
 
-// Attention backward, d_probs: d_probs[bh,t1,t2] = sum_i d_attn_out[b,t1,h,i]
-// * v[b,t2,h,i]. Thread per (bh,t1,t2); fixed order over i. No mask needed:
-// entries at invalid pairs are multiplied by probs=0 downstream.
+// Attention probs gradient: d_probs[bh,t1,t2] = sum_{i=0}^{dh-1}
+// d_attn_out[b,t1,h,i] * v[b,t2,h,i].
+//
+// P7: tiled shared-memory version. The original one-thread-per-(bh,t1,t2)
+// layout varies t2 fastest across lanes, so the v load strides d floats
+// between adjacent lanes: 32 separate 32-byte sectors per warp instruction
+// for 128 bytes of useful data (about 4.4 GB of sector traffic per call at
+// B=16, T=256, H=4, dh=32). This version computes 16x16 (t1,t2) output
+// tiles per block, loading both input tiles through shared memory with
+// fully coalesced global reads. Shared rows are padded to dh+1 floats so
+// the per-thread dot-product reads stay bank-conflict free. Each thread
+// still accumulates its own dot product over i = 0..dh-1 in the original
+// order with the original expression shape, so results are bit-identical.
+// block: (16, 16). grid: (ceil(T/16), ceil(T/16), B*H).
+// Dynamic shared memory: 2 * 16 * (dh+1) floats.
 __global__ void attn_dprobs_kernel(const float* d_attn_out, const float* v,
                                    float* d_probs, int B, int T, int H, int dh) {
-    int total = B * H * T * T;
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total) return;
-    int t2 = idx % T;
-    int t1 = (idx / T) % T;
-    int bh = idx / (T * T);
+    extern __shared__ float smem[];
+    const int stride = dh + 1;   // padded to avoid bank conflicts
+    float* dA_s = smem;           // [16][stride] d_attn_out tile, rows are t1
+    float* v_s = smem + 16 * stride;  // [16][stride] v tile, rows are t2
+    int t1_base = blockIdx.y * 16;
+    int t2_base = blockIdx.x * 16;
+    int bh = blockIdx.z;
     int b = bh / H;
     int h = bh % H;
     int d = H * dh;
+    int r = threadIdx.y;  // t1 offset within tile
+    int c = threadIdx.x;  // t2 offset within tile
+
+    // Cooperative coalesced load of both tiles (adjacent threads read
+    // adjacent i within a row).
+    int tid = threadIdx.y * blockDim.x + threadIdx.x;
+    int tile_elems = 16 * dh;
+    for (int idx = tid; idx < tile_elems; idx += 256) {
+        int rr = idx / dh;
+        int ii = idx % dh;
+        dA_s[rr * stride + ii] = (t1_base + rr < T)
+            ? d_attn_out[(b * T + t1_base + rr) * d + h * dh + ii] : 0.0f;
+        v_s[rr * stride + ii] = (t2_base + rr < T)
+            ? v[(b * T + t2_base + rr) * d + h * dh + ii] : 0.0f;
+    }
+    __syncthreads();
+
+    int t1 = t1_base + r;
+    int t2 = t2_base + c;
+    if (t1 >= T || t2 >= T) return;
     float acc = 0.0f;
     for (int i = 0; i < dh; i++) {
-        acc += d_attn_out[(b * T + t1) * d + h * dh + i] *
-               v[(b * T + t2) * d + h * dh + i];
+        acc += dA_s[r * stride + i] * v_s[c * stride + i];
     }
-    d_probs[idx] = acc;
+    d_probs[bh * T * T + t1 * T + t2] = acc;
 }
 
 // Softmax backward: d_scores = probs * (d_probs - sum_t2 d_probs*probs).
@@ -930,6 +995,7 @@ public:
         int dh = d / H;
         if (dh % 2 != 0) fail("head dim (d_model/n_heads) must be even for RoPE");
         if (d > 4096) fail("d_model > 4096 exceeds shared-memory kernel limits");
+        if (d / H > 380) fail("head dim > 380 exceeds attn_dprobs tile shared memory");
         if (k_max < 1) fail("k_max must be >= 1");
         if (cfg.decide_id < 0 || cfg.decide_id >= V)
             fail("decide_id out of range [0, vocab_size)");
@@ -1243,7 +1309,8 @@ public:
             int window = layer_window(l);
             dim3 block_scores(16, 16);
             dim3 grid_scores((T + 15) / 16, (T + 15) / 16, B * H);
-            attn_scores_kernel<<<grid_scores, block_scores>>>(d_q_, d_k_, d_scores_,
+            attn_scores_kernel<<<grid_scores, block_scores,
+                                 (size_t)2 * 16 * (dh + 1) * sizeof(float)>>>(d_q_, d_k_, d_scores_,
                                                               d_lens_, B, T, H, dh,
                                                               window);
             dim3 grid_softmax(T, B * H);
@@ -1421,13 +1488,17 @@ public:
             int window = layer_window(l);
             dim3 block_scores(16, 16);
             dim3 grid_scores((T + 15) / 16, (T + 15) / 16, B * H);
-            attn_scores_kernel<<<grid_scores, block_scores>>>(
+            attn_scores_kernel<<<grid_scores, block_scores,
+                                 (size_t)2 * 16 * (dh + 1) * sizeof(float)>>>(
                 d_saved_q_[l], d_saved_k_[l], d_scores_, d_lens_, B, T, H, dh, window);
             dim3 grid_softmax(T, B * H);
             softmax_forward_kernel<<<grid_softmax, 1>>>(d_scores_, d_probs_, d_lens_,
                                                         B, T, H);
-            int scores_elems = B * H * T * T;
-            attn_dprobs_kernel<<<(scores_elems + 255) / 256, block256>>>(
+            // P7: 16x16 tiled launch (see kernel comment); shared memory 2*16*(dh+1) floats.
+            dim3 grid_dprobs((T + 15) / 16, (T + 15) / 16, B * H);
+            dim3 block_dprobs(16, 16);
+            attn_dprobs_kernel<<<grid_dprobs, block_dprobs,
+                                 (size_t)2 * 16 * (dh + 1) * sizeof(float)>>>(
                 d_g_attn_out_, d_saved_v_[l], d_g_probs_, B, T, H, dh);
             softmax_backward_kernel<<<grid_softmax, 1>>>(d_probs_, d_g_probs_,
                                                          d_g_scores_, B, T, H);
