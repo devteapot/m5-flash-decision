@@ -132,6 +132,13 @@ def make_siqa_row(i, *, label="2"):
     }
 
 
+def make_banking77_row(i, *, label=11, n_words=12):
+    return {
+        "text": " ".join(qword(i * 1000000 + j) for j in range(n_words)),
+        "label": label,
+    }
+
+
 class AdapterRoutingTest(unittest.TestCase):
     """Each adapter routes fields verbatim and passes the strict validator
     plus the blocking serialization proof (validate_and_convert)."""
@@ -285,6 +292,91 @@ class AdapterRoutingTest(unittest.TestCase):
         rows, reason = adapters.adapt_goemotions(bad)
         self.assertIsNone(rows)
         self.assertEqual(reason, "missing_id")
+
+    def test_banking77_routing_and_determinism(self):
+        row = make_banking77_row(20, label=11)
+        adapted, reason = adapters.adapt_banking77(row)
+        self.assertIsNone(reason)
+        self.assertEqual(adapted["state"], row["text"])
+        self.assertEqual(len(adapted["options"]), 8)
+        self.assertEqual([o["id"] for o in adapted["options"]],
+                         list("ABCDEFGH"))
+        descriptions = [o["description"] for o in adapted["options"]]
+        true_name = adapters.BANKING77_INTENTS[11]
+        self.assertEqual(descriptions.count(true_name), 1)
+        self.assertEqual(len(set(descriptions)), 8)
+        # label points at the true intent's shuffled position; one-hot there
+        self.assertEqual(descriptions[adapted["label"]], true_name)
+        self.assertEqual(adapted["target_distribution"],
+                         [1.0 if j == adapted["label"] else 0.0 for j in range(8)])
+        self.assertEqual(adapted["source_license"], "cc-by-4.0")
+        self._check_adapted(adapted)
+        # determinism: identical input -> identical output
+        again, reason = adapters.adapt_banking77(row)
+        self.assertIsNone(reason)
+        self.assertEqual(again, adapted)
+
+    def test_banking77_true_position_varies(self):
+        # No position bias: the true intent must not always sit at index 0.
+        positions = set()
+        for i in range(60):
+            adapted, reason = adapters.adapt_banking77(
+                make_banking77_row(700 + i, label=i % 77))
+            self.assertIsNone(reason)
+            positions.add(adapted["label"])
+        self.assertGreater(len(positions), 1)
+
+    def test_banking77_skip_controls(self):
+        bad = make_banking77_row(21)
+        bad["label"] = 77
+        adapted, reason = adapters.adapt_banking77(bad)
+        self.assertIsNone(adapted)
+        self.assertEqual(reason, "label_out_of_range")
+        bad = make_banking77_row(22)
+        bad["label"] = True
+        adapted, reason = adapters.adapt_banking77(bad)
+        self.assertIsNone(adapted)
+        self.assertEqual(reason, "label_out_of_range")
+        bad = make_banking77_row(23)
+        bad["text"] = ""
+        adapted, reason = adapters.adapt_banking77(bad)
+        self.assertIsNone(adapted)
+        self.assertEqual(reason, "missing_text")
+
+    def test_banking77_small_sample_within_cap(self):
+        # Per-row-varying options keep small samples within the frozen cap
+        # (labels cycled across intents, as in real data).
+        rows = []
+        for i in range(120):
+            adapted, reason = adapters.adapt_banking77(
+                make_banking77_row(800 + i, label=i % 77))
+            self.assertIsNone(reason)
+            rows.append(adapted)
+        od_rows = [make_od_row(900 + k) for k in range(8)]
+        report, details = external._audit_details(
+            rows, od_rows, external_key_fn=prod.db.decisionbank_key_fn)
+        self.assertEqual(report["blocking_match_rows"], 0)
+        self.assertFalse(report["component_cap_exceeded"])
+
+    def test_banking77_collapses_at_scale_under_stream_shingle(self):
+        # Structural finding (measured): short structured option names plus
+        # fixed question/id-letter scaffolding make concatenated-stream
+        # shingle windows largely fixed content, so rows co-assign at scale
+        # and exceed the frozen 0.05 cap — unlike long content-bearing
+        # options (hellaswag/siqa/arena). No OD match is involved.
+        rows = []
+        for i in range(1000):
+            adapted, reason = adapters.adapt_banking77(
+                make_banking77_row(800 + i, label=i % 77))
+            self.assertIsNone(reason)
+            rows.append(adapted)
+        od_rows = [make_od_row(900 + k) for k in range(8)]
+        report, details = external._audit_details(
+            rows, od_rows, external_key_fn=prod.db.decisionbank_key_fn)
+        self.assertEqual(report["blocking_match_rows"], 0)
+        self.assertTrue(report["component_cap_exceeded"])
+        self.assertGreater(report["biggest_component_rows"],
+                           report["component_cap_rows"])
 
     def test_license_evidence_registry(self):
         for key, evidence in adapters.LICENSE_EVIDENCE.items():

@@ -23,18 +23,19 @@
   "code_hashes": {
     "decisionbank_pipeline.py": "e9fa5a22b24b352e2ab1c3eaf750ba5d1f12b66a25edb050625bb971436032f8",
     "external_disjoint.py": "6898654d31d6aa36d54bb4d8089c68ab099c2bff8fe9653938e5f26c591eb447",
-    "external_source_adapters.py": "3a0a871e534c633e10aec38f82c280dd634945d26a804ac4664ed5c79247d10d",
-    "external_source_smoke.py": "163397631801898d5b0d78a5c4ede08b2f2fefdc11f879a738216c0d7755d8f3",
+    "external_source_adapters.py": "9c12894a0a6551c3e2e2e9dd50963345af09e2071b231572122447446bf8bd9c",
+    "external_source_smoke.py": "89764b41c13816c5f3e63da03dc3863edea0705918df9d46b69b080df392d4ef",
     "realnl_training_producer.py": "2a40c4c09a342669133673f4a8a0df75376b1575f95fae3a37a2132ee6ae6da7"
   },
   "component_cap": 0.05,
   "component_cap_frozen": true,
-  "generated_utc": "2026-12-22T22:01:01.348549+00:00",
+  "generated_utc": "2026-12-22T22:10:39.955875+00:00",
   "observations": [
     "hellaswag: license flagged",
     "arena55k: plan BLOCKED (od_disjointness_blocking)",
     "civil_comments_primary: plan BLOCKED (no_feasible_eligible_rows)",
-    "goemotions: plan BLOCKED (no_feasible_eligible_rows)"
+    "goemotions: plan BLOCKED (no_feasible_eligible_rows)",
+    "banking77: plan BLOCKED (no_feasible_eligible_rows)"
   ],
   "od_reference": {
     "jsonl_sha256": "78614972006c5e5efbbfc121ce31e15cf576ef6c0cdf24a229b33d34d2bfcda6",
@@ -1043,6 +1044,76 @@
       },
       "source": "goemotions",
       "source_sha256": "c8d93e03a75154b5234085d9a56de24c917bb6d5457e3ec0ded2e870de643b4f",
+      "variant": "default"
+    },
+    {
+      "adaptation": {
+        "adapted_rows": 1000,
+        "input_rows": 1000,
+        "skip_reasons": {}
+      },
+      "adapter": "banking77",
+      "license_evidence": {
+        "claimed_license": "cc-by-4.0",
+        "evidence": [
+          "huggingface.co/datasets/PolyAI/banking77 README.md frontmatter 'license: cc-by-4.0' (accessed 2026-12-22)",
+          "docs/data/real-world-landscape.md (2026-12-21): 'BANKING77 = CC BY 4.0, 13,083 queries / 77 intents — verified'"
+        ],
+        "source_url": "https://huggingface.co/datasets/PolyAI/banking77",
+        "spdx": "CC-BY-4.0",
+        "status": "verified-primary"
+      },
+      "mapping_note": "K=8 candidate-intent choice per landscape doc section 4D (77 intents exceed k_max=8): state=query text, question=fixed intent question, options=A..H = true intent + 7 deterministic blake2b-sampled distractor intent names (verbatim from card), order content-hash-shuffled so the true position varies (no position bias); one-hot target on the true intent; group_id=query content hash. Options vary per row, so template/optionset co-assignment does not collapse (contrast civil/goemo fixed K=2).",
+      "plan": {
+        "details": {
+          "audit_status": "BLOCKED",
+          "biggest_component_rows": 1000,
+          "blocking_match_rows": 0,
+          "cap_quarantine": {
+            "cap_denominator_rows": 1000,
+            "cap_rows": 50.0,
+            "eligible_rows_removed": 1000,
+            "frozen_cap": 0.05,
+            "largest_oversized_root_rows": 1000,
+            "oversized_root_rows": 1000,
+            "oversized_roots": 1
+          },
+          "component_cap_exceeded": true,
+          "direct_match_rows": {
+            "exact": 0,
+            "exact_np": 0,
+            "generic_optionset": 0,
+            "generic_optionset_np": 0,
+            "group": 0,
+            "group_np": 0,
+            "nongeneric_optionset": 0,
+            "nongeneric_optionset_np": 0,
+            "shingle": 0,
+            "stream_shingle": 0,
+            "template": 0,
+            "template_np": 0
+          },
+          "eligible_count": 0,
+          "feasible_count": 1000,
+          "supplementary_guard": {
+            "extended_insufficient_alpha_threshold": 24,
+            "extended_short_rows": 0,
+            "newly_quarantined_components": 0,
+            "newly_quarantined_rows": 0,
+            "rationale": "reviewer-data MED-10: a single word edit evades every fixed-width 12-gram window exactly when the stream has <= 23 isalpha tokens; fail-closed whole-component quarantine below 2x the shingle width"
+          }
+        },
+        "reason": "no_feasible_eligible_rows",
+        "status": "blocked"
+      },
+      "produce": null,
+      "raw_sample": {
+        "path": "evals/od-measure/.cache/external-sources/banking77/raw.jsonl",
+        "rows": 1000,
+        "sha256": "d4bdcf61155c6254901a26fad68ccdd5c7cdd1e7c4c977688f6c6a72aaa6d6c8"
+      },
+      "source": "banking77",
+      "source_sha256": "4abf9e57c244ac75fb105a7d7740e63af30df42c1be351b7cd4453b5beaa5266",
       "variant": "default"
     }
   ],
