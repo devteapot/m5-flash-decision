@@ -310,6 +310,7 @@ def main():
     tmpdir = tempfile.mkdtemp(prefix="colab_run_")
     tarball_path = os.path.join(tmpdir, "repo.tar.gz")
     runner_path = os.path.join(tmpdir, "runner.py")
+    created = False  # L1: only stop sessions this run created
     try:
         # 1. Pack the repo
         n = make_tarball(tarball_path)
@@ -317,7 +318,7 @@ def main():
         print(f"packed {n} files into tarball ({size_kb:.0f} KB)")
 
         # 2. Session
-        ensure_session(auth, session, args.gpu)
+        created = ensure_session(auth, session, args.gpu)  # L1: track ownership
 
         # 3. Transfer
         print("uploading repo tarball...")
@@ -341,8 +342,9 @@ def main():
             print(result.stderr, file=sys.stderr)
         rc = result.returncode
     finally:
-        # 6. Cleanup: stop the session (unless kept) and remove temp files
-        if not args.keep_session:
+        # 6. Cleanup: stop the session only if THIS run created it (L1) and it is
+        # not kept; pre-existing sessions are left running; remove temp files
+        if created and not args.keep_session:
             print(f"stopping session '{session}'...")
             run_colab(auth, ["stop", "-s", session], timeout=60)
         subprocess.run(["rm", "-rf", tmpdir], check=False)

@@ -170,7 +170,7 @@ class InferProbeRunTest(unittest.TestCase):
                     "--split", "val", "--seq-len", "256", "--session", "s",
                     "--exec-timeout", "45", "--remote-timeout", "30"]
             with mock.patch.object(sys, "argv", argv), \
-                 mock.patch.object(self.mod.colab_run, "ensure_session"), \
+                 mock.patch.object(self.mod.colab_run, "ensure_session", return_value=True), \
                  mock.patch.object(self.mod.colab_run, "upload_tarball"), \
                  mock.patch.object(self.mod.colab_run, "run_colab", side_effect=fake_run_colab), \
                  mock.patch("sys.stderr", new_callable=io.StringIO):
@@ -190,7 +190,7 @@ class InferProbeRunTest(unittest.TestCase):
             argv = ["infer_probe_run.py", "--data-dir", data, "--checkpoint", ckpt,
                     "--split", "val", "--seq-len", "256", "--session", "s"]
             with mock.patch.object(sys, "argv", argv), \
-                 mock.patch.object(self.mod.colab_run, "ensure_session"), \
+                 mock.patch.object(self.mod.colab_run, "ensure_session", return_value=True), \
                  mock.patch.object(self.mod.colab_run, "upload_tarball"), \
                  mock.patch.object(self.mod.colab_run, "run_colab", side_effect=fake_run_colab), \
                  mock.patch("sys.stderr", new_callable=io.StringIO):
@@ -221,7 +221,7 @@ class InferProbeRunTest(unittest.TestCase):
             argv = ["infer_probe_run.py", "--data-dir", data, "--checkpoint", ckpt,
                     "--split", "val", "--seq-len", "256", "--session", "s"]
             with mock.patch.object(sys, "argv", argv), \
-                 mock.patch.object(self.mod.colab_run, "ensure_session"), \
+                 mock.patch.object(self.mod.colab_run, "ensure_session", return_value=True), \
                  mock.patch.object(self.mod.colab_run, "upload_tarball",
                                    side_effect=RuntimeError("net down")), \
                  mock.patch.object(self.mod.colab_run, "run_colab", side_effect=fake_run_colab), \
@@ -273,7 +273,7 @@ class InferProbeRunTest(unittest.TestCase):
                     "--split", "val", "--seq-len", "256", "--session", "s",
                     "--exec-timeout", "45", "--remote-timeout", "30"]
             with mock.patch.object(sys, "argv", argv), \
-                 mock.patch.object(self.mod.colab_run, "ensure_session"), \
+                 mock.patch.object(self.mod.colab_run, "ensure_session", return_value=True), \
                  mock.patch.object(self.mod.colab_run, "upload_tarball"), \
                  mock.patch.object(self.mod.colab_run, "run_colab", side_effect=fake_run_colab), \
                  mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
@@ -328,6 +328,51 @@ class InferProbeRunTest(unittest.TestCase):
             self.assertIn("unsafe tar member", r.stdout + r.stderr)
             self.assertFalse(os.path.exists(os.path.join(d, "pwned.txt")),
                              "traversal member must not be extracted")
+
+    def test_preexisting_session_not_stopped_on_success(self):
+        # L1: a session that already existed must NOT be stopped by this run
+        calls = []
+        def fake_run_colab(auth, argv, timeout=120):
+            calls.append(list(argv))
+            return mock.Mock(returncode=0, stdout="", stderr="")
+        with tempfile.TemporaryDirectory() as d:
+            data, ckpt = self._mk(d)
+            argv = ["infer_probe_run.py", "--data-dir", data, "--checkpoint", ckpt,
+                    "--split", "val", "--seq-len", "256", "--session", "s",
+                    "--exec-timeout", "45", "--remote-timeout", "30"]
+            with mock.patch.object(sys, "argv", argv), \
+                 mock.patch.object(self.mod.colab_run, "ensure_session", return_value=False), \
+                 mock.patch.object(self.mod.colab_run, "upload_tarball"), \
+                 mock.patch.object(self.mod.colab_run, "run_colab", side_effect=fake_run_colab), \
+                 mock.patch("sys.stdout", new_callable=io.StringIO), \
+                 mock.patch("sys.stderr", new_callable=io.StringIO):
+                code = self.mod.main()
+            self.assertEqual(code, 0)
+            self.assertTrue(any(c[0] == "exec" for c in calls), calls)
+            self.assertFalse(any(c[0] == "stop" for c in calls), calls)
+
+    def test_preexisting_session_not_stopped_on_upload_failure(self):
+        # L1 + residual: upload fails on a PRE-EXISTING session -> error propagates
+        # but no stop (this run did not create it)
+        calls = []
+        def fake_run_colab(auth, argv, timeout=120):
+            calls.append(list(argv))
+            return mock.Mock(returncode=0, stdout="", stderr="")
+        with tempfile.TemporaryDirectory() as d:
+            data, ckpt = self._mk(d)
+            argv = ["infer_probe_run.py", "--data-dir", data, "--checkpoint", ckpt,
+                    "--split", "val", "--seq-len", "256", "--session", "s",
+                    "--exec-timeout", "45", "--remote-timeout", "30"]
+            with mock.patch.object(sys, "argv", argv), \
+                 mock.patch.object(self.mod.colab_run, "ensure_session", return_value=False), \
+                 mock.patch.object(self.mod.colab_run, "upload_tarball",
+                                   side_effect=RuntimeError("net down")), \
+                 mock.patch.object(self.mod.colab_run, "run_colab", side_effect=fake_run_colab), \
+                 mock.patch("sys.stdout", new_callable=io.StringIO), \
+                 mock.patch("sys.stderr", new_callable=io.StringIO):
+                with self.assertRaises(RuntimeError):
+                    self.mod.main()
+            self.assertFalse(any(c[0] == "stop" for c in calls), calls)
 
 if __name__ == "__main__":
     unittest.main()

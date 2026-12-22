@@ -180,5 +180,12 @@ class ColabRunInferDelegationTest(unittest.TestCase):
                 runpy.run_path(os.path.join(WT, "colab_run.py"), run_name="__main__")
         self.assertEqual(cm.exception.code, 3)
 
+    def test_train_path_l1_cleanup_only_created(self):
+        # L1 also applied to the pre-existing train path in colab_run.py
+        with open(os.path.join(WT, "colab_run.py")) as f:
+            src = f.read()
+        self.assertIn("created = ensure_session(auth, session, args.gpu)", src)
+        self.assertIn("if created and not args.keep_session:", src)
+
 if __name__ == "__main__":
     unittest.main()

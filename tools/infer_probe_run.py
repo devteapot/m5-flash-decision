@@ -268,11 +268,12 @@ def main(argv=None):
         return 0
 
     rc = 1
+    created = False  # L1: only stop sessions THIS run created
     try:
         # session creation + upload INSIDE the try: the finally below must cover
         # post-creation failures (upload error after ensure_session) so no
         # orphaned session is left billing (reviewer residual on ce279e00)
-        colab_run.ensure_session(args.auth, args.session, args.gpu)
+        created = colab_run.ensure_session(args.auth, args.session, args.gpu)
         print("uploading repo tarball...")
         colab_run.upload_tarball(args.auth, args.session, tarball_path)
         runner_path = os.path.join(tmpdir, "runner.py")
@@ -298,7 +299,9 @@ def main(argv=None):
               file=sys.stderr)
         rc = 124
     finally:
-        if not args.keep_session:
+        # L1: cleanup only sessions this run created; a pre-existing session is
+        # left running (it was not ours to stop)
+        if created and not args.keep_session:
             try:
                 colab_run.run_colab(args.auth, ["stop", "-s", args.session], timeout=60)
             except Exception as e:
