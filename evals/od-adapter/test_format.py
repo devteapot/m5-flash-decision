@@ -33,11 +33,24 @@ from format import (  # noqa: E402
 
 
 def make_synthetic_item(qtype: str, item_id: str = "syn-1") -> dict:
-    """Construct a synthetic OD-schema item (NOT real OD data)."""
+    """Construct a synthetic OD-schema item (NOT real OD data).
+
+    Content varies deterministically with item_id so different IDs produce
+    different token sequences (needed for mock-model diversity tests).
+    Uses sum of char codes (not hash()) for cross-run determinism.
+    """
+    variant = sum(ord(c) for c in item_id) % 5
     if qtype == "noul":
+        states = [
+            {"policy": "on-premise only", "request": "analyze this data"},
+            {"policy": "cloud ok", "request": "summarize the report"},
+            {"policy": "restricted", "request": "process payment info"},
+            {"policy": "open", "request": "translate this text"},
+            {"policy": "hybrid", "request": "review the contract"},
+        ]
         return {
             "id": item_id,
-            "state": {"policy": "on-premise only", "request": "analyze this data"},
+            "state": states[variant],
             "question": {
                 "type": "noul",
                 "instructions": "Does the policy require on-premise processing?",
@@ -47,12 +60,20 @@ def make_synthetic_item(qtype: str, item_id: str = "syn-1") -> dict:
                 },
             },
             "labels": ["no", "yes"],
+            "expected": "yes" if variant % 2 == 0 else "no",
             "tier": "standard",
         }
     elif qtype == "choice":
+        states = [
+            "User asks: write a poem about cats.",
+            "User asks: calculate the quarterly revenue.",
+            "User asks: what is the weather today?",
+            "User asks: debug this python script.",
+            "User asks: summarize the meeting notes.",
+        ]
         return {
             "id": item_id,
-            "state": "User asks: write a poem about cats.",
+            "state": states[variant],
             "question": {
                 "type": "choice",
                 "instructions": "Classify the task type.",
@@ -63,12 +84,20 @@ def make_synthetic_item(qtype: str, item_id: str = "syn-1") -> dict:
                 },
             },
             "labels": ["creative", "analysis", "chat"],
+            "expected": ["creative", "analysis", "chat"][variant % 3],
             "tier": "easy",
         }
     else:  # score
+        states = [
+            "Fix the bug in line 42.",
+            "Add a new feature to the dashboard.",
+            "Refactor the entire authentication module.",
+            "Write a sorting algorithm from scratch.",
+            "Design a distributed caching system.",
+        ]
         return {
             "id": item_id,
-            "state": "Fix the bug in line 42.",
+            "state": states[variant],
             "question": {
                 "type": "score",
                 "instructions": "Rate the task difficulty.",
@@ -80,6 +109,7 @@ def make_synthetic_item(qtype: str, item_id: str = "syn-1") -> dict:
                 ],
             },
             "labels": ["0", "1", "2", "3"],
+            "expected": str(variant % 4),
             "tier": "judge",
         }
 

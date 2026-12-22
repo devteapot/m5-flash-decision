@@ -1,6 +1,6 @@
 # OpenDecisions Eval Adapter
 
-**Status**: oracle tests pass (47/47: 22 adapter + 25 format). Full pipeline
+**Status**: oracle tests pass (55/55: 22 adapter + 25 format + 8 e2e). Full pipeline
 infrastructure from OD-schema items to score.py format. Eval-only (cc-by-sa-4.0):
 inference + aggregate scoring only, no training, no converted-dataset publication.
 
@@ -10,13 +10,15 @@ Two-halves pipeline infrastructure for evaluating the Jev-style model on
 OpenDecisions-schema data:
 
 ```
-OD item → format.py → binary tokens → [model] → position probs
+OD item → format.py → binary tokens → [model / mock model] → position probs
        → adapter.py → score.py label probs → score.py → metrics
 ```
 
 - **format.py** (front half): OD-schema item → A1 layout → binary token format
   (`tokens.bin`, `len.bin`, `k.bin`, `meta.json`, `vocab.json`)
 - **adapter.py** (back half): model position probs → score.py label probs
+- **test_e2e.py**: end-to-end integration test with deterministic mock model
+  (format → mock inference → adapter → score.py, all on synthetic data)
 
 The model's readout head emits K_MAX=8 logits over option **positions**
 (0..K-1). The official OpenDecisions `score.py` expects predictions keyed by
@@ -60,7 +62,7 @@ python3 -m unittest discover -s evals/od-adapter -p 'test_*.py' -v
 `{"id": "...", "position_probs": [p0, p1, ..., p_{K-1}]}` — the model's softmax
 over valid K positions from the readout head.
 
-## Oracle tests (47/47 pass)
+## Oracle tests (55/55 pass)
 
 **format.py (25 tests)** — synthetic items only (lead directive: actual OD
 dataset use license-gated):
@@ -84,6 +86,15 @@ dataset use license-gated):
 - **end-to-end**: adapter output → score.py → metrics compute (2,352 items,
   uniform baseline: capability=45.39, intelligence=0.43, calibration=90.34)
 
+**test_e2e.py (8 tests)** — full pipeline integration on synthetic data:
+- **format → binary**: valid binary files, correct byte counts
+- **mock model**: valid probability distributions, deterministic across runs
+- **adapter conversion**: mock output → valid score.py predictions
+- **full pipeline**: format → mock model → adapter → score.py → metrics compute
+- **binary roundtrip**: write → read → identical tokens
+- **diversity**: different items → different mock outputs
+- **noul end-to-end**: yes/no probs sum to 1 through the full pipeline
+
 ## What this does NOT do
 
 - **Model inference on OD text**: requires a checkpoint with vocab covering OD
@@ -99,4 +110,5 @@ dataset use license-gated):
 - `adapter.py` — back half: position probs → score.py label probs
 - `test_format.py` — 25 oracle tests (synthetic items only)
 - `test_adapter.py` — 22 oracle tests (incl. real-data convention checks)
+- `test_e2e.py` — 8 end-to-end integration tests (synthetic + mock model)
 - `README.md` — this file
