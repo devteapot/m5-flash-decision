@@ -199,6 +199,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-steps", type=int, default=0)
+    parser.add_argument("--strict-seq-len", action="store_true",
+                        help="Forward --strict-seq-len to ./build/train: reject any "
+                             "runtime row truncation or missing final [DECIDE] "
+                             "before model init (required for the T=1024 no-P1 "
+                             "real-NL launch shape)")
     parser.add_argument("--train-args", default="")
     parser.add_argument("--session", default="m5-train", help="Colab session name")
     parser.add_argument("--keep-session", action="store_true",
@@ -238,6 +243,7 @@ def build_run_command(args) -> str:
         f"--n-layers {args.n_layers} --d-ff {args.d_ff} "
         f"--lr {args.lr} --seed {args.seed} "
         + (f"--max-steps {args.max_steps} " if args.max_steps > 0 else "")
+        + ("--strict-seq-len " if args.strict_seq_len else "")
         + args.train_args + " --output checkpoint.bin"
     )
 
