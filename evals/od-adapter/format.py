@@ -423,7 +423,7 @@ def build_split(items: list[dict], vocab: dict[str, int], max_seq_len: int,
                 p1_truncation: bool = False,
                 validate_verbatim: bool | None = None,
                 emit_format_report: bool = False,
-                k_max: int = K_MAX) -> dict:
+                k_max: int = K_MAX, eval_only: bool = False) -> dict:
     """Build binary format files for one split. Returns meta dict.
 
     Legacy defaults preserve the historical bytes and fail-closed overflow.
@@ -431,7 +431,8 @@ def build_split(items: list[dict], vocab: dict[str, int], max_seq_len: int,
     verbatim option spans unless explicitly overridden. P1 and aggregate
     reporting are separate opt-ins; no report contains raw text, row IDs, or
     token strings. k_max widens the readout row width (default 8 preserves
-    legacy bytes; cap 16 per src/model.h kOptionPoolMaxK).
+    legacy bytes; cap 16 per src/model.h kOptionPoolMaxK). eval_only writes
+    only tokens/len/K and never computes or writes target/outcome files.
     """
     k_max = _checked_k_max(k_max)
     if validate_verbatim is None:
@@ -491,19 +492,20 @@ def build_split(items: list[dict], vocab: dict[str, int], max_seq_len: int,
             )
         ks.append(k)
 
-        # Target distribution (k_max floats, zero-padded beyond K)
-        if targets is not None:
-            t = list(targets[idx]) + [0.0] * (k_max - len(targets[idx]))
-        else:
-            # Uniform target over valid K positions
-            t = [1.0 / k] * k + [0.0] * (k_max - k)
-        all_targets.extend(t[:k_max])
+        if not eval_only:
+            # Target distribution (k_max floats, zero-padded beyond K)
+            if targets is not None:
+                t = list(targets[idx]) + [0.0] * (k_max - len(targets[idx]))
+            else:
+                # Uniform target over valid K positions
+                t = [1.0 / k] * k + [0.0] * (k_max - k)
+            all_targets.extend(t[:k_max])
 
-        # Outcome (int32 index)
-        if outcomes is not None:
-            all_outcomes.append(outcomes[idx])
-        else:
-            all_outcomes.append(0)
+            # Outcome (int32 index)
+            if outcomes is not None:
+                all_outcomes.append(outcomes[idx])
+            else:
+                all_outcomes.append(0)
 
     # Write binary files only after every row has passed all enabled guards.
     with open(out / f"{split}_tokens.bin", "wb") as f:
@@ -512,10 +514,14 @@ def build_split(items: list[dict], vocab: dict[str, int], max_seq_len: int,
         f.write(struct.pack(f"<{n}i", *lens))
     with open(out / f"{split}_k.bin", "wb") as f:
         f.write(struct.pack(f"<{n}i", *ks))
-    with open(out / f"{split}_target.bin", "wb") as f:
-        f.write(struct.pack(f"<{len(all_targets)}f", *all_targets))
-    with open(out / f"{split}_outcome.bin", "wb") as f:
-        f.write(struct.pack(f"<{n}i", *all_outcomes))
+    if not eval_only:
+        with open(out / f"{split}_target.bin", "wb") as f:
+            f.write(struct.pack(f"<{len(all_targets)}f", *all_targets))
+        with open(out / f"{split}_outcome.bin", "wb") as f:
+            f.write(struct.pack(f"<{n}i", *all_outcomes))
+
+    if eval_only:
+        report["eval_only"] = True
 
     meta = {
         "split": split,
@@ -989,6 +995,7 @@ def _main_new_mode(args: argparse.Namespace, items: list[dict]) -> int:
         validate_verbatim=args.emit_option_roles,
         emit_format_report=True,
         k_max=k_max,
+        eval_only=args.eval_only,
     )
     split_report = meta.pop("format_report")
     if roles is not None:
@@ -1059,6 +1066,8 @@ def main() -> int:
                               "zero-OOV verification (real-OD gate)"))
     parser.add_argument("--p1-truncate", action="store_true",
                         help="keep state prefix; preserve instructions/options/specials")
+    parser.add_argument("--eval-only", action="store_true",
+                        help="write only tokens/len/K; never compute or write target/outcome files")
     parser.add_argument("--k-max", type=int, default=K_MAX,
                         help=("readout head width / target row width "
                               f"(default {K_MAX}; cap {K_MAX_MODEL_CAP} per "
@@ -1112,7 +1121,8 @@ def main() -> int:
         for item in items:
             validate_a1_state_for_option_roles(item, k_max=k_max)
         meta = build_split(items, vocab, args.max_seq_len, args.split, args.out,
-                           validate_k_bounds=True, k_max=k_max)
+                           validate_k_bounds=True, k_max=k_max,
+                           eval_only=args.eval_only)
         meta = build_metadata(meta, vocab, k_max=k_max, roles=roles)
         with open(Path(args.out) / "vocab.json", "w", encoding="utf-8") as f:
             # Raw UTF-8 keeps token spellings aligned with the minimal C++ JSON
@@ -1121,7 +1131,7 @@ def main() -> int:
     else:
         # Keep the legacy metadata fields, insertion order, and K behavior.
         meta = build_split(items, vocab, args.max_seq_len, args.split, args.out,
-                           k_max=k_max)
+                           k_max=k_max, eval_only=args.eval_only)
         meta["vocab_size"] = len(vocab)
         meta["k_max"] = k_max
         meta["pad_id"] = PAD_ID

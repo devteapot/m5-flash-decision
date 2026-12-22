@@ -2,8 +2,9 @@
 """
 evals/od-adapter/parse_infer.py — parse infer.cpp stdout into position probs JSONL.
 
-infer.cpp output format (src/infer.cpp):
-  example <idx>: K=<k> len=<len> pred=<p> target=<t> outcome=<o> probs= <pos>:<prob> <pos>:<prob> ...
+infer.cpp output formats (src/infer.cpp):
+  example <idx>: K=<k> len=<len> pred=<p> target=<t> outcome=<o> probs= <pos>:<prob> ...
+  example <idx>: K=<k> len=<len> pred=<p> probs= <pos>:<prob> ...  (--eval-only)
 
 The probs are printed sorted by probability (descending), with position indices.
 Example: "probs= 2:0.4500 0:0.3000 1:0.2500" means position 2 has prob 0.45,
@@ -28,9 +29,10 @@ import re
 import sys
 from pathlib import Path
 
-# Matches: "example 0: K=2 len=45 pred=0 target=0 outcome=0 probs= 0:0.6500 1:0.3500"
+# Labeled and predictions-only forms; target/outcome are optional as a pair.
 EXAMPLE_RE = re.compile(
-    r"example (\d+): K=(\d+) len=(\d+) pred=(\d+) target=(\d+) outcome=(\d+) probs=(.*)"
+    r"example (\d+): K=(\d+) len=(\d+) pred=(\d+)"
+    r"(?: target=(\d+) outcome=(\d+))? probs=(?P<probs>.*)"
 )
 # Matches individual "pos:prob" pairs
 PROB_RE = re.compile(r"(\d+):([0-9.]+)")
@@ -45,7 +47,7 @@ def parse_infer_output(log_text: str) -> dict[int, list[float]]:
             continue
         idx = int(m.group(1))
         k = int(m.group(2))
-        probs_str = m.group(7)
+        probs_str = m.group("probs")
 
         # Parse "pos:prob" pairs
         pos_probs = {}
