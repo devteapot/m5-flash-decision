@@ -1,0 +1,258 @@
+{
+  "aggregate_only": true,
+  "aggregate_output_audit": {
+    "artifacts": [
+      "manifest.json"
+    ],
+    "example_text_included": false,
+    "long_text_min_characters": 20,
+    "method": "Artifact text scanned against pinned raw JSONL lines, row/group IDs, dictionary keys and values, generated A1 option spans, and verbatim Unicode-isalpha token shingles; only aggregate match counts are emitted.",
+    "ok": true,
+    "raw_group_id_matches": 0,
+    "raw_item_id_matches": 0,
+    "raw_jsonl_row_matches": 0,
+    "raw_line_mode": "reserialized-legacy-rows",
+    "raw_long_text_matches": 0,
+    "raw_rows_included": false,
+    "rows_scanned": 2352,
+    "source_sha256_verified": false,
+    "verbatim_shingle_token_filter": "unicode-isalpha",
+    "verbatim_shingle_tokens": 12,
+    "verbatim_token_shingle_matches": 0
+  },
+  "binary_packs_blocker": "binary packs (meta k_max=16, target row width 16) NOT produced: this base's evals/od-adapter/format.py hardcodes k_max = K_MAX = 8 inside build_split (format.py:409) and build_option_roles defaults; width-16 binaries require pod-arch's format.py k_max parameterization (@4e848fe) landed on rig/main via lead, plus pod-oov vocab role tokens '9'..'16'. Plan-level evidence above is produced on this base and is the data-side half of the contract.",
+  "code_hashes": {
+    "decisionbank_pipeline.py": "e9fa5a22b24b352e2ab1c3eaf750ba5d1f12b66a25edb050625bb971436032f8",
+    "external_disjoint.py": "6898654d31d6aa36d54bb4d8089c68ab099c2bff8fe9653938e5f26c591eb447",
+    "kmax16_plan_probe.py": "c1ead7e13a41f12f2c6a570420da7b3142ee30b0271c0140004d268fe2cc9cf2",
+    "od-adapter/format.py": "ea84b1331461390cca6d31c9d164298f328ae954bb5bc9026d1ea6f1a8fe5c49",
+    "realnl_training_producer.py": "2a40c4c09a342669133673f4a8a0df75376b1575f95fae3a37a2132ee6ae6da7"
+  },
+  "component_cap": 0.05,
+  "component_cap_frozen": true,
+  "contract_ref": "docs/research/pod-arch-arm-prereg-20261222.md section 3 (pod-arch k_max16 arm, data-side)",
+  "control_kmax8": {
+    "details": {
+      "audit_status": "BLOCKED",
+      "biggest_component_rows": 4840,
+      "blocking_match_rows": 0,
+      "cap_quarantine": {
+        "cap_denominator_rows": 8137,
+        "cap_rows": 406.85,
+        "eligible_rows_removed": 5666,
+        "frozen_cap": 0.05,
+        "largest_oversized_root_rows": 4840,
+        "oversized_root_rows": 5666,
+        "oversized_roots": 2
+      },
+      "component_cap_exceeded": true,
+      "direct_match_rows": {
+        "exact": 0,
+        "exact_np": 0,
+        "generic_optionset": 0,
+        "generic_optionset_np": 0,
+        "group": 0,
+        "group_np": 0,
+        "nongeneric_optionset": 0,
+        "nongeneric_optionset_np": 0,
+        "shingle": 0,
+        "stream_shingle": 0,
+        "template": 0,
+        "template_np": 0
+      },
+      "eligible_count": 2471,
+      "feasible_count": 0,
+      "supplementary_guard": {
+        "extended_insufficient_alpha_threshold": 24,
+        "extended_short_rows": 0,
+        "newly_quarantined_components": 0,
+        "newly_quarantined_rows": 0,
+        "rationale": "reviewer-data MED-10: a single word edit evades every fixed-width 12-gram window exactly when the stream has <= 23 isalpha tokens; fail-closed whole-component quarantine below 2x the shingle width"
+      }
+    },
+    "reason": "no_feasible_eligible_rows",
+    "status": "blocked"
+  },
+  "generated_utc": "2026-12-22T22:15:59.711331+00:00",
+  "od_reference": {
+    "jsonl_sha256": "78614972006c5e5efbbfc121ce31e15cf576ef6c0cdf24a229b33d34d2bfcda6",
+    "pin": "ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe",
+    "pin_verified": true,
+    "rows": 2352
+  },
+  "population": {
+    "census_crosscheck": {
+      "census_raw_k9_16_allowlist": 8963,
+      "census_strict_valid_k9_16_allowlist": 8137,
+      "matches_census": true,
+      "note": "cross-check vs results/decisionbank-license-census-v1.json sha 4be1e338…",
+      "plan_input_rows": 8963,
+      "plan_strict_valid_implied": 8137
+    },
+    "counts": {
+      "allowlist_k_out_of_range": 63546,
+      "allowlist_rows": 72509,
+      "collected_k9_16": 8963,
+      "invalid_options_skipped": 0,
+      "scanned": 261561
+    },
+    "decisionbank_pin": "fbeee67758966fe78bfb008b28fc771924c0bc71",
+    "definition": "pinned DecisionBank-260k shards, source_license in direct-GO allowlist, option count K in 9..16",
+    "k_max_population": 16,
+    "k_min": 9,
+    "shard_verification": {
+      "all_verified": true,
+      "shards": {
+        "train-00000-of-00006.jsonl": {
+          "actual": "cc114a021bfb190ba347837d824be1a6c4bc66baffa16193128243484aa237fc",
+          "bytes": 66010452,
+          "expected": "cc114a021bfb190ba347837d824be1a6c4bc66baffa16193128243484aa237fc",
+          "status": "VERIFIED"
+        },
+        "train-00001-of-00006.jsonl": {
+          "actual": "58d1cbd0ab933a6e1d4b024797e36977f3fb3e44955ced8a3fc5c0dfb91251a3",
+          "bytes": 67427558,
+          "expected": "58d1cbd0ab933a6e1d4b024797e36977f3fb3e44955ced8a3fc5c0dfb91251a3",
+          "status": "VERIFIED"
+        },
+        "train-00002-of-00006.jsonl": {
+          "actual": "f2e73a854d18fe85ac561d03f6be0f9a9249cdd669f09fa42fe64d1cebe87179",
+          "bytes": 66941467,
+          "expected": "f2e73a854d18fe85ac561d03f6be0f9a9249cdd669f09fa42fe64d1cebe87179",
+          "status": "VERIFIED"
+        },
+        "train-00003-of-00006.jsonl": {
+          "actual": "81f52d0ed41262a8ff103484640a349fa07868348e81eaf4defc446577ce1fde",
+          "bytes": 66787215,
+          "expected": "81f52d0ed41262a8ff103484640a349fa07868348e81eaf4defc446577ce1fde",
+          "status": "VERIFIED"
+        },
+        "train-00004-of-00006.jsonl": {
+          "actual": "1a694f38c4b4e059467e18cfba482703492afd4d6b45550b4257acc1be4f236e",
+          "bytes": 168487331,
+          "expected": "1a694f38c4b4e059467e18cfba482703492afd4d6b45550b4257acc1be4f236e",
+          "status": "VERIFIED"
+        },
+        "train-00005-of-00006.jsonl": {
+          "actual": "f4802401f7ef7d38b5413d11578e15f16625ec40e67f3574aa95a181a3b8fa91",
+          "bytes": 97560079,
+          "expected": "f4802401f7ef7d38b5413d11578e15f16625ec40e67f3574aa95a181a3b8fa91",
+          "status": "VERIFIED"
+        }
+      }
+    }
+  },
+  "raw_text_or_ids_emitted": false,
+  "schema": "kmax16-plan-evidence-v1",
+  "source_sha256": "35643efb8f2e16b1977c0e1dbe0ad0b06d0244ed2ffc14523cb25d1980110908",
+  "training_authorized": false,
+  "treatment_kmax16": {
+    "audit": {
+      "biggest_component_rows": 4840,
+      "blocking_match_rows": 0,
+      "component_cap_exceeded": true,
+      "components": 2072,
+      "direct_match_rows": {
+        "exact": 0,
+        "exact_np": 0,
+        "generic_optionset": 0,
+        "generic_optionset_np": 0,
+        "group": 0,
+        "group_np": 0,
+        "nongeneric_optionset": 0,
+        "nongeneric_optionset_np": 0,
+        "shingle": 0,
+        "stream_shingle": 0,
+        "template": 0,
+        "template_np": 0
+      },
+      "generic_optionset_match_rows": 0,
+      "insufficient_evidence_rows": 0,
+      "quarantined_rows": 0,
+      "status": "BLOCKED"
+    },
+    "cap_quarantine": {
+      "cap_denominator_rows": 8137,
+      "cap_rows": 406.85,
+      "eligible_rows_removed": 5666,
+      "frozen_cap": 0.05,
+      "largest_oversized_root_rows": 4840,
+      "oversized_root_rows": 5666,
+      "oversized_roots": 2
+    },
+    "component_stats": {
+      "component_count": 2070,
+      "component_size_sum_squares": 3699,
+      "expected_train_pct_if_largest_to_train": 80.113,
+      "expected_val_pct_if_largest_to_train": 9.943,
+      "largest_component_pct": 0.567,
+      "largest_component_rows": 14,
+      "members": 2471,
+      "top_component_sizes": [
+        14,
+        8,
+        6,
+        6,
+        6
+      ],
+      "train_band_pct": [
+        78.0,
+        82.0
+      ],
+      "val_test_band_pct": [
+        8.0,
+        12.0
+      ]
+    },
+    "duplicates_removed": 0,
+    "eligible_count": 2471,
+    "feasibility_reasons": {
+      "over_t": 148
+    },
+    "feasible_count": 7989,
+    "generic_optionset_cross_split_informational": {
+      "optionset_generic_cross_split": 0,
+      "optionset_np_generic_cross_split": 0
+    },
+    "invalid_reasons": {
+      "state_flag_inconsistent": 826
+    },
+    "k_max": 16,
+    "leak_checks": {
+      "exact_cross_split": 0,
+      "exact_np_cross_split": 0,
+      "group_cross_split": 0,
+      "group_np_cross_split": 0,
+      "optionset_nongeneric_cross_split": 0,
+      "optionset_np_nongeneric_cross_split": 0,
+      "raw_group_id_cross_split": 0,
+      "shingles_cross_split": 0,
+      "stream_shingles_cross_split": 0,
+      "template_cross_split": 0,
+      "template_np_cross_split": 0
+    },
+    "members": 2471,
+    "split": {
+      "components": 2070,
+      "salt_used": 0,
+      "split_row_ratios_pct": {
+        "test": 9.389,
+        "train": 79.482,
+        "val": 11.129
+      },
+      "split_rows": {
+        "test": 232,
+        "train": 1964,
+        "val": 275
+      }
+    },
+    "status": "ok",
+    "supplementary_guard": {
+      "extended_insufficient_alpha_threshold": 24,
+      "extended_short_rows": 0,
+      "newly_quarantined_components": 0,
+      "newly_quarantined_rows": 0,
+      "rationale": "reviewer-data MED-10: a single word edit evades every fixed-width 12-gram window exactly when the stream has <= 23 isalpha tokens; fail-closed whole-component quarantine below 2x the shingle width"
+    }
+  }
+}
