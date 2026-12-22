@@ -8,6 +8,10 @@
 
 #define MODEL_INTERFACE_JEV_V2 1
 
+// Fixed shared-span capacity in option_pool_kernel.
+// CudaModel::init rejects larger k_max values.
+inline constexpr int kOptionPoolMaxK = 16;
+
 struct ModelConfig {
     int vocab_size = 256;
     int d_model = 128;

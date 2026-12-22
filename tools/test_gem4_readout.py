@@ -40,6 +40,8 @@ V162_VOCAB_SHA = "6694770a6dc46ea67fb407b25598acbf9bf65e2e48755c7da209eda9d036ab
 V180_VOCAB_SHA = "50ac3558ab206b32ce888828980cfb2cf04277d6d7212fe4c011b28a507677dc"
 V162_ROLE_SHA = "95b408ac11581e3bce3416ae2b1f02c5f29ce1d3ef87d9073e809e9bbd4066e4"
 V180_ROLE_SHA = "c37cc58c197fb514d0b9d0527e0c4a6afc3d0435327a984a56b36399ebadf03b"
+V180_K16_ROLE_SHA = "e7c4090a2181cf10c766aec75659dfe81a25c345e8049d1764f2fe9a977a12a7"
+V180_K17_ROLE_SHA = "e0dae8c1afa44e02c83d01faedd6bfa5e50f0da148ff4ec86332434fd4cb57b5"
 
 # Temporary declarations for a toolkit-free Clang host-syntax pass. This is
 # not a CUDA runtime implementation and is never linked or executed.
@@ -101,11 +103,11 @@ CLANG_CUDA_PREFIX = r'''#define __host__ __attribute__((host))
 '''
 
 
-def base_meta(vocab: dict, with_roles: bool = True) -> dict:
+def base_meta(vocab: dict, with_roles: bool = True, *, k_max: int = 8) -> dict:
     meta = {
         "vocab_size": len(vocab),
         "max_seq_len": 256,
-        "k_max": 8,
+        "k_max": k_max,
         "num_train": 0,
         "num_val": 0,
         "pad_token": vocab["[PAD]"],
@@ -115,7 +117,7 @@ def base_meta(vocab: dict, with_roles: bool = True) -> dict:
         "decide_token": vocab["[DECIDE]"],
     }
     if with_roles:
-        meta["option_roles"] = phase1.build_option_roles(vocab)
+        meta["option_roles"] = phase1.build_option_roles(vocab, k_max)
     return meta
 
 
@@ -144,6 +146,8 @@ def build_fixtures(root: Path) -> None:
     # Exact pinned legacy V162 metadata (no option_roles) and explicit V180.
     write_fixture(root / "v162", v162, base_meta(v162, with_roles=False))
     write_fixture(root / "v180", v180, base_meta(v180))
+    write_fixture(root / "v180_k16", v180, base_meta(v180, k_max=16))
+    write_fixture(root / "v180_k17", v180, base_meta(v180, k_max=17))
 
     # Semantic content is unchanged; object order and whitespace are not.
     reversed_vocab = dict(reversed(list(v180.items())))
@@ -291,6 +295,31 @@ class TestGeneratorContract(unittest.TestCase):
             with self.subTest(mutation=index):
                 with self.assertRaises(RuntimeError):
                     phase1.validate_option_roles(roles, v180)
+
+    def test_k16_role_tables_and_runtime_bound(self):
+        vocab = phase1.build_vocab()
+        for k_max, expected_sha in (
+            (16, V180_K16_ROLE_SHA),
+            (17, V180_K17_ROLE_SHA),
+        ):
+            with self.subTest(k_max=k_max):
+                roles = phase1.build_option_roles(vocab, k_max)
+                self.assertEqual(roles["role_image_sha256"], expected_sha)
+                self.assertEqual(len(roles["option_number_ids"]), k_max)
+                self.assertTrue(phase1.validate_option_roles(roles, vocab, k_max))
+
+        roles16 = phase1.build_option_roles(vocab, 16)
+        self.assertEqual(
+            [roles16["option_number_ids"][str(k)] for k in range(1, 17)],
+            [20, 31, 42, 53, 64, 75, 86, 97, 108, 21, 22, 23, 24, 25, 26, 27],
+        )
+        model_h = (REPO / "src" / "model.h").read_text()
+        model_cu = (REPO / "src" / "model.cu").read_text()
+        self.assertIn("inline constexpr int kOptionPoolMaxK = 16;", model_h)
+        for array in ("s_start", "s_end", "s_count"):
+            self.assertIn(f"__shared__ int {array}[kOptionPoolMaxK];", model_cu)
+        self.assertIn("if (k_max > kOptionPoolMaxK) fail(", model_cu)
+        self.assertNotIn("__shared__ int s_start[8];", model_cu)
 
     def test_phase1_write_meta_emits_valid_contract(self):
         with tempfile.TemporaryDirectory() as tmp:

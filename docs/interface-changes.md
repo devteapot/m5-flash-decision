@@ -41,32 +41,69 @@ Next code touch: add a cheap CPU role-consistency check. Do not silently accept
 unknown templates. Validate quality equality separately from latency on a
 self-consistent new-vocab fixture.
 
-## IC-14 (PROPOSED, design only): parametric detector and role IDs for external-task shapes
+## IC-14 (candidate): parametric option roles and K=16 detector capacity
 
-Status: proposed design only — no interface change made or implied. Number
-provisional pending lead confirmation. Owner: pod-model; design record at
-`research/ic14-external-parametric-prep.md` (written 2026-12-21T19:50:16Z).
+Status: candidate on `rig/pod-model` in
+`/home/carlid/dev/m5-rig/wt/pod-model`. Owner: pod-model. Base:
+`b572021defa58d58b16ea952cdaf3f3173eb6b9f`. Nothing in this entry is landed
+on `rig/main`.
 
-Hazard (anchors verified at a8eee29 and main-line src): the option-span
-detector kernel hardcodes K=8 (`__shared__ int s_start[8]/s_end[8]/s_count[8]`,
-src/model.cu:437-439) and caps detection at `n >= 8` (src/model.cu:456),
-falling back silently while metrics still log; token/role IDs are compiled in
-for vocab 162 (src/model.cu:90, :340) — the IC-13 hazard. External
-phase-1-style data (vocab 180, K up to 16, T=1024) would hit both.
+The base commit added the generator-owned `option_roles` consumer and
+`M5CKPT1` checkpoint fingerprints. The candidate commit raises the option
+pool capacity from 8 to 16 spans. `CudaModel::init` rejects larger `k_max`
+values before allocation. The example option count `ks[b]` remains distinct
+from the allocation capacity `config.k_max`.
 
-Proposed prep, gated: k_max-driven detector bounds with fail-closed error on
-n > k_max; role/token IDs read from data meta.json plus the IC-13 CPU
-role-consistency check (fail closed on unknown templates); V-parametric
-embedding already config-driven (src/model.h:12,32,41). Equivalence class:
-bit-identical metrics on the pinned synthetic manifest (vocab 162,
-max_seq_len 256, k_max 8; manifest SHA-256 ec010d3f… as pinned in pre-reg
-80cd063); proof = det-pair bit-identity + detector re-run on any vocab regen.
+The detector reads span-scoped roles from `meta.json` and validates them
+against `vocab.json`. The numeric mask applies only inside value spans.
+Cross-table token-ID overlap is valid. Checkpoint load requires the stored
+role fingerprint to match the current fingerprint. Raw checkpoint loading
+remains allowed only for the exact pinned V162 image.
 
-Gates before any code touch: reviewer GO on the interface diff + lead
-approval; user licensing ruling 2026-12-21 applies to any external data
-(restricted rows eval-only; permissive-subset training only after per-item
-review); the T=1024 step-time probe is a Gate-C probe, required by that
-ruling and currently unapproved. No Gate-B implication. No external claims.
+Build inputs are the CUDA CMake targets, `src/model.cu`, `src/model.h`,
+`src/common.h`, and `src/option_roles.h`. The metric code is unchanged.
+
+The regenerated data inputs are:
+
+| Dataset | Path | meta.json SHA-256 | Role image SHA-256 |
+| --- | --- | --- | --- |
+| P1 | `/tmp/pod-data-p1-roles-20261222` | `37250fefccbb8b6fbe67ba7fc4bf39a38c98ac4274076cae64a61d434fc73b7f` | `c37cc58c197fb514d0b9d0527e0c4a6afc3d0435327a984a56b36399ebadf03b` |
+| P2 | `/tmp/pod-data-p2-roles-20261222` | `bfeb6a97f8e87af081b061adf8d79c44d04e79ceb859d5cb354748c3dd732347` | `c37cc58c197fb514d0b9d0527e0c4a6afc3d0435327a984a56b36399ebadf03b` |
+
+Both datasets use vocab SHA-256
+`50ac3558ab206b32ce888828980cfb2cf04277d6d7212fe4c011b28a507677dc`.
+Their binary files are byte-identical to the pod-perf control datasets.
+
+The equivalence class has three parts. K=8 numerics must remain bit-identical
+between the base and candidate on identical data. K=16 must execute forward
+and backward CUDA passes. K=17 must fail at model init. The pinned V162 CPU
+control must remain bit-identical.
+
+Host verification at this candidate:
+
+- `python3 tools/test_gem4_readout.py -v` passed 6 tests and 551 C++ checks.
+  Log: `/tmp/pod-model-gem4-k16-final-host-tests-20261222.log`.
+  SHA-256: `9a7cee8b796fda30ce3720a11b56b33be67d5b575494adf32b881b3f2089f744`.
+- Active-path, Phase-1, and Phase-2 suites passed 55 tests. Log:
+  `/home/carlid/dev/m5-rig/logs/bg-pod-model-gem4-k16-regressions-20261222-090020.log`.
+  SHA-256: `b1898525d751f4409bc88fc5f6e8b5335fc7d1e375c5b009c2878511d64c04e0`.
+- The independent host census predicted pooled readout for all 14,000 P1
+  train/validation examples and all 28,000 P2 train/validation examples.
+  Report: `/tmp/pod-model-gem4-data-census-20261222.json`.
+  SHA-256: `ef52dfde735ae06de18971afc0abc3c8bd1b8c1f8ed87414dc75b9d3ba328d33`.
+  This census is not GPU activation proof.
+
+Provider A/B runs, a K=16 CUDA run, a K=17 init-rejection run, independent
+review, and a clean-checkout build remain required before promotion. No
+quality or performance claim is authorized by the host results.
+
+The separate design in `wt/ic14` uses different role fields and an
+`IC14CKPT` envelope. That design is not implemented or reconciled here.
+
+This candidate does not authorize a `rig/main` merge, an external claim, OD
+training or release, or the T=1024 Gate-C probe. OD remains license-gated and
+eval-only. Any role table, grammar, capacity, or checkpoint-format change
+revokes this evidence and requires new verification.
 
 ## Candidate: DecisionBank reproducibility outputs
 

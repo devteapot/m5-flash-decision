@@ -106,11 +106,11 @@ struct PoolResult {
     std::vector<std::vector<int>> positions;
 };
 
-static PoolResult empty_pool(int d) {
+static PoolResult empty_pool(int d, int k) {
     PoolResult result;
-    result.info.resize(8);
-    result.values.assign(8 * d, 0.0f);
-    result.positions.resize(8);
+    result.info.resize(k);
+    result.values.assign((size_t)k * d, 0.0f);
+    result.positions.resize(k);
     return result;
 }
 
@@ -129,7 +129,7 @@ static bool legacy_digit(int token) {
 
 // Single-thread port of the pinned blob 8b8b3e6 option_pool_kernel.
 static PoolResult legacy_pool(const std::vector<uint16_t>& tokens, int K, int d) {
-    PoolResult result = empty_pool(d);
+    PoolResult result = empty_pool(d, 8);  // pinned legacy control remains K<=8
     const int T = (int)tokens.size();
     int sep = -1;
     for (int t = 1; t < T; t++) if (tokens[t] == 3) { sep = t; break; }
@@ -173,20 +173,22 @@ static PoolResult legacy_pool(const std::vector<uint16_t>& tokens, int K, int d)
 // Detection/count portion shared by the control comparison. Hidden-state
 // pooling is filled by pooled_values using the recorded numeric positions.
 static PoolResult generalized_pool(const OptionRoleView& roles,
-                                   const std::vector<uint16_t>& tokens, int K, int d) {
-    PoolResult result = empty_pool(d);
+                                   const std::vector<uint16_t>& tokens, int K, int d,
+                                   int capacity) {
+    // K is the example's detected-option target; capacity is config.k_max.
+    PoolResult result = empty_pool(d, capacity);
     const int T = (int)tokens.size();
     const int sep = option_role_find_sep(roles, tokens.data(), T);
     int n = 0;
     int ok = sep >= 0 ? 1 : 0;
-    std::array<int, 8> starts{}, ends{}, counts{};
+    std::vector<int> starts(capacity), ends(capacity), counts(capacity);
     if (sep >= 0) {
         int prev = -1;
         for (int t = 1; t + 2 < sep; t++) {
             const int number = option_role_header_number(roles, tokens.data(), t, sep);
             if (number > 0) {
                 if (number != n + 1) { ok = 0; continue; }
-                if (n >= 8) { ok = 0; continue; }
+                if (n >= capacity || n >= kOptionPoolMaxK) { ok = 0; continue; }
                 starts[n] = t + 3;
                 if (prev >= 0) ends[prev] = t;
                 prev = n;
@@ -211,7 +213,7 @@ static PoolResult generalized_pool(const OptionRoleView& roles,
     }
     result.ok = ok;
     result.nlines = n;
-    for (int j = 0; j < 8; j++) {
+    for (int j = 0; j < capacity; j++) {
         if (j < n) result.info[j] = {starts[j], ends[j], counts[j]};
         else result.info[j] = {0, 0, 0};
     }
@@ -221,7 +223,7 @@ static PoolResult generalized_pool(const OptionRoleView& roles,
 static void pooled_values(PoolResult& result, const std::vector<uint16_t>& tokens,
                           const std::vector<float>& lnfinal, int d, bool legacy,
                           const OptionRoleView* roles) {
-    for (int j = 0; j < 8; j++) {
+    for (int j = 0; j < (int)result.info.size(); j++) {
         const int start = result.info[j][0], end = result.info[j][1], count = result.info[j][2];
         for (int i = 0; i < d; i++) {
             float* out = &result.values[j * d + i];
@@ -242,6 +244,8 @@ static void pooled_values(PoolResult& result, const std::vector<uint16_t>& token
 
 static void compare_pools(const PoolResult& a, const PoolResult& b,
                           const std::string& label) {
+    check(a.info.size() == b.info.size() && a.values.size() == b.values.size(),
+          label + ": pool shapes match");
     check(a.ok == b.ok && a.nlines == b.nlines, label + ": ok/nlines bit match");
     check(std::memcmp(a.info.data(), b.info.data(),
                       a.info.size() * sizeof(a.info[0])) == 0,
@@ -258,9 +262,10 @@ static std::vector<float> backward_scatter(const PoolResult& pool,
                                            const OptionRoleView* roles) {
     const int T = (int)tokens.size();
     std::vector<float> grad((size_t)T * d, 0.0f);
-    std::array<float, 8> dmu{}, draw{};
+    const int capacity = (int)pool.info.size();
+    std::vector<float> dmu(capacity), draw(capacity);
     std::vector<float> w_mu(d), w_tau(d);
-    for (int k = 0; k < 8; k++) {
+    for (int k = 0; k < capacity; k++) {
         dmu[k] = 0.07f * (k + 1);
         draw[k] = -0.03f * (k + 2);
     }
@@ -269,7 +274,7 @@ static std::vector<float> backward_scatter(const PoolResult& pool,
         w_tau[i] = -0.05f * (i + 2);
     }
     if (!pool.ok) return grad;
-    for (int k = 0; k < K && k < 8; k++) {
+    for (int k = 0; k < K && k < capacity; k++) {
         const int start = pool.info[k][0], end = pool.info[k][1], count = pool.info[k][2];
         if (count <= 0) continue;
         for (int i = 0; i < d; i++) {
@@ -325,7 +330,7 @@ static void test_v162(const fs::path& root) {
               "V162 canonical span accepted K=" + std::to_string(K));
         const auto hidden = hidden_states(seq.size(), 3);
         auto old = legacy_pool(seq, K, 3);
-        auto general = generalized_pool(image.view, seq, K, 3);
+        auto general = generalized_pool(image.view, seq, K, 3, meta.k_max);
         pooled_values(old, seq, hidden, 3, true, nullptr);
         pooled_values(general, seq, hidden, 3, false, &image.view);
         compare_pools(old, general, "V162 K=" + std::to_string(K));
@@ -343,7 +348,7 @@ static void test_v162(const fs::path& root) {
         const auto seq = make_sequence(meta, 2, mode).tokens;
         const auto hidden = hidden_states(seq.size(), 3);
         auto old = legacy_pool(seq, 2, 3);
-        auto general = generalized_pool(image.view, seq, 2, 3);
+        auto general = generalized_pool(image.view, seq, 2, 3, meta.k_max);
         pooled_values(old, seq, hidden, 3, true, nullptr);
         pooled_values(general, seq, hidden, 3, false, &image.view);
         compare_pools(old, general, "V162 fallback mode " + std::to_string(mode));
@@ -353,7 +358,7 @@ static void test_v162(const fs::path& root) {
         const auto seq = make_sequence(meta, 2).tokens;
         const auto hidden = hidden_states(seq.size(), 3);
         auto old = legacy_pool(seq, 3, 3);
-        auto general = generalized_pool(image.view, seq, 3, 3);
+        auto general = generalized_pool(image.view, seq, 3, 3, meta.k_max);
         pooled_values(old, seq, hidden, 3, true, nullptr);
         pooled_values(general, seq, hidden, 3, false, &image.view);
         compare_pools(old, general, "V162 count-mismatch fallback");
@@ -408,7 +413,7 @@ static void test_v180_and_bounds(const fs::path& root) {
     check(option_roles_detail::validate_sequence_spans(
               image.view, seq.data(), (int)seq.size(), 3, &error),
           "V180 overlap and '+'/',' span accepted");
-    auto pool = generalized_pool(image.view, seq, 3, 3);
+    auto pool = generalized_pool(image.view, seq, 3, 3, meta.k_max);
     check(pool.ok == 1 && pool.nlines == 3, "V180 generalized pooled branch active");
     for (int k = 0; k < 3; k++) {
         check(pool.info[k][2] == 3 && pool.positions[k].size() == 3,
@@ -538,8 +543,8 @@ static void test_permutation(const fs::path& root) {
     auto remapped = seq;
     for (auto& token : remapped) token = (uint16_t)permutation[token];
     const auto hidden = hidden_states(seq.size(), 3);
-    auto pool_a = generalized_pool(a.view, seq, 4, 3);
-    auto pool_b = generalized_pool(b.view, remapped, 4, 3);
+    auto pool_a = generalized_pool(a.view, seq, 4, 3, original.k_max);
+    auto pool_b = generalized_pool(b.view, remapped, 4, 3, permuted.k_max);
     pooled_values(pool_a, seq, hidden, 3, false, &a.view);
     pooled_values(pool_b, remapped, hidden, 3, false, &b.view);
     compare_pools(pool_a, pool_b, "consistent permuted-vocab correctness");
@@ -557,6 +562,45 @@ static void test_bad_metadata(const fs::path& root) {
                      "malformed metadata fixture " + name);
     }
     check(count >= 12, "malformed metadata fixture panel executed");
+}
+
+static void test_k16(const fs::path& root) {
+    const MetaInfo meta = load_meta((root / "v180_k16").string());
+    check(meta.k_max == 16, "K16 root k_max");
+    check(meta.option_roles.option_number_ids.size() == 16, "K16 option-number table");
+    OptionRoleImage image(meta.option_roles, 180, 16, meta.sep_id, meta.decide_id);
+    check(image.view.option_number_count == 16, "K16 device-view option count");
+    const int d = 3;
+    Sequence seq = make_sequence(meta, 16);
+    PoolResult pool = generalized_pool(image.view, seq.tokens, 16, d, meta.k_max);
+    check(pool.ok == 1 && pool.nlines == 16 && pool.info.size() == 16,
+          "K16 generalized pooled branch active");
+    pooled_values(pool, seq.tokens, hidden_states(seq.tokens.size(), d), d, false, &image.view);
+    check(pool.values.size() == (size_t)16 * d, "K16 pooled value width");
+    for (int k = 0; k < 16; k++)
+        check(pool.info[k][2] == 3, "K16 value-span numeric count " + std::to_string(k));
+    std::string error;
+    check(option_roles_detail::validate_sequence_spans(
+              image.view, seq.tokens.data(), (int)seq.tokens.size(), 16, &error),
+          "K16 sequential spans accepted: " + error);
+    Sequence bad = seq;
+    std::swap(bad.tokens[2], bad.tokens[10]);  // option 2 before option 1
+    check(!option_roles_detail::validate_sequence_spans(
+              image.view, bad.tokens.data(), (int)bad.tokens.size(), 16, &error),
+          "K16 nonsequential header rejected");
+    const MetaInfo meta17 = load_meta((root / "v180_k17").string());
+    check(meta17.k_max == 17 && meta17.option_roles.option_number_ids.size() == 17,
+          "K17 metadata remains valid for the runtime bound test");
+    OptionRoleImage image17(meta17.option_roles, 180, 17, meta17.sep_id, meta17.decide_id);
+    Sequence seq17 = make_sequence(meta17, 17);
+    PoolResult pool17 = generalized_pool(image17.view, seq17.tokens, 17, d, meta17.k_max);
+    check(pool17.ok == 0 && pool17.nlines == kOptionPoolMaxK,
+          "K17 kernel capacity fails closed without array overflow");
+    check(pool17.info.size() == 17 && pool17.values.size() == (size_t)17 * d,
+          "K17 fallback shapes remain bounded by metadata K");
+    const auto grad17 = backward_scatter(pool17, seq17.tokens, 17, d, false, &image17.view);
+    check(std::all_of(grad17.begin(), grad17.end(), [](float value) { return value == 0.0f; }),
+          "K17 fallback backward remains zero");
 }
 
 static void test_checkpoints(const fs::path& root) {
@@ -629,6 +673,7 @@ int main(int argc, char** argv) {
               "SHA-256 known answer");
         test_v162(root);
         test_v180_and_bounds(root);
+        test_k16(root);
         test_large_vocab_and_checked_arithmetic();
         test_permutation(root);
         test_bad_metadata(root);

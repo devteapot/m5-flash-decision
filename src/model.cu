@@ -684,9 +684,9 @@ __global__ void option_pool_kernel(const uint16_t* tokens, const int32_t* lens,
                                    int B, int T, int d, int k_max) {
     int b = blockIdx.x;
     if (b >= B) return;
-    __shared__ int s_start[8];
-    __shared__ int s_end[8];
-    __shared__ int s_count[8];
+    __shared__ int s_start[kOptionPoolMaxK];
+    __shared__ int s_end[kOptionPoolMaxK];
+    __shared__ int s_count[kOptionPoolMaxK];
     __shared__ int s_nlines;
     const uint16_t* tok = &tokens[b * T];
     int len = lens[b];
@@ -700,7 +700,7 @@ __global__ void option_pool_kernel(const uint16_t* tokens, const int32_t* lens,
                 int number = option_role_header_number(roles, tok, t, sep);
                 if (number > 0) {
                     if (number != n + 1) { ok = 0; continue; }
-                    if (n >= k_max || n >= 8) { ok = 0; continue; }
+                    if (n >= k_max || n >= kOptionPoolMaxK) { ok = 0; continue; }
                     s_start[n] = t + 3;
                     if (prev >= 0) s_end[prev] = t;
                     prev = n;
@@ -1642,7 +1642,7 @@ public:
         if (d > 4096) fail("d_model > 4096 exceeds shared-memory kernel limits");
         if (d / H > 380) fail("head dim > 380 exceeds attn_dprobs tile shared memory");
         if (k_max < 1) fail("k_max must be >= 1");
-        if (k_max > 8) fail("k_max > 8 exceeds the option-pool shared-span capacity");
+        if (k_max > kOptionPoolMaxK) fail("k_max > 16 exceeds the option-pool shared-span capacity");
         if (cfg.sep_id < 0 || cfg.sep_id >= V)
             fail("sep_id out of range [0, vocab_size)");
         if (cfg.decide_id < 0 || cfg.decide_id >= V)
