@@ -56,6 +56,7 @@ SEND_FILES = [
     "src/common.h",
     "src/option_roles.h",
     "src/model.h",
+    "src/param_init.h",
     "src/model.cu",
     "src/train.cpp",
     "src/infer.cpp",
