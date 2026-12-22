@@ -1,0 +1,46 @@
+{
+  "job_id": "6a41cfd8",
+  "description": "phase-2 FULL-LENGTH 38400 benchmark on old arch (7170bb5)",
+  "worktree": "/home/carlid/dev/m5-p2-full",
+  "commit": "ef7baf4",
+  "provider": "colab",
+  "worker": "colab-1",
+  "gpu": "T4",
+  "seed": 7042,
+  "max_steps": 38400,
+  "elapsed_sec": 5365.2,
+  "local_exit": 0,
+  "metrics": {
+    "val_nll": 0.749789,
+    "val_brier": 0.105972,
+    "val_kl": 0.205937,
+    "val_ece": 0.053251,
+    "val_acc": 0.784,
+    "latency_ms": 1.803,
+    "num_steps": 38400,
+    "peak_vram_mb": 742.9,
+    "exit_code": 0
+  },
+  "analysis": {
+    "floor": 0.543852,
+    "uniform": 1.317220,
+    "bayes_identity": {
+      "nll_minus_kl": 0.543852,
+      "floor": 0.543852,
+      "diff": 0.0,
+      "status": "EXACT"
+    },
+    "gap_closure": 0.7337,
+    "gap_closure_pct": 73.37,
+    "comparison": {
+      "phase1_panel_old_arch_38400": {
+        "seed22": {"nll": 0.381043, "gap_closure_pct": 87.77},
+        "seed33": {"nll": 0.402165, "gap_closure_pct": 85.80},
+        "seed11": {"nll": 0.425720, "gap_closure_pct": 83.60}
+      },
+      "note": "Phase-2 is genuinely harder: floor 0.5439 vs phase-1 floor 0.2502 (2.2x). Gap closure 73.37% vs phase-1 panel 83-88% confirms increased difficulty."
+    }
+  },
+  "log": "/home/carlid/dev/m5-flash-decision/pool/logs/6a41cfd8.log",
+  "done_json": "/home/carlid/dev/m5-flash-decision/pool/done/6a41cfd8.json"
+}
