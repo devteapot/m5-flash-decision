@@ -63,6 +63,7 @@ HF_SOURCES = {
     "arena55k": ("lmarena-ai/arena-human-preference-55k", "default", "train"),
     "civil_comments": ("google/civil_comments", "default", "train"),
     "goemotions": ("google-research-datasets/go_emotions", "simplified", "train"),
+    "banking77": ("PolyAI/banking77", "default", "train"),
 }
 SIQA_ZIP_URL = ("https://storage.googleapis.com/ai2-mosaic/public/"
                 "socialiqa/socialiqa-train-dev.zip")
@@ -76,6 +77,7 @@ SOURCE_SPECS = [
     ("civil_comments_content_in_instructions", "civil_comments",
      "content_in_instructions", 150),
     ("goemotions", "goemotions", None, 40),
+    ("banking77", "banking77", None, 1000),
 ]
 
 

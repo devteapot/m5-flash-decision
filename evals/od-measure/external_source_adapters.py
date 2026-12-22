@@ -61,6 +61,39 @@ CIVIL_COMMENTS_ATTRIBUTES = [
     "identity_attack", "sexual_explicit",
 ]
 
+# BANKING77 intent names, pinned verbatim from the primary dataset card
+# (PolyAI/banking77 README.md class_label names, accessed 2026-12-22).
+# Index = intent id; two names carry non-lowercase characters verbatim.
+BANKING77_INTENTS = [
+    "activate_my_card", "age_limit", "apple_pay_or_google_pay", "atm_support",
+    "automatic_top_up", "balance_not_updated_after_bank_transfer",
+    "balance_not_updated_after_cheque_or_cash_deposit", "beneficiary_not_allowed",
+    "cancel_transfer", "card_about_to_expire", "card_acceptance", "card_arrival",
+    "card_delivery_estimate", "card_linking", "card_not_working",
+    "card_payment_fee_charged", "card_payment_not_recognised",
+    "card_payment_wrong_exchange_rate", "card_swallowed", "cash_withdrawal_charge",
+    "cash_withdrawal_not_recognised", "change_pin", "compromised_card",
+    "contactless_not_working", "country_support", "declined_card_payment",
+    "declined_cash_withdrawal", "declined_transfer",
+    "direct_debit_payment_not_recognised", "disposable_card_limits",
+    "edit_personal_details", "exchange_charge", "exchange_rate", "exchange_via_app",
+    "extra_charge_on_statement", "failed_transfer", "fiat_currency_support",
+    "get_disposable_virtual_card", "get_physical_card", "getting_spare_card",
+    "getting_virtual_card", "lost_or_stolen_card", "lost_or_stolen_phone",
+    "order_physical_card", "passcode_forgotten", "pending_card_payment",
+    "pending_cash_withdrawal", "pending_top_up", "pending_transfer", "pin_blocked",
+    "receiving_money", "Refund_not_showing_up", "request_refund",
+    "reverted_card_payment?", "supported_cards_and_currencies", "terminate_account",
+    "top_up_by_bank_transfer_charge", "top_up_by_card_charge",
+    "top_up_by_cash_or_cheque", "top_up_failed", "top_up_limits", "top_up_reverted",
+    "topping_up_by_card", "transaction_charged_twice", "transfer_fee_charged",
+    "transfer_into_account", "transfer_not_received_by_recipient", "transfer_timing",
+    "unable_to_verify_identity", "verify_my_identity", "verify_source_of_funds",
+    "verify_top_up", "virtual_card_not_working", "visa_or_mastercard",
+    "why_verify_identity", "wrong_amount_of_cash_received",
+    "wrong_exchange_rate_for_cash_withdrawal",
+]
+
 # License evidence registry. status values:
 #   verified-primary   — license statement read from the primary source
 #                        (dataset card frontmatter / official page) on
@@ -118,6 +151,18 @@ LICENSE_EVIDENCE = {
             "storage.googleapis.com/ai2-mosaic/public/socialiqa/socialiqa-train-dev.zip",
         ],
         "source_url": "https://huggingface.co/datasets/allenai/social_i_qa",
+    },
+    "banking77": {
+        "claimed_license": "cc-by-4.0",
+        "spdx": "CC-BY-4.0",
+        "status": "verified-primary",
+        "evidence": [
+            "huggingface.co/datasets/PolyAI/banking77 README.md frontmatter "
+            "'license: cc-by-4.0' (accessed %s)" % ACCESSED_UTC,
+            "docs/data/real-world-landscape.md (2026-12-21): 'BANKING77 = "
+            "CC BY 4.0, 13,083 queries / 77 intents — verified'",
+        ],
+        "source_url": "https://huggingface.co/datasets/PolyAI/banking77",
     },
     "hellaswag": {
         "claimed_license": "mit",
@@ -403,12 +448,64 @@ def adapt_goemotions(row):
     return rows, None
 
 
+# ---------------------------------------------------------------------------
+# BANKING77 (K=8 candidate-intent choice; per-row-varying options)
+# ---------------------------------------------------------------------------
+def _blake_order(key, items):
+    """Deterministic ordering of items by blake2b-128 of key:item."""
+    return sorted(items, key=lambda it: hashlib.blake2b(
+        ("%s:%s" % (key, it)).encode("utf-8"), digest_size=16).hexdigest())
+
+
+def adapt_banking77(row):
+    """Route one BANKING77 row ({text, label=intent id}) into a K=8
+    candidate-intent choice row, per the landscape doc's recommended mapping
+    (1 true intent + 7 deterministic hash-sampled distractors).
+
+    Sampling is content-stable: distractors and the final option order are
+    derived from blake2b orderings keyed by the query content hash, so the
+    true intent's position varies per row (no position bias) and identical
+    queries always produce identical rows. Options vary per row, so the
+    template/optionset co-assignment channels do not collapse (unlike the
+    fixed-template K=2 framings). Returns (adapted_row, None) or
+    (None, reason).
+    """
+    text = row.get("text")
+    label_raw = row.get("label")
+    if not isinstance(text, str) or not text:
+        return None, "missing_text"
+    if isinstance(label_raw, bool) or not isinstance(label_raw, int) \
+            or not 0 <= label_raw < len(BANKING77_INTENTS):
+        return None, "label_out_of_range"
+    true_id = label_raw
+    row_key = measure.h128(text)
+    others = [i for i in range(len(BANKING77_INTENTS)) if i != true_id]
+    distractors = _blake_order(row_key + ":distractor", others)[:7]
+    candidates = _blake_order(row_key + ":order", [true_id] + distractors)
+    label = candidates.index(true_id)
+    adapted = _base_row(
+        state=text,
+        state_is_json=False,
+        question="Which banking intent does this customer query match?",
+        options=[{"id": "ABCDEFGH"[pos],
+                  "description": BANKING77_INTENTS[cid]}
+                 for pos, cid in enumerate(candidates)],
+        targets=_one_hot(8, label),
+        label=label,
+        group_id="banking77:%s" % row_key,
+        source="banking77",
+        target_origin="hard_label",
+    )
+    return adapted, None
+
+
 ADAPTERS = {
     "hellaswag": adapt_hellaswag,
     "siqa": adapt_siqa,
     "arena55k": adapt_arena,
     "civil_comments": adapt_civil_comments,
     "goemotions": adapt_goemotions,
+    "banking77": adapt_banking77,
 }
 
 # Mapping notes recorded in smoke manifests (aggregate documentation only).
@@ -445,4 +542,13 @@ MAPPING_NOTES = {
         "config gives HARD one-hot targets (soft per-rater targets need the "
         "raw config — flagged follow-up); group_id=goemotions:<id>. Same "
         "fixed-template structure as civil_comments primary."),
+    "banking77": (
+        "K=8 candidate-intent choice per landscape doc section 4D (77 "
+        "intents exceed k_max=8): state=query text, question=fixed intent "
+        "question, options=A..H = true intent + 7 deterministic "
+        "blake2b-sampled distractor intent names (verbatim from card), "
+        "order content-hash-shuffled so the true position varies (no "
+        "position bias); one-hot target on the true intent; group_id="
+        "query content hash. Options vary per row, so template/optionset "
+        "co-assignment does not collapse (contrast civil/goemo fixed K=2)."),
 }
