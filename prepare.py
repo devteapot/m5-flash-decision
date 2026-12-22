@@ -82,7 +82,8 @@ import numpy as np
 # ---------------------------------------------------------------------------
 # Fixed constants (interface contract: docs/implementation-spec.md section 1)
 # ---------------------------------------------------------------------------
-MAX_SEQ_LEN = 256
+# Probe override: M5_MAX_SEQ_LEN env var; default 256 preserves the contract.
+MAX_SEQ_LEN = int(os.environ.get("M5_MAX_SEQ_LEN", "256"))
 K_MIN, K_MAX = 2, 8
 A_MIN, A_MAX = 2, 4
 SIGMA_MIN_CENTS, SIGMA_MAX_CENTS = 5, 50     # sigma in [0.05, 0.50], 0.01 steps

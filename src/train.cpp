@@ -417,6 +417,10 @@ int main(int argc, char** argv) {
     // --- Sequence length for batches ---
     int T = args.seq_len > 0 ? std::min(args.seq_len, meta.max_seq_len)
                              : meta.max_seq_len;
+    if (!args.strict_seq_len && args.seq_len > meta.max_seq_len)
+        std::printf("warning: --seq-len %d > max_seq_len %d; T clamped to %d "
+                    "(non-strict mode; use --strict-seq-len to fail loud)\n",
+                    args.seq_len, meta.max_seq_len, T);
     if (args.seq_len > 0 && args.seq_len < meta.max_seq_len)
         std::printf("warning: --seq-len %d < MAX_SEQ_LEN %d; sequences are "
                     "truncated and the [DECIDE] readout position may be cut off\n",

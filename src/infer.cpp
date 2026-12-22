@@ -134,6 +134,10 @@ int main(int argc, char** argv) {
     // --- Sequence length ---
     int T = args.seq_len > 0 ? std::min(args.seq_len, meta.max_seq_len)
                              : meta.max_seq_len;
+    if (!args.strict_seq_len && args.seq_len > meta.max_seq_len)
+        std::printf("warning: --seq-len %d > max_seq_len %d; T clamped to %d "
+                    "(non-strict mode; use --strict-seq-len to fail loud)\n",
+                    args.seq_len, meta.max_seq_len, T);
     if (args.seq_len > 0 && args.seq_len < meta.max_seq_len)
         std::printf("warning: --seq-len %d < max_seq_len %d; sequences are "
                     "truncated and the [DECIDE] readout position may be cut off\n",
@@ -249,6 +253,7 @@ int main(int argc, char** argv) {
     std::printf("infer_acc:       %.6f\n", (double)correct / n);
     std::printf("checkpoint:      %s\n", args.checkpoint.c_str());
     std::printf("device:          %s\n", model->device_name().c_str());
+    std::printf("peak_vram_mb:     %.1f\n", model->peak_memory_mb());
 
     delete model;
     return 0;
