@@ -173,7 +173,7 @@ class InferProbeRunTest(unittest.TestCase):
             data, ckpt = self._mk(d)
             argv = ["infer_probe_run.py", "--data-dir", data, "--checkpoint", ckpt,
                     "--split", "val", "--seq-len", "256", "--session", "s",
-                    "--exec-timeout", "1"]
+                    "--exec-timeout", "45", "--remote-timeout", "30"]
             with mock.patch.object(sys, "argv", argv), \
                  mock.patch.object(self.mod.colab_run, "ensure_session"), \
                  mock.patch.object(self.mod.colab_run, "upload_tarball"), \
@@ -235,6 +235,58 @@ class InferProbeRunTest(unittest.TestCase):
                     self.mod.main()
             self.assertTrue(any(c[0] == "stop" for c in calls), calls)
             self.assertFalse(any(c[0] == "exec" for c in calls), calls)
+
+    def test_build_infer_cmd_dims_forwarded(self):
+        cmd = self.mod.build_infer_cmd(512, "val", 16, 42, 256, 8, 6, 1024)
+        self.assertIn("--d-model 256", cmd)
+        self.assertIn("--n-heads 8", cmd)
+        self.assertIn("--n-layers 6", cmd)
+        self.assertIn("--d-ff 1024", cmd)
+
+    def test_bad_gpu_rejected(self):
+        with tempfile.TemporaryDirectory() as d:
+            data, ckpt = self._mk(d)
+            argv = ["infer_probe_run.py", "--data-dir", data, "--checkpoint", ckpt,
+                    "--split", "val", "--seq-len", "256", "--session", "s",
+                    "--gpu", "cpu", "--dry-run"]
+            with mock.patch.object(sys, "argv", argv):
+                with self.assertRaises(SystemExit):
+                    self.mod.main()
+
+    def test_remote_timeout_must_be_below_exec(self):
+        with tempfile.TemporaryDirectory() as d:
+            data, ckpt = self._mk(d)
+            argv = ["infer_probe_run.py", "--data-dir", data, "--checkpoint", ckpt,
+                    "--split", "val", "--seq-len", "256", "--session", "s",
+                    "--exec-timeout", "100", "--remote-timeout", "100", "--dry-run"]
+            with mock.patch.object(sys, "argv", argv):
+                with self.assertRaises(SystemExit):
+                    self.mod.main()
+
+    def test_timeout_partial_stdout_emitted(self):
+        # D5: partial remote output must survive a local exec timeout
+        calls = []
+        def fake_run_colab(auth, argv, timeout=120):
+            calls.append(list(argv))
+            if argv[0] == "exec":
+                raise subprocess.TimeoutExpired(argv, timeout,
+                                                output=b"infer_nll: 0.5\n")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+        with tempfile.TemporaryDirectory() as d:
+            data, ckpt = self._mk(d)
+            argv = ["infer_probe_run.py", "--data-dir", data, "--checkpoint", ckpt,
+                    "--split", "val", "--seq-len", "256", "--session", "s",
+                    "--exec-timeout", "45", "--remote-timeout", "30"]
+            with mock.patch.object(sys, "argv", argv), \
+                 mock.patch.object(self.mod.colab_run, "ensure_session"), \
+                 mock.patch.object(self.mod.colab_run, "upload_tarball"), \
+                 mock.patch.object(self.mod.colab_run, "run_colab", side_effect=fake_run_colab), \
+                 mock.patch("sys.stdout", new_callable=io.StringIO) as out, \
+                 mock.patch("sys.stderr", new_callable=io.StringIO):
+                code = self.mod.main()
+            self.assertEqual(code, 124)
+            self.assertIn("infer_nll: 0.5", out.getvalue())
+            self.assertTrue(any(c[0] == "stop" for c in calls), calls)
 
 if __name__ == "__main__":
     unittest.main()

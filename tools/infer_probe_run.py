@@ -133,7 +133,8 @@ sys.exit(rc)
 '''
 
 
-def build_infer_cmd(seq_len, split, num_examples, seed=42):
+def build_infer_cmd(seq_len, split, num_examples, seed=42,
+                   d_model=128, n_heads=4, n_layers=4, d_ff=512):
     """Remote command: cmake build + ./build/infer ONLY (never train)."""
     build_cmd = ("cmake -B build -S . -DCMAKE_BUILD_TYPE=Release && "
                  "cmake --build build -j$(nproc)")
@@ -142,7 +143,8 @@ def build_infer_cmd(seq_len, split, num_examples, seed=42):
         f"./build/infer --data data --checkpoint checkpoint.bin "
         f"--split {split} --num-examples {num_examples} "
         f"--seq-len {seq_len} --strict-seq-len "
-        f"--d-model 128 --n-heads 4 --n-layers 4 --d-ff 512 --seed {seed}"
+        f"--d-model {d_model} --n-heads {n_heads} --n-layers {n_layers} "
+        f"--d-ff {d_ff} --seed {seed}"
     )
 
 
@@ -182,6 +184,16 @@ def pack_tarball(dest, data_dir, checkpoint):
     return count
 
 
+def _emit_partial(stream, data):
+    """Write partial captured output from a TimeoutExpired (bytes or str)."""
+    if not data:
+        return
+    if isinstance(data, bytes):
+        data = data.decode("utf-8", "replace")
+    stream.write(data)
+    stream.flush()
+
+
 def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--data-dir", required=True,
@@ -191,18 +203,26 @@ def main(argv=None):
     p.add_argument("--num-examples", type=int, default=0, help="0 = whole split")
     p.add_argument("--seq-len", type=int, required=True)
     p.add_argument("--seed", type=int, default=42)
+    p.add_argument("--d-model", type=int, default=128)
+    p.add_argument("--n-heads", type=int, default=4)
+    p.add_argument("--n-layers", type=int, default=4)
+    p.add_argument("--d-ff", type=int, default=512)
     p.add_argument("--session", required=True)
     p.add_argument("--gpu", default="T4")
     p.add_argument("--auth", default="adc")
     p.add_argument("--exec-timeout", type=int, default=3600,
                    help="local bound on the colab exec call (seconds)")
-    p.add_argument("--remote-timeout", type=int, default=3600,
-                   help="remote `timeout` wrapper seconds; VM job self-kills at this bound")
+    p.add_argument("--remote-timeout", type=int, default=3300,
+                   help="remote `timeout` wrapper seconds; VM job self-kills at this "
+                        "bound (default = exec-timeout 3600 minus 300s margin, D5)")
     p.add_argument("--keep-session", action="store_true")
     p.add_argument("--dry-run", action="store_true",
                    help="print plan + tarball listing; create no session")
     args = p.parse_args(argv)
 
+    if not args.gpu or args.gpu.strip().lower() in ("cpu", "none", ""):
+        p.error("--gpu must be a GPU type (e.g. T4); CPU sessions are refused "
+                "(CUDA required)")  # D3
     if not SPLIT_RE.fullmatch(args.split or ""):
         p.error(f"--split {args.split!r} outside [A-Za-z0-9_.-] (interpolated into remote bash -c)")
     if args.seq_len < 1:
@@ -211,12 +231,18 @@ def main(argv=None):
         p.error("--num-examples must be >= 0 (0 = whole split)")
     if args.remote_timeout < 30:
         p.error("--remote-timeout must be >= 30 seconds")
+    if args.remote_timeout >= args.exec_timeout:
+        # D5: remote must self-kill BEFORE the local bound so its output
+        # (REMOTE EXIT line + metrics) is capturable instead of discarded
+        p.error("--remote-timeout must be < --exec-timeout (margin) so the remote "
+                "self-kill returns capturable output")
     if not os.path.isdir(args.data_dir):
         p.error(f"--data-dir not a directory: {args.data_dir}")
     if not os.path.isfile(args.checkpoint):
         p.error(f"checkpoint not found: {args.checkpoint} (fail fast, pre-session)")
 
-    run_cmd = build_infer_cmd(args.seq_len, args.split, args.num_examples, args.seed)
+    run_cmd = build_infer_cmd(args.seq_len, args.split, args.num_examples, args.seed,
+                              args.d_model, args.n_heads, args.n_layers, args.d_ff)
     tmpdir = tempfile.mkdtemp(prefix="infer_probe_")
     tarball_path = os.path.join(tmpdir, "repo.tar.gz")
     n = pack_tarball(tarball_path, args.data_dir, args.checkpoint)
@@ -255,7 +281,10 @@ def main(argv=None):
         sys.stdout.write(result.stdout or "")
         sys.stderr.write(result.stderr or "")
         rc = result.returncode
-    except subprocess.TimeoutExpired:
+    except subprocess.TimeoutExpired as e:
+        # D5: surface partial remote output so metrics / REMOTE EXIT are not lost
+        _emit_partial(sys.stdout, getattr(e, "stdout", None) or getattr(e, "output", None))
+        _emit_partial(sys.stderr, getattr(e, "stderr", None))
         print(f"ERROR: local exec timeout after {args.exec_timeout}s; remote job "
               f"self-terminates via remote timeout {args.remote_timeout}s",
               file=sys.stderr)

@@ -45,7 +45,7 @@ class SeqProbeFixesTest(unittest.TestCase):
 
     def test_infer_peak_vram_print(self):
         src = _src("src/infer.cpp")
-        self.assertIn('peak_vram_mb:     %.1f', src)
+        self.assertIn('peak_vram_point_in_time_mb: %.1f', src)
         self.assertIn("model->peak_memory_mb()", src)
 
     def test_clamp_loud_warning_nonstrict(self):

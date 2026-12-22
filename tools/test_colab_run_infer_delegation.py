@@ -63,8 +63,12 @@ class ColabRunInferDelegationTest(unittest.TestCase):
                                "--session", "pool-test1",
                                "--gpu", "T4",
                                "--auth", "adc",
+                               "--d-model", "128",
+                               "--n-heads", "4",
+                               "--n-layers", "4",
+                               "--d-ff", "512",
                                "--exec-timeout", "2400",
-                               "--remote-timeout", "2400"])
+                               "--remote-timeout", "2100"])
         self.assertNotIn("--time-budget", fwd)   # consumed by colab_run, not forwarded
         self.assertNotIn("--keep-session", fwd)
 
@@ -138,6 +142,43 @@ class ColabRunInferDelegationTest(unittest.TestCase):
                 self.assertTrue(any(c[0] == "stop" for c in calls), calls)
                 self.assertFalse(any(c[0] == "exec" for c in calls), calls)
 
+
+    def test_dims_forwarded(self):
+        fake = types.ModuleType("infer_probe_run")
+        fake.main = mock.Mock(return_value=0)
+        argv = self._argv("--infer", "--d-model", "256", "--n-heads", "8",
+                          "--n-layers", "6", "--d-ff", "1024")
+        with mock.patch.object(sys, "argv", argv), \
+             mock.patch.dict(sys.modules, {"infer_probe_run": fake}):
+            self.colab.main()
+        fwd = fake.main.call_args[0][0]
+        self.assertEqual(fwd[fwd.index("--d-model") + 1], "256")
+        self.assertEqual(fwd[fwd.index("--n-heads") + 1], "8")
+        self.assertEqual(fwd[fwd.index("--n-layers") + 1], "6")
+        self.assertEqual(fwd[fwd.index("--d-ff") + 1], "1024")
+
+    def test_training_only_args_rejected(self):
+        for extra in (["--lr", "0.1"], ["--max-steps", "5"],
+                      ["--batch-size", "32"], ["--train-args=--foo"]):
+            with mock.patch.object(sys, "argv", self._argv("--infer") + extra):
+                with self.assertRaises(SystemExit):
+                    self.colab.main()
+
+    def test_gpu_cpu_rejected(self):
+        with mock.patch.object(sys, "argv", self._argv("--infer", "--gpu", "cpu")):
+            with self.assertRaises(SystemExit):
+                self.colab.main()
+
+    def test_main_guard_propagates_runner_rc(self):
+        # D2: the __main__ guard must sys.exit(main()) so pool records real local_exit
+        import runpy
+        fake = types.ModuleType("infer_probe_run")
+        fake.main = mock.Mock(return_value=3)
+        with mock.patch.object(sys, "argv", self._argv("--infer")), \
+             mock.patch.dict(sys.modules, {"infer_probe_run": fake}):
+            with self.assertRaises(SystemExit) as cm:
+                runpy.run_path(os.path.join(WT, "colab_run.py"), run_name="__main__")
+        self.assertEqual(cm.exception.code, 3)
 
 if __name__ == "__main__":
     unittest.main()

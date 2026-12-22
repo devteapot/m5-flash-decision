@@ -71,6 +71,14 @@ METRIC_RES = {
     "val_acc": re.compile(r"^val_acc:\s+([\d.]+)", re.M),
     "num_steps": re.compile(r"^num_steps:\s+(\d+)", re.M),
     "peak_vram_mb": re.compile(r"^peak_vram_mb:\s+([\d.]+)", re.M),
+    # D1: inference-run metrics (src/infer.cpp) + sampled nvidia-smi peak (runner);
+    # point-in-time and sampled peaks are distinct keys, never confusable
+    "infer_nll": re.compile(r"^infer_nll:\s+([\d.]+)", re.M),
+    "infer_acc": re.compile(r"^infer_acc:\s+([\d.]+)", re.M),
+    "peak_vram_point_in_time_mb": re.compile(r"^peak_vram_point_in_time_mb:\s+([\d.]+)", re.M),
+    "nvidia_smi_peak_mb": re.compile(r"^nvidia_smi_peak_mb:\s+([\d.]+)", re.M),
+    "nvidia_smi_samples": re.compile(r"^nvidia_smi_peak_mb:.*\(samples=(\d+)", re.M),
+    "nvidia_smi_errors": re.compile(r"^nvidia_smi_peak_mb:.*errors=(\d+)\)", re.M),
 }
 
 

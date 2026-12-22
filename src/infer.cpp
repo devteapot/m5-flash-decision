@@ -253,7 +253,7 @@ int main(int argc, char** argv) {
     std::printf("infer_acc:       %.6f\n", (double)correct / n);
     std::printf("checkpoint:      %s\n", args.checkpoint.c_str());
     std::printf("device:          %s\n", model->device_name().c_str());
-    std::printf("peak_vram_mb:     %.1f\n", model->peak_memory_mb());
+    std::printf("peak_vram_point_in_time_mb: %.1f\n", model->peak_memory_mb());
 
     delete model;
     return 0;

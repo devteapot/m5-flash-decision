@@ -265,6 +265,15 @@ def main():
         # num-examples/remote-timeout/checkpoint/data-dir fail-closed.
         if args.build_only:
             parser.error("--build-only and --infer are mutually exclusive")
+        if not args.gpu or args.gpu.strip().lower() in ("cpu", "none", ""):
+            # D3: infer branch returns before validate_args, which holds this check
+            parser.error("--infer requires a GPU (--gpu T4 ...); CPU sessions are "
+                         "refused (CMake requires nvcc)")
+        if (args.batch_size != 16 or args.lr != 3e-4 or args.max_steps > 0
+                or args.train_args):
+            # D4: never silently drop training-only args in infer mode
+            parser.error("--infer accepts no training-only args; unset --batch-size/"
+                         "--lr/--max-steps/--train-args (dims are forwarded)")
         import os as _os
         import sys as _sys
         _tools = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "tools")
@@ -280,8 +289,14 @@ def main():
                 "--session", args.session,
                 "--gpu", args.gpu,
                 "--auth", args.auth,
+                "--d-model", str(args.d_model),
+                "--n-heads", str(args.n_heads),
+                "--n-layers", str(args.n_layers),
+                "--d-ff", str(args.d_ff),
                 "--exec-timeout", str(int(args.exec_timeout)),
-                "--remote-timeout", str(int(args.exec_timeout))]
+                # D5: remote self-kill strictly before the local bound (300s margin)
+                # so its output (REMOTE EXIT + metrics) is capturable
+                "--remote-timeout", str(max(30, int(args.exec_timeout) - 300))]
         if args.keep_session:
             _fwd.append("--keep-session")
         return infer_probe_run.main(_fwd)
@@ -336,4 +351,4 @@ def main():
 
 
 if __name__ == "__main__":
-    main()
+    sys.exit(main())  # D2: propagate runner rc so pool records real local_exit
