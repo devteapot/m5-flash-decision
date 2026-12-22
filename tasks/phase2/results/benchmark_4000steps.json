@@ -1,0 +1,27 @@
+{
+  "id": "2c8f0691",
+  "worktree": "/home/carlid/dev/m5-p2-bench",
+  "provider": "colab",
+  "gpu": "T4",
+  "time_budget": 1800.0,
+  "extra": "--max-steps 4000 --seed 7042",
+  "desc": "pod-data: phase-2 HARDER benchmark (Wave 2 Task 1, sigma[0.15,0.7] rho[0.6,0.95] miss[0.25,0.55], 8000 train, 4000 steps, Colab)",
+  "submitted": 1797911349.3150344,
+  "worker": "colab-1",
+  "commit": "6f7654d",
+  "elapsed_sec": 593.7,
+  "local_exit": 0,
+  "log": "/home/carlid/dev/m5-flash-decision/pool/logs/2c8f0691.log",
+  "finished": 1797911947.526755,
+  "metrics": {
+    "val_nll": 0.842611,
+    "val_brier": 0.151873,
+    "val_kl": 0.298758,
+    "val_ece": 0.037863,
+    "latency_ms": 1.824,
+    "val_acc": 0.715,
+    "num_steps": 4000,
+    "peak_vram_mb": 742.9,
+    "exit_code": 0
+  }
+}
