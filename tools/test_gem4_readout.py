@@ -318,7 +318,10 @@ class TestGeneratorContract(unittest.TestCase):
         self.assertIn("inline constexpr int kOptionPoolMaxK = 16;", model_h)
         for array in ("s_start", "s_end", "s_count"):
             self.assertIn(f"__shared__ int {array}[kOptionPoolMaxK];", model_cu)
+        self.assertIn("if (n >= k_max || n >= kOptionPoolMaxK) { ok = 0; continue; }",
+                      model_cu)
         self.assertIn("if (k_max > kOptionPoolMaxK) fail(", model_cu)
+        self.assertIn('model diagnostic: %s_pool_ok=%d/%d\\n', model_cu)
         self.assertNotIn("__shared__ int s_start[8];", model_cu)
 
     def test_phase1_write_meta_emits_valid_contract(self):

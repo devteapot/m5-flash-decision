@@ -1523,6 +1523,8 @@ public:
     int32_t* d_option_number_values_ = nullptr;
 
     bool warned_missing_decide_ = false;
+    bool train_pool_reported_ = false;
+    bool eval_pool_reported_ = false;
 
     std::string device_name() const override { return "cuda:0"; }
 
@@ -1949,6 +1951,15 @@ public:
         }
     }
 
+    // Print the device-selected readout once for the first train and eval batches.
+    // Callers copy d_pool_ok_ only when the corresponding report is still pending.
+    void report_pool_ok(const int32_t* h_pool_ok, int B, bool training) {
+        int pooled = 0;
+        for (int b = 0; b < B; b++) if (h_pool_ok[b] != 0) pooled++;
+        std::fprintf(stderr, "model diagnostic: %s_pool_ok=%d/%d\n",
+                     training ? "train" : "eval", pooled, B);
+    }
+
     // -------------------------------------------------------------------------
     // Forward pass (device). Mirrors the validated reference launch sequence.
     // train_mode=1 also saves per-layer activations and computes loss grads.
@@ -2305,14 +2316,23 @@ public:
 
         // Per-example values -> host, summed in fixed order (deterministic).
         std::vector<float> h_nll(B), h_brier(B);
-        std::vector<int32_t> h_found(B);
+        std::vector<int32_t> h_found(B), h_pool_ok;
         CUDA_CHECK(cudaMemcpyAsync(h_nll.data(), d_ex_nll_, B * sizeof(float),
                                    cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpyAsync(h_brier.data(), d_ex_brier_, B * sizeof(float),
                                    cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpyAsync(h_found.data(), d_found_, B * sizeof(int32_t),
                                    cudaMemcpyDeviceToHost));
+        if (!train_pool_reported_) {
+            h_pool_ok.resize(B);
+            CUDA_CHECK(cudaMemcpyAsync(h_pool_ok.data(), d_pool_ok_, B * sizeof(int32_t),
+                                       cudaMemcpyDeviceToHost));
+        }
         CUDA_CHECK(cudaDeviceSynchronize());
+        if (!train_pool_reported_) {
+            report_pool_ok(h_pool_ok.data(), B, true);
+            train_pool_reported_ = true;
+        }
         warn_missing_decide(h_found.data(), B);
 
         double sum_nll = 0.0, sum_brier = 0.0;
@@ -2334,13 +2354,22 @@ public:
         validate_inputs(tokens, lens, ks, B, T);
         forward(tokens, lens, ks, nullptr, B, T, false);
         int k_max = config.k_max;
-        std::vector<int32_t> h_found(B);
+        std::vector<int32_t> h_found(B), h_pool_ok;
         CUDA_CHECK(cudaMemcpyAsync(out_probs, d_probs_head_,
                                    (size_t)B * k_max * sizeof(float),
                                    cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpyAsync(h_found.data(), d_found_, B * sizeof(int32_t),
                                    cudaMemcpyDeviceToHost));
+        if (!eval_pool_reported_) {
+            h_pool_ok.resize(B);
+            CUDA_CHECK(cudaMemcpyAsync(h_pool_ok.data(), d_pool_ok_, B * sizeof(int32_t),
+                                       cudaMemcpyDeviceToHost));
+        }
         CUDA_CHECK(cudaDeviceSynchronize());  // contract: sync before returning
+        if (!eval_pool_reported_) {
+            report_pool_ok(h_pool_ok.data(), B, false);
+            eval_pool_reported_ = true;
+        }
         warn_missing_decide(h_found.data(), B);
     }
 

@@ -60,6 +60,11 @@ Cross-table token-ID overlap is valid. Checkpoint load requires the stored
 role fingerprint to match the current fingerprint. Raw checkpoint loading
 remains allowed only for the exact pinned V162 image.
 
+The model prints the device-selected `pool_ok` count once for the first
+training batch and once for the first evaluation batch. Later batches do not
+copy the flags. The latency benchmark runs after the evaluation report and
+does not copy them either. These diagnostic lines are not metric inputs.
+
 Build inputs are the CUDA CMake targets, `src/model.cu`, `src/model.h`,
 `src/common.h`, and `src/option_roles.h`. The metric code is unchanged.
 

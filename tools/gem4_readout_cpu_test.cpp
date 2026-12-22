@@ -595,12 +595,12 @@ static void test_k16(const fs::path& root) {
     Sequence seq17 = make_sequence(meta17, 17);
     PoolResult pool17 = generalized_pool(image17.view, seq17.tokens, 17, d, meta17.k_max);
     check(pool17.ok == 0 && pool17.nlines == kOptionPoolMaxK,
-          "K17 kernel capacity fails closed without array overflow");
+          "K17 kernel capacity rejects excess spans");
     check(pool17.info.size() == 17 && pool17.values.size() == (size_t)17 * d,
           "K17 fallback shapes remain bounded by metadata K");
     const auto grad17 = backward_scatter(pool17, seq17.tokens, 17, d, false, &image17.view);
     check(std::all_of(grad17.begin(), grad17.end(), [](float value) { return value == 0.0f; }),
-          "K17 fallback backward remains zero");
+          "K17 pooled-scatter backward remains zero after capacity rejection");
 }
 
 static void test_checkpoints(const fs::path& root) {
