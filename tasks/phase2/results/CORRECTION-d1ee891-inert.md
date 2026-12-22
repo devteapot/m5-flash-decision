@@ -70,12 +70,30 @@ controlled A/B required.
    All 3 were technically stopped (config-based, exit=1) per lead
    directive 06:12:32Z. Artifacts preserved as fallback diagnostics only.
 
-3. **Path forward** (requires model-lane + lead decision):
-   - Option A: Fix the detector to use V=180 token IDs + activation
-     proof + same-provider controlled A/B
-   - Option B: Generate V=162-compatible phase-1/phase-2 data
-   - Option C: Accept that d1ee891 gem readout cannot be evaluated on
-     V=180 data
+3. **Path forward** (requires model-lane + lead decision) — **full-role
+   remediation** required, not merely token-ID substitution:
+   - **Option A — Full-role remediation**:
+     1. **Complete data-driven role image and mask**: Build a complete
+        role-to-token-ID mapping for all semantic roles the detector
+        needs (option keyword, colon separator, digit tokens, numeric
+        tokens, SEP/DECIDE markers) derived from the target vocab.json —
+        not hardcoded IDs. Generate the corresponding bit-mask from this
+        data-driven role image.
+     2. **Compiled-artifact census**: After recompiling model.cu with
+        the data-driven role image, run a census on the target dataset
+        proving the detector activates (pool_ok > 0) on a representative
+        sample before any training run.
+     3. **Separately authorized activation proof**: Obtain explicit
+        model-lane authorization for the activation proof methodology,
+        then execute and document the proof on the exact compiled
+        artifact.
+     4. **Same-provider controlled A/B**: Only after activation is
+        proven, run same-provider controlled pairs for any performance
+        comparison.
+   - **Option B**: Generate V=162-compatible phase-1/phase-2 data
+     (matching the detector's hardcoded V=162 role image).
+   - **Option C**: Accept that d1ee891 gem readout cannot be evaluated
+     on V=180 data.
 
 ## Verification
 

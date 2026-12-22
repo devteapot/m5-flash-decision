@@ -60,14 +60,32 @@ See `CORRECTION-d1ee891-inert.md` for full root-cause analysis.
 
 - **Exit**: local_exit=0, metrics.exit_code=0, exactly 38400 steps
 - **Provider**: Modal log markers confirmed
-n- **Data**: Same phase-2 data (4000 train, V=180, seed 7042) as old-arch job
+- **Data**: Same phase-2 data (4000 train, V=180, seed 7042) as old-arch job
 - **Done JSON**: `/home/carlid/dev/m5-flash-decision/pool/done/2c6e60a9.json`
 - **Log**: `/home/carlid/dev/m5-flash-decision/pool/logs/2c6e60a9.log`
 
 ## Path forward (requires model-lane + lead decision)
 
-To evaluate the d1ee891 gem readout on phase-1/phase-2 data:
-- **Option A**: Fix detector token IDs (V=162→V=180) + activation proof
-  + same-provider controlled A/B
-- **Option B**: Generate V=162-compatible phase-1/phase-2 data
+To evaluate the d1ee891 gem readout on phase-1/phase-2 data, a **full-role
+remediation** is required (not merely a token-ID substitution):
+
+- **Option A — Full-role remediation**:
+  1. **Complete data-driven role image and mask**: Build a complete
+     role-to-token-ID mapping for all semantic roles the detector needs
+     (option keyword, colon separator, digit tokens, numeric tokens,
+     SEP/DECIDE markers) derived from the target vocab.json — not
+     hardcoded IDs. Generate the corresponding bit-mask from this
+     data-driven role image.
+  2. **Compiled-artifact census**: After recompiling model.cu with the
+     data-driven role image, run a census on the target dataset proving
+     the detector activates (pool_ok > 0) on a representative sample
+     before any training run.
+  3. **Separately authorized activation proof**: Obtain explicit
+     model-lane authorization for the activation proof methodology,
+     then execute and document the proof on the exact compiled artifact.
+  4. **Same-provider controlled A/B**: Only after activation is proven,
+     run same-provider controlled pairs for any performance comparison.
+- **Option B**: Generate V=162-compatible phase-1/phase-2 data (matching
+  the detector's hardcoded V=162 role image).
 - **Option C**: Accept that gem readout evaluation requires V=162 data
+  and do not attempt V=180 evaluation.
