@@ -90,7 +90,11 @@ def strict_eval_examples(log_text: str, items: list[dict], max_seq_len: int) -> 
         values = [float(prob) for prob in probs]
         if abs(sum(values) - 1.0) > 0.02:
             raise ValueError("position probabilities do not sum to one")
-        if pred != max(range(k), key=lambda pos: values[pos]):
+        if not 0 <= pred < k:
+            raise ValueError("predicted argmax outside option range")
+        # infer chooses argmax before printing four-decimal probabilities.
+        # Rounded ties are valid; a strictly lower printed probability is not.
+        if values[pred] != max(values):
             raise ValueError("predicted argmax differs from probabilities")
         parsed[idx] = values
     if example_lines != len(items) or set(parsed) != set(range(len(items))):
@@ -298,6 +302,8 @@ def main() -> int:
         "scorer_sha256": SCORER_SHA256,
         "done_sha256": sha(done_path),
         "log_sha256": sha(log_path),
+        "collector_path": str(Path(__file__).resolve()),
+        "collector_sha256": sha(Path(__file__).resolve()),
         "strict_examples": len(strict),
         "coverage": {"items": 2352, "predicted": len(items), "missing": 2352 - len(items)},
         "full_file_primary": full_score,

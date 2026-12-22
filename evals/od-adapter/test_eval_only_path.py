@@ -112,6 +112,8 @@ class EvalOnlyParseTest(unittest.TestCase):
         items = [synthetic_item()]
         good = "example 0: K=2 len=45 pred=0 probs= 0:0.6500 1:0.3500\n"
         self.assertEqual(collect.strict_eval_examples(good, items, 64), {0: [0.65, 0.35]})
+        rounded_tie = "example 0: K=2 len=45 pred=1 probs= 0:0.5000 1:0.5000\n"
+        self.assertEqual(collect.strict_eval_examples(rounded_tie, items, 64), {0: [0.5, 0.5]})
         bad = [
             good.replace(" probs=", " target=1 outcome=1 probs="),
             good + good,
