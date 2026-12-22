@@ -1,0 +1,1050 @@
+{
+  "aggregate_only": true,
+  "aggregate_output_audit": {
+    "artifacts": [
+      "report.json"
+    ],
+    "example_text_included": false,
+    "long_text_min_characters": 20,
+    "method": "Artifact text scanned against pinned raw JSONL lines, row/group IDs, dictionary keys and values, generated A1 option spans, and verbatim Unicode-isalpha token shingles; only aggregate match counts are emitted.",
+    "ok": true,
+    "raw_group_id_matches": 0,
+    "raw_item_id_matches": 0,
+    "raw_jsonl_row_matches": 0,
+    "raw_line_mode": "reserialized-legacy-rows",
+    "raw_long_text_matches": 0,
+    "raw_rows_included": false,
+    "rows_scanned": 2352,
+    "source_sha256_verified": false,
+    "verbatim_shingle_token_filter": "unicode-isalpha",
+    "verbatim_shingle_tokens": 12,
+    "verbatim_token_shingle_matches": 0
+  },
+  "code_hashes": {
+    "decisionbank_pipeline.py": "e9fa5a22b24b352e2ab1c3eaf750ba5d1f12b66a25edb050625bb971436032f8",
+    "external_disjoint.py": "6898654d31d6aa36d54bb4d8089c68ab099c2bff8fe9653938e5f26c591eb447",
+    "external_source_adapters.py": "3a0a871e534c633e10aec38f82c280dd634945d26a804ac4664ed5c79247d10d",
+    "external_source_smoke.py": "163397631801898d5b0d78a5c4ede08b2f2fefdc11f879a738216c0d7755d8f3",
+    "realnl_training_producer.py": "2a40c4c09a342669133673f4a8a0df75376b1575f95fae3a37a2132ee6ae6da7"
+  },
+  "component_cap": 0.05,
+  "component_cap_frozen": true,
+  "generated_utc": "2026-12-22T22:01:01.348549+00:00",
+  "observations": [
+    "hellaswag: license flagged",
+    "arena55k: plan BLOCKED (od_disjointness_blocking)",
+    "civil_comments_primary: plan BLOCKED (no_feasible_eligible_rows)",
+    "goemotions: plan BLOCKED (no_feasible_eligible_rows)"
+  ],
+  "od_reference": {
+    "jsonl_sha256": "78614972006c5e5efbbfc121ce31e15cf576ef6c0cdf24a229b33d34d2bfcda6",
+    "pin": "ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe",
+    "pin_verified": true,
+    "rows": 2352
+  },
+  "raw_text_or_ids_emitted": false,
+  "schema": "external-source-smoke-v1",
+  "sources": [
+    {
+      "adaptation": {
+        "adapted_rows": 1000,
+        "input_rows": 1000,
+        "skip_reasons": {}
+      },
+      "adapter": "hellaswag",
+      "license_evidence": {
+        "claimed_license": "mit",
+        "evidence": [
+          "huggingface.co/datasets/Rowan/hellaswag README.md line citing 'MIT https://github.com/rowanz/hellaswag/blob/master/LICENSE' (accessed 2026-12-22)",
+          "raw.githubusercontent.com/rowanz/hellaswag/master/LICENSE -> 404 (accessed 2026-12-22)",
+          "web.archive.org snapshot 2025-08-28 of the LICENSE URL shows 'MIT License' text (accessed 2026-12-22)",
+          "docs/data/real-world-landscape.md (2026-12-21): 'HellaSwag ... MIT verified' (not reproducible today)"
+        ],
+        "flag_reason": "MIT is claimed on the Rowan/hellaswag card citing github.com/rowanz/hellaswag/blob/master/LICENSE, but that file returns 404 today (also 404 on main); a Wayback Machine snapshot of the LICENSE URL dated 2025-08-28 shows MIT License text. The landscape doc (2026-12-21) records 'MIT verified', but independent re-verification on 2026-12-22 could not reach a live primary license statement. Lead ruling required before any consumption beyond aggregate path testing.",
+        "source_url": "https://huggingface.co/datasets/Rowan/hellaswag",
+        "spdx": "MIT",
+        "status": "flagged"
+      },
+      "mapping_note": "K=4 choice; state=ctx, question='Activity: <activity_label>. Which continuation is most plausible?', options=A..D endings verbatim, one-hot target on source label; group_id=hellaswag:<split>:<ind>. License FLAGGED (see license evidence).",
+      "plan": {
+        "audit": {
+          "biggest_component_rows": 18,
+          "blocking_match_rows": 0,
+          "component_cap_exceeded": false,
+          "components": 625,
+          "direct_match_rows": {
+            "exact": 0,
+            "exact_np": 0,
+            "generic_optionset": 0,
+            "generic_optionset_np": 0,
+            "group": 0,
+            "group_np": 0,
+            "nongeneric_optionset": 0,
+            "nongeneric_optionset_np": 0,
+            "shingle": 0,
+            "stream_shingle": 0,
+            "template": 0,
+            "template_np": 0
+          },
+          "generic_optionset_match_rows": 0,
+          "insufficient_evidence_rows": 0,
+          "quarantined_rows": 0,
+          "status": "PASS"
+        },
+        "cap_quarantine": {
+          "cap_denominator_rows": 1000,
+          "cap_rows": 50.0,
+          "eligible_rows_removed": 0,
+          "frozen_cap": 0.05,
+          "largest_oversized_root_rows": 0,
+          "oversized_root_rows": 0,
+          "oversized_roots": 0
+        },
+        "component_stats": {
+          "component_count": 625,
+          "component_size_sum_squares": 2634,
+          "expected_train_pct_if_largest_to_train": 80.36,
+          "expected_val_pct_if_largest_to_train": 9.82,
+          "largest_component_pct": 1.8,
+          "largest_component_rows": 18,
+          "members": 1000,
+          "top_component_sizes": [
+            18,
+            9,
+            9,
+            8,
+            6
+          ],
+          "train_band_pct": [
+            78.0,
+            82.0
+          ],
+          "val_test_band_pct": [
+            8.0,
+            12.0
+          ]
+        },
+        "duplicates_removed": 0,
+        "eligible_count": 1000,
+        "feasibility_reasons": {},
+        "feasible_count": 1000,
+        "generic_optionset_cross_split_informational": {
+          "optionset_generic_cross_split": 0,
+          "optionset_np_generic_cross_split": 0
+        },
+        "invalid_reasons": {},
+        "leak_checks": {
+          "exact_cross_split": 0,
+          "exact_np_cross_split": 0,
+          "group_cross_split": 0,
+          "group_np_cross_split": 0,
+          "optionset_nongeneric_cross_split": 0,
+          "optionset_np_nongeneric_cross_split": 0,
+          "raw_group_id_cross_split": 0,
+          "shingles_cross_split": 0,
+          "stream_shingles_cross_split": 0,
+          "template_cross_split": 0,
+          "template_np_cross_split": 0
+        },
+        "members": 1000,
+        "split": {
+          "components": 625,
+          "salt_used": 2,
+          "split_row_ratios_pct": {
+            "test": 10.4,
+            "train": 79.3,
+            "val": 10.3
+          },
+          "split_rows": {
+            "test": 104,
+            "train": 793,
+            "val": 103
+          }
+        },
+        "status": "ok",
+        "supplementary_guard": {
+          "extended_insufficient_alpha_threshold": 24,
+          "extended_short_rows": 0,
+          "newly_quarantined_components": 0,
+          "newly_quarantined_rows": 0,
+          "rationale": "reviewer-data MED-10: a single word edit evades every fixed-width 12-gram window exactly when the stream has <= 23 isalpha tokens; fail-closed whole-component quarantine below 2x the shingle width"
+        }
+      },
+      "produce": {
+        "aggregate_output_audit_ok": true,
+        "blocking_match_rows": 0,
+        "dedup": {
+          "duplicates_removed": 0,
+          "input_rows": 1000,
+          "keep": "first in pinned input order",
+          "key": "converted exact_np",
+          "unique_rows": 1000
+        },
+        "exclusions": {
+          "component_cap_quarantined_rows": 0,
+          "duplicate_rows": 0,
+          "final_members": 1000,
+          "invalid_rows": 0,
+          "k_over_max": 0,
+          "note": "per-mask counts over the deduped strict-valid set; quarantine (stack + supplementary), feasibility masks are independent, so a row can appear in several counts; final members = eligible intersect feasible (reviewer-data LOW-9 overlap disclosure)",
+          "over_t": 0,
+          "quarantined_rows": 0,
+          "role_guard_reject": 0,
+          "supplementary_quarantined_rows": 0
+        },
+        "leak_checks": {
+          "exact_cross_split": 0,
+          "exact_np_cross_split": 0,
+          "group_cross_split": 0,
+          "group_np_cross_split": 0,
+          "optionset_nongeneric_cross_split": 0,
+          "optionset_np_nongeneric_cross_split": 0,
+          "raw_group_id_cross_split": 0,
+          "shingles_cross_split": 0,
+          "stream_shingles_cross_split": 0,
+          "template_cross_split": 0,
+          "template_np_cross_split": 0
+        },
+        "manifest_sha256": "223cb3cdc8c6e9b7c9b7c26496156ad5b8d53a7db3e928e8267c0a663dfecd86",
+        "od_reference_pin_verified": true,
+        "output_dir": "evals/od-measure/.cache/external-smoke/hellaswag-out",
+        "output_files": {
+          "meta.json": {
+            "bytes": 1092,
+            "sha256": "ac1e356092ddf8265ca91207f077454171825770fac10eb1374397a29b52e3e7"
+          },
+          "test_k.bin": {
+            "bytes": 416,
+            "sha256": "bd91d94491249b7200b0a7c6e358a0290548de972e94ff9c3834426f9b65898f"
+          },
+          "test_len.bin": {
+            "bytes": 416,
+            "sha256": "0b05218720b4d1ae063c70092405f38e42816a2f4b72929871ae273d2eaf4ab5"
+          },
+          "test_outcome.bin": {
+            "bytes": 416,
+            "sha256": "beb3c6c528632cab5a4343016d17678ceadb336163aa4ae6f4e858f1aab11bf7"
+          },
+          "test_target.bin": {
+            "bytes": 3328,
+            "sha256": "70bb8cee6139da0a7ae9e9cb2e923a7dd2f4141672270a2ccb22f68052ae13fc"
+          },
+          "test_tokens.bin": {
+            "bytes": 212992,
+            "sha256": "ce468ac36a5027b144ab43175cfc9ede5aab1e66ada846ea9733ef9bd11b611d"
+          },
+          "train_k.bin": {
+            "bytes": 3172,
+            "sha256": "af120028d04592f1bbad4ea66493d7152d76f591d738d80e2b5f7f26c3225992"
+          },
+          "train_len.bin": {
+            "bytes": 3172,
+            "sha256": "aa90910f772a985bd9c17c9521ed5555d7c25003ccf97c0061fac5d59bf36469"
+          },
+          "train_outcome.bin": {
+            "bytes": 3172,
+            "sha256": "b294d1ecc18de74a25d8b0788ab8444be876b0cdd0adc1d016111c50dce1c479"
+          },
+          "train_target.bin": {
+            "bytes": 25376,
+            "sha256": "61ea569e3c9d88bac12acf8159bed7a9320c014d14a50ef61493a2a3d78a3f2d"
+          },
+          "train_tokens.bin": {
+            "bytes": 1624064,
+            "sha256": "638afe0c17114ae1a4ff1485e79d06409d7cf595aa3e89e1901e0e960c386b6c"
+          },
+          "val_k.bin": {
+            "bytes": 412,
+            "sha256": "22d7882576a2bc0c5d9a6b4be5e5670878c123c01c9357d20777acaac736012a"
+          },
+          "val_len.bin": {
+            "bytes": 412,
+            "sha256": "5cd533330f1678ccd00e29fa5e16b75988e32eef7f8196698f4e638245f83427"
+          },
+          "val_outcome.bin": {
+            "bytes": 412,
+            "sha256": "671d2085b2e447c48996c5f8bbb06a7e1b8902ec3a248e4cbd2425472d85ae07"
+          },
+          "val_target.bin": {
+            "bytes": 3296,
+            "sha256": "c952beff285aa473a3710d4ebb6becf1ae6edfc1b9bf6e9c76ed10d1732f0286"
+          },
+          "val_tokens.bin": {
+            "bytes": 210944,
+            "sha256": "18fcf882f95f9fe51754e6ed23e61c24d9f3e67ec2438da7a35847a42d72c392"
+          },
+          "vocab.json": {
+            "bytes": 66504,
+            "sha256": "189a1b1ec15b314bcfc58732249e0ec6c349558cff7c397a9a22a8ada88cf750"
+          }
+        },
+        "serialization_proof": {
+          "blocking_on_mismatch": true,
+          "proof_mismatches": 0,
+          "rows_proven": 1000
+        },
+        "split_row_ratios_pct": {
+          "test": 10.4,
+          "train": 79.3,
+          "val": 10.3
+        },
+        "split_rows": {
+          "test": 104,
+          "train": 793,
+          "val": 103
+        },
+        "status": "PASS",
+        "validation": {
+          "contract": "state string; state_is_json consistent bool (true: parseable JSON, canonicalized; false: rejects JSON object/array strings); explicit qtype in {choice,noul,score}; question string; nonempty options list of dicts with unique nonempty string ids/descriptions (no str() coercion) and nonempty post-prefix payload; exact-length finite nonnegative targets summing to 1 (tol 1e-6); in-range integer label",
+          "input_rows": 1000,
+          "invalid_reasons": {},
+          "invalid_rows_excluded": 0,
+          "raw_on_parse_failure_prohibited": true,
+          "strict_valid_rows": 1000
+        },
+        "vocab": {
+          "final_size": 4164,
+          "source": "TRAIN items only (format._counts_from_items on train model items)",
+          "vocab_sha256": "189a1b1ec15b314bcfc58732249e0ec6c349558cff7c397a9a22a8ada88cf750"
+        }
+      },
+      "raw_sample": {
+        "path": "evals/od-measure/.cache/external-sources/hellaswag/raw.jsonl",
+        "rows": 1000,
+        "sha256": "a242a72d04cead9b1fa8d2de65927a696542d1e8ff721722b42d55b0534c8941"
+      },
+      "source": "hellaswag",
+      "source_sha256": "c7f0f194e002fb6e27f894a2bf59902de86fc9399aec81710adbcd3501d5c403",
+      "variant": "default"
+    },
+    {
+      "adaptation": {
+        "adapted_rows": 1000,
+        "input_rows": 1000,
+        "skip_reasons": {}
+      },
+      "adapter": "siqa",
+      "license_evidence": {
+        "claimed_license": "cc-by-4.0",
+        "evidence": [
+          "huggingface.co/datasets/allenai/social_i_qa README.md 'CC-BY-4.0' (accessed 2026-12-22)",
+          "docs/data/real-world-landscape.md (2026-12-21): 'SIQA ... CC BY 4.0 verified'",
+          "data URL pinned from allenai/social_i_qa loading script: storage.googleapis.com/ai2-mosaic/public/socialiqa/socialiqa-train-dev.zip"
+        ],
+        "source_url": "https://huggingface.co/datasets/allenai/social_i_qa",
+        "spdx": "CC-BY-4.0",
+        "status": "verified-primary"
+      },
+      "mapping_note": "K=3 choice; state=context, question=source question, options=A/B/C answers verbatim, one-hot on label-1; group_id=None (no source id; content channels co-assign).",
+      "plan": {
+        "audit": {
+          "biggest_component_rows": 5,
+          "blocking_match_rows": 0,
+          "component_cap_exceeded": false,
+          "components": 996,
+          "direct_match_rows": {
+            "exact": 0,
+            "exact_np": 0,
+            "generic_optionset": 0,
+            "generic_optionset_np": 0,
+            "group": 0,
+            "group_np": 0,
+            "nongeneric_optionset": 0,
+            "nongeneric_optionset_np": 0,
+            "shingle": 0,
+            "stream_shingle": 0,
+            "template": 0,
+            "template_np": 0
+          },
+          "generic_optionset_match_rows": 0,
+          "insufficient_evidence_rows": 0,
+          "quarantined_rows": 0,
+          "status": "PASS"
+        },
+        "cap_quarantine": {
+          "cap_denominator_rows": 1000,
+          "cap_rows": 50.0,
+          "eligible_rows_removed": 0,
+          "frozen_cap": 0.05,
+          "largest_oversized_root_rows": 0,
+          "oversized_root_rows": 0,
+          "oversized_roots": 0
+        },
+        "component_stats": {
+          "component_count": 960,
+          "component_size_sum_squares": 984,
+          "expected_train_pct_if_largest_to_train": 80.104,
+          "expected_val_pct_if_largest_to_train": 9.948,
+          "largest_component_pct": 0.519,
+          "largest_component_rows": 5,
+          "members": 964,
+          "top_component_sizes": [
+            5,
+            1,
+            1,
+            1,
+            1
+          ],
+          "train_band_pct": [
+            78.0,
+            82.0
+          ],
+          "val_test_band_pct": [
+            8.0,
+            12.0
+          ]
+        },
+        "duplicates_removed": 0,
+        "eligible_count": 964,
+        "feasibility_reasons": {},
+        "feasible_count": 1000,
+        "generic_optionset_cross_split_informational": {
+          "optionset_generic_cross_split": 0,
+          "optionset_np_generic_cross_split": 0
+        },
+        "invalid_reasons": {},
+        "leak_checks": {
+          "exact_cross_split": 0,
+          "exact_np_cross_split": 0,
+          "group_cross_split": 0,
+          "group_np_cross_split": 0,
+          "optionset_nongeneric_cross_split": 0,
+          "optionset_np_nongeneric_cross_split": 0,
+          "raw_group_id_cross_split": 0,
+          "shingles_cross_split": 0,
+          "stream_shingles_cross_split": 0,
+          "template_cross_split": 0,
+          "template_np_cross_split": 0
+        },
+        "members": 964,
+        "split": {
+          "components": 960,
+          "salt_used": 0,
+          "split_row_ratios_pct": {
+            "test": 9.855,
+            "train": 80.809,
+            "val": 9.336
+          },
+          "split_rows": {
+            "test": 95,
+            "train": 779,
+            "val": 90
+          }
+        },
+        "status": "ok",
+        "supplementary_guard": {
+          "extended_insufficient_alpha_threshold": 24,
+          "extended_short_rows": 36,
+          "newly_quarantined_components": 36,
+          "newly_quarantined_rows": 36,
+          "rationale": "reviewer-data MED-10: a single word edit evades every fixed-width 12-gram window exactly when the stream has <= 23 isalpha tokens; fail-closed whole-component quarantine below 2x the shingle width"
+        }
+      },
+      "produce": {
+        "aggregate_output_audit_ok": true,
+        "blocking_match_rows": 0,
+        "dedup": {
+          "duplicates_removed": 0,
+          "input_rows": 1000,
+          "keep": "first in pinned input order",
+          "key": "converted exact_np",
+          "unique_rows": 1000
+        },
+        "exclusions": {
+          "component_cap_quarantined_rows": 0,
+          "duplicate_rows": 0,
+          "final_members": 964,
+          "invalid_rows": 0,
+          "k_over_max": 0,
+          "note": "per-mask counts over the deduped strict-valid set; quarantine (stack + supplementary), feasibility masks are independent, so a row can appear in several counts; final members = eligible intersect feasible (reviewer-data LOW-9 overlap disclosure)",
+          "over_t": 0,
+          "quarantined_rows": 36,
+          "role_guard_reject": 0,
+          "supplementary_quarantined_rows": 36
+        },
+        "leak_checks": {
+          "exact_cross_split": 0,
+          "exact_np_cross_split": 0,
+          "group_cross_split": 0,
+          "group_np_cross_split": 0,
+          "optionset_nongeneric_cross_split": 0,
+          "optionset_np_nongeneric_cross_split": 0,
+          "raw_group_id_cross_split": 0,
+          "shingles_cross_split": 0,
+          "stream_shingles_cross_split": 0,
+          "template_cross_split": 0,
+          "template_np_cross_split": 0
+        },
+        "manifest_sha256": "f6a8c128bbd41fed730a653b25583bdc71f3b233c44584e8d17d8a3d4eab15f8",
+        "od_reference_pin_verified": true,
+        "output_dir": "evals/od-measure/.cache/external-smoke/siqa-out",
+        "output_files": {
+          "meta.json": {
+            "bytes": 1018,
+            "sha256": "cc24b9258a9ca8825344ee7237b65c39981a5bf4487a86e6a2420cb4ca8bb60f"
+          },
+          "test_k.bin": {
+            "bytes": 380,
+            "sha256": "f2c109dd817f84b35df8b4d53c4c814c3ffec01943c6e8c60b06a5d21be84616"
+          },
+          "test_len.bin": {
+            "bytes": 380,
+            "sha256": "83a815fb73b8ecf0c8d33788c16ebc433a47b161e8027ec690ffeccdca887aa1"
+          },
+          "test_outcome.bin": {
+            "bytes": 380,
+            "sha256": "d43b2220a7c70ed85dd45a8ae1bec6a2ed74fb3f0d9d986bfc8097709c73530f"
+          },
+          "test_target.bin": {
+            "bytes": 3040,
+            "sha256": "d2c1dbc4f53b4a7d4966f57b5ff5da5569cab251634551d8e799b521263246dd"
+          },
+          "test_tokens.bin": {
+            "bytes": 194560,
+            "sha256": "b165ac52ae7904003faace8bc4338f9639b9bccabedbd297ebe9fff64eaa3288"
+          },
+          "train_k.bin": {
+            "bytes": 3116,
+            "sha256": "97038a65b81c1da605d45f2bf8b282295a6726e4a5e9ade6c7894a8feab30af7"
+          },
+          "train_len.bin": {
+            "bytes": 3116,
+            "sha256": "a9eb9fd7294865135f0faa168ed39ad9ccc6b0470da2d588f41d912ae31f570c"
+          },
+          "train_outcome.bin": {
+            "bytes": 3116,
+            "sha256": "143c95e0f63f08e0a4da1670b7fe8d7088b8d215388c9f730f076d016e9e2713"
+          },
+          "train_target.bin": {
+            "bytes": 24928,
+            "sha256": "62e30f47a65ac7bdce56fd296646fb94d5fe5efb7a0e1393cfec2e723a9e0039"
+          },
+          "train_tokens.bin": {
+            "bytes": 1595392,
+            "sha256": "f9b3c25abd39a25cd00e7a88cb4d2215740b9e7533de26b2d20538815643d700"
+          },
+          "val_k.bin": {
+            "bytes": 360,
+            "sha256": "f491c7dee1fff79e2b972ef747bdf6ad46cf6904cb8e5dae670cf10e0f5c9b6d"
+          },
+          "val_len.bin": {
+            "bytes": 360,
+            "sha256": "c973a38da60f7cb0fd7fd242ba48f826c272075872883493803fdd62f4fd9b51"
+          },
+          "val_outcome.bin": {
+            "bytes": 360,
+            "sha256": "22834224efe1c11b9e63c39cb8a46c02c197e790d4eb81cb5707abd0a9e15f8e"
+          },
+          "val_target.bin": {
+            "bytes": 2880,
+            "sha256": "27729823a43a0c806a4d69295d38cdffd77c6600c8171697f2e7845eef79b610"
+          },
+          "val_tokens.bin": {
+            "bytes": 184320,
+            "sha256": "6d8e988f49c8ed4bbac6e711f7de47671a7e98d59589b77c8b97efefdfb399e2"
+          },
+          "vocab.json": {
+            "bytes": 46563,
+            "sha256": "8cfc4f64f6bc7d8eaaa33d26bd0586286b8222e59e30818dafd4f04bf04056b2"
+          }
+        },
+        "serialization_proof": {
+          "blocking_on_mismatch": true,
+          "proof_mismatches": 0,
+          "rows_proven": 1000
+        },
+        "split_row_ratios_pct": {
+          "test": 9.855,
+          "train": 80.809,
+          "val": 9.336
+        },
+        "split_rows": {
+          "test": 95,
+          "train": 779,
+          "val": 90
+        },
+        "status": "ISSUES",
+        "validation": {
+          "contract": "state string; state_is_json consistent bool (true: parseable JSON, canonicalized; false: rejects JSON object/array strings); explicit qtype in {choice,noul,score}; question string; nonempty options list of dicts with unique nonempty string ids/descriptions (no str() coercion) and nonempty post-prefix payload; exact-length finite nonnegative targets summing to 1 (tol 1e-6); in-range integer label",
+          "input_rows": 1000,
+          "invalid_reasons": {},
+          "invalid_rows_excluded": 0,
+          "raw_on_parse_failure_prohibited": true,
+          "strict_valid_rows": 1000
+        },
+        "vocab": {
+          "final_size": 2918,
+          "source": "TRAIN items only (format._counts_from_items on train model items)",
+          "vocab_sha256": "8cfc4f64f6bc7d8eaaa33d26bd0586286b8222e59e30818dafd4f04bf04056b2"
+        }
+      },
+      "raw_sample": {
+        "path": "evals/od-measure/.cache/external-sources/siqa/raw.jsonl",
+        "rows": 1000,
+        "sha256": "eea0a9117084975bd3a08df039c2dd8ad73cabfa0de58300ca20f1c1acc4389b"
+      },
+      "source": "siqa",
+      "source_sha256": "f23926f3cca655512d92c27ebe94262ff221e2de1caa10f7760e8d07e34560f1",
+      "variant": "default"
+    },
+    {
+      "adaptation": {
+        "adapted_rows": 1000,
+        "input_rows": 1000,
+        "skip_reasons": {}
+      },
+      "adapter": "arena55k",
+      "license_evidence": {
+        "claimed_license": "apache-2.0",
+        "evidence": [
+          "huggingface.co/datasets/lmarena-ai/arena-human-preference-55k README.md frontmatter 'license: apache-2.0' (accessed 2026-12-22)",
+          "docs/data/real-world-landscape.md (2026-12-21): 'Arena-55K = Apache-2.0, 57,477 battles — verified'"
+        ],
+        "source_url": "https://huggingface.co/datasets/lmarena-ai/arena-human-preference-55k",
+        "spdx": "Apache-2.0",
+        "status": "verified-primary"
+      },
+      "mapping_note": "K=2 preference choice; state=prompt (JSON turn list, state_is_json=true), question='Which response is better?', options=A/B responses verbatim; winner one-hot flags -> one-hot targets, tie -> [0.5,0.5] label 0 (first-max); group_id=prompt content hash (prompt-level split purity). Long responses are over-T feasibility exclusions, counted by the producer, never truncated here.",
+      "plan": {
+        "details": {
+          "blocking_match_rows": 5,
+          "direct_match_rows": {
+            "exact": 0,
+            "exact_np": 0,
+            "generic_optionset": 0,
+            "generic_optionset_np": 0,
+            "group": 0,
+            "group_np": 0,
+            "nongeneric_optionset": 0,
+            "nongeneric_optionset_np": 0,
+            "shingle": 5,
+            "stream_shingle": 5,
+            "template": 0,
+            "template_np": 0
+          }
+        },
+        "reason": "od_disjointness_blocking",
+        "status": "blocked"
+      },
+      "produce": null,
+      "raw_sample": {
+        "path": "evals/od-measure/.cache/external-sources/arena55k/raw.jsonl",
+        "rows": 1000,
+        "sha256": "75ec20a89f3510ae8d5f59bfbeab51c2ce818ce6ca3ed554fc2e898cdd0c5b9b"
+      },
+      "source": "arena55k",
+      "source_sha256": "c4bc22ad6d1c95ef9d4e17d4db2baa66f22e4b6557f2920469660dce78f574b9",
+      "variant": "default"
+    },
+    {
+      "adaptation": {
+        "adapted_rows": 1050,
+        "input_rows": 150,
+        "skip_reasons": {}
+      },
+      "adapter": "civil_comments",
+      "license_evidence": {
+        "claimed_license": "cc0-1.0",
+        "evidence": [
+          "huggingface.co/datasets/google/civil_comments README.md frontmatter 'license: cc0-1.0' (accessed 2026-12-22)",
+          "docs/data/real-world-landscape.md (data research lead, 2026-12-21): 'Civil Comments = CC0 ... verified on the HF card'"
+        ],
+        "source_url": "https://huggingface.co/datasets/google/civil_comments",
+        "spdx": "CC0-1.0",
+        "status": "verified-primary"
+      },
+      "mapping_note": "7 separate K=2 attribute tasks per landscape doc; state=comment text, question=fixed per-attribute question, options=yes/no (present/absent); soft targets [1-f, f] from annotator fractions; label=1 iff f>0.5; group_id=comment content hash (HF card exposes no comment id — deviation from landscape doc noted). Primary framing shares one template key per attribute task (fixed instructions + fixed options) — measured against the frozen 0.05 component cap in the smoke packs; content_in_instructions variant is experimental and unapproved.",
+      "plan": {
+        "details": {
+          "audit_status": "BLOCKED",
+          "biggest_component_rows": 1043,
+          "blocking_match_rows": 0,
+          "cap_quarantine": {
+            "cap_denominator_rows": 1043,
+            "cap_rows": 52.150000000000006,
+            "eligible_rows_removed": 0,
+            "frozen_cap": 0.05,
+            "largest_oversized_root_rows": 1043,
+            "oversized_root_rows": 1043,
+            "oversized_roots": 1
+          },
+          "component_cap_exceeded": true,
+          "direct_match_rows": {
+            "exact": 0,
+            "exact_np": 0,
+            "generic_optionset": 0,
+            "generic_optionset_np": 0,
+            "group": 0,
+            "group_np": 0,
+            "nongeneric_optionset": 0,
+            "nongeneric_optionset_np": 0,
+            "shingle": 0,
+            "stream_shingle": 0,
+            "template": 0,
+            "template_np": 0
+          },
+          "eligible_count": 0,
+          "feasible_count": 1043,
+          "supplementary_guard": {
+            "extended_insufficient_alpha_threshold": 24,
+            "extended_short_rows": 212,
+            "newly_quarantined_components": 0,
+            "newly_quarantined_rows": 0,
+            "rationale": "reviewer-data MED-10: a single word edit evades every fixed-width 12-gram window exactly when the stream has <= 23 isalpha tokens; fail-closed whole-component quarantine below 2x the shingle width"
+          }
+        },
+        "reason": "no_feasible_eligible_rows",
+        "status": "blocked"
+      },
+      "produce": null,
+      "raw_sample": {
+        "path": "evals/od-measure/.cache/external-sources/civil_comments/raw.jsonl",
+        "rows": 150,
+        "sha256": "af38cbee59d675e386e6cd7084eacec81e30cc9ba23a024aa98c6f0641a3d2a9"
+      },
+      "source": "civil_comments_primary",
+      "source_sha256": "f7901176d9354f84df848ee5ff19af8da0fa702a8b33eff29df949e3fec02e5b",
+      "variant": "primary"
+    },
+    {
+      "adaptation": {
+        "adapted_rows": 1050,
+        "input_rows": 150,
+        "skip_reasons": {}
+      },
+      "adapter": "civil_comments",
+      "license_evidence": {
+        "claimed_license": "cc0-1.0",
+        "evidence": [
+          "huggingface.co/datasets/google/civil_comments README.md frontmatter 'license: cc0-1.0' (accessed 2026-12-22)",
+          "docs/data/real-world-landscape.md (data research lead, 2026-12-21): 'Civil Comments = CC0 ... verified on the HF card'"
+        ],
+        "source_url": "https://huggingface.co/datasets/google/civil_comments",
+        "spdx": "CC0-1.0",
+        "status": "verified-primary"
+      },
+      "mapping_note": "7 separate K=2 attribute tasks per landscape doc; state=comment text, question=fixed per-attribute question, options=yes/no (present/absent); soft targets [1-f, f] from annotator fractions; label=1 iff f>0.5; group_id=comment content hash (HF card exposes no comment id — deviation from landscape doc noted). Primary framing shares one template key per attribute task (fixed instructions + fixed options) — measured against the frozen 0.05 component cap in the smoke packs; content_in_instructions variant is experimental and unapproved.",
+      "plan": {
+        "audit": {
+          "biggest_component_rows": 7,
+          "blocking_match_rows": 0,
+          "component_cap_exceeded": false,
+          "components": 149,
+          "direct_match_rows": {
+            "exact": 0,
+            "exact_np": 0,
+            "generic_optionset": 0,
+            "generic_optionset_np": 0,
+            "group": 0,
+            "group_np": 0,
+            "nongeneric_optionset": 0,
+            "nongeneric_optionset_np": 0,
+            "shingle": 0,
+            "stream_shingle": 0,
+            "template": 0,
+            "template_np": 0
+          },
+          "generic_optionset_match_rows": 0,
+          "insufficient_evidence_rows": 18,
+          "quarantined_rows": 21,
+          "status": "REVIEW_REQUIRED"
+        },
+        "cap_quarantine": {
+          "cap_denominator_rows": 1043,
+          "cap_rows": 52.150000000000006,
+          "eligible_rows_removed": 0,
+          "frozen_cap": 0.05,
+          "largest_oversized_root_rows": 0,
+          "oversized_root_rows": 0,
+          "oversized_roots": 0
+        },
+        "component_stats": {
+          "component_count": 117,
+          "component_size_sum_squares": 5733,
+          "expected_train_pct_if_largest_to_train": 80.171,
+          "expected_val_pct_if_largest_to_train": 9.915,
+          "largest_component_pct": 0.855,
+          "largest_component_rows": 7,
+          "members": 819,
+          "top_component_sizes": [
+            7,
+            7,
+            7,
+            7,
+            7
+          ],
+          "train_band_pct": [
+            78.0,
+            82.0
+          ],
+          "val_test_band_pct": [
+            8.0,
+            12.0
+          ]
+        },
+        "duplicates_removed": 7,
+        "eligible_count": 819,
+        "feasibility_reasons": {},
+        "feasible_count": 1043,
+        "generic_optionset_cross_split_informational": {
+          "optionset_generic_cross_split": 1,
+          "optionset_np_generic_cross_split": 1
+        },
+        "invalid_reasons": {},
+        "leak_checks": {
+          "exact_cross_split": 0,
+          "exact_np_cross_split": 0,
+          "group_cross_split": 0,
+          "group_np_cross_split": 0,
+          "optionset_nongeneric_cross_split": 0,
+          "optionset_np_nongeneric_cross_split": 0,
+          "raw_group_id_cross_split": 0,
+          "shingles_cross_split": 0,
+          "stream_shingles_cross_split": 0,
+          "template_cross_split": 0,
+          "template_np_cross_split": 0
+        },
+        "members": 819,
+        "split": {
+          "components": 117,
+          "salt_used": 7,
+          "split_row_ratios_pct": {
+            "test": 11.966,
+            "train": 78.632,
+            "val": 9.402
+          },
+          "split_rows": {
+            "test": 98,
+            "train": 644,
+            "val": 77
+          }
+        },
+        "status": "ok",
+        "supplementary_guard": {
+          "extended_insufficient_alpha_threshold": 24,
+          "extended_short_rows": 212,
+          "newly_quarantined_components": 29,
+          "newly_quarantined_rows": 203,
+          "rationale": "reviewer-data MED-10: a single word edit evades every fixed-width 12-gram window exactly when the stream has <= 23 isalpha tokens; fail-closed whole-component quarantine below 2x the shingle width"
+        }
+      },
+      "produce": {
+        "aggregate_output_audit_ok": true,
+        "blocking_match_rows": 0,
+        "dedup": {
+          "duplicates_removed": 7,
+          "input_rows": 1050,
+          "keep": "first in pinned input order",
+          "key": "converted exact_np",
+          "unique_rows": 1043
+        },
+        "exclusions": {
+          "component_cap_quarantined_rows": 0,
+          "duplicate_rows": 7,
+          "final_members": 819,
+          "invalid_rows": 0,
+          "k_over_max": 0,
+          "note": "per-mask counts over the deduped strict-valid set; quarantine (stack + supplementary), feasibility masks are independent, so a row can appear in several counts; final members = eligible intersect feasible (reviewer-data LOW-9 overlap disclosure)",
+          "over_t": 0,
+          "quarantined_rows": 224,
+          "role_guard_reject": 0,
+          "supplementary_quarantined_rows": 203
+        },
+        "leak_checks": {
+          "exact_cross_split": 0,
+          "exact_np_cross_split": 0,
+          "group_cross_split": 0,
+          "group_np_cross_split": 0,
+          "optionset_nongeneric_cross_split": 0,
+          "optionset_np_nongeneric_cross_split": 0,
+          "raw_group_id_cross_split": 0,
+          "shingles_cross_split": 0,
+          "stream_shingles_cross_split": 0,
+          "template_cross_split": 0,
+          "template_np_cross_split": 0
+        },
+        "manifest_sha256": "c6ad9fc86c19b286eb24d97ed57a576f47535906c9ae08d3a4076930f9ac78a6",
+        "od_reference_pin_verified": true,
+        "output_dir": "evals/od-measure/.cache/external-smoke/civil_comments_content_in_instructions-out",
+        "output_files": {
+          "meta.json": {
+            "bytes": 1129,
+            "sha256": "6abcab79198f0d841d2cca982d1f2cabd4fb06299f6a947cb3faf40431840315"
+          },
+          "test_k.bin": {
+            "bytes": 392,
+            "sha256": "4611aad5986958aed484215d7a857c96bc3db98785a8e67f4e4fcf7b0e43a273"
+          },
+          "test_len.bin": {
+            "bytes": 392,
+            "sha256": "4b850f55db14a487f0ab74afee5097483382c10c4b61d74f49dc6af30b40a786"
+          },
+          "test_outcome.bin": {
+            "bytes": 392,
+            "sha256": "3eefc4790b52024832ea4c03c6e7a781f3ef9416866a959b2777fce101ad9d61"
+          },
+          "test_target.bin": {
+            "bytes": 3136,
+            "sha256": "3848ca4436d638c1fe5ac415e16f5a817fc701aab9ec1d7f8a8b5cfa8989ded2"
+          },
+          "test_tokens.bin": {
+            "bytes": 200704,
+            "sha256": "4dfb4c1dd599d3b32dcfaa06a607f2613a1692d6af464451cc4d060c9c671a8a"
+          },
+          "train_k.bin": {
+            "bytes": 2576,
+            "sha256": "64b9a0cc03e58afdf17884288e4a196f047fedea91b24274996ed635090ca27b"
+          },
+          "train_len.bin": {
+            "bytes": 2576,
+            "sha256": "7b0b3d5f4951fa040dddf13223e1d4f9fd60c32a1344723a65f42d706b3d048d"
+          },
+          "train_outcome.bin": {
+            "bytes": 2576,
+            "sha256": "5a5923bf4dd93c9ab7a05a596f45be9b633a37f0929f57faaf27d4d75d740902"
+          },
+          "train_target.bin": {
+            "bytes": 20608,
+            "sha256": "e689b3dc7ccf2ef231bb0e341c9e3fb59cc9ea5d4371cb1a5a40835e79dd9d38"
+          },
+          "train_tokens.bin": {
+            "bytes": 1318912,
+            "sha256": "92bd520da9947fdd1ea35a1d0116fcabc533790e83e3f985144cbdbbf79dc31f"
+          },
+          "val_k.bin": {
+            "bytes": 308,
+            "sha256": "aae3ce73f944dbff2d7d72e0def0316b86c764d46e58248dad2d6386db10b875"
+          },
+          "val_len.bin": {
+            "bytes": 308,
+            "sha256": "40d71d3cded77c5480791f2ce596aeeb86f901598485530c927bf66fe7b116b6"
+          },
+          "val_outcome.bin": {
+            "bytes": 308,
+            "sha256": "ccf42939b7ed69a665410caf223e164432efac5fe790544b4bee3b10b7bd531d"
+          },
+          "val_target.bin": {
+            "bytes": 2464,
+            "sha256": "e37e8435da636d47278b3b22a53f00fd2f9a668e972a5cfad41772142152449e"
+          },
+          "val_tokens.bin": {
+            "bytes": 157696,
+            "sha256": "80fdb5b54ae13098041b51d35d7a898fc6739170dd3199903f010cb46b57962d"
+          },
+          "vocab.json": {
+            "bytes": 25554,
+            "sha256": "a2d4b13c968604e917410620521de4c1ecb5b50758d23c3d2c009cd35aba46c5"
+          }
+        },
+        "serialization_proof": {
+          "blocking_on_mismatch": true,
+          "proof_mismatches": 0,
+          "rows_proven": 1050
+        },
+        "split_row_ratios_pct": {
+          "test": 11.966,
+          "train": 78.632,
+          "val": 9.402
+        },
+        "split_rows": {
+          "test": 98,
+          "train": 644,
+          "val": 77
+        },
+        "status": "ISSUES",
+        "validation": {
+          "contract": "state string; state_is_json consistent bool (true: parseable JSON, canonicalized; false: rejects JSON object/array strings); explicit qtype in {choice,noul,score}; question string; nonempty options list of dicts with unique nonempty string ids/descriptions (no str() coercion) and nonempty post-prefix payload; exact-length finite nonnegative targets summing to 1 (tol 1e-6); in-range integer label",
+          "input_rows": 1050,
+          "invalid_reasons": {},
+          "invalid_rows_excluded": 0,
+          "raw_on_parse_failure_prohibited": true,
+          "strict_valid_rows": 1050
+        },
+        "vocab": {
+          "final_size": 1653,
+          "source": "TRAIN items only (format._counts_from_items on train model items)",
+          "vocab_sha256": "a2d4b13c968604e917410620521de4c1ecb5b50758d23c3d2c009cd35aba46c5"
+        }
+      },
+      "raw_sample": {
+        "path": "evals/od-measure/.cache/external-sources/civil_comments/raw.jsonl",
+        "rows": 150,
+        "sha256": "af38cbee59d675e386e6cd7084eacec81e30cc9ba23a024aa98c6f0641a3d2a9"
+      },
+      "source": "civil_comments_content_in_instructions",
+      "source_sha256": "c5e790a84048ca243442a53d4b4627dac2bcea399a58654d63b2c06d2c1079d4",
+      "variant": "content_in_instructions"
+    },
+    {
+      "adaptation": {
+        "adapted_rows": 1120,
+        "input_rows": 40,
+        "skip_reasons": {}
+      },
+      "adapter": "goemotions",
+      "license_evidence": {
+        "claimed_license": "apache-2.0",
+        "evidence": [
+          "huggingface.co/datasets/google-research-datasets/go_emotions README.md frontmatter 'license: apache-2.0' (accessed 2026-12-22)",
+          "docs/data/real-world-landscape.md (2026-12-21): 'GoEmotions = Apache-2.0 ... verified'"
+        ],
+        "source_url": "https://huggingface.co/datasets/google-research-datasets/go_emotions",
+        "spdx": "Apache-2.0",
+        "status": "verified-primary"
+      },
+      "mapping_note": "28 separate K=2 label tasks per landscape doc; state=comment text, question=fixed per-emotion question, options=yes/no; simplified config gives HARD one-hot targets (soft per-rater targets need the raw config — flagged follow-up); group_id=goemotions:<id>. Same fixed-template structure as civil_comments primary.",
+      "plan": {
+        "details": {
+          "audit_status": "BLOCKED",
+          "biggest_component_rows": 1120,
+          "blocking_match_rows": 0,
+          "cap_quarantine": {
+            "cap_denominator_rows": 1120,
+            "cap_rows": 56.0,
+            "eligible_rows_removed": 0,
+            "frozen_cap": 0.05,
+            "largest_oversized_root_rows": 1120,
+            "oversized_root_rows": 1120,
+            "oversized_roots": 1
+          },
+          "component_cap_exceeded": true,
+          "direct_match_rows": {
+            "exact": 0,
+            "exact_np": 0,
+            "generic_optionset": 0,
+            "generic_optionset_np": 0,
+            "group": 0,
+            "group_np": 0,
+            "nongeneric_optionset": 0,
+            "nongeneric_optionset_np": 0,
+            "shingle": 0,
+            "stream_shingle": 0,
+            "template": 0,
+            "template_np": 0
+          },
+          "eligible_count": 0,
+          "feasible_count": 1120,
+          "supplementary_guard": {
+            "extended_insufficient_alpha_threshold": 24,
+            "extended_short_rows": 784,
+            "newly_quarantined_components": 0,
+            "newly_quarantined_rows": 0,
+            "rationale": "reviewer-data MED-10: a single word edit evades every fixed-width 12-gram window exactly when the stream has <= 23 isalpha tokens; fail-closed whole-component quarantine below 2x the shingle width"
+          }
+        },
+        "reason": "no_feasible_eligible_rows",
+        "status": "blocked"
+      },
+      "produce": null,
+      "raw_sample": {
+        "path": "evals/od-measure/.cache/external-sources/goemotions/raw.jsonl",
+        "rows": 40,
+        "sha256": "505370dd73ea4c1a9939562c70769c8a88429eb63f1107d66771ec7929ae5c98"
+      },
+      "source": "goemotions",
+      "source_sha256": "c8d93e03a75154b5234085d9a56de24c917bb6d5457e3ec0ded2e870de643b4f",
+      "variant": "default"
+    }
+  ],
+  "training_authorized": false
+}

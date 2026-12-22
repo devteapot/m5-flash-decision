@@ -155,7 +155,17 @@ def main() -> int:
     base_pred_path = private / 'phase-baseline/predictions.jsonl'
     common_score = run_json([sys.executable, str(SCORE), str(base_pred_path),
                              '--data', str(SUBSET_ITEMS), '--json'])
-    merged_on_subset = run_json([sys.executable, str(SCORE), str(merged_path),
+    merged_subset_path = private / 'predictions-merged-common-2311.jsonl'
+    merged_subset_ids = set()
+    with merged_subset_path.open('w', encoding='utf-8') as handle:
+        for item in rows:
+            if item['id'] in subset_ids:
+                merged_subset_ids.add(item['id'])
+                handle.write(json.dumps({'id': item['id'],
+                                         'probs': merged[item['id']]}) + '\n')
+    if merged_subset_ids != subset_ids:
+        raise ValueError('common-2311 coverage incomplete')
+    merged_on_subset = run_json([sys.executable, str(SCORE), str(merged_subset_path),
                                  '--data', str(SUBSET_ITEMS), '--json'])
     if full_score.get('items') != 2352 or full_score.get('predicted') != 2352:
         raise ValueError('full-2352 coverage incomplete')
