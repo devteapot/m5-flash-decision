@@ -12,6 +12,17 @@
 // CudaModel::init rejects larger k_max values.
 inline constexpr int kOptionPoolMaxK = 16;
 
+// od-review-2 (2026-12-22) design ruling, condition 2: the infer-only
+// role-row runtime fallback opt-in is honored ONLY for the two pinned
+// one-row recovery splits below. The flag combined with any other split
+// name hard-exits (enforced in infer.cpp and again in
+// CudaModel::validate_inputs). Single source of truth for the allowlist;
+// runners and collectors must not duplicate it.
+inline constexpr const char* kRoleRowFallbackFlag = "--role-row-fallback";
+inline bool role_row_fallback_split_allowed(const std::string& split) {
+    return split == "odrec_rg_a" || split == "odrec_rg_b";
+}
+
 struct ModelConfig {
     int vocab_size = 256;
     int d_model = 128;
@@ -26,6 +37,19 @@ struct ModelConfig {
     float brier_aux = 0.0f;  // v2: auxiliary Brier loss weight (0 = off)
     OptionRoles option_roles;  // validated MetaInfo role image; required at init
     std::string vocab_sha256;  // exact vocab.json bytes; required at init/checkpoint
+
+    // Infer-only opt-in (od-review-2 ruling 2026-12-22): when 1,
+    // CudaModel::validate_inputs skips ONLY the validate_sequence_spans
+    // malformed-header exit for allowlisted one-row recovery splits
+    // (role_row_split), letting the device detect+fallback path handle the
+    // row; eval_probs then hard-requires pool_ok=0 per row else exit(1).
+    // Default 0 preserves bit-identical incumbent behavior. Runtime-only:
+    // deliberately NOT part of checkpoint_context_from_config (same pattern
+    // as the O1 a1_pool flag), so incumbent checkpoints load identically.
+    // train.cpp hard-rejects the flag; train_batch also exits if it is ever
+    // set programmatically.
+    int role_row_fallback = 0;
+    std::string role_row_split;  // infer split name; checked against the allowlist
 
     int d_head() const { return d_model / n_heads; }
 

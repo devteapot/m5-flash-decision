@@ -1,0 +1,518 @@
+#!/usr/bin/env python3
+"""Hermetic CPU tests for the infer-only role-row runtime fallback.
+
+Implements the testable half of the od-review-2 (2026-12-22) design ruling
+for the role-row recovery arm (conditions 1-7). Synthetic fixtures only; no
+GPU, no CUDA compiler, no real OD data, no provider, no peer worktree. The
+pre-GPU gate on the ACTUAL recovery rows lives in
+evals/od-perf/odperf_role_row_cpu_gate.py (run manually against the private
+dir; emits aggregate-only reports).
+
+Covers:
+  1. C++ CPU harness (tools/role_row_fallback_cpu_test.cpp) built with
+     ASan/UBSan and run on synthetic fixtures: production host span-guard
+     decision (shared code with src/model.cu), narrow-bypass proof (lens/ks/
+     token/role-image checks still fire under the opt-in), split allowlist,
+     exact device detect+fallback port (pool_ok=0 on malformed rows, live
+     pooled positive control), hard per-row pool_ok=0 enforcement predicate,
+     and flag-OFF vs flag-ON bit-identity on control rows.
+  2. Cross-implementation check: harness pool_ok/headers_found vs the
+     independent Python port diag.simulate_pool_ok on the same fixtures.
+  3. CLI enforcement end-to-end: infer.cpp/train.cpp compiled with a stub
+     create_model — flag + non-allowlisted split exits 1; flag + multi-row
+     allowlisted split exits 1; flag + pinned one-row split reaches model
+     creation with the opt-in state logged; default-off unchanged; train
+     hard-rejects the flag with exit 1.
+  4. Clang host-syntax pass over src/model.cu (temporary CUDA runtime stub).
+  5. Runner forwarding (modal_run.py / colab_run.py): flag forwarded on
+     infer only, absent by default, rejected for training, never leaked into
+     train commands.
+  6. Collector opt-in state checks (odperf_collect.check_role_row_fallback_flag).
+
+Run from the repo root:
+    python3 evals/od-perf/test_role_row_fallback.py -v
+"""
+from __future__ import annotations
+
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import struct
+import subprocess
+import sys
+import tempfile
+import unittest
+
+REPO = Path(__file__).resolve().parents[2]
+
+
+def load_module(name: str, path: Path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    assert spec.loader is not None
+    spec.loader.exec_module(module)
+    return module
+
+
+phase1 = load_module('rr_phase1', REPO / 'tasks' / 'phase1' / 'gen.py')
+diag = load_module('rr_diag', REPO / 'evals/od-perf' / 'odperf_diagnose.py')
+colab_run = load_module('rr_colab', REPO / 'colab_run.py')
+modal_run = load_module('rr_modal', REPO / 'modal_run.py')
+collect = load_module('rr_collect', REPO / 'evals/od-perf' / 'odperf_collect.py')
+gem4_test = load_module('rr_gem4_test', REPO / 'tools' / 'test_gem4_readout.py')
+
+T = 64          # synthetic max_seq_len
+K_MAX = 8       # synthetic k_max
+FLAG = '--role-row-fallback'
+
+# Test-only stub: proves how far the real infer/train main() gets before
+# model creation without needing CUDA. Exits 0 with a marker when reached.
+CREATE_MODEL_STUB = r'''
+#include "src/model.h"
+#include <cstdio>
+#include <cstdlib>
+Model* create_model() {
+    std::printf("STUB_CREATE_MODEL_REACHED\n");
+    std::fflush(stdout);
+    std::exit(0);
+}
+'''
+
+
+def build_fixtures(root: Path, rga_rows: int = 1) -> dict:
+    """Synthetic vocab/meta/split binaries. Returns the id map used."""
+    root.mkdir(parents=True, exist_ok=True)
+    vocab = phase1.build_vocab()
+    roles = phase1.build_option_roles(vocab, K_MAX)
+    meta = {
+        'vocab_size': len(vocab),
+        'max_seq_len': T,
+        'k_max': K_MAX,
+        'num_train': 0,
+        'num_val': 0,
+        'pad_token': vocab['[PAD]'],
+        'unk_token': vocab['[UNK]'],
+        'cls_token': vocab['[CLS]'],
+        'sep_token': vocab['[SEP]'],
+        'decide_token': vocab['[DECIDE]'],
+        'option_roles': roles,
+    }
+    (root / 'vocab.json').write_text(json.dumps(vocab))
+    (root / 'meta.json').write_text(
+        json.dumps(meta, indent=2, sort_keys=True) + '\n')
+
+    kw = roles['option_keyword_ids'][0]
+    colon = roles['colon_ids'][0]
+    num1 = roles['option_number_ids']['1']
+    excluded = ({vocab['[PAD]'], vocab['[UNK]'], vocab['[CLS]'],
+                 vocab['[SEP]'], vocab['[DECIDE]'], kw, colon, num1}
+                | set(roles['numeric_value_ids'])
+                | set(roles['option_number_ids'].values())
+                | set(roles['colon_ids']) | set(roles['option_keyword_ids']))
+    prose = next(i for i in range(len(vocab)) if i not in excluded)
+    ids = {'cls': vocab['[CLS]'], 'sep': vocab['[SEP]'],
+           'decide': vocab['[DECIDE]'], 'pad': vocab['[PAD]'],
+           'kw': kw, 'colon': colon, 'num1': num1, 'prose': prose}
+
+    def row(tokens, k):
+        assert len(tokens) <= T
+        return (tokens + [ids['pad']] * (T - len(tokens)), len(tokens), k)
+
+    # Malformed row A: "option <num1>" with no colon -> host guard rejects
+    # (malformed header candidate); device header grammar incomplete ->
+    # headers_found=0, n != K -> pool_ok=0.
+    row_a = row([ids['cls'], prose, kw, num1, prose, prose, ids['sep'],
+                 prose, prose, ids['decide']], 2)
+    # Malformed row B: "option :" (colon before any number) -> host guard
+    # rejects; device header_number=0 -> pool_ok=0.
+    row_b = row([ids['cls'], prose, kw, colon, prose, prose, ids['sep'],
+                 prose, ids['decide']], 3)
+    # Control rows: plain prose pre-SEP, no header candidates at all.
+    controls = [row([ids['cls'], prose, prose, prose, ids['sep'],
+                     prose, prose, ids['decide']], k) for k in (1, 2, 3)]
+
+    def write_split(split, rows):
+        n = len(rows)
+        toks = []
+        for tokens, _ln, _k in rows:
+            toks.extend(tokens)
+        (root / f'{split}_tokens.bin').write_bytes(
+            struct.pack(f'<{len(toks)}H', *toks))
+        (root / f'{split}_len.bin').write_bytes(
+            struct.pack(f'<{n}i', *[r[1] for r in rows]))
+        (root / f'{split}_k.bin').write_bytes(
+            struct.pack(f'<{n}i', *[r[2] for r in rows]))
+        targets = []
+        for _t, _ln, k in rows:
+            targets.extend([1.0 / k] * k + [0.0] * (K_MAX - k))
+        (root / f'{split}_target.bin').write_bytes(
+            struct.pack(f'<{len(targets)}f', *targets))
+        (root / f'{split}_outcome.bin').write_bytes(
+            struct.pack(f'<{n}i', *([0] * n)))
+
+    write_split('odrec_rg_a', [row_a] * rga_rows)
+    write_split('odrec_rg_b', [row_b])
+    write_split('odrec', controls)
+    return ids
+
+
+def read_split_rows(root: Path, split: str):
+    """Read back a synthetic split as (tokens[T], len, K) per row."""
+    meta = json.loads((root / 'meta.json').read_text())
+    n = (root / f'{split}_len.bin').stat().st_size // 4
+    toks = struct.unpack(f'<{n * T}H',
+                         (root / f'{split}_tokens.bin').read_bytes())
+    lens = struct.unpack(f'<{n}i', (root / f'{split}_len.bin').read_bytes())
+    ks = struct.unpack(f'<{n}i', (root / f'{split}_k.bin').read_bytes())
+    rows = []
+    for i in range(n):
+        rows.append((list(toks[i * T:(i + 1) * T]), lens[i], ks[i]))
+    return rows, meta
+
+
+def compile_cpp(sources, out: Path, extra=(), sanitizers='prefer'):
+    """Build a C++ binary; returns (sanitizers_active, compiler).
+
+    sanitizers='prefer': use ASan/UBSan when a working toolchain exists,
+    else fall back to a plain build. 'require': raise when no sanitized
+    build succeeds (the pre-GPU gate). 'never': plain build.
+    g++ on some hosts has a broken libasan symlink, so several compilers
+    are tried ($CXX, clang++, g++).
+    """
+    candidates = []
+    if os.environ.get('CXX'):
+        candidates.append(os.environ['CXX'])
+    candidates += ['clang++', 'g++']
+    tried = []
+    for cxx in dict.fromkeys(candidates):
+        if not shutil.which(cxx):
+            continue
+        base = [cxx, '-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
+                '-I', str(REPO)] + list(extra) + [str(s) for s in sources]
+        if sanitizers != 'never':
+            san = (base[:1] + ['-fsanitize=address,undefined',
+                               '-fno-omit-frame-pointer',
+                               '-fno-sanitize-recover=all'] + base[1:]
+                   + ['-o', str(out)])
+            compiled = subprocess.run(san, capture_output=True, text=True,
+                                      timeout=300)
+            if compiled.returncode == 0:
+                return True, cxx
+            tried.append(f'{cxx} sanitized: {compiled.stderr.strip()[:160]}')
+            if sanitizers == 'require':
+                continue
+        plain = base + ['-o', str(out)]
+        compiled = subprocess.run(plain, capture_output=True, text=True,
+                                  timeout=300)
+        if compiled.returncode == 0:
+            if sanitizers == 'require':
+                tried.append(f'{cxx} plain build succeeded but sanitizers '
+                             'were required')
+                continue
+            return False, cxx
+        tried.append(f'{cxx} plain: {compiled.stderr.strip()[:160]}')
+    raise RuntimeError('no working C++ toolchain: ' + ' | '.join(tried))
+
+
+def run_binary(argv, **kwargs):
+    env = dict(os.environ)
+    env['ASAN_OPTIONS'] = 'detect_leaks=1:halt_on_error=1'
+    env['UBSAN_OPTIONS'] = 'halt_on_error=1:print_stacktrace=1'
+    return subprocess.run(argv, capture_output=True, text=True, timeout=300,
+                          env=env, **kwargs)
+
+
+class CpuHarnessTest(unittest.TestCase):
+    """ASan/UBSan C++ harness on synthetic fixtures + Python cross-check."""
+
+    def test_synthetic_suite_and_python_cross_check(self):
+        with tempfile.TemporaryDirectory(prefix='rr-fixtures-') as tmp:
+            root = Path(tmp)
+            fix = root / 'fixtures'
+            build_fixtures(fix)
+            exe = root / 'role_row_fallback_cpu_test'
+            sanitizers, cxx = compile_cpp(
+                [REPO / 'tools' / 'role_row_fallback_cpu_test.cpp'], exe)
+            print(f'CPU harness compiler={cxx} sanitizers={sanitizers}',
+                  flush=True)
+            self.assertTrue(
+                sanitizers,
+                'ASan/UBSan toolchain unavailable; the no-UB gate requires it')
+            run = run_binary([str(exe), 'synthetic', str(fix)])
+            print(run.stdout, end='', flush=True)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn('ROLE_ROW_CPU_TEST_OK', run.stdout)
+            if sanitizers:
+                self.assertNotIn('Sanitizer', run.stderr)
+
+            # Cross-implementation check: the harness port must agree with
+            # the independent Python port diag.simulate_pool_ok on the same
+            # synthetic rows (pool_ok and headers_found).
+            meta = json.loads((fix / 'meta.json').read_text())
+            roles = meta['option_roles']
+            observed = {m[0]: (m[1], m[2]) for m in re.findall(
+                r'row (\S+): .*pool_ok=(\d+) headers_found=(\d+)',
+                run.stdout)}
+            self.assertEqual(set(observed), {'odrec_rg_a', 'odrec_rg_b'})
+            for split in ('odrec_rg_a', 'odrec_rg_b', 'odrec'):
+                rows, _ = read_split_rows(fix, split)
+                for tokens, valid_len, k in rows:
+                    sim = diag.simulate_pool_ok(tokens, valid_len, k, roles,
+                                                meta['vocab_size'])
+                    self.assertEqual(sim['pool_ok'], 0,
+                                     f'{split} python sim pool_ok')
+                    if split in observed:
+                        self.assertEqual(int(observed[split][0]),
+                                         sim['pool_ok'],
+                                         f'{split} harness/sim pool_ok agree')
+                        self.assertEqual(int(observed[split][1]),
+                                         sim['headers_found'],
+                                         f'{split} harness/sim headers agree')
+
+
+class CliEnforcementTest(unittest.TestCase):
+    """infer.cpp/train.cpp CLI enforcement via a stub create_model."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix='rr-cli-')
+        root = Path(cls.tmp.name)
+        cls.fix = root / 'fixtures'
+        build_fixtures(cls.fix)
+        cls.fix_multi = root / 'fixtures_multi'
+        build_fixtures(cls.fix_multi, rga_rows=2)
+        stub = root / 'create_model_stub.cpp'
+        stub.write_text(CREATE_MODEL_STUB)
+        cls.infer = root / 'infer_stub'
+        cls.train = root / 'train_stub'
+        compile_cpp([REPO / 'src' / 'infer.cpp', stub], cls.infer,
+                    sanitizers='never')
+        compile_cpp([REPO / 'src' / 'train.cpp', stub], cls.train,
+                    sanitizers='never')
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.tmp.cleanup()
+
+    def run_infer(self, *argv):
+        return run_binary([str(self.infer)] + list(argv))
+
+    def test_flag_rejected_on_non_allowlisted_split(self):
+        r = self.run_infer('--data', str(self.fix), '--split', 'odrec',
+                           '--num-examples', '0', FLAG)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('odrec_rg_a/odrec_rg_b', r.stderr)
+        self.assertNotIn('STUB_CREATE_MODEL_REACHED', r.stdout)
+
+    def test_flag_rejected_on_multirow_allowlisted_split(self):
+        r = self.run_infer('--data', str(self.fix_multi),
+                           '--split', 'odrec_rg_a', '--num-examples', '0',
+                           FLAG)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('one-row', r.stderr)
+        self.assertNotIn('STUB_CREATE_MODEL_REACHED', r.stdout)
+
+    def test_flag_accepted_on_pinned_one_row_split(self):
+        r = self.run_infer('--data', str(self.fix), '--split', 'odrec_rg_a',
+                           '--num-examples', '0', FLAG)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn('STUB_CREATE_MODEL_REACHED', r.stdout)
+        self.assertIn('role_row_fallback: on split=odrec_rg_a', r.stdout)
+
+    def test_default_off_unchanged_and_logged(self):
+        for split in ('odrec_rg_a', 'odrec'):
+            r = self.run_infer('--data', str(self.fix), '--split', split,
+                               '--num-examples', '0')
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn('STUB_CREATE_MODEL_REACHED', r.stdout)
+            self.assertIn(f'role_row_fallback: off split={split}', r.stdout)
+
+    def test_train_hard_rejects_flag(self):
+        r = run_binary([str(self.train), '--time-budget', '60', FLAG])
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('infer-only', r.stderr)
+        self.assertNotIn('STUB_CREATE_MODEL_REACHED', r.stdout)
+
+    def test_train_without_flag_parses_normally(self):
+        # Control: without the flag, arg parsing succeeds and main fails
+        # later at meta load (different message, same exit code 1).
+        r = run_binary([str(self.train), '--time-budget', '60',
+                        '--data', '/nonexistent-rr-dir'])
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn('meta load error', r.stderr)
+        self.assertNotIn('infer-only', r.stderr)
+
+
+class CudaHostSyntaxTest(unittest.TestCase):
+    @unittest.skipUnless(shutil.which('clang++'), 'clang++ not available')
+    def test_model_cu_host_syntax_with_temporary_stub(self):
+        with tempfile.TemporaryDirectory(prefix='rr-clang-stub-') as tmp:
+            root = Path(tmp)
+            (root / 'cuda_runtime.h').write_text(
+                gem4_test.CLANG_CUDA_RUNTIME_STUB)
+            prefix = root / 'prefix.h'
+            prefix.write_text(gem4_test.CLANG_CUDA_PREFIX)
+            command = [
+                shutil.which('clang++'), '-x', 'cuda', '--cuda-host-only',
+                '-nocudainc', '-nocudalib', '-std=c++17', '-D__CUDACC__=1',
+                '-I', str(root), '-I', str(REPO),
+                '-include', str(prefix), '-fsyntax-only',
+                str(REPO / 'src' / 'model.cu'),
+            ]
+            result = subprocess.run(command, capture_output=True, text=True,
+                                    timeout=300)
+            self.assertEqual(result.returncode, 0,
+                             result.stdout + result.stderr)
+            self.assertEqual(result.stderr, '')
+
+
+class RunnerForwardingTest(unittest.TestCase):
+    """modal_run.py / colab_run.py: infer-only forwarding, fail-closed."""
+
+    def modal_args(self, **overrides):
+        parser = modal_run.build_parser()
+        args = parser.parse_args(
+            ['--gpu', 'T4', '--time-budget', '600', '--infer',
+             '--split', 'odrec_rg_a', '--num-examples', '0',
+             '--seq-len', '1024'])
+        for key, value in overrides.items():
+            setattr(args, key, value)
+        return args
+
+    def colab_args(self, **overrides):
+        parser = colab_run.build_parser()
+        args = parser.parse_args(
+            ['--gpu', 'T4', '--time-budget', '600', '--infer',
+             '--split', 'odrec_rg_a', '--num-examples', '0',
+             '--seq-len', '1024'])
+        for key, value in overrides.items():
+            setattr(args, key, value)
+        return args
+
+    def test_modal_infer_forwards_flag(self):
+        cmd = modal_run.build_command(self.modal_args(role_row_fallback=True))
+        self.assertIn(FLAG, cmd)
+        self.assertIn('./build/infer', cmd)
+        self.assertNotIn('./build/train', cmd)
+
+    def test_modal_infer_flag_absent_by_default(self):
+        cmd = modal_run.build_command(self.modal_args())
+        self.assertNotIn(FLAG, cmd)
+
+    def test_modal_train_rejected_with_flag(self):
+        parser = modal_run.build_parser()
+        args = parser.parse_args(['--gpu', 'T4', '--time-budget', '600',
+                                  '--max-steps', '50', FLAG])
+        with self.assertRaises(SystemExit):
+            modal_run.validate_args(parser, args)
+
+    def test_modal_train_command_never_contains_flag(self):
+        # Defense in depth: even if validation were bypassed, the flag is
+        # only rendered in the infer branch.
+        cmd = modal_run.build_command(
+            self.modal_args(infer=False, role_row_fallback=True,
+                            max_steps=50))
+        self.assertIn('./build/train', cmd)
+        self.assertNotIn(FLAG, cmd)
+
+    def test_colab_infer_forwards_flag(self):
+        cmd = colab_run.build_run_command(
+            self.colab_args(role_row_fallback=True))
+        self.assertIn(FLAG, cmd)
+        self.assertIn('./build/infer', cmd)
+        self.assertNotIn('./build/train', cmd)
+
+    def test_colab_infer_flag_absent_by_default(self):
+        cmd = colab_run.build_run_command(self.colab_args())
+        self.assertNotIn(FLAG, cmd)
+
+    def test_colab_train_rejected_with_flag(self):
+        parser = colab_run.build_parser()
+        args = parser.parse_args(['--gpu', 'T4', '--time-budget', '600',
+                                  '--max-steps', '50', FLAG])
+        with self.assertRaises(SystemExit):
+            colab_run.validate_args(parser, args)
+
+    def test_colab_train_command_never_contains_flag(self):
+        cmd = colab_run.build_run_command(
+            self.colab_args(infer=False, role_row_fallback=True,
+                            max_steps=50))
+        self.assertIn('./build/train', cmd)
+        self.assertNotIn(FLAG, cmd)
+
+
+class CollectorFlagTest(unittest.TestCase):
+    """odperf_collect.check_role_row_fallback_flag fail-closed behavior."""
+
+    INFER_CMD = ('./build/infer --data data --checkpoint checkpoint.bin '
+                 '--split {split} --num-examples 0 --seq-len 1024 '
+                 '--strict-seq-len {flag}--d-model 128')
+
+    def cmd(self, split, flag):
+        return [self.INFER_CMD.format(split=split, flag=flag)]
+
+    def test_rga_accepts_flag_on_everywhere(self):
+        collect.check_role_row_fallback_flag(
+            'rga', f'--infer --split odrec_rg_a {FLAG}',
+            self.cmd('odrec_rg_a', FLAG + ' '),
+            'role_row_fallback: on split=odrec_rg_a\n', 'odrec_rg_a')
+
+    def test_rga_rejects_missing_flag_in_extra(self):
+        with self.assertRaises(ValueError):
+            collect.check_role_row_fallback_flag(
+                'rga', '--infer --split odrec_rg_a',
+                self.cmd('odrec_rg_a', FLAG + ' '),
+                'role_row_fallback: on split=odrec_rg_a\n', 'odrec_rg_a')
+
+    def test_rga_rejects_missing_flag_in_command(self):
+        with self.assertRaises(ValueError):
+            collect.check_role_row_fallback_flag(
+                'rga', f'--infer --split odrec_rg_a {FLAG}',
+                self.cmd('odrec_rg_a', ''),
+                'role_row_fallback: on split=odrec_rg_a\n', 'odrec_rg_a')
+
+    def test_rga_rejects_missing_state_line(self):
+        with self.assertRaises(ValueError):
+            collect.check_role_row_fallback_flag(
+                'rga', f'--infer --split odrec_rg_a {FLAG}',
+                self.cmd('odrec_rg_a', FLAG + ' '), 'no state line\n',
+                'odrec_rg_a')
+
+    def test_rga_rejects_wrong_state_line(self):
+        with self.assertRaises(ValueError):
+            collect.check_role_row_fallback_flag(
+                'rga', f'--infer --split odrec_rg_a {FLAG}',
+                self.cmd('odrec_rg_a', FLAG + ' '),
+                'role_row_fallback: off split=odrec_rg_a\n', 'odrec_rg_a')
+
+    def test_baseline_rejects_flag_present(self):
+        with self.assertRaises(ValueError):
+            collect.check_role_row_fallback_flag(
+                'baseline', f'--infer --split odrec {FLAG}',
+                self.cmd('odrec', FLAG + ' '),
+                'role_row_fallback: off split=odrec\n', 'odrec')
+
+    def test_overt_rejects_flag_in_command(self):
+        with self.assertRaises(ValueError):
+            collect.check_role_row_fallback_flag(
+                'overt', '--infer --split odrec',
+                self.cmd('odrec', FLAG + ' '),
+                'role_row_fallback: off split=odrec\n', 'odrec')
+
+    def test_baseline_accepts_flag_absent_with_off_state(self):
+        collect.check_role_row_fallback_flag(
+            'baseline', '--infer --split odrec', self.cmd('odrec', ''),
+            'role_row_fallback: off split=odrec\n', 'odrec')
+
+    def test_overt_rejects_missing_off_state_line(self):
+        with self.assertRaises(ValueError):
+            collect.check_role_row_fallback_flag(
+                'overt', '--infer --split odrec', self.cmd('odrec', ''),
+                'no state line\n', 'odrec')
+
+
+if __name__ == '__main__':
+    unittest.main(verbosity=2)
