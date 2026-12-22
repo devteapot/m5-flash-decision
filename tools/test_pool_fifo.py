@@ -47,7 +47,7 @@ class PoolFIFOTest(unittest.TestCase):
     def tearDown(self):
         self.tmp.cleanup()
 
-    def write_job(self, fname, job_id, submitted, provider="colab"):
+    def write_job(self, fname, job_id, submitted, provider="colab", priority=None):
         job = {
             "id": job_id,
             "worktree": "/tmp/x",
@@ -59,6 +59,8 @@ class PoolFIFOTest(unittest.TestCase):
         }
         if submitted is not None:
             job["submitted"] = submitted
+        if priority is not None:
+            job["priority"] = priority
         with open(os.path.join(self.pool.QUEUE, fname), "w") as f:
             json.dump(job, f)
         return job
@@ -164,6 +166,42 @@ class PoolFIFOTest(unittest.TestCase):
         with mock.patch.object(os, "rename", flaky_rename):
             self.pool.worker_loop("w1", "colab", stop)
         self.assertEqual(ran, ["abcdefab"])
+
+
+    def test_priority_class_beats_submitted_order(self):
+        self.write_job("old.json", "old", 100.0, priority=5)
+        self.write_job("new.json", "new", 200.0, priority=-1)
+        self.assertEqual(self.pool.queue_candidates("colab"), ["new.json", "old.json"])
+
+    def test_fifo_within_same_priority_class(self):
+        self.write_job("zz.json", "zz", 100.0, priority=3)
+        self.write_job("aa.json", "aa", 200.0, priority=3)
+        self.assertEqual(self.pool.queue_candidates("colab"), ["zz.json", "aa.json"])
+
+    def test_missing_priority_defaults_to_zero(self):
+        self.write_job("legacy.json", "legacy", 150.0)  # no priority field
+        self.write_job("low.json", "low", 999.0, priority=-1)
+        self.write_job("high.json", "high", 1.0, priority=1)
+        self.assertEqual(
+            self.pool.queue_candidates("colab"),
+            ["low.json", "legacy.json", "high.json"],
+        )
+
+    def test_invalid_priority_falls_back_to_default(self):
+        self.write_job("str.json", "str", 100.0, priority="high")
+        self.write_job("neg.json", "neg", 200.0, priority=-1)
+        self.assertEqual(self.pool.queue_candidates("colab"), ["neg.json", "str.json"])
+
+    def test_submit_records_priority_field(self):
+        base = dict(worktree="/tmp/x", provider="colab", gpu="T4",
+                    time_budget=60, extra="", desc="t")
+        self.pool.submit(types.SimpleNamespace(priority=7, **base))
+        self.pool.submit(types.SimpleNamespace(**base))  # no priority attr
+        prios = []
+        for fname in os.listdir(self.pool.QUEUE):
+            with open(os.path.join(self.pool.QUEUE, fname)) as f:
+                prios.append(json.load(f)["priority"])
+        self.assertEqual(sorted(prios), [0, 7])
 
 
 if __name__ == "__main__":

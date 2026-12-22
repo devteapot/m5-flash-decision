@@ -42,6 +42,11 @@ DONE = os.path.join(POOL_DIR, "done")
 LOGS = os.path.join(POOL_DIR, "logs")
 DAEMON_PID = os.path.join(POOL_DIR, "daemon.pid")
 
+# Claim priority classes: lower values are claimed first; jobs without a
+# "priority" field default to this class. Within a class, claims are
+# submitted-FIFO (see queue_candidates).
+DEFAULT_PRIORITY = 0
+
 
 def ensure_dirs():
     """Create the queue state directories on demand.
@@ -92,6 +97,7 @@ def submit(args):
         "extra": args.extra,
         "desc": args.desc,
         "submitted": time.time(),
+        "priority": getattr(args, "priority", DEFAULT_PRIORITY),
     }
     path = os.path.join(QUEUE, job["id"] + ".json")
     with open(path, "w") as f:
@@ -171,13 +177,15 @@ def run_job(job, worker_id):
 
 
 def queue_candidates(provider):
-    """Return eligible queue filenames in submitted-FIFO claim order.
+    """Return eligible queue filenames in claim order.
 
-    Jobs are ordered by their "submitted" timestamp (oldest first), falling
-    back to the queue file's mtime when the field is absent (legacy or
-    manually renamed entries), with the filename as a deterministic
-    tie-break. Provider filtering matches worker_loop semantics exactly;
-    unreadable or invalid job files are skipped.
+    Order key is (priority, submitted, filename): lower priority values are
+    claimed first (jobs without the field default to DEFAULT_PRIORITY), then
+    oldest "submitted" timestamp first within a class (queue-file mtime
+    fallback when the field is absent, e.g. legacy or manually renamed
+    entries), with the filename as a deterministic final tie-break.
+    Provider filtering matches worker_loop semantics exactly; unreadable or
+    invalid job files are skipped.
     """
     cands = []
     for fname in os.listdir(QUEUE):
@@ -192,15 +200,18 @@ def queue_candidates(provider):
         want = job.get("provider", "any")
         if want != "any" and want != provider:
             continue
+        priority = job.get("priority", DEFAULT_PRIORITY)
+        if isinstance(priority, bool) or not isinstance(priority, (int, float)):
+            priority = DEFAULT_PRIORITY
         submitted = job.get("submitted")
-        if not isinstance(submitted, (int, float)):
+        if isinstance(submitted, bool) or not isinstance(submitted, (int, float)):
             try:
                 submitted = os.path.getmtime(src)
             except OSError:
                 submitted = float("inf")
-        cands.append((submitted, fname))
+        cands.append((priority, submitted, fname))
     cands.sort()
-    return [fname for _, fname in cands]
+    return [fname for _, _, fname in cands]
 
 
 def worker_loop(worker_id, provider, stop_flag):
@@ -344,6 +355,9 @@ def build_parser() -> argparse.ArgumentParser:
                    help="Training time budget in seconds (REQUIRED, no default; "
                         "canonical: 7200 with --extra \"--max-steps 38400 --seed 42\")")
     s.add_argument("--extra", default="")
+    s.add_argument("--priority", type=int, default=DEFAULT_PRIORITY,
+                   help="claim class: lower values are claimed first; "
+                        "submitted-FIFO within a class (default 0)")
     s.set_defaults(fn=submit)
 
     d = sub.add_parser("daemon")
