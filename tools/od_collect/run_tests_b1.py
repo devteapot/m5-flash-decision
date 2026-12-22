@@ -34,7 +34,8 @@ import run_tests as base  # noqa: E402  (shared fixtures/infra; main() guarded)
 B1_COLLECTOR = base._collector_path('lead_od_b1_collect.py')
 
 JOB_B1 = '69a595cd'
-HEAD = 'c2a377fc8e65e76b13990dd7bfebf5932b9b0f2d'
+HEAD = 'a490c99f872fde2403cd0d31184bc941f492606a'  # run-start head (pin corrected per lead-b1-runstart-identity.json)
+OLD_HEAD = 'c2a377fc8e65e76b13990dd7bfebf5932b9b0f2d'  # superseded pin (current worktree head; must be REJECTED)
 EXTRA = ('--batch-size 4 --seq-len 1024 --strict-seq-len --max-steps 38400 '
          '--lr 0.001 --seed 42 --keep')
 WORKTREE_REL = 'wt/od-model'
@@ -260,6 +261,17 @@ def test_b1_fail_closed():
                  'https://modal.com/apps/main/'))
     run_case('commit prefix mismatch', 'commit_prefix_mismatch',
              done_mut=lambda d, fx: d.update(commit='aaaaaaa'))
+    # exact-prefix regression for the HEAD pin correction (lead-b1-runstart-identity.json):
+    # the superseded c2a377fc pin must be REJECTED (this is the real prior
+    # fail-closed result: commit_prefix_mismatch, no checkpoint copied), the
+    # corrected a490c99f run-start pin is accepted by every PASS test above,
+    # and near-miss prefixes are rejected.
+    run_case('old HEAD pin c2a377f rejected (exact regression)', 'commit_prefix_mismatch',
+             done_mut=lambda d, fx: d.update(commit=OLD_HEAD[:7]))
+    run_case('near-miss commit prefix rejected', 'commit_prefix_mismatch',
+             done_mut=lambda d, fx: d.update(commit='a490c98'))
+    run_case('pinned_commit present but wrong', 'pinned_commit_mismatch',
+             done_mut=lambda d, fx: d.update(pinned_commit=OLD_HEAD))
     run_case('extra mismatch', 'extra_mismatch',
              done_mut=lambda d, fx: d.update(extra=d['extra'] + ' --foo'))
     run_case('provider mismatch', 'provider_mismatch',

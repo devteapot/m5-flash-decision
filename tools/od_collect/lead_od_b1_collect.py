@@ -33,10 +33,15 @@ time-budget 7200.0, num_steps 38400, checkpoint size 12071516.
 
 HEAD pin enforcement: the live B1 record has no pinned_commit, so the pin is
 enforced via done['commit'] (pool captures the run-start HEAD; must be a
-prefix of c2a377fc…) plus pinned_commit equality when present. The current
-worktree HEAD is recorded as a non-gating observation only, because
-wt/od-model is od-model's active branch worktree and may advance during the
-2h run.
+prefix of a490c99f872fde2403cd0d31184bc941f492606a) plus pinned_commit
+equality when present. PIN CORRECTION (per logs/lead-b1-runstart-identity.json):
+the run actually started at a490c99f…; the earlier c2a377fc… pin was the
+worktree HEAD at tasking time and correctly produced a fail-closed
+commit_prefix_mismatch on the real done record (no checkpoint copied). The
+current worktree HEAD c2a377fc… is a descendant that adds only
+tools/od_model_collect.py with a byte-identical runner (modal_run.py sha256
+52845f46… at both commits), so it is recorded as a non-gating observation
+only and the image pin im-XWgXebJnHY7jUy0o8x5fqD is unchanged.
 
 On full PASS it preserves the new checkpoint to checkpoints/69a595cd.bin
 (mode 0600, parent 0700), chmods the source 0600, and writes an aggregate-only
@@ -68,7 +73,7 @@ from pathlib import Path
 
 # ---- builtin production pins (exact) ----
 JOB = '69a595cd'
-HEAD = 'c2a377fc8e65e76b13990dd7bfebf5932b9b0f2d'
+HEAD = 'a490c99f872fde2403cd0d31184bc941f492606a'  # RUN-START head (see docstring)
 PROVIDER = 'modal'
 GPU = 'T4'
 TIME_BUDGET = 7200.0
