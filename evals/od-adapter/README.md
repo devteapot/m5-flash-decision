@@ -112,3 +112,13 @@ dataset use license-gated):
 - `test_adapter.py` — 22 oracle tests (incl. real-data convention checks)
 - `test_e2e.py` — 8 end-to-end integration tests (synthetic + mock model)
 - `README.md` — this file
+
+## Real-model e2e evidence binding
+
+Code commit (full hash): `c92fc43015f612792296c882f449f8b34d490494`
+Train job: `c8a101c1` (Modal, 2000 steps, phase-1 V=180 data, seed 42)
+Train worktree: `/home/carlid/dev/m5-real-e2e-train` @ c92fc43015f (clean, verified by lead)
+Infer worktree: `/home/carlid/dev/m5-real-e2e-infer` @ c92fc43015f
+Synthetic items: 60 OD-schema items, 98.08% V=180 token coverage
+  (OOV: 'true'/'false' noul prefixes → [UNK])
+Lead GO: 01:56Z. Provider: Modal (Colab lacks checkpoint persistence).
