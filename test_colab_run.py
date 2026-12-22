@@ -779,6 +779,78 @@ class TestH1LocalFailClosed(unittest.TestCase):
             with self.assertRaises(SystemExit):
                 colab_run.load_and_validate_meta(str(data))
 
+    # --- numeric parser parity (lead 14:17:44Z repros) ---
+
+    def test_int32_range_enforced(self):
+        # Lead repro: num_train=2**40 was ACCEPTED locally while the remote
+        # trainer's int32 parse rejects it. Range is now enforced on both sides.
+        with self.assertRaises(SystemExit):
+            colab_run._strict_int(2 ** 40, "num_train")
+        with self.assertRaises(SystemExit):
+            colab_run._strict_int(-(2 ** 31) - 1, "num_train")
+        # Positive boundaries: int32 min/max accepted (remote parity).
+        self.assertEqual(colab_run._strict_int(2 ** 31 - 1, "num_train"), 2 ** 31 - 1)
+        self.assertEqual(colab_run._strict_int(-(2 ** 31), "num_train"), -(2 ** 31))
+        # bool is not an int for the remote parse.
+        with self.assertRaises(SystemExit):
+            colab_run._strict_int(True, "num_train")
+
+    def test_integral_float_accepted_nonintegral_rejected(self):
+        # Lead repro: vocab_size=180.0 / num_val=5000.0 were REJECTED locally
+        # while the remote strict_int accepts integral NUM. Now accepted as ints.
+        self.assertEqual(colab_run._strict_int(180.0, "vocab_size"), 180)
+        self.assertEqual(colab_run._strict_int(5000.0, "num_val"), 5000)
+        self.assertIsInstance(colab_run._strict_int(180.0, "vocab_size"), int)
+        with self.assertRaises(SystemExit):
+            colab_run._strict_int(180.5, "vocab_size")
+
+    def test_nan_infinity_rejected_by_parse_constant(self):
+        # Lead repro: unknown-field NaN was ACCEPTED locally while remote JSON
+        # rejects it. parse_constant now fails closed on both json.loads calls.
+        for bad in ("NaN", "Infinity", "-Infinity"):
+            with self.subTest(constant=bad):
+                with self.assertRaises(SystemExit):
+                    json.loads('{"num_val": %s}' % bad,
+                               parse_constant=colab_run._reject_json_constant)
+
+    def test_integral_float_meta_fields_end_to_end(self):
+        # Full loader path: integral-float meta fields accepted end-to-end
+        # (remote parity) and normalized to ints for downstream validation.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / "data"
+            data.mkdir()
+            vocab = self._build_vocab(180, 8)
+            (data / "vocab.json").write_text(json.dumps(vocab))
+            roles = colab_run.derive_roles(vocab, 8)
+            meta = {"vocab_size": 180.0, "max_seq_len": 256.0, "k_max": 8.0,
+                    "pad_id": 0.0, "sep_id": float(roles["sep_id"]),
+                    "decide_id": float(roles["decide_id"]), "num_val": 5000.0,
+                    "option_roles": roles}
+            (data / "meta.json").write_text(json.dumps(meta))
+            mi = colab_run.load_and_validate_meta(str(data))  # must not raise
+            self.assertEqual(mi["vocab_size"], 180)
+            self.assertIsInstance(mi["vocab_size"], int)
+            self.assertEqual(mi["k_max"], 8)
+
+    def test_nan_meta_field_end_to_end_rejected(self):
+        # NaN anywhere in meta.json fails closed during parse, before any
+        # field validation (remote JSON parity).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / "data"
+            data.mkdir()
+            vocab = self._build_vocab(180, 8)
+            (data / "vocab.json").write_text(json.dumps(vocab))
+            roles = colab_run.derive_roles(vocab, 8)
+            meta_text = ('{"vocab_size": 180, "max_seq_len": 256, "k_max": NaN, '
+                         '"pad_id": 0, "sep_id": %d, "decide_id": %d, '
+                         '"option_roles": %s}'
+                         % (roles["sep_id"], roles["decide_id"], json.dumps(roles)))
+            (data / "meta.json").write_text(meta_text)
+            with self.assertRaises(SystemExit):
+                colab_run.load_and_validate_meta(str(data))
+
 
 if __name__ == "__main__":
     unittest.main()
