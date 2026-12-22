@@ -1,6 +1,6 @@
 {
   "job_id": "2c6e60a9",
-  "description": "phase-2 FULL-LENGTH 38400 benchmark on d1ee891 (loop14 winner arch)",
+  "description": "phase-2 FULL-LENGTH 38400 on d1ee891 @ V=180 — inert-treatment artifact (descriptive row)",
   "worktree": "/home/carlid/dev/m5-p2-d1ee891",
   "commit": "d1ee891",
   "provider": "modal",
@@ -22,6 +22,7 @@
     "exit_code": 0
   },
   "analysis": {
+    "status": "descriptive_row_inert_treatment_artifact",
     "floor": 0.543852,
     "uniform": 1.317220,
     "bayes_identity": {
@@ -31,21 +32,25 @@
       "status": "EXACT"
     },
     "gap_closure_pct": 73.37,
-    "arch_comparison": {
+    "framing": {
+      "correct": "inert-treatment artifact — gem readout never fires on V=180 data (detector hardcodes V=162 token IDs)",
+      "incorrect": "numerics-preserving (claimed in earlier version, retracted)",
+      "model_lane_ruling": "c5a47d8098 — pool_ok=0/22000, fallback only"
+    },
+    "bit_identity_vs_old_arch": {
       "old_arch_job": "6a41cfd8",
-      "old_arch_commit": "ef7baf4",
-      "metrics_identical": true,
-      "all_5_val_metrics_bit_identical": true,
-      "performance": {
-        "elapsed_old_sec": 5365.2,
-        "elapsed_new_sec": 4249.1,
-        "speedup": 1.263,
-        "speedup_pct": 26.3,
-        "latency_old_ms": 1.803,
-        "latency_new_ms": 1.483,
-        "latency_reduction_pct": 17.7
-      },
-      "conclusion": "d1ee891 (probit Case-V quadrature + P7+P8) is NUMERICS-PRESERVING on phase-2 data (all 5 val metrics bit-identical) and SIGNIFICANTLY FASTER (26.3% wall-clock, 17.7% latency). Architecture change is safe: same results, better performance."
+      "all_5_val_metrics_identical": true,
+      "explanation": "gem readout code path never executes on V=180 data — fallback to default readout produces identical results",
+      "not_evidence_of": "numerics-preservation or architecture equivalence"
+    },
+    "performance_claims": {
+      "status": "WITHDRAWN",
+      "reason": "cross-provider confound (old arch on Colab/CUDA13.0, d1ee891 on Modal/CUDA12.4) — no causal attribution possible",
+      "requirement": "same-provider controlled A/B required for any performance claim"
+    },
+    "adoption_claim": {
+      "status": "NONE",
+      "reason": "out of scope for this descriptive row"
     }
   },
   "log": "/home/carlid/dev/m5-flash-decision/pool/logs/2c6e60a9.log",
