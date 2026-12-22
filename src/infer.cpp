@@ -34,6 +34,7 @@ struct InferArgs {
     std::string split = "val";
     int num_examples = 16;  // 0 = run the whole split
     int seq_len = 0;        // 0 = use max_seq_len from meta.json
+    bool strict_seq_len = false;  // opt-in: reject any runtime row truncation
     int d_model = 128;      // canonical architecture defaults
     int n_heads = 4;
     int n_layers = 4;
@@ -53,6 +54,7 @@ void parse_args(int argc, char** argv, InferArgs& args) {
         else if (a == "--split") args.split = next();
         else if (a == "--num-examples") args.num_examples = std::stoi(next());
         else if (a == "--seq-len") args.seq_len = std::stoi(next());
+        else if (a == "--strict-seq-len") args.strict_seq_len = true;
         else if (a == "--d-model") args.d_model = std::stoi(next());
         else if (a == "--n-heads") args.n_heads = std::stoi(next());
         else if (a == "--n-layers") args.n_layers = std::stoi(next());
@@ -61,10 +63,12 @@ void parse_args(int argc, char** argv, InferArgs& args) {
         else if (a == "--help" || a == "-h") {
             std::printf(
                 "usage: infer [--data DIR] [--checkpoint PATH] [--split NAME]\n"
-                "             [--num-examples N] [--seq-len T] [--seed S]\n"
+                "             [--num-examples N] [--seq-len T] [--strict-seq-len] [--seed S]\n"
                 "             [--d-model D] [--n-heads H] [--n-layers L] [--d-ff F]\n"
                 "defaults: --data data --checkpoint checkpoint.bin --split val\n"
                 "          --num-examples 16 (0 = whole split) --seq-len 0 (meta)\n"
+                "          --strict-seq-len rejects T above meta, row truncation,\n"
+                "          and missing final [DECIDE] before model init\n"
                 "          canonical arch --d-model 128 --n-heads 4 --n-layers 4 --d-ff 512\n");
             std::exit(0);
         }
@@ -117,6 +121,7 @@ int main(int argc, char** argv) {
     Dataset data;
     try {
         data.load(args.data_dir, args.split, meta.k_max);
+        validate_dataset_meta_seq_len(data, meta);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "data load error: %s\n", e.what());
         std::fprintf(stderr, "run `python3 prepare.py` first\n");
@@ -133,6 +138,30 @@ int main(int argc, char** argv) {
         std::printf("warning: --seq-len %d < max_seq_len %d; sequences are "
                     "truncated and the [DECIDE] readout position may be cut off\n",
                     args.seq_len, meta.max_seq_len);
+    if (args.strict_seq_len) {
+        if (args.seq_len > meta.max_seq_len) {
+            std::fprintf(stderr,
+                         "data error: --strict-seq-len requested T=%d exceeds "
+                         "meta.max_seq_len=%d; format a separate dataset at the "
+                         "requested T\n", args.seq_len, meta.max_seq_len);
+            return 1;
+        }
+        const int overlong = count_overlong_examples(data, T);
+        if (overlong > 0) {
+            std::fprintf(stderr,
+                         "data error: --strict-seq-len T=%d would truncate %d "
+                         "examples; format a separate P1 dataset at this T\n",
+                         T, overlong);
+            return 1;
+        }
+        const int missing_decide = count_missing_decide(data, meta.decide_id);
+        if (missing_decide > 0) {
+            std::fprintf(stderr,
+                         "data error: --strict-seq-len found %d examples without "
+                         "[DECIDE] at valid_len-1\n", missing_decide);
+            return 1;
+        }
+    }
 
     // --- Model: config from meta + CLI architecture, then checkpoint ---
     ModelConfig cfg = model_config_from_meta(meta);

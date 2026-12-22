@@ -29,8 +29,9 @@ struct ModelConfig {
     int d_head() const { return d_model / n_heads; }
 
     // Parameter count is computed by the model itself in init() (token embedding
-    // [vocab, d] + encoder layers + final RMSNorm + readout head [d, k_max]) and
-    // exposed as the Model::num_params member; train.cpp reads model->num_params.
+    // [vocab, d] + encoder layers + final RMSNorm + readout head [d, k_max] +
+    // shared mu/tau maps [d] each) and exposed as Model::num_params; train.cpp
+    // reads model->num_params.
     // The old v1 config-side formula lived here and was removed (IC-9).
 };
 

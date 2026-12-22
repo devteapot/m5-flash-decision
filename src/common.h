@@ -392,8 +392,8 @@ inline MetaInfo load_meta(const std::string& dir) {
     if (m.vocab_size < 1 || m.vocab_size > 65536)
         throw std::runtime_error("meta.json: vocab_size out of range [1, 65536]: " +
                                  std::to_string(m.vocab_size));
-    if (m.max_seq_len < 1 || m.max_seq_len > 65536)
-        throw std::runtime_error("meta.json: max_seq_len out of range: " +
+    if (m.max_seq_len < 1 || m.max_seq_len > 65535)
+        throw std::runtime_error("meta.json: max_seq_len out of range [1, 65535]: " +
                                  std::to_string(m.max_seq_len));
     if (m.k_max < 1 || m.k_max > 4096)
         throw std::runtime_error("meta.json: k_max out of range: " +
@@ -514,3 +514,36 @@ struct Dataset {
     int seq_k(int i) const { return ks[i]; }
     int seq_outcome(int i) const { return outcomes[i]; }
 };
+
+// Host-only sequence-length pre-flight used by the runners and CPU tests.
+// Dataset::load has already validated every lens entry before these helpers
+// are called on file-backed data.
+inline void validate_dataset_meta_seq_len(const Dataset& data, const MetaInfo& meta) {
+    if (data.max_seq_len != meta.max_seq_len) {
+        throw std::runtime_error(
+            "dataset/meta max_seq_len mismatch: dataset=" +
+            std::to_string(data.max_seq_len) + " meta=" +
+            std::to_string(meta.max_seq_len));
+    }
+}
+
+inline int count_overlong_examples(const Dataset& data, int T) {
+    if (T < 1) throw std::runtime_error("sequence-length pre-flight requires T >= 1");
+    int count = 0;
+    for (int i = 0; i < data.num_examples; i++)
+        if (data.seq_len(i) > T) count++;
+    return count;
+}
+
+inline int count_missing_decide(const Dataset& data, int decide_id) {
+    if (decide_id < 0 || decide_id > 65535)
+        throw std::runtime_error("[DECIDE] pre-flight ID outside uint16 range");
+    int count = 0;
+    for (int i = 0; i < data.num_examples; i++) {
+        const int len = data.seq_len(i);
+        if (len < 1 || len > data.max_seq_len)
+            throw std::runtime_error("invalid lens entry during [DECIDE] pre-flight");
+        if (data.seq_tokens(i)[len - 1] != (uint16_t)decide_id) count++;
+    }
+    return count;
+}

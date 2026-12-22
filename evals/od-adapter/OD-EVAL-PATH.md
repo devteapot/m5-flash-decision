@@ -1,5 +1,15 @@
 # OD Eval-Only Path — Preparation Document (Wave 2 Task 2)
 
+> **Current addendum (2026-12-22, lead 13:18:34Z):** canonical prep input is
+> pod-data `4dfd288afce9f7a85c4e9616b9bfb20d15401894`; manifest SHA256 is
+> `69d40f5f6f239e09c429441d6ba6019d5aabfe01b49c430d97b9246fa4d8699d`.
+> Scope is local-eval preparation and code/tests only. Expanded execution needs
+> the direct session scope; OD training and raw/generated-data commits or
+> publication remain prohibited. P1 keeps the state prefix; verbatim roles use
+> exact option spans and existing per-vocab IDs. See `README.md` and
+> `REAL-NL-TRAINING-PLAN.md`. Gate-B/Gate-C and any training GO remain separate.
+> Historical preparation notes follow.
+
 **Status**: PREPARED — no OD processing performed. License table from metadata
 and vocab design from aggregate measurements only. Actual OD dataset use and
 vocab expansion remain license-gated to user (lead directive 01:30Z, 03:45Z).
@@ -43,10 +53,13 @@ Measured on pinned OD cache (2,352 rows, aggregate-only, reviewer-2 GO'd):
 | 16,384 | 0.0281 | 12.59 MB | — |
 | **34,273** | **0.0** | **21.75 MB** | **Full coverage** |
 
+Checkpoint-size entries are rounded payload estimates; current role-aware files
+add a 92-byte header.
+
 **Model architecture facts** (pod-model confirmed, GATE-B-GAPS.md §2):
-- V enters ONLY via tok_emb [V, 128]; body is 1,050,752 params (V-agnostic)
-- num_params = 1,050,752 + 128·V
-- Checkpoint = 4 bytes/param (float32)
+- V enters ONLY via tok_emb [V, 128]; the V-agnostic body is 1,051,008 params
+- num_params = 1,051,008 + 128·V (includes final norm, readout, and both shared mu/tau maps)
+- Checkpoint payload = 4 bytes/param (float32); the current role-aware file adds a 92-byte header
 - T enters via activation memory/attention window, not parameter count
 - T=1024: ~1.07 GB attention buffers (fits T4 16 GB), but 16× FLOPs on
   full-attention layers — **T=1024 training NOT cleared** (Gate-C probe required)

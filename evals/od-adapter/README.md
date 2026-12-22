@@ -1,8 +1,12 @@
 # OpenDecisions eval adapter
 
-Eval-only infrastructure for OpenDecisions-schema data under cc-by-sa-4.0. The
-pipeline supports inference and aggregate scoring. It does not authorize
-training, converted-dataset publication, or vocabulary expansion.
+Eval-only infrastructure for OpenDecisions-schema data. The pipeline supports
+local inference and aggregate scoring; it never authorizes training on OD rows or
+publication of raw/converted OD data. Expanded-vocab, P1, and verbatim-span paths
+are explicit opt-ins for local-eval **preparation**. Expanded execution needs
+the direct session scope, a compatible checkpoint, exact-HEAD review, and the
+applicable insertion GO. Real-OD counts, vocabs, predictions, and binaries must
+remain in ignored local-eval storage and are not committed by this branch.
 
 ## Pipeline
 
@@ -60,6 +64,71 @@ reads it with `json.load` and does not write `vocab.json`. Role-complete mode
 validates the supplied vocabulary, appends missing role tokens without remapping
 existing IDs, and writes `vocab.json`.
 
+### Expanded vocab and P1 (opt-in local-eval preparation)
+
+The following command documents the interface; it is not an execution GO. Branch
+verification uses synthetic fixtures only. Do not generate real-OD artifacts
+unless the direct session scope expressly authorizes that step.
+
+```bash
+	python3 evals/od-adapter/format.py \
+		--items "$IGNORED/items.jsonl" --out "$IGNORED/expanded" \
+		--vocab "$IGNORED/base-vocab.json" \
+		--expand-counts "$IGNORED/counts.json" --vocab-target 34282 \
+		--require-full-coverage --real-od --emit-option-roles \
+		--p1-truncate --max-seq-len 1024
+```
+
+The example target is the pod-data preserve-and-append full-coverage size for the
+current V180 vocab; V162 uses 34,280 and a fresh frequency-built vocab uses
+34,273. `--vocab-target` applies before any missing role tokens are appended, so
+`meta.json.vocab_size` can be larger when the supplied vocab lacks role tokens.
+The processing order is supplied vocab → ranked expansion → missing role tokens
+→ newly computed `option_roles` and `role_image_sha256`.
+
+`--expand-counts` accepts a plain `{token: positive_integer}` object only for
+synthetic controls. Real-OD input requires a structured local manifest with
+this shape:
+
+```json
+	{
+		"schema": "od-token-counts-v1",
+		"source_data_sha256": "<64 lowercase hex>",
+		"source_rows": 2352,
+		"counts": {"token": 1}
+	}
+```
+
+Both source fields are mandatory in structured manifests, and empty counts fail
+closed in every mode. Duplicate JSON keys, non-single-token keys (apart from
+declared specials), and non-positive/non-integer counts also fail closed.
+Appended tokens use `(-occurrence_count, blake2b-128 token hash)` ordering;
+token spelling breaks the otherwise negligible hash-collision tie. Existing IDs
+and specials 0..4 never move. Count files can contain token strings and must
+stay in ignored storage.
+
+`--require-full-coverage` recomputes counts from the actual item text, requires
+every actual token to have its exact supplied count, and fails before binary
+output if any actual token remains OOV. Extra superset count tokens are allowed
+and reported separately. For real-OD expansion, `--real-od` (alias
+`--require-structured-manifest`) rejects plain objects and requires structured
+`source_data_sha256` and `source_rows`, an actual-token count match, and zero
+actual OOV. This gate is independent of the optional `--require-full-coverage`
+flag. `source_provenance_verified` is true only after structured source binding,
+actual-count matching, and zero actual OOV. Otherwise the report keeps source
+fields null and never substitutes `items_sha256` for an unverified source.
+`--p1-truncate` keeps the state-token prefix and drops only the suffix.
+Instructions, every option line, all specials, and final `[DECIDE]` stay
+token-identical. If the non-state portion alone exceeds T, the row is infeasible
+and fails before output. The pre-SEP role hazard guard runs on the full item,
+even when P1 would remove the candidate.
+
+New mode writes `format_report.json` with aggregate counts, actual and supplied
+coverage, count-binding differences, split truncation statistics, item/count/
+vocab SHA256 values, and append count. It emits no raw text, row IDs, token
+strings, or row-level spans. Generated vocabs and binaries remain untracked. P1
+is infrastructure, not a quality or Gate-C clearance.
+
 Convert model position probabilities to scorer predictions:
 
 ```bash
@@ -95,27 +164,70 @@ Role-complete mode provides these checks:
 - It rejects `--max-seq-len` outside `[1, 65535]`.
 - It validates every item before binary writes.
 - It rejects option-like pre-SEP state prose before binary writes.
+- It recomputes exact option ID/description spans in original order and rejects
+  any instruction, option, separator, or `[DECIDE]` rewrite. This uses the
+  existing span-scoped `option_roles` IDs; no parallel role format is added.
 - It recomputes and validates the role-image fingerprint.
 
-`build_split(..., validate_k_bounds=True)` applies the producer guard to direct
-role-complete callers. Default mode and direct `format_a1_tokens()` calls do not
-add that guard. Legacy K handling and sequence-length behavior remain unchanged
-for byte compatibility. Accepted ordinary rows use the `[DECIDE]` fallback.
+`build_split(..., validate_k_bounds=True)` applies the producer and verbatim-span
+guards to direct role-complete callers. Default mode and unguarded direct
+`format_a1_tokens()` calls do not add those guards. Legacy K handling and
+formatting remain byte-compatible. Accepted ordinary rows use the `[DECIDE]`
+fallback.
+
+For OD runners, add `--strict-seq-len` to `train` or `infer`. Before model
+initialization, strict mode rejects a requested T above `meta.max_seq_len`
+instead of clamping it, any row with `valid_len > T`, and any row whose final
+valid token is not `[DECIDE]`. A smaller T is accepted only when no row is cut.
+Strict `--fit-temperature` also preloads and checks `cal` before model init;
+non-strict retains the later calibration load with width validation. Format a
+separate P1 dataset at each probe T instead of relying on runtime tail
+truncation. Dataset/meta width mismatches are rejected even without the flag.
+Legacy non-strict control flow remains separate, but dataset/meta width
+validation applies in both modes; it is not an approved OD eval contract.
+
+The vocab ceiling is 65,536 IDs; the sequence ceiling is 65,535. `load_meta`,
+Python metadata validation, and `CudaModel::init` now agree on those bounds.
+Expanded vocab changes the role fingerprint and embedding shape, so an old
+checkpoint does not load into an expanded-vocab model; a new trained checkpoint
+is required.
 
 Raw hand-built C++ metadata can bypass the Python checks. That path remains a
 documented hazard. Use the generator or the role-complete CLI instead. No
 universal A1 activation or legacy-A1 safety claim applies.
 
-Current model code also uses a 92-byte checkpoint header and role-aware metadata
-checks. Historical checkpoint sizes below do not describe current checkpoints.
+Current model code uses a 92-byte checkpoint header and role-aware metadata
+checks. At the canonical architecture, `num_params = 1,051,008 + 128 * V`
+(including final norm, readout, and both shared mu/tau maps). The current
+role-aware file size is `92 + 4 * num_params` bytes. Pinned legacy raw V162
+checkpoints remain headerless. The header binds the role fingerprint,
+parameter count, and payload size, but **not** `MetaInfo.vocab_sha256`.
+Same-size vocab content swaps with identical role tables therefore remain an
+open provenance issue; expanded execution is blocked pending contract review.
+Historical checkpoint sizes below do not describe current checkpoints.
+
+Pod-data's expanded eval-only producer intentionally omits `target/outcome`
+files. The current C++ `Dataset::load` and infer metrics still require them, so
+real-OD C++ inference remains BLOCKED. The synthetic CPU tests cover the
+metadata, role-image, mask, and checkpoint codec contract only. They do not
+establish eval-only runtime compatibility or model quality.
 
 ## Scope limits
 
-Full OpenDecisions natural-language coverage needs V >= 34,273. The derivation in
-`evals/od-measure/README.md` adds 5 special tokens to the 34,268 unique tokens
-recorded in `evals/od-measure/results.json`. Current synthetic checkpoints use
-V=162 or V=180. Vocabulary expansion and training on OpenDecisions-compatible
-data remain license-gated.
+Fresh full OpenDecisions natural-language coverage needs V >= 34,273. The
+current pod-data manifest records preserve-and-append sizes 34,280 from V162 and
+34,282 from V180; all fit uint16. Current synthetic checkpoints use V=162 or
+V=180. The canonical prep input is pod-data
+`4dfd288afce9f7a85c4e9616b9bfb20d15401894` with manifest SHA256
+`69d40f5f6f239e09c429441d6ba6019d5aabfe01b49c430d97b9246fa4d8699d`.
+Expanded execution needs the direct session scope. Training on OD rows remains
+prohibited; any real-NL training requires the separate licensed, OD-disjoint
+gates in `REAL-NL-TRAINING-PLAN.md`.
+
+V changes only the token embedding (`128 * V` parameters at the canonical width);
+T changes activation/attention cost, not parameter count. Large-V backward and
+T=1024 actual-shape cost are unmeasured here and require Gate-C probes. No
+performance or quality claim follows from the CPU tests.
 
 ## Tests
 
@@ -125,9 +237,10 @@ Run all adapter tests:
 	python3 -m unittest discover -s evals/od-adapter -p 'test_*.py' -v
 ```
 
-The suite discovers 72 tests. Without the licensed cache, 64 tests pass and 8
-cache-dependent tests skip. With the explicitly licensed pinned cache, all 72
-tests pass with zero skips.
+The suite discovers 107 tests. In the synthetic/no-cache verification run, 99
+tests pass and the 8 pre-existing licensed-cache tests skip. The 35 expanded-
+infrastructure tests are synthetic and need no cache; a cached run must
+separately pass those 8.
 
 - `test_format.py` has 42 tests for tokenization, A1 layout, binary output,
   vocabulary handling, legacy byte preservation, role metadata, fail-closed
@@ -136,7 +249,18 @@ tests pass with zero skips.
   handling, and licensed-data conventions.
 - `test_e2e.py` has 8 end-to-end tests with synthetic items and a deterministic
   mock model.
-- `option_roles_cpu_test.cpp` checks the C++ role-metadata consumer with
+- `test_expanded_infrastructure.py` has 26 synthetic/CPU tests for ranked
+  expansion, uint16 bounds, P1 and independent census cross-checks, exact
+  verbatim spans, aggregate reports, strict runner pre-flight, expanded
+  role/checkpoint contracts, and fail-before-model/output behavior.
+- `test_prep_additional.py` has 9 synthetic tests for the 96-case legacy and
+  384-case P1 matrix, full-state guard scanning, incomplete/empty/mismatched
+  count rejection (including plain input without full-coverage mode), source
+  SHA/row provenance binding, the real-OD structured-manifest gate, explicit
+  verified/unverified report fields, and superset reporting.
+- `option_roles_cpu_test.cpp`, `seq_len_cpu_test.cpp`, and
+  `checkpoint_cpu_test.cpp` check the C++ metadata, sequence pre-flight,
+  expanded role/mask, and checkpoint boundary contracts with
   `-Wall -Wextra -Werror`.
 
 Synthetic tests release no OpenDecisions data. Real cache use requires the
@@ -149,10 +273,16 @@ sanity, not model quality.
 
 ## Files
 
-- `format.py` converts OpenDecisions-schema items to A1 binary input.
+- `format.py` converts OpenDecisions-schema items to A1 binary input and emits
+  expansion/P1 aggregate reports with explicit source-provenance status.
 - `adapter.py` maps position probabilities to scorer labels.
-- `option_roles_cpu_test.cpp` tests the C++ role-metadata consumer.
-- `test_format.py`, `test_adapter.py`, and `test_e2e.py` contain the test suites.
+- `option_roles_cpu_test.cpp`, `seq_len_cpu_test.cpp`, and
+  `checkpoint_cpu_test.cpp` test C++ consumers, sequence guards, expanded role
+  images, and checkpoint guards without CUDA.
+- `test_format.py`, `test_adapter.py`, `test_e2e.py`,
+  `test_expanded_infrastructure.py`, and `test_prep_additional.py` contain the
+  test suites.
+- `REAL-NL-TRAINING-PLAN.md` is a plan only; it is not a training GO.
 
 ## Historical real-model evidence
 
