@@ -826,6 +826,7 @@ __global__ void option_pool_kernel(const uint16_t* tokens, const int32_t* lens,
                                    const int32_t* ks, const float* lnfinal,
                                    float* option_pool, int32_t* pool_info,
                                    int32_t* pool_ok, OptionRoleView roles,
+                                   int a1_mode, int decide_id,
                                    int B, int T, int d, int k_max) {
     int b = blockIdx.x;
     if (b >= B) return;
@@ -836,9 +837,48 @@ __global__ void option_pool_kernel(const uint16_t* tokens, const int32_t* lens,
     const uint16_t* tok = &tokens[b * T];
     int len = lens[b];
     if (threadIdx.x == 0) {
-        int sep = option_role_find_sep(roles, tok, len);
         int n = 0;
-        int ok = (sep >= 0) ? 1 : 0;
+        int ok = 1;
+        if (a1_mode) {
+            // O-arm A1 mode: option lines live AFTER the second SEP as
+            // SEP-delimited spans, position-indexed (span j -> option j).
+            // A1 option ids are frequently multi-token, so the canonical
+            // header grammar cannot parse them; position indexing is exact
+            // for the A1 contract [CLS] state [SEP] instr [SEP]
+            // (optline [SEP])*K [DECIDE]. Every span token is pooled (the
+            // numeric-mask gate is a canonical-grammar concept; A1 value
+            // spans are frequently zero-numeric, e.g. score levels).
+            // Fail closed: missing SEPs, missing final [DECIDE], empty
+            // spans, K mismatch, or trailing tokens before [DECIDE] all
+            // keep the incumbent pool_ok=0 [DECIDE] fallback.
+            int sep1 = option_role_find_sep(roles, tok, len);
+            int sep2 = -1;
+            if (sep1 >= 0) {
+                for (int t = sep1 + 1; t < len; t++) {
+                    if ((int)tok[t] == roles.sep_id) { sep2 = t; break; }
+                }
+            }
+            if (sep2 < 0 || len < 1 || (int)tok[len - 1] != decide_id) {
+                ok = 0;
+            } else {
+                int start = sep2 + 1;
+                for (int t = sep2 + 1; t < len; t++) {
+                    if ((int)tok[t] != roles.sep_id) continue;
+                    if (n >= k_max || n >= kOptionPoolMaxK) { ok = 0; break; }
+                    if (t <= start) { ok = 0; break; }  // empty span
+                    s_start[n] = start;
+                    s_end[n] = t;
+                    s_count[n] = t - start;  // A1 mode pools every span token
+                    n++;
+                    start = t + 1;
+                }
+                if (ok && start < len - 1) ok = 0;  // tokens between last SEP and [DECIDE]
+                if (ok && n != ks[b]) ok = 0;
+                if (ok && n < 1) ok = 0;
+            }
+        } else {
+        int sep = option_role_find_sep(roles, tok, len);
+        ok = (sep >= 0) ? 1 : 0;
         if (sep >= 0) {
             int prev = -1;
             for (int t = 1; t + 2 < sep; t++) {
@@ -865,6 +905,7 @@ __global__ void option_pool_kernel(const uint16_t* tokens, const int32_t* lens,
             }
             if (n != ks[b]) ok = 0;
         }
+        }  // !a1_mode
         s_nlines = n;
         pool_ok[b] = ok;
         for (int j = 0; j < k_max; j++) {
@@ -884,7 +925,9 @@ __global__ void option_pool_kernel(const uint16_t* tokens, const int32_t* lens,
             if (j < n && s_count[j] > 0) {
                 float acc = 0.0f;
                 for (int t = s_start[j]; t < s_end[j]; t++) {
-                    if (option_role_numeric_token(roles, (int)tok[t]))
+                    // A1 mode pools every span token (s_count = span length);
+                    // canonical mode pools numeric-mask tokens only.
+                    if (a1_mode || option_role_numeric_token(roles, (int)tok[t]))
                         acc += lnfinal[(b * T + t) * d + i];
                 }
                 *out = acc / (float)s_count[j];
@@ -1142,6 +1185,7 @@ __global__ void option_pool_backward_dh_kernel(const uint16_t* tokens,
                                                const float* w_tau,
                                                float* d_lnfinal,
                                                OptionRoleView roles,
+                                               int a1_mode,
                                                int B, int T, int d, int k_max) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;  // over B * k_max * d
     if (idx >= B * k_max * d) return;
@@ -1157,7 +1201,9 @@ __global__ void option_pool_backward_dh_kernel(const uint16_t* tokens,
               / (float)count;
     const uint16_t* tok = &tokens[b * T];
     for (int t = start; t < end; t++) {
-        if (option_role_numeric_token(roles, (int)tok[t]))
+        // A1 mode scatters to every span token (matching the forward pool);
+        // canonical mode scatters to numeric-mask tokens only.
+        if (a1_mode || option_role_numeric_token(roles, (int)tok[t]))
             d_lnfinal[(b * T + t) * d + i] += g;
     }
 }
@@ -1672,6 +1718,9 @@ public:
     // views have identical counts/bounds but point to their own separate tables.
     std::unique_ptr<OptionRoleImage> role_image_;
     OptionRoleView device_roles_;
+    // O-arm runtime readout mode (ModelConfig::a1_pool). Not checkpoint-bound;
+    // 0 preserves the incumbent canonical scan bit-identically.
+    int a1_pool_ = 0;
     uint64_t* d_numeric_value_mask_ = nullptr;
     int32_t* d_option_keyword_ids_ = nullptr;
     int32_t* d_colon_ids_ = nullptr;
@@ -1814,6 +1863,9 @@ public:
         if (T > 65535) fail("max_seq_len > 65535 exceeds grid limits");
         if (!option_roles_detail::lowercase_sha256(config.vocab_sha256))
             fail("vocab_sha256 missing or malformed");
+        if (cfg.a1_pool != 0 && cfg.a1_pool != 1)
+            fail("a1_pool must be 0 or 1");
+        a1_pool_ = cfg.a1_pool;
         init_role_image(cfg);  // recomputes/validates the fingerprint before any run
 
         // Parameter layout + host init: single source of truth in
@@ -2041,6 +2093,18 @@ public:
     // Host-side input validation (cheap: O(B*T) for the token scan).
     void validate_inputs(const uint16_t* tokens, const int32_t* lens,
                          const int32_t* ks, int B, int T) {
+        // od-review-2 ruling condition 2: the opt-in is honored only for the
+        // pinned one-row recovery splits; flag + any other split exits here,
+        // before any launch, even if every row would pass the span guard.
+        const bool role_row_opt_in = config.role_row_fallback != 0;
+        if (role_row_opt_in &&
+            !role_row_fallback_split_allowed(config.role_row_split)) {
+            std::fprintf(stderr,
+                         "model error: %s opt-in requires an allowlisted one-row "
+                         "recovery split (odrec_rg_a/odrec_rg_b); got split '%s'\n",
+                         kRoleRowFallbackFlag, config.role_row_split.c_str());
+            std::exit(1);
+        }
         int V = config.vocab_size, k_max = config.k_max;
         for (int b = 0; b < B; b++) {
             if (lens[b] < 1 || lens[b] > T) {
@@ -2068,11 +2132,42 @@ public:
         }
         for (int b = 0; b < B; b++) {
             std::string error;
-            if (!option_roles_detail::validate_sequence_spans(
-                    role_image_->view, tokens + (size_t)b * T, lens[b], ks[b], &error)) {
+            bool bypassed = false;
+            // Shared with the CPU no-UB gate harness so the gate runs the
+            // exact production guard decision (option_roles.h).
+            if (!option_roles_detail::span_guard_row_allowed(
+                    role_image_->view, tokens + (size_t)b * T, lens[b], ks[b],
+                    role_row_opt_in, &error, &bypassed)) {
                 std::fprintf(stderr, "model error: example %d inconsistent option spans: %s\n",
                              b, error.c_str());
                 std::exit(1);
+            }
+            if (bypassed) {
+                // Narrow bypass (ruling condition 3): ONLY the
+                // validate_sequence_spans malformed-header exit is skipped,
+                // and only under the allowlisted opt-in. Every other check
+                // above (lens range, ks range, token id < vocab, role image
+                // present) remains active. The device readout path is
+                // mode-aware (od-role-a1): under canonical a1_pool=0 the
+                // device fallback must report pool_ok=0 for this row or the
+                // run exits (ruling condition 4); under a1_pool=1 the
+                // complete post-SEP A1 grammar decides the readout
+                // (pool_ok=1 pooled, pool_ok=0 fail-closed [DECIDE]
+                // fallback), independent of the bypassed pre-SEP header.
+                if (config.a1_pool != 0) {
+                    std::fprintf(stderr,
+                                 "model diagnostic: %s bypasses the host span guard for "
+                                 "example %d (%s); a1_pool=1: device A1 grammar decides "
+                                 "the readout (pool_ok=1 pooled, pool_ok=0 [DECIDE] "
+                                 "fallback)\n",
+                                 kRoleRowFallbackFlag, b, error.c_str());
+                } else {
+                    std::fprintf(stderr,
+                                 "model diagnostic: %s bypasses the host span guard for "
+                                 "example %d (%s); device fallback must report pool_ok=0 "
+                                 "or the run exits\n",
+                                 kRoleRowFallbackFlag, b, error.c_str());
+                }
             }
         }
     }
@@ -2276,7 +2371,8 @@ public:
         // Experiment A: detect option lines and mean-pool value-token states
         option_pool_kernel<<<B, 128>>>(d_tokens_, d_lens_, d_ks_, d_lnfinal_,
                                        d_option_pool_, d_pool_info_, d_pool_ok_,
-                                       device_roles_, B, T, d, k_max);
+                                       device_roles_, a1_pool_, config.decide_id,
+                                       B, T, d, k_max);
 
         // Readout head: pooled probit quadrature aggregation (loop14 combo),
         // [DECIDE] -> W_head softmax fallback (unchanged). The logits buffer
@@ -2332,7 +2428,7 @@ public:
         option_pool_backward_dh_kernel<<<(B * k_max * d + 255) / 256, block256>>>(
             d_tokens_, d_pool_ok_, d_ks_, d_pool_info_, d_dmu_, d_draw_,
             d_params_ + off_mu_, d_params_ + off_tau_, d_g_lnfinal_,
-            device_roles_, B, T, d, k_max);
+            device_roles_, a1_pool_, B, T, d, k_max);
         option_pool_backward_dw_kernel<<<(d + 255) / 256, block256>>>(
             d_option_pool_, d_pool_ok_, d_ks_, d_dmu_, d_draw_,
             d_grads_ + off_mu_, d_grads_ + off_tau_, B, d, k_max);
@@ -2537,6 +2633,15 @@ public:
                             const int32_t* ks, const float* targets,
                             int batch, int seq_len) override {
         int B = batch, T = seq_len;
+        // Ruling condition 1: the opt-in is infer-only. train.cpp hard-rejects
+        // the flag at parse time; this exit is defense in depth so the flag
+        // can never reach a training launch even if set programmatically.
+        if (config.role_row_fallback != 0) {
+            std::fprintf(stderr,
+                         "model error: %s is infer-only; train hard-rejects it\n",
+                         kRoleRowFallbackFlag);
+            std::exit(1);
+        }
         validate_inputs(tokens, lens, ks, B, T);
         forward(tokens, lens, ks, targets, B, T, true);
         backward(B, T);
@@ -2581,21 +2686,89 @@ public:
         validate_inputs(tokens, lens, ks, B, T);
         forward(tokens, lens, ks, nullptr, B, T, false);
         int k_max = config.k_max;
-        std::vector<int32_t> h_found(B), h_pool_ok;
+        // Mode-aware per-row pool_ok enforcement under the opt-in
+        // (od-role-a1 v2; addresses od-review-4 ff6f156 ISSUES 1-2):
+        // - default-off (opt-in 0): unchanged — pool_ok is copied for the
+        //   first-batch marker only and no host check runs (bit-identical).
+        // - canonical a1_pool=0 (incumbent ruling condition 4): pool_ok is
+        //   copied and checked for EVERY row of EVERY batch; a bypassed row
+        //   that the canonical device grammar nevertheless pools (pool_ok=1)
+        //   hard-exits the run. Unchanged.
+        // - a1_pool=1 (new mode): pool_ok, found, and the [DECIDE] position
+        //   are copied and checked for EVERY row of EVERY batch (not just
+        //   the first report), and a per-batch "eval_batch_pool_ok" diagnostic
+        //   is emitted for EVERY batch (all-row GPU evidence; od-review-4
+        //   ISSUE 2 / lead gap closure). pool_ok=1 (complete post-SEP A1
+        //   grammar plus all host K/verbatim-span/role-image guards) takes
+        //   the pooled readout, which is independent of the [DECIDE] position.
+        //   Under the opt-in, a pool_ok=0 fallback row reads h at the FIRST
+        //   [DECIDE], so it is allowed ONLY when that position is unambiguous
+        //   — found=1 at valid_len-1; an early or missing [DECIDE] hard-exits
+        //   fail-closed. (Without the opt-in the incumbent no-check behavior
+        //   is unchanged; the collector's all-row marker check fails closed
+        //   on any non-pooled row at a1_pool=1.)
+        const bool role_row_opt_in = config.role_row_fallback != 0;
+        const bool a1_mode = config.a1_pool != 0;
+        const bool enforce_pool_ok_zero = role_row_opt_in && !a1_mode;
+        std::vector<int32_t> h_found(B), h_pool_ok, h_decide_pos;
         CUDA_CHECK(cudaMemcpyAsync(out_probs, d_probs_head_,
                                    (size_t)B * k_max * sizeof(float),
                                    cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpyAsync(h_found.data(), d_found_, B * sizeof(int32_t),
                                    cudaMemcpyDeviceToHost));
-        if (!eval_pool_reported_) {
+        if (!eval_pool_reported_ || role_row_opt_in || a1_mode) {
             h_pool_ok.resize(B);
             CUDA_CHECK(cudaMemcpyAsync(h_pool_ok.data(), d_pool_ok_, B * sizeof(int32_t),
                                        cudaMemcpyDeviceToHost));
+            if (role_row_opt_in && a1_mode) {
+                h_decide_pos.resize(B);
+                CUDA_CHECK(cudaMemcpyAsync(h_decide_pos.data(), d_decide_pos_,
+                                           B * sizeof(int32_t),
+                                           cudaMemcpyDeviceToHost));
+            }
         }
         CUDA_CHECK(cudaDeviceSynchronize());  // contract: sync before returning
+        if (enforce_pool_ok_zero) {
+            for (int b = 0; b < B; b++) {
+                if (h_pool_ok[b] != 0) {
+                    std::fprintf(stderr,
+                                 "model error: %s requires pool_ok=0 for every row; "
+                                 "example %d reported pool_ok=%d (ill-defined pooled "
+                                 "readout on a bypassed row)\n",
+                                 kRoleRowFallbackFlag, b, (int)h_pool_ok[b]);
+                    std::exit(1);
+                }
+            }
+        } else if (role_row_opt_in && a1_mode) {
+            for (int b = 0; b < B; b++) {
+                if (h_pool_ok[b] != 0) continue;  // pooled readout: complete A1 grammar
+                // Fallback row: the readout uses h at the FIRST [DECIDE]; allow
+                // it only when that position is the final valid token.
+                if (h_found[b] != 1 || h_decide_pos[b] != lens[b] - 1) {
+                    std::fprintf(stderr,
+                                 "model error: %s a1_pool=1 fallback row requires an "
+                                 "unambiguous final [DECIDE] at valid_len-1; example %d "
+                                 "reported pool_ok=0 found=%d decide_pos=%d valid_len=%d "
+                                 "(early or missing [DECIDE] would read the wrong "
+                                 "position)\n",
+                                 kRoleRowFallbackFlag, b, (int)h_found[b],
+                                 (int)h_decide_pos[b], (int)lens[b]);
+                    std::exit(1);
+                }
+            }
+        }
         if (!eval_pool_reported_) {
             report_pool_ok(h_pool_ok.data(), B, false);
             eval_pool_reported_ = true;
+        }
+        // All-row per-batch pool_ok evidence under a1_pool=1 (every batch,
+        // not just the first report; od-review-4 ISSUE 2 / lead gap closure).
+        // The incumbent first-batch "eval_pool_ok" marker above is unchanged.
+        if (a1_mode) {
+            int pooled = 0;
+            for (int b = 0; b < B; b++) if (h_pool_ok[b] != 0) pooled++;
+            std::fprintf(stderr, "model diagnostic: eval_batch_pool_ok=%d/%d\n",
+                         pooled, B);
         }
         warn_missing_decide(h_found.data(), B);
     }

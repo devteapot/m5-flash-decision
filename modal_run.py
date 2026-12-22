@@ -216,9 +216,12 @@ def build_command(args) -> str:
                 f"./build/infer --data data --checkpoint {ckpt_arg} "
                 f"--split {args.split} --num-examples {args.num_examples} "
                 f"--seq-len {args.seq_len} "
-                f"--d-model {args.d_model} --n-heads {args.n_heads} "
+                + ("--strict-seq-len " if args.strict_seq_len else "")
+                + ("--role-row-fallback " if args.role_row_fallback else "")
+                + f"--d-model {args.d_model} --n-heads {args.n_heads} "
                 f"--n-layers {args.n_layers} --d-ff {args.d_ff} "
-                f"--seed {args.seed}")
+                f"--seed {args.seed}"
+                + (" --a1-pool" if args.a1_pool else ""))
     train = (f"./build/train --data data --time-budget {args.time_budget} "
              f"--batch-size {args.batch_size} --seq-len {args.seq_len} "
              f"--d-model {args.d_model} --n-heads {args.n_heads} "
@@ -226,6 +229,7 @@ def build_command(args) -> str:
              f"--lr {args.lr} --seed {args.seed} --eval-every {args.eval_every} "
                         + (f"--max-steps {args.max_steps} " if args.max_steps > 0 else "")
                         + ("--strict-seq-len " if args.strict_seq_len else "")
+                        + ("--a1-pool " if args.a1_pool else "")
                         + args.train_args + " "
              f"--output checkpoint.bin")
     return build + " && " + train
@@ -378,10 +382,23 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-steps", type=int, default=0)
     parser.add_argument("--strict-seq-len", action="store_true",
-                        help="Forward --strict-seq-len to ./build/train: reject any "
-                             "runtime row truncation or missing final [DECIDE] "
-                             "before model init (required for the T=1024 no-P1 "
-                             "real-NL launch shape)")
+                        help="Forward --strict-seq-len to ./build/train and "
+                             "./build/infer: reject any runtime row truncation, "
+                             "T above meta, or missing final [DECIDE] before "
+                             "model init (required for the T=1024 no-P1 "
+                             "real-NL launch shape and strict eval probes)")
+    parser.add_argument("--role-row-fallback", action="store_true",
+                        help="Forward --role-row-fallback to ./build/infer ONLY: "
+                             "infer-only opt-in (od-review-2 ruling 2026-12-22) for "
+                             "the pinned one-row recovery splits odrec_rg_a/"
+                             "odrec_rg_b; skips just the host span-guard header "
+                             "exit and hard-requires device pool_ok=0 per row. "
+                             "Rejected for training runs; any other split exits 1 "
+                             "in the infer binary")
+    parser.add_argument("--a1-pool", action="store_true",
+                        help="Forward --a1-pool to ./build/train|infer: opt-in A1 "
+                             "post-SEP option-line pooling readout (O-arm runtime "
+                             "flag; not checkpoint-bound; must match train/eval)")
     parser.add_argument("--train-args", default="")
     parser.add_argument("--eval-every", type=int, default=50, help="Print train metrics every N steps")
     parser.add_argument("--keep", action="store_true",
@@ -421,6 +438,9 @@ def validate_args(parser, args) -> None:
         parser.error("--time-budget must be > 0")
     if args.num_examples < 0:
         parser.error("--num-examples must be >= 0")
+    if args.role_row_fallback and not args.infer:
+        parser.error("--role-row-fallback is infer-only (od-review-2 ruling); "
+                     "training runs hard-reject it")
 
 
 def main():

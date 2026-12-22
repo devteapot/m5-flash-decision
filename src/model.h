@@ -12,6 +12,17 @@
 // CudaModel::init rejects larger k_max values.
 inline constexpr int kOptionPoolMaxK = 16;
 
+// od-review-2 (2026-12-22) design ruling, condition 2: the infer-only
+// role-row runtime fallback opt-in is honored ONLY for the two pinned
+// one-row recovery splits below. The flag combined with any other split
+// name hard-exits (enforced in infer.cpp and again in
+// CudaModel::validate_inputs). Single source of truth for the allowlist;
+// runners and collectors must not duplicate it.
+inline constexpr const char* kRoleRowFallbackFlag = "--role-row-fallback";
+inline bool role_row_fallback_split_allowed(const std::string& split) {
+    return split == "odrec_rg_a" || split == "odrec_rg_b";
+}
+
 struct ModelConfig {
     int vocab_size = 256;
     int d_model = 128;
@@ -24,8 +35,35 @@ struct ModelConfig {
     int sep_id = -1;         // Gem4: state-boundary token id; required at init
     int decide_id = 0;       // v2: DECIDE token id (readout position)
     float brier_aux = 0.0f;  // v2: auxiliary Brier loss weight (0 = off)
+    int a1_pool = 0;        // O-arm runtime readout mode: 1 = A1 post-SEP option-line
+                            // pooling (position-indexed, all span tokens); 0 = incumbent
+                            // canonical pre-SEP header scan. Runtime flag only: NOT
+                            // checkpoint-bound (checkpoint identity binds role+vocab+
+                            // num_params). Train and eval must use the same value;
+                            // arm manifests record it. Default 0 is bit-identical.
     OptionRoles option_roles;  // validated MetaInfo role image; required at init
     std::string vocab_sha256;  // exact vocab.json bytes; required at init/checkpoint
+
+    // Infer-only opt-in (od-review-2 ruling 2026-12-22): when 1,
+    // CudaModel::validate_inputs skips ONLY the validate_sequence_spans
+    // malformed-header exit for allowlisted one-row recovery splits
+    // (role_row_split), letting the device detect+fallback path handle the
+    // row. eval_probs enforcement is mode-aware (od-role-a1 v2): canonical
+    // a1_pool=0 hard-requires pool_ok=0 per row else exit(1) (incumbent
+    // ruling condition 4); a1_pool=1 copies/checks pool_ok, found, and the
+    // [DECIDE] position for EVERY row/batch, allows the A1-grammar pooled
+    // readout (pool_ok=1, complete post-SEP grammar + all host guards,
+    // position-independent), and allows a pool_ok=0 fallback row ONLY when
+    // its [DECIDE] readout position is unambiguous (found=1 at valid_len-1);
+    // an early or missing [DECIDE] hard-exits fail-closed (od-review-4
+    // ff6f156 ISSUE 1).
+    // Default 0 preserves bit-identical incumbent behavior. Runtime-only:
+    // deliberately NOT part of checkpoint_context_from_config (same pattern
+    // as the O1 a1_pool flag), so incumbent checkpoints load identically.
+    // train.cpp hard-rejects the flag; train_batch also exits if it is ever
+    // set programmatically.
+    int role_row_fallback = 0;
+    std::string role_row_split;  // infer split name; checked against the allowlist
 
     int d_head() const { return d_model / n_heads; }
 
