@@ -65,6 +65,15 @@ payload_bytes u64 8, verified in `option_roles.h::encode_checkpoint`).
   runner command line. `colab_run.py` packs `FILE_PATHS` + **every file in
   `data/`** into one tarball — keep `data/` to exactly the contract file set
   (no nested dirs, no stale files).
+- Checkpoint retention: `colab_run.py --checkpoint-out LOCAL_PATH` downloads
+  the remote `checkpoint.bin` after a successful run and verifies its
+  size+sha256 against the remote-reported `CHECKPOINT_REMOTE_SIZE` /
+  `CHECKPOINT_REMOTE_SHA256` markers **before** the session is stopped, so a
+  pilot checkpoint survives for later evaluation. Default: no download (the
+  checkpoint stays remote and is lost at stop). Rejected with `--build-only`;
+  skipped on failed runs; download retried once; mismatch/missing markers/
+  download failure all exit non-zero. Modal already retains checkpoints in
+  the `m5-checkpoints` volume (`--keep` downloads + verifies locally).
 
 ## 3. Launch stages
 
@@ -110,17 +119,21 @@ evidence). No quality claim from a smoke.
 ### (b) Full pilot — only after lead GO
 
 Proposed 200 steps (plan section 8 stage 5), same provider (Colab), frozen
-data/vocab/checkpoint hashes recorded before launch:
+data/vocab/checkpoint hashes recorded before launch, **checkpoint retained
+locally** via `--checkpoint-out` (verified size+sha256 before session stop):
 
 ```bash
 python3 pool/pool.py submit --worktree /home/carlid/dev/m5-rig/wt/realnl-train \
   --desc "realnl-train: t1024 v16384 batch1 pilot-200" --provider colab --gpu T4 \
   --time-budget 1800 \
-  --extra "--batch-size 1 --seq-len 1024 --strict-seq-len --max-steps 200 --seed 42"
+  --extra "--batch-size 1 --seq-len 1024 --strict-seq-len --max-steps 200 --seed 42 --checkpoint-out checkpoint.bin"
 ```
 
-Any A/B comparison must be same-provider (cross-provider comparisons are not
-confirmatory). Scale beyond the pilot needs a new GO after pilot review.
+(`checkpoint.bin` is gitignored; a relative `--checkpoint-out` resolves inside
+the worktree when submitted via the pool. Direct `colab_run.py` usage takes
+the same flag.) Any A/B comparison must be same-provider (cross-provider
+comparisons are not confirmatory). Scale beyond the pilot needs a new GO
+after pilot review.
 
 ### (c) Done / log / metric collection (aggregate-only)
 
@@ -132,11 +145,14 @@ confirmatory). Scale beyond the pilot needs a new GO after pilot review.
   `role_image_sha256:`, `vocab_sha256:`, `model: ... params=`,
   `val_nll/val_brier/val_kl/val_acc/val_ece`, `latency_ms`, `num_steps`,
   `seed`, `device`.
-- Checkpoint artifacts: Colab — remote `/content/m5-flash-decision/checkpoint.bin`
-  (session is stopped after the run unless `--keep-session`; no local download
-  path in `colab_run.py`); Modal — volume `m5-checkpoints/<run_tag>/checkpoint.bin`
-  + `meta.json` sidecar (size+sha256) and `latest/` mirror; `--keep` downloads
-  and verifies locally. Expected size at V=16,384: 12,071,516 bytes.
+- Checkpoint artifacts: Colab — remote `/content/m5-flash-decision/checkpoint.bin`;
+  with `--checkpoint-out LOCAL_PATH` it is downloaded and verified
+  (size+sha256 vs the remote `CHECKPOINT_REMOTE_SIZE`/`CHECKPOINT_REMOTE_SHA256`
+  markers) **before** the session stops, otherwise it is lost at stop
+  (`--keep-session` leaves it on the VM). Modal — volume
+  `m5-checkpoints/<run_tag>/checkpoint.bin` + `meta.json` sidecar
+  (size+sha256) and `latest/` mirror; `--keep` downloads and verifies
+  locally. Expected size at V=16,384: 12,071,516 bytes.
 - Reporting is aggregate-only: metrics, hashes, counts, step times. Never raw
   rows, row/group IDs, token strings, count artifacts, vocab JSON, or
   converted binaries in commits or messages. **No quality/promotion/release
@@ -179,6 +195,11 @@ confirmatory). Scale beyond the pilot needs a new GO after pilot review.
   shape, host driver pass/fail paths, colab/modal flag forwarding, tarball
   data-file completeness, mocked colab `main()` runner emission, and pool
   submit->run_job forwarding.
-- `colab_run.py` / `modal_run.py` — new first-class `--strict-seq-len` flag.
-- Test results: new suite 19/19 OK; `tools/test_active_path.py` 25/25 OK;
-  adapter discover suite 133 OK (8 skipped, pre-existing skips).
+- `colab_run.py` / `modal_run.py` — new first-class `--strict-seq-len` flag;
+  `colab_run.py` also gains optional `--checkpoint-out` download +
+  size/sha256 verification before session stop (pilot retention).
+- Test results: new suite 28/28 OK (incl. 9 checkpoint-retention tests:
+  flag/validation, template marker mode isolation, helper units, mocked
+  download+verify-before-stop ordering, mismatch/missing-marker/download-
+  failure/failed-run paths, pool pilot forwarding); `tools/test_active_path.py`
+  25/25 OK; adapter discover suite OK (8 pre-existing skips).

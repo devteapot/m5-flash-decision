@@ -26,9 +26,15 @@ Notes:
     - Training runs require an explicit --time-budget (canonical: 7200 with
       --max-steps 38400); --build-only needs no budget.
     - The session is stopped afterwards unless --keep-session is passed.
+    - --checkpoint-out LOCAL_PATH downloads the remote checkpoint.bin after a
+      successful run and verifies its size+sha256 against the remote-reported
+      CHECKPOINT_REMOTE_SIZE/CHECKPOINT_REMOTE_SHA256 markers BEFORE the
+      session is stopped, so a pilot checkpoint survives for later evaluation.
+      Without it the checkpoint exists only on the VM and is lost at stop.
 """
 
 import argparse
+import hashlib
 import os
 import subprocess
 import sys
@@ -38,6 +44,7 @@ import tempfile
 REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
 REMOTE_WORKDIR = "/content/m5-flash-decision"
 REMOTE_TARBALL = "/content/m5-flash-decision.tar.gz"
+REMOTE_CHECKPOINT = REMOTE_WORKDIR + "/checkpoint.bin"
 
 # Repo files needed for the remote build (data/ is added separately).
 FILE_PATHS = [
@@ -127,14 +134,70 @@ def upload_tarball(auth, session, local_path):
     sys.exit("error: failed to upload repo tarball to the Colab session")
 
 
+def parse_remote_checkpoint(text):
+    """Extract (size, sha256) from the remote runner's checkpoint markers.
+
+    Returns (None, None) when the markers are absent (e.g. the save failed or
+    --checkpoint-out was not requested, so the runner did not report them).
+    """
+    size = sha = None
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("CHECKPOINT_REMOTE_SIZE="):
+            try:
+                size = int(line.split("=", 1)[1])
+            except ValueError:
+                size = None
+        elif line.startswith("CHECKPOINT_REMOTE_SHA256="):
+            sha = line.split("=", 1)[1]
+    return size, sha
+
+
+def download_checkpoint(auth, session, local_path):
+    """Download the remote checkpoint to local_path; retry once on failure."""
+    for attempt in (1, 2):
+        dl = run_colab(
+            auth,
+            ["download", "-s", session, REMOTE_CHECKPOINT, local_path],
+            timeout=600,
+        )
+        if dl.returncode == 0:
+            print(dl.stdout.strip())
+            return
+        print(f"download attempt {attempt} failed: {dl.stderr.strip()}",
+              file=sys.stderr)
+    sys.exit("error: failed to download checkpoint from the Colab session")
+
+
+def verify_checkpoint(local_path, expect_size, expect_sha256):
+    """Verify the downloaded checkpoint's bytes against the remote report."""
+    try:
+        with open(local_path, "rb") as f:
+            data = f.read()
+    except OSError as e:
+        print(f"CHECKPOINT VERIFY FAILED: cannot read {local_path}: {e}",
+              file=sys.stderr)
+        return False
+    size = len(data)
+    sha = hashlib.sha256(data).hexdigest()
+    print(f"local  size={size} sha256={sha}")
+    print(f"remote size={expect_size} sha256={expect_sha256}")
+    if size == expect_size and sha == expect_sha256:
+        print("VERIFY OK: checkpoint bytes match the remote report")
+        return True
+    print("CHECKPOINT VERIFY FAILED: size/sha256 mismatch", file=sys.stderr)
+    return False
+
+
 # Runner executed on the VM via `colab exec`. Small and self-contained: it
 # extracts the uploaded tarball, checks the toolchain, and runs the build/train.
 RUNNER_TEMPLATE = '''
-import os, shutil, subprocess, sys, tarfile
+import hashlib, os, shutil, subprocess, sys, tarfile
 
 WORKDIR = {workdir!r}
 TARBALL = {tarball!r}
 RUN_CMD = {run_cmd!r}
+WANT_CHECKPOINT = __WANT_CHECKPOINT__
 
 # 1. Extract the repo
 if os.path.isdir(WORKDIR):
@@ -174,6 +237,21 @@ for line in proc.stdout:
     print(line, end="", flush=True)
 rc = proc.wait()
 print(f"=== REMOTE EXIT: {{rc}} ===", flush=True)
+# Optional checkpoint retention (local --checkpoint-out): report the remote
+# checkpoint's size+sha256 so the local side can verify the download BEFORE
+# the session is stopped. String concatenation only: this template is
+# str.format()-ed, so no single braces may appear here.
+if WANT_CHECKPOINT and rc == 0:
+    ckpt = os.path.join(WORKDIR, "checkpoint.bin")
+    if os.path.isfile(ckpt):
+        with open(ckpt, "rb") as f:
+            data = f.read()
+        print("CHECKPOINT_REMOTE_SIZE=" + str(len(data)), flush=True)
+        print("CHECKPOINT_REMOTE_SHA256=" + hashlib.sha256(data).hexdigest(),
+              flush=True)
+    else:
+        print("CHECKPOINT_REMOTE_ERROR=checkpoint.bin missing after run",
+              flush=True)
 sys.exit(rc)
 '''
 
@@ -208,6 +286,13 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--session", default="m5-train", help="Colab session name")
     parser.add_argument("--keep-session", action="store_true",
                         help="Don't stop the session after the run")
+    parser.add_argument("--checkpoint-out", default=None, metavar="LOCAL_PATH",
+                        help="After a successful training run, download the remote "
+                             "checkpoint.bin to LOCAL_PATH and verify its size+sha256 "
+                             "against the remote-reported values BEFORE the session is "
+                             "stopped (pilot checkpoint retention). Default: no "
+                             "download — the checkpoint stays remote and is lost "
+                             "when the session stops")
     parser.add_argument("--auth", default="adc",
                         help="colab CLI auth provider (default: adc)")
     parser.add_argument("--exec-timeout", type=float, default=3600.0,
@@ -227,6 +312,9 @@ def validate_args(parser, args) -> None:
                      "--build-only does not need one")
     if args.time_budget is not None and args.time_budget <= 0:
         parser.error("--time-budget must be > 0")
+    if args.build_only and args.checkpoint_out:
+        parser.error("--checkpoint-out requires a training run (--build-only "
+                     "produces no checkpoint)")
 
 
 def build_run_command(args) -> str:
@@ -275,9 +363,12 @@ def main():
         upload_tarball(auth, session, tarball_path)
 
         # 4. Runner script
+        runner_src = RUNNER_TEMPLATE.format(
+            workdir=REMOTE_WORKDIR, tarball=REMOTE_TARBALL, run_cmd=run_cmd)
+        runner_src = runner_src.replace(
+            "__WANT_CHECKPOINT__", repr(bool(args.checkpoint_out)))
         with open(runner_path, "w") as f:
-            f.write(RUNNER_TEMPLATE.format(
-                workdir=REMOTE_WORKDIR, tarball=REMOTE_TARBALL, run_cmd=run_cmd))
+            f.write(runner_src)
 
         # 5. Execute on the VM (--timeout 0: no idle-output limit; the local
         #    --exec-timeout bounds the whole call)
@@ -291,6 +382,28 @@ def main():
         if result.stderr:
             print(result.stderr, file=sys.stderr)
         rc = result.returncode
+
+        # 5b. Optional checkpoint retention: download + verify BEFORE the
+        #     session is stopped in the finally block below, so a pilot
+        #     checkpoint survives for later evaluation.
+        if rc == 0 and args.checkpoint_out:
+            size, sha = parse_remote_checkpoint(result.stdout)
+            if size is None or sha is None:
+                print("error: --checkpoint-out requested but the remote run "
+                      "reported no checkpoint markers (the save may have "
+                      "failed)", file=sys.stderr)
+                rc = 1
+            else:
+                out_dir = os.path.dirname(os.path.abspath(args.checkpoint_out))
+                os.makedirs(out_dir, exist_ok=True)
+                print(f"downloading checkpoint to {args.checkpoint_out} "
+                      "before stopping the session...")
+                download_checkpoint(auth, session, args.checkpoint_out)
+                if verify_checkpoint(args.checkpoint_out, size, sha):
+                    print(f"checkpoint retained at {args.checkpoint_out} "
+                          f"(size={size} sha256={sha})")
+                else:
+                    rc = 1
     finally:
         # 6. Cleanup: stop the session (unless kept) and remove temp files
         if not args.keep_session:

@@ -22,11 +22,14 @@ outside temp copies:
      BEFORE model init.
   3. colab_run.py / modal_run.py forward --batch-size 1 --seq-len 1024
      --strict-seq-len to ./build/train unchanged (flag absent by default), the
-     colab tarball carries every required top-level data file, and a fully
-     mocked colab main() emits a runner whose RUN_CMD is the exact smoke
-     invocation.
-  4. pool.py submit -> run_job forwards the same --extra args into the
-     colab_run.py command line (mocked subprocess; hermetic pool copy).
+     colab tarball carries every required top-level data file, a fully mocked
+     colab main() emits a runner whose RUN_CMD is the exact smoke invocation,
+     and --checkpoint-out downloads the remote checkpoint with size+sha256
+     verification BEFORE the session stop (order, mismatch, missing-marker,
+     download-failure, and failed-run paths all mocked).
+  4. pool.py submit -> run_job forwards the same --extra args (including
+     --checkpoint-out for the pilot) into the colab_run.py command line
+     (mocked subprocess; hermetic pool copy).
 
 Run from the repo root:
     python3 -m unittest evals.od-adapter.test_realnl_train_launch -v
@@ -36,6 +39,7 @@ Run from the repo root:
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import io
 import json
@@ -497,6 +501,7 @@ class TestColabLaunchPath(RunnerCopyMixin, unittest.TestCase):
         self.assertEqual(calls[1][0], "upload")
         self.assertEqual(calls[2][0], "exec")
         self.assertEqual(calls[3], ["stop", "-s", "smoke-test"])
+        self.assertEqual(len(calls), 4)  # no download without --checkpoint-out
 
         # The uploaded tarball carried every required top-level data file.
         required = {f"data/{f}" for f in REQUIRED_DATA_FILES}
@@ -511,6 +516,182 @@ class TestColabLaunchPath(RunnerCopyMixin, unittest.TestCase):
         self.assertIn("--max-steps 64", runner)
         self.assertIn("--seed 42", runner)
         self.assertIn("--output checkpoint.bin", runner)
+        self.assertIn("WANT_CHECKPOINT = False", runner)  # retention off by default
+
+    # --- checkpoint retention (--checkpoint-out) ----------------------------
+
+    def _fake_colab(self, calls, captured, exec_stdout="", exec_rc=0,
+                    download_content=None, download_rc=0):
+        """Fake run_colab; a successful download writes download_content locally."""
+        class _Resp:
+            def __init__(self, returncode, stdout="", stderr=""):
+                self.returncode = returncode
+                self.stdout = stdout
+                self.stderr = stderr
+
+        def fake(auth, args, timeout=120):
+            calls.append(list(args))
+            if args[0] == "upload":
+                with tarfile.open(args[3]) as tar:
+                    captured["tar_names"] = set(tar.getnames())
+            elif args[0] == "exec":
+                runner_path = args[args.index("-f") + 1]
+                captured["runner"] = Path(runner_path).read_text()
+                return _Resp(exec_rc, exec_stdout)
+            elif args[0] == "download":
+                if download_rc == 0 and download_content is not None:
+                    Path(args[4]).write_bytes(download_content)
+                return _Resp(download_rc, "downloaded", "dl failed")
+            return _Resp(0, "ok")
+        return fake
+
+    def _run_main(self, argv, fake):
+        out, err = io.StringIO(), io.StringIO()
+        with mock.patch.object(self.mod, "run_colab", fake), \
+                mock.patch.object(sys, "argv", ["colab_run.py"] + argv), \
+                contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            with self.assertRaises(SystemExit) as cm:
+                self.mod.main()
+        return cm.exception.code, out.getvalue(), err.getvalue()
+
+    def test_checkpoint_out_flag_and_validation(self):
+        p = self.mod.build_parser()
+        args = p.parse_args(["--gpu", "T4", "--time-budget", "600",
+                             "--checkpoint-out", "ck.bin"])
+        self.mod.validate_args(p, args)
+        self.assertEqual(args.checkpoint_out, "ck.bin")
+        # Local-side flag: never forwarded into the remote train command.
+        self.assertNotIn("--checkpoint-out", self.mod.build_run_command(args))
+        args2 = p.parse_args(["--gpu", "T4", "--time-budget", "600"])
+        self.mod.validate_args(p, args2)
+        self.assertIsNone(args2.checkpoint_out)
+        # --build-only produces no checkpoint: fail fast.
+        args3 = p.parse_args(["--build-only", "--checkpoint-out", "ck.bin"])
+        with contextlib.redirect_stderr(io.StringIO()):
+            with self.assertRaises(SystemExit):
+                self.mod.validate_args(p, args3)
+
+    def test_runner_template_checkpoint_markers(self):
+        base = self.mod.RUNNER_TEMPLATE.format(
+            workdir="/content/x", tarball="/content/x.tar.gz", run_cmd="true")
+        # format() alone still compiles (the placeholder is a plain name) —
+        # the pre-existing template contract used by tools/test_active_path.py.
+        compile(base, "runner_base.py", "exec")
+        on = base.replace("__WANT_CHECKPOINT__", "True")
+        compile(on, "runner_on.py", "exec")
+        self.assertIn("WANT_CHECKPOINT = True", on)
+        self.assertIn("if WANT_CHECKPOINT and rc == 0:", on)
+        self.assertIn("CHECKPOINT_REMOTE_SIZE=", on)
+        self.assertIn("CHECKPOINT_REMOTE_SHA256=", on)
+        off = base.replace("__WANT_CHECKPOINT__", "False")
+        compile(off, "runner_off.py", "exec")
+        self.assertIn("WANT_CHECKPOINT = False", off)
+        self.assertNotIn("__WANT_CHECKPOINT__", off)
+
+    def test_checkpoint_helper_units(self):
+        text = ("noise\nCHECKPOINT_REMOTE_SIZE=123\n"
+                "CHECKPOINT_REMOTE_SHA256=abc123\n")
+        self.assertEqual(self.mod.parse_remote_checkpoint(text), (123, "abc123"))
+        self.assertEqual(self.mod.parse_remote_checkpoint("no markers"),
+                         (None, None))
+        self.assertEqual(self.mod.parse_remote_checkpoint(
+            "CHECKPOINT_REMOTE_SIZE=notanint\nCHECKPOINT_REMOTE_SHA256=abc\n"),
+            (None, "abc"))
+        good = self.tmp / "good.bin"
+        good.write_bytes(b"abc")
+        sha = hashlib.sha256(b"abc").hexdigest()
+        with contextlib.redirect_stdout(io.StringIO()), \
+                contextlib.redirect_stderr(io.StringIO()):
+            self.assertTrue(self.mod.verify_checkpoint(str(good), 3, sha))
+            self.assertFalse(self.mod.verify_checkpoint(str(good), 3, "0" * 64))
+            self.assertFalse(self.mod.verify_checkpoint(str(good), 4, sha))
+            self.assertFalse(self.mod.verify_checkpoint(
+                str(self.tmp / "missing.bin"), 3, sha))
+
+    def test_mocked_main_downloads_and_verifies_before_stop(self):
+        content = b"fake-checkpoint-bytes"
+        sha = hashlib.sha256(content).hexdigest()
+        exec_stdout = ("=== REMOTE EXIT: 0 ===\n"
+                       f"CHECKPOINT_REMOTE_SIZE={len(content)}\n"
+                       f"CHECKPOINT_REMOTE_SHA256={sha}\n")
+        calls, captured = [], {}
+        fake = self._fake_colab(calls, captured, exec_stdout=exec_stdout,
+                                download_content=content)
+        ckpt = self.tmp / "retained" / "pilot-ckpt.bin"  # nested: tests makedirs
+        code, out, err = self._run_main(
+            ["--gpu", "T4", "--session", "pilot-test", "--time-budget", "1800",
+             "--max-steps", "200", "--batch-size", "1", "--seq-len", "1024",
+             "--strict-seq-len", "--seed", "42", "--checkpoint-out", str(ckpt)],
+            fake)
+        self.assertEqual(code, 0, out + err)
+        # status -> upload -> exec -> download -> stop: download BEFORE stop.
+        self.assertEqual([c[0] for c in calls],
+                         ["status", "upload", "exec", "download", "stop"])
+        self.assertEqual(calls[3][3], self.mod.REMOTE_CHECKPOINT)
+        self.assertEqual(calls[3][4], str(ckpt))
+        self.assertEqual(ckpt.read_bytes(), content)
+        self.assertIn("WANT_CHECKPOINT = True", captured["runner"])
+        self.assertIn("VERIFY OK", out)
+        self.assertIn("checkpoint retained at", out)
+        self.assertIn(f"sha256={sha}", out)
+
+    def test_mocked_main_verify_mismatch_fails(self):
+        content = b"fake-checkpoint-bytes"
+        wrong_sha = hashlib.sha256(b"different-bytes").hexdigest()
+        exec_stdout = (f"=== REMOTE EXIT: 0 ===\n"
+                       f"CHECKPOINT_REMOTE_SIZE={len(content)}\n"
+                       f"CHECKPOINT_REMOTE_SHA256={wrong_sha}\n")
+        calls, captured = [], {}
+        fake = self._fake_colab(calls, captured, exec_stdout=exec_stdout,
+                                download_content=content)
+        ckpt = self.tmp / "mismatch.bin"
+        code, out, err = self._run_main(
+            ["--gpu", "T4", "--session", "pilot-test", "--time-budget", "1800",
+             "--checkpoint-out", str(ckpt)], fake)
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("CHECKPOINT VERIFY FAILED", err)
+        self.assertEqual(calls[-1][0], "stop")  # session still stopped cleanly
+
+    def test_mocked_main_missing_markers_fails(self):
+        calls, captured = [], {}
+        fake = self._fake_colab(calls, captured,
+                                exec_stdout="=== REMOTE EXIT: 0 ===\nno markers\n")
+        code, out, err = self._run_main(
+            ["--gpu", "T4", "--session", "pilot-test", "--time-budget", "1800",
+             "--checkpoint-out", str(self.tmp / "ck.bin")], fake)
+        self.assertEqual(code, 1, out + err)
+        self.assertIn("no checkpoint markers", err)
+        # No download attempted; session still stopped.
+        self.assertEqual([c[0] for c in calls],
+                         ["status", "upload", "exec", "stop"])
+
+    def test_mocked_main_download_failure_exits(self):
+        content = b"fake-checkpoint-bytes"
+        sha = hashlib.sha256(content).hexdigest()
+        exec_stdout = (f"=== REMOTE EXIT: 0 ===\n"
+                       f"CHECKPOINT_REMOTE_SIZE={len(content)}\n"
+                       f"CHECKPOINT_REMOTE_SHA256={sha}\n")
+        calls, captured = [], {}
+        fake = self._fake_colab(calls, captured, exec_stdout=exec_stdout,
+                                download_rc=1)
+        code, out, err = self._run_main(
+            ["--gpu", "T4", "--session", "pilot-test", "--time-budget", "1800",
+             "--checkpoint-out", str(self.tmp / "ck.bin")], fake)
+        self.assertIn("failed to download checkpoint", str(code))
+        # Retried once (two attempts), then the finally block still stops.
+        self.assertEqual([c[0] for c in calls].count("download"), 2)
+        self.assertEqual(calls[-1][0], "stop")
+
+    def test_mocked_main_failed_run_skips_download(self):
+        calls, captured = [], {}
+        fake = self._fake_colab(calls, captured, exec_rc=1,
+                                exec_stdout="=== REMOTE EXIT: 1 ===\n")
+        code, out, err = self._run_main(
+            ["--gpu", "T4", "--session", "pilot-test", "--time-budget", "1800",
+             "--checkpoint-out", str(self.tmp / "ck.bin")], fake)
+        self.assertEqual(code, 1, out + err)
+        self.assertEqual([c[0] for c in calls],
+                         ["status", "upload", "exec", "stop"])
 
 
 class TestModalLaunchPath(RunnerCopyMixin, unittest.TestCase):
@@ -553,13 +734,17 @@ class TestPoolForwarding(unittest.TestCase):
     def tearDown(self):
         self._tmp.cleanup()
 
-    def test_submit_then_run_job_forwards_smoke_args(self):
+    def _submit_and_run(self, extra):
+        """Submit a colab job with --extra and run it with mocked subprocess.
+
+        Returns (bash_command, result, job).
+        """
         p = self.pool.build_parser()
         args = p.parse_args([
             "submit", "--worktree", str(self.tmp / "wt"),
-            "--desc", "realnl-train: t1024-v16384 smoke",
+            "--desc", "realnl-train: t1024-v16384 launch",
             "--provider", "colab", "--gpu", "T4", "--time-budget", "600",
-            "--extra", SMOKE_EXTRA])
+            "--extra", extra])
         with contextlib.redirect_stdout(io.StringIO()):
             args.fn(args)
         queue = self.tmp / "pool" / "queue"
@@ -580,7 +765,10 @@ class TestPoolForwarding(unittest.TestCase):
 
         bash_cmds = [c for c in cmds if isinstance(c, list) and c[:2] == ["bash", "-c"]]
         self.assertEqual(len(bash_cmds), 1)
-        cmd = bash_cmds[0][2]
+        return bash_cmds[0][2], result, job
+
+    def test_submit_then_run_job_forwards_smoke_args(self):
+        cmd, result, job = self._submit_and_run(SMOKE_EXTRA)
         self.assertIn("colab_run.py", cmd)
         self.assertIn("--time-budget 600.0", cmd)
         self.assertIn(SMOKE_EXTRA, cmd)   # extra args forwarded verbatim
@@ -589,6 +777,14 @@ class TestPoolForwarding(unittest.TestCase):
         done = self.tmp / "pool" / "done" / f"{job['id']}.json"
         self.assertTrue(done.exists())
         self.assertTrue(str(done).startswith(str(self.tmp)))  # hermetic only
+
+    def test_submit_then_run_job_forwards_pilot_checkpoint_args(self):
+        pilot_extra = ("--batch-size 1 --seq-len 1024 --strict-seq-len "
+                       "--max-steps 200 --seed 42 --checkpoint-out checkpoint.bin")
+        cmd, result, job = self._submit_and_run(pilot_extra)
+        self.assertIn("colab_run.py", cmd)
+        self.assertIn(pilot_extra, cmd)   # incl. --checkpoint-out, verbatim
+        self.assertEqual(result["local_exit"], 0)
 
 
 if __name__ == "__main__":
