@@ -87,12 +87,41 @@ SEP_ID = 3
 DECIDE_ID = 4
 SPECIAL_TOKENS = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[DECIDE]"]
 K_MAX = 8
+# Model-side cap for the readout head width: src/model.h kOptionPoolMaxK = 16
+# (CudaModel::init fail-closed guard, src/model.cu "k_max > 16 exceeds the
+# option-pool shared-span capacity"). k_max above this cap cannot be trained
+# or evaluated by the current model, so the format layer rejects it too.
+K_MAX_MODEL_CAP = 16
 UINT16_VOCAB_MAX = 65536
 MAX_SEQ_LEN_LIMIT = 65535
 P1_TRUNCATION_SIDE = "prefix"
-OPTION_ROLE_TOKENS = ("option", ":", "-", ".",
-                      *(str(k) for k in range(1, K_MAX + 1)))
-OPTION_NUMBER_TOKENS = frozenset(str(k) for k in range(1, K_MAX + 1))
+
+
+def _checked_k_max(k_max: int) -> int:
+    """Fail closed unless k_max is an int within the model readout capacity."""
+    if (isinstance(k_max, bool) or not isinstance(k_max, int)
+            or not (1 <= k_max <= K_MAX_MODEL_CAP)):
+        raise ValueError(
+            f"k_max {k_max!r} outside [1, {K_MAX_MODEL_CAP}] "
+            "(model cap: src/model.h kOptionPoolMaxK)")
+    return k_max
+
+
+def option_role_tokens(k_max: int) -> tuple[str, ...]:
+    """Vocab tokens a k_max-wide readout head requires (option numbers 1..k_max)."""
+    k_max = _checked_k_max(k_max)
+    return ("option", ":", "-", ".",
+            *(str(k) for k in range(1, k_max + 1)))
+
+
+def option_number_tokens(k_max: int) -> frozenset:
+    """Option-number tokens for a k_max-wide readout head."""
+    k_max = _checked_k_max(k_max)
+    return frozenset(str(k) for k in range(1, k_max + 1))
+
+
+OPTION_ROLE_TOKENS = option_role_tokens(K_MAX)
+OPTION_NUMBER_TOKENS = option_number_tokens(K_MAX)
 _ASCII_NUMERIC_RE = re.compile(r"[0-9]+")
 
 # Reuse the generator-owned contract without adding its NumPy dependency to the
@@ -301,14 +330,15 @@ def validate_verbatim_option_lines(item: dict, vocab: dict[str, int],
 
 def a1_option_spans(item: dict, ids: list[int], valid_len: int,
                     vocab: dict[str, int], roles: dict,
-                    *, truncate_state: bool = False) -> list[dict]:
+                    *, truncate_state: bool = False,
+                    k_max: int = K_MAX) -> list[dict]:
     """Return exact option ID/description spans using the existing role contract.
 
     Span positions come from pinned options(), never a first-colon scan or a
     normalized/disjointness key. Hashes cover exact UTF-8 text and emitted
     uint16 IDs; callers must reduce them to aggregates before publication.
     """
-    validate_option_roles(roles, vocab)
+    validate_option_roles(roles, vocab, k_max)
     validate_verbatim_option_lines(
         item, vocab, ids, valid_len, truncate_state=truncate_state)
     instruction_ids = _text_token_ids(
@@ -361,19 +391,21 @@ def a1_option_spans(item: dict, ids: list[int], valid_len: int,
     return spans
 
 
-def validate_a1_state_for_option_roles(item: dict) -> None:
+def validate_a1_state_for_option_roles(item: dict, *,
+                                        k_max: int = K_MAX) -> None:
     """Reject pre-SEP header candidates instead of risking silent pooled activation.
 
     Role-complete producers call this before writing output. Plain prose and all
     text after the first SEP retain the ordinary A1 [DECIDE] fallback path.
     """
+    number_tokens = option_number_tokens(k_max)
     tokens = tokenize(state_text(item["state"]))
     for index, token in enumerate(tokens):
         if token != "option":
             continue
         next_token = tokens[index + 1] if index + 1 < len(tokens) else None
         after_next = tokens[index + 2] if index + 2 < len(tokens) else None
-        candidate = (next_token == ":" or next_token in OPTION_NUMBER_TOKENS
+        candidate = (next_token == ":" or next_token in number_tokens
                      or after_next == ":")
         if candidate:
             raise ValueError(
@@ -390,23 +422,25 @@ def build_split(items: list[dict], vocab: dict[str, int], max_seq_len: int,
                 validate_k_bounds: bool = False,
                 p1_truncation: bool = False,
                 validate_verbatim: bool | None = None,
-                emit_format_report: bool = False) -> dict:
+                emit_format_report: bool = False,
+                k_max: int = K_MAX) -> dict:
     """Build binary format files for one split. Returns meta dict.
 
     Legacy defaults preserve the historical bytes and fail-closed overflow.
     Role-complete producers (`validate_k_bounds=True`) also validate exact
     verbatim option spans unless explicitly overridden. P1 and aggregate
     reporting are separate opt-ins; no report contains raw text, row IDs, or
-    token strings.
+    token strings. k_max widens the readout row width (default 8 preserves
+    legacy bytes; cap 16 per src/model.h kOptionPoolMaxK).
     """
+    k_max = _checked_k_max(k_max)
     if validate_verbatim is None:
         validate_verbatim = validate_k_bounds
-    roles = build_option_roles(vocab) if validate_verbatim else None
+    roles = build_option_roles(vocab, k_max) if validate_verbatim else None
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
 
     n = len(items)
-    k_max = K_MAX  # model readout head width
     tokens = []
     lens = []
     ks = []
@@ -428,7 +462,7 @@ def build_split(items: list[dict], vocab: dict[str, int], max_seq_len: int,
 
     for idx, item in enumerate(items):
         if validate_k_bounds:
-            validate_a1_state_for_option_roles(item)
+            validate_a1_state_for_option_roles(item, k_max=k_max)
         if p1_truncation or validate_verbatim or emit_format_report:
             ids, valid_len, stats = format_a1_tokens_stats(
                 item, vocab, max_seq_len, truncate_state=p1_truncation)
@@ -441,7 +475,7 @@ def build_split(items: list[dict], vocab: dict[str, int], max_seq_len: int,
         if validate_verbatim:
             spans = a1_option_spans(
                 item, ids, valid_len, vocab, roles,
-                truncate_state=p1_truncation)
+                truncate_state=p1_truncation, k_max=k_max)
             report["verbatim_rows_validated"] += 1
             report["verbatim_option_spans"] += len(spans)
             for span in spans:
@@ -457,7 +491,7 @@ def build_split(items: list[dict], vocab: dict[str, int], max_seq_len: int,
             )
         ks.append(k)
 
-        # Target distribution (K_MAX floats, zero-padded beyond K)
+        # Target distribution (k_max floats, zero-padded beyond K)
         if targets is not None:
             t = list(targets[idx]) + [0.0] * (k_max - len(targets[idx]))
         else:
@@ -504,12 +538,14 @@ def build_split(items: list[dict], vocab: dict[str, int], max_seq_len: int,
 
 
 def build_vocab(items: list[dict], extra_specials: list[str] | None = None,
-                include_option_roles: bool = False) -> dict[str, int]:
+                include_option_roles: bool = False,
+                k_max: int = K_MAX) -> dict[str, int]:
     """Build a vocab from items' text content. Special tokens get IDs 0-4.
 
     The default preserves the legacy vocab. Opt-in role emission appends missing
     role tokens in fixed order after content and extra specials without remapping
-    existing IDs.
+    existing IDs. k_max widens the required option-number token set (default 8
+    preserves legacy bytes; 16 unlocks K>8 rows pending model capacity).
     """
     vocab = {tok: i for i, tok in enumerate(SPECIAL_TOKENS)}
     next_id = len(SPECIAL_TOKENS)
@@ -533,7 +569,7 @@ def build_vocab(items: list[dict], extra_specials: list[str] | None = None,
             next_id += 1
 
     if include_option_roles:
-        for tok in OPTION_ROLE_TOKENS:
+        for tok in option_role_tokens(k_max):
             if tok not in vocab:
                 vocab[tok] = next_id
                 next_id += 1
@@ -585,11 +621,12 @@ def _validate_od_vocab(vocab: dict[str, int]) -> None:
         raise ValueError("OD vocab exceeds the uint16 token interface")
 
 
-def complete_option_roles_vocab(vocab: dict[str, int]) -> dict[str, int]:
+def complete_option_roles_vocab(vocab: dict[str, int],
+                                k_max: int = K_MAX) -> dict[str, int]:
     """Reuse a compatible supplied vocab or append only missing role tokens."""
     _validate_od_vocab(vocab)
     completed = dict(vocab)
-    for token in OPTION_ROLE_TOKENS:
+    for token in option_role_tokens(k_max):
         if token in completed:
             continue
         if len(completed) >= UINT16_VOCAB_MAX:
@@ -845,6 +882,7 @@ def build_metadata(split_meta: dict, vocab: dict[str, int],
     """Add complete root and generator-compatible role metadata to split stats."""
     if not isinstance(split_meta, dict):
         raise ValueError("OD split metadata must be an object")
+    k_max = _checked_k_max(k_max)
     _validate_od_vocab(vocab)
     meta = dict(split_meta)
     meta.update({
@@ -864,6 +902,7 @@ def build_metadata(split_meta: dict, vocab: dict[str, int],
 def _main_new_mode(args: argparse.Namespace, items: list[dict]) -> int:
     """Safe opt-in expansion/P1 path; legacy main remains byte-compatible."""
     require_structured = getattr(args, "require_structured_manifest", False)
+    k_max = _checked_k_max(getattr(args, "k_max", K_MAX))
     if not (1 <= args.max_seq_len <= MAX_SEQ_LEN_LIMIT):
         raise ValueError(f"invalid --max-seq-len {args.max_seq_len}")
     items_sha256 = hashlib.sha256(Path(args.items).read_bytes()).hexdigest()
@@ -875,7 +914,7 @@ def _main_new_mode(args: argparse.Namespace, items: list[dict]) -> int:
         base_vocab_bytes = _vocab_json_bytes(base_vocab)
     else:
         base_vocab = build_vocab(
-            items, include_option_roles=args.emit_option_roles)
+            items, include_option_roles=args.emit_option_roles, k_max=k_max)
         base_vocab_bytes = _vocab_json_bytes(base_vocab)
 
     vocab = dict(base_vocab)
@@ -916,8 +955,8 @@ def _main_new_mode(args: argparse.Namespace, items: list[dict]) -> int:
     roles = None
     if args.emit_option_roles:
         # Contract order: supplied vocab -> ranked expansion -> missing roles.
-        vocab = complete_option_roles_vocab(vocab)
-        roles = build_option_roles(vocab)
+        vocab = complete_option_roles_vocab(vocab, k_max)
+        roles = build_option_roles(vocab, k_max)
     coverage = None
     supplied_coverage = None
     if counts is not None:
@@ -949,13 +988,14 @@ def _main_new_mode(args: argparse.Namespace, items: list[dict]) -> int:
         p1_truncation=args.p1_truncate,
         validate_verbatim=args.emit_option_roles,
         emit_format_report=True,
+        k_max=k_max,
     )
     split_report = meta.pop("format_report")
     if roles is not None:
-        meta = build_metadata(meta, vocab, roles=roles)
+        meta = build_metadata(meta, vocab, k_max=k_max, roles=roles)
     else:
         meta["vocab_size"] = len(vocab)
-        meta["k_max"] = K_MAX
+        meta["k_max"] = k_max
         meta["pad_id"] = PAD_ID
         meta["decide_id"] = DECIDE_ID
 
@@ -1019,6 +1059,10 @@ def main() -> int:
                               "zero-OOV verification (real-OD gate)"))
     parser.add_argument("--p1-truncate", action="store_true",
                         help="keep state prefix; preserve instructions/options/specials")
+    parser.add_argument("--k-max", type=int, default=K_MAX,
+                        help=("readout head width / target row width "
+                              f"(default {K_MAX}; cap {K_MAX_MODEL_CAP} per "
+                              "src/model.h kOptionPoolMaxK; 16 unlocks K>8 rows)"))
     args = parser.parse_args()
     if args.expand_counts is not None and not args.expand_counts.strip():
         parser.error("--expand-counts must not be empty")
@@ -1044,6 +1088,7 @@ def main() -> int:
     if new_mode:
         return _main_new_mode(args, items)
 
+    k_max = _checked_k_max(args.k_max)
     if args.vocab:
         if args.emit_option_roles:
             vocab = load_vocab_json(args.vocab)
@@ -1052,7 +1097,8 @@ def main() -> int:
             with open(args.vocab) as f:
                 vocab = json.load(f)
     else:
-        vocab = build_vocab(items, include_option_roles=args.emit_option_roles)
+        vocab = build_vocab(items, include_option_roles=args.emit_option_roles,
+                            k_max=k_max)
         if not args.emit_option_roles:
             # Legacy default: this write occurs before build_split creates out.
             with open(Path(args.out) / "vocab.json", "w") as f:
@@ -1061,22 +1107,23 @@ def main() -> int:
     if args.emit_option_roles:
         if not (1 <= args.max_seq_len <= MAX_SEQ_LEN_LIMIT):
             raise ValueError(f"invalid --max-seq-len {args.max_seq_len}")
-        vocab = complete_option_roles_vocab(vocab)
-        roles = build_option_roles(vocab)
+        vocab = complete_option_roles_vocab(vocab, k_max)
+        roles = build_option_roles(vocab, k_max)
         for item in items:
-            validate_a1_state_for_option_roles(item)
+            validate_a1_state_for_option_roles(item, k_max=k_max)
         meta = build_split(items, vocab, args.max_seq_len, args.split, args.out,
-                           validate_k_bounds=True)
-        meta = build_metadata(meta, vocab, roles=roles)
+                           validate_k_bounds=True, k_max=k_max)
+        meta = build_metadata(meta, vocab, k_max=k_max, roles=roles)
         with open(Path(args.out) / "vocab.json", "w", encoding="utf-8") as f:
             # Raw UTF-8 keeps token spellings aligned with the minimal C++ JSON
             # parser, which replaces non-ASCII \u escapes with '?'.
             json.dump(vocab, f, ensure_ascii=False)
     else:
         # Keep the legacy metadata fields, insertion order, and K behavior.
-        meta = build_split(items, vocab, args.max_seq_len, args.split, args.out)
+        meta = build_split(items, vocab, args.max_seq_len, args.split, args.out,
+                           k_max=k_max)
         meta["vocab_size"] = len(vocab)
-        meta["k_max"] = 8
+        meta["k_max"] = k_max
         meta["pad_id"] = PAD_ID
         meta["decide_id"] = DECIDE_ID
 
