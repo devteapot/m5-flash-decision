@@ -14,6 +14,7 @@ Run: python3 -m unittest test_colab_run -v   (from the repo root)
 from __future__ import annotations
 
 import argparse
+import json
 import os
 import sys
 import tarfile
@@ -207,6 +208,197 @@ class TestParserFlags(unittest.TestCase):
         self.assertEqual(args.checkpoint, "checkpoint.bin")
         self.assertEqual(args.split, "val")
         self.assertEqual(args.num_examples, 16)
+
+
+class TestH1LocalFailClosed(unittest.TestCase):
+    """reviewer-2 H1: invalid inputs must fail LOCALLY before any session is
+    created (no billable doomed runs). Hermetic: REPO_ROOT monkeypatched."""
+
+    def setUp(self):
+        self.parser = colab_run.build_parser()
+
+    # --- validate_args architecture/sequence gates (mirror remote checks) ---
+
+    def test_negative_seq_len_rejected(self):
+        with self.assertRaises(SystemExit):
+            colab_run.validate_args(
+                self.parser, make_args(infer=True, seq_len=-1, time_budget=None))
+
+    def test_zero_seq_len_allowed(self):
+        # 0 = use meta.max_seq_len; the remote accepts it (infer.cpp usage).
+        colab_run.validate_args(
+            self.parser, make_args(infer=True, seq_len=0, time_budget=None))
+
+    def test_zero_arch_dims_rejected(self):
+        for override in (dict(d_model=0), dict(n_heads=0), dict(n_layers=0),
+                         dict(d_ff=0), dict(batch_size=0)):
+            with self.subTest(override=override):
+                with self.assertRaises(SystemExit):
+                    colab_run.validate_args(
+                        self.parser, make_args(infer=True, time_budget=None,
+                                               **override))
+
+    def test_negative_max_steps_rejected(self):
+        with self.assertRaises(SystemExit):
+            colab_run.validate_args(self.parser, make_args(max_steps=-5))
+
+    def test_indivisible_heads_rejected(self):
+        with self.assertRaises(SystemExit):
+            colab_run.validate_args(
+                self.parser, make_args(infer=True, d_model=100, n_heads=3,
+                                       time_budget=None))
+
+    def test_odd_head_dim_rejected(self):
+        # 90 / 2 = 45 (odd) -> RoPE check fails remotely; now fails locally.
+        with self.assertRaises(SystemExit):
+            colab_run.validate_args(
+                self.parser, make_args(infer=True, d_model=90, n_heads=2,
+                                       time_budget=None))
+
+    def test_d_model_over_4096_rejected(self):
+        with self.assertRaises(SystemExit):
+            colab_run.validate_args(
+                self.parser, make_args(infer=True, d_model=8192, n_heads=4,
+                                       time_budget=None))
+
+    def test_head_dim_over_380_rejected(self):
+        # 512 / 1 = 512 > 380 attn tile limit.
+        with self.assertRaises(SystemExit):
+            colab_run.validate_args(
+                self.parser, make_args(infer=True, d_model=512, n_heads=1,
+                                       time_budget=None))
+
+    # --- require_local_data preflight ---
+
+    def _fake_repo(self, root, splits=(), meta=True, vocab=True):
+        (root / "data").mkdir(parents=True, exist_ok=True)
+        if meta:
+            (root / "data" / "meta.json").write_text("{}")
+        if vocab:
+            (root / "data" / "vocab.json").write_text("{}")
+        for s in splits:
+            for suf in colab_run.SPLIT_FILE_SUFFIXES:
+                (root / "data" / f"{s}_{suf}.bin").write_bytes(b"\x00" * 8)
+
+    def _with_root(self, root):
+        old = colab_run.REPO_ROOT
+        colab_run.REPO_ROOT = str(root)
+        self.addCleanup(setattr, colab_run, "REPO_ROOT", old)
+
+    def test_missing_split_files_rejected_locally(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._with_root(root)
+            self._fake_repo(root, splits=())  # meta+vocab only
+            with self.assertRaises(SystemExit):
+                colab_run.require_local_data(
+                    make_args(infer=True, split="odreal", time_budget=None))
+
+    def test_missing_meta_rejected_locally(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._with_root(root)
+            self._fake_repo(root, splits=("odreal",), meta=False)
+            with self.assertRaises(SystemExit):
+                colab_run.require_local_data(
+                    make_args(infer=True, split="odreal", time_budget=None))
+
+    def test_complete_infer_data_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._with_root(root)
+            self._fake_repo(root, splits=("odreal",))
+            colab_run.require_local_data(
+                make_args(infer=True, split="odreal", time_budget=None))
+
+    def test_train_requires_train_and_val_splits(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._with_root(root)
+            self._fake_repo(root, splits=("train",))  # val missing
+            with self.assertRaises(SystemExit):
+                colab_run.require_local_data(make_args())  # train mode
+
+    def test_build_only_skips_data_check(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._with_root(root)  # no data/ at all
+            colab_run.require_local_data(
+                make_args(build_only=True, time_budget=None))  # no raise
+
+    # --- validate_local_checkpoint header gates ---
+
+    def _write_ckpt(self, path, fingerprint="a" * 64, num_params=4,
+                    payload=None, magic=colab_run.CHECKPOINT_MAGIC):
+        payload = num_params * 4 if payload is None else payload
+        header = (magic + (64).to_bytes(4, "little") + fingerprint.encode()
+                  + num_params.to_bytes(8, "little")
+                  + payload.to_bytes(8, "little"))
+        path.write_bytes(header + b"\x00" * payload)
+
+    def test_missing_checkpoint_exits(self):
+        with self.assertRaises(SystemExit):
+            colab_run.validate_local_checkpoint("/nonexistent/ck.bin")
+
+    def test_valid_checkpoint_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._with_root(root)  # no data/meta.json -> cross-check skipped
+            ckpt = root / "ck.bin"
+            self._write_ckpt(ckpt)
+            colab_run.validate_local_checkpoint(str(ckpt))  # no raise
+
+    def test_bad_magic_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "ck.bin"
+            self._write_ckpt(ckpt, magic=b"XXXXXXXX")
+            with self.assertRaises(SystemExit):
+                colab_run.validate_local_checkpoint(str(ckpt))
+
+    def test_bad_fingerprint_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "ck.bin"
+            self._write_ckpt(ckpt, fingerprint="Z" * 64)  # not lowercase hex
+            with self.assertRaises(SystemExit):
+                colab_run.validate_local_checkpoint(str(ckpt))
+
+    def test_payload_mismatch_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "ck.bin"
+            self._write_ckpt(ckpt, num_params=4, payload=999)
+            with self.assertRaises(SystemExit):
+                colab_run.validate_local_checkpoint(str(ckpt))
+
+    def test_truncated_checkpoint_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            ckpt = Path(tmp) / "ck.bin"
+            self._write_ckpt(ckpt, num_params=4)
+            ckpt.write_bytes(ckpt.read_bytes()[:-4])
+            with self.assertRaises(SystemExit):
+                colab_run.validate_local_checkpoint(str(ckpt))
+
+    def test_fingerprint_mismatch_with_meta_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._with_root(root)
+            (root / "data").mkdir()
+            (root / "data" / "meta.json").write_text(
+                json.dumps({"option_roles": {"role_image_sha256": "b" * 64}}))
+            ckpt = root / "ck.bin"
+            self._write_ckpt(ckpt, fingerprint="a" * 64)
+            with self.assertRaises(SystemExit):
+                colab_run.validate_local_checkpoint(str(ckpt))
+
+    def test_fingerprint_match_with_meta_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._with_root(root)
+            (root / "data").mkdir()
+            (root / "data" / "meta.json").write_text(
+                json.dumps({"option_roles": {"role_image_sha256": "a" * 64}}))
+            ckpt = root / "ck.bin"
+            self._write_ckpt(ckpt, fingerprint="a" * 64)
+            colab_run.validate_local_checkpoint(str(ckpt))  # no raise
 
 
 if __name__ == "__main__":

@@ -36,6 +36,7 @@ Notes:
 """
 
 import argparse
+import json
 import os
 import re
 import subprocess
@@ -51,6 +52,12 @@ REMOTE_TARBALL = "/content/m5-flash-decision.tar.gz"
 # to a safe charset so no shell metacharacters can reach the remote shell
 # (pod-perf review finding on 1cd8fed).
 SPLIT_RE = re.compile(r"[A-Za-z0-9_.-]+")
+
+# H1 hardening (reviewer-2): local fail-closed constants mirroring the remote
+# decoder (src/option_roles.h decode_checkpoint) and dataset loader.
+SPLIT_FILE_SUFFIXES = ("tokens", "len", "k", "target", "outcome")
+CHECKPOINT_MAGIC = b"M5CKPT1\x00"
+CHECKPOINT_HEADER_LEN = 92  # 8 magic + 4 fp_len + 64 fingerprint + 8 num_params + 8 payload_size
 
 # Repo files needed for the remote build (data/ is added separately).
 FILE_PATHS = [
@@ -265,6 +272,102 @@ def validate_args(parser, args) -> None:
         parser.error(f"--split {args.split!r} contains characters outside "
                      f"[A-Za-z0-9_.-]; it is interpolated into the remote "
                      f"bash -c command and must be a plain split name")
+    # H1 hardening (reviewer-2): mirror the remote fail-closed checks locally
+    # (src/infer.cpp arg parsing, src/model.cu init) so invalid parameters are
+    # rejected BEFORE any session is created (otherwise a billable doomed run).
+    if args.seq_len < 0:
+        parser.error("--seq-len must be >= 0 (0 = use meta.max_seq_len)")
+    for flag, value in (("--d-model", args.d_model), ("--n-heads", args.n_heads),
+                        ("--n-layers", args.n_layers), ("--d-ff", args.d_ff),
+                        ("--batch-size", args.batch_size)):
+        if value < 1:
+            parser.error(f"{flag} must be >= 1 (got {value}); the remote "
+                         f"rejects this only after session creation + build")
+    if args.max_steps < 0:
+        parser.error("--max-steps must be >= 0")
+    if args.d_model % args.n_heads != 0:
+        parser.error(f"--d-model {args.d_model} must be divisible by "
+                     f"--n-heads {args.n_heads} (remote model init check)")
+    head_dim = args.d_model // args.n_heads
+    if head_dim % 2 != 0:
+        parser.error(f"head dim {head_dim} must be even for RoPE "
+                     f"(remote model init check)")
+    if args.d_model > 4096:
+        parser.error("--d-model > 4096 exceeds shared-memory kernel limits "
+                     "(remote model init check)")
+    if head_dim > 380:
+        parser.error(f"head dim {head_dim} > 380 exceeds attn tile shared "
+                     f"memory (remote model init check)")
+
+
+def require_local_data(args) -> None:
+    """H1 hardening (reviewer-2): fail closed LOCALLY before any Colab session
+    is created. The remote requires data/meta.json, data/vocab.json and the
+    five per-split binaries; missing files used to surface only after session
+    creation + build (a billable doomed run)."""
+    if args.build_only:
+        return  # the remote build step does not read data/
+    data_dir = os.path.join(REPO_ROOT, "data")
+    required = ["meta.json", "vocab.json"]
+    if args.infer:
+        splits = [args.split]
+    else:
+        splits = ["train", "val"]
+        if "fit-temperature" in (args.train_args or ""):
+            splits.append("cal")
+    for split in splits:
+        required.extend(f"{split}_{s}.bin" for s in SPLIT_FILE_SUFFIXES)
+    missing = [name for name in required
+               if not os.path.isfile(os.path.join(data_dir, name))]
+    if missing:
+        sys.exit(f"error: missing local data files under {data_dir}: "
+                 f"{', '.join(missing)}; the remote would fail only after "
+                 f"session creation + build (billable doomed run)")
+
+
+def validate_local_checkpoint(path: str) -> None:
+    """H1 hardening (reviewer-2): validate the M5CKPT1 header LOCALLY before
+    upload. The remote decoder fail-closes on magic/fingerprint/num_params/
+    payload size, but only after session creation + build. Also cross-checks
+    the role fingerprint against data/meta.json when available."""
+    if not os.path.isfile(path):
+        sys.exit(f"error: --infer requires a local checkpoint at "
+                 f"{path} (train with --keep or fetch one first); "
+                 f"failing before any session is created")
+    with open(path, "rb") as f:
+        header = f.read(CHECKPOINT_HEADER_LEN)
+    if len(header) < CHECKPOINT_HEADER_LEN or header[:8] != CHECKPOINT_MAGIC:
+        sys.exit(f"error: checkpoint {path} lacks the M5CKPT1 header "
+                 f"(raw loads are pinned-V162 only); failing before any session")
+    fp_len = int.from_bytes(header[8:12], "little")
+    fingerprint = header[12:76].decode("ascii", errors="replace")
+    if fp_len != 64 or len(fingerprint) != 64 or any(
+            c not in "0123456789abcdef" for c in fingerprint):
+        sys.exit(f"error: checkpoint {path} has a malformed role fingerprint "
+                 f"header; failing before any session")
+    num_params = int.from_bytes(header[76:84], "little")
+    payload_size = int.from_bytes(header[84:92], "little")
+    if num_params < 1 or payload_size != num_params * 4:
+        sys.exit(f"error: checkpoint {path} parameter/payload mismatch "
+                 f"(num_params={num_params}, payload_size={payload_size}); "
+                 f"failing before any session")
+    actual = os.path.getsize(path)
+    if actual != CHECKPOINT_HEADER_LEN + payload_size:
+        sys.exit(f"error: checkpoint {path} is {actual} bytes but the header "
+                 f"declares {CHECKPOINT_HEADER_LEN}+{payload_size}; truncated "
+                 f"or trailing bytes; failing before any session")
+    meta_path = os.path.join(REPO_ROOT, "data", "meta.json")
+    if os.path.isfile(meta_path):
+        try:
+            with open(meta_path) as f:
+                meta = json.load(f)
+        except (OSError, json.JSONDecodeError):
+            meta = {}
+        role_image = (meta.get("option_roles") or {}).get("role_image_sha256")
+        if role_image and fingerprint != role_image:
+            sys.exit(f"error: checkpoint role fingerprint {fingerprint[:12]}... "
+                     f"!= data/meta.json role_image_sha256 {role_image[:12]}...; "
+                     f"failing before any session")
 
 
 def build_run_command(args) -> str:
@@ -307,13 +410,12 @@ def main():
 
     run_cmd = build_run_command(args)
 
+    require_local_data(args)  # H1: local data presence, fail closed pre-session
+
     checkpoint = None
     if args.infer:
         checkpoint = os.path.join(REPO_ROOT, args.checkpoint)
-        if not os.path.isfile(checkpoint):
-            sys.exit(f"error: --infer requires a local checkpoint at "
-                     f"{checkpoint} (train with --keep or fetch one first); "
-                     f"failing before any session is created")
+        validate_local_checkpoint(checkpoint)  # H1: local header validation
 
     tmpdir = tempfile.mkdtemp(prefix="colab_run_")
     tarball_path = os.path.join(tmpdir, "repo.tar.gz")
