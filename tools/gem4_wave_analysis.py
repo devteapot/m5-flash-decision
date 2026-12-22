@@ -28,12 +28,12 @@ DEFAULT_POOL = Path("/home/carlid/dev/m5-flash-decision/pool")
 
 DEFAULT_SPECS = [
     "P1:main=178a5a6c",     # lead's rig/main 49c7ed2 P1 confirmation run
-    "P1:port=932c5492",
+    "P1:port=ea91d7b0",     # fresh fixed-HEAD wave (gem4-wave-fix:)
     "P2:main=8ded622d",
-    "P2:port=4d261181",
+    "P2:port=4dd40e97",
     "V162:main=4a089f26",
-    "V162:port=f94c9e8b",
-    "V162:repeat=4ee21acd",
+    "V162:port=e86b9bb4",
+    "V162:repeat=84df915d",
 ]
 
 METRICS = ["val_nll", "val_brier", "val_kl", "val_ece", "val_acc"]
@@ -57,7 +57,8 @@ def discover(pool: Path) -> list[str]:
             d = json.loads(p.read_text())
         except Exception:
             continue
-        if "gem4-wave:" in str(d.get("desc", "")):
+        # Matches both "gem4-wave:" and "gem4-wave-fix:" desc prefixes.
+        if "gem4-wave" in str(d.get("desc", "")):
             ids.append(p.stem)
     return ids
 
@@ -96,7 +97,7 @@ def main() -> int:
             if lane is None:
                 continue
             arm = ("repeat" if "repeat" in desc else
-                   "main" if desc.startswith("gem4-wave: MAIN") else
+                   "main" if " MAIN " in desc else
                    "port" if "PORTED" in desc else None)
             if arm is None:
                 continue
