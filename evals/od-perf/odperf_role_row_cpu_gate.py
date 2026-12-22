@@ -232,8 +232,24 @@ def main() -> int:
         controls_line = re.search(
             r'controls=(\d+) off_on_identity=(\S+) pool_ok_all_zero=(\d+)',
             run.stdout)
-        if not pooled or not controls_line or not a1_suite:
+        multibatch_line = re.search(
+            r'multibatch: batches_run=(\d+) canonical_later_batch_negative=(\w+) '
+            r'a1_later_batch_negative=(\w+) '
+            r'default_off_later_batch=(\w+) fail_closed_stop=(\d+)', run.stdout)
+        if not pooled or not controls_line or not a1_suite or not multibatch_line:
             return blocked('harness aggregate lines missing')
+        # Later-batch negative repro (od-review-4 ISSUE 2 / lead gap): a
+        # violation in a LATER batch (not the first report) must fire in both
+        # the canonical and the A1 opt-in scenarios and stop the run
+        # fail-closed; default-off later batches are unchecked by design
+        # (documented narrowed claim; the collector's all-row marker check
+        # fails closed at a1_pool=1).
+        if (int(multibatch_line.group(1)) != 2
+                or multibatch_line.group(2) != 'fires'
+                or multibatch_line.group(3) != 'fires'
+                or multibatch_line.group(4) != 'unchecked_by_design'
+                or int(multibatch_line.group(5)) != 1):
+            return blocked('multibatch later-batch negative aggregate mismatch')
         # Mode-aware A1 suite gate (od-role-a1 v2; od-review-4 ff6f156
         # ISSUES 1-2): the complete grammar pools; every fail class stays
         # pool_ok=0; fallback rows are allowed ONLY with an unambiguous
@@ -342,6 +358,13 @@ def main() -> int:
                 'fallback_hard_exit': int(a1_suite.group(4)),
                 'host_rejected_k': int(a1_suite.group(5)),
                 'canonical_enforcement_on_pooled': a1_suite.group(6),
+            },
+            'multibatch_later_batch_negative': {
+                'batches_run': int(multibatch_line.group(1)),
+                'canonical_later_batch_negative': multibatch_line.group(2),
+                'a1_later_batch_negative': multibatch_line.group(3),
+                'default_off_later_batch': multibatch_line.group(4),
+                'fail_closed_stop': bool(int(multibatch_line.group(5))),
             },
         }
         report['controls'] = {

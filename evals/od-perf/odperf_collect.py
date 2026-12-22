@@ -235,6 +235,35 @@ def check_eval_pool_ok_marker(phase: str, expected_a1_pool: int,
         raise ValueError(f'eval_pool_ok marker missing: {expected!r}')
 
 
+def check_eval_batch_pool_ok_markers(phase: str, expected_a1_pool: int,
+                                     n_examples: int, log_text: str) -> None:
+    """All-row per-batch pool_ok evidence at a1_pool=1 (od-role-a1 v3; closes
+    the od-review-4 ISSUE 2 / lead gap residual for multi-row phases).
+
+    Under a1_pool=1 the model prints "model diagnostic:
+    eval_batch_pool_ok=<pooled>/<B>" for EVERY eval batch (batch-1 infer:
+    exactly one line per example), in addition to the incumbent first-batch
+    "eval_pool_ok" marker. At expected_a1_pool=1 the arm contract is the
+    pooled readout for EVERY row (CPU-proven per package), so the collector
+    requires exactly n_examples lines, each fully pooled; any missing,
+    extra, or partially-pooled line fails closed — a fallback readout inside
+    an a1_pool=1 arm would mix readout modes (lead ruling). At
+    expected_a1_pool=0 (canonical) no per-batch lines exist and the
+    incumbent first-batch marker check applies unchanged.
+    """
+    if phase == 'baseline' or expected_a1_pool == 0:
+        return
+    lines = re.findall(r'model diagnostic: eval_batch_pool_ok=(\d+)/(\d+)',
+                       log_text)
+    if len(lines) != n_examples:
+        raise ValueError(f'eval_batch_pool_ok line count {len(lines)} != '
+                         f'examples {n_examples} (all-row evidence missing)')
+    for pooled, total in lines:
+        if int(pooled) != int(total) or int(total) < 1:
+            raise ValueError(f'eval_batch_pool_ok line not fully pooled: '
+                             f'{pooled}/{total} (readout mode mix)')
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument('--phase', required=True,
@@ -358,6 +387,8 @@ def main() -> int:
         if line not in log_text:
             raise ValueError(f'log marker missing: {line!r}')
     check_eval_pool_ok_marker(args.phase, args.expected_a1_pool, log_text)
+    check_eval_batch_pool_ok_markers(args.phase, args.expected_a1_pool, n,
+                                     log_text)
     if 'REMOTE_EXIT_CODE=0' not in log_text and 'REMOTE EXIT: 0' not in log_text:
         raise ValueError('remote success marker absent')
 

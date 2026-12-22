@@ -2696,14 +2696,17 @@ public:
         //   hard-exits the run. Unchanged.
         // - a1_pool=1 (new mode): pool_ok, found, and the [DECIDE] position
         //   are copied and checked for EVERY row of EVERY batch (not just
-        //   the first report). pool_ok=1 (complete post-SEP A1 grammar plus
-        //   all host K/verbatim-span/role-image guards) takes the pooled
-        //   readout, which is independent of the [DECIDE] position. A
-        //   pool_ok=0 fallback row reads h at the FIRST [DECIDE], so it is
-        //   allowed ONLY when that position is unambiguous — found=1 at
-        //   valid_len-1 (the first [DECIDE] is the final valid token); an
-        //   early [DECIDE] or a missing [DECIDE] (last-position fallback)
-        //   hard-exits the run fail-closed.
+        //   the first report), and a per-batch "eval_batch_pool_ok" diagnostic
+        //   is emitted for EVERY batch (all-row GPU evidence; od-review-4
+        //   ISSUE 2 / lead gap closure). pool_ok=1 (complete post-SEP A1
+        //   grammar plus all host K/verbatim-span/role-image guards) takes
+        //   the pooled readout, which is independent of the [DECIDE] position.
+        //   Under the opt-in, a pool_ok=0 fallback row reads h at the FIRST
+        //   [DECIDE], so it is allowed ONLY when that position is unambiguous
+        //   — found=1 at valid_len-1; an early or missing [DECIDE] hard-exits
+        //   fail-closed. (Without the opt-in the incumbent no-check behavior
+        //   is unchanged; the collector's all-row marker check fails closed
+        //   on any non-pooled row at a1_pool=1.)
         const bool role_row_opt_in = config.role_row_fallback != 0;
         const bool a1_mode = config.a1_pool != 0;
         const bool enforce_pool_ok_zero = role_row_opt_in && !a1_mode;
@@ -2713,7 +2716,7 @@ public:
                                    cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpyAsync(h_found.data(), d_found_, B * sizeof(int32_t),
                                    cudaMemcpyDeviceToHost));
-        if (!eval_pool_reported_ || role_row_opt_in) {
+        if (!eval_pool_reported_ || role_row_opt_in || a1_mode) {
             h_pool_ok.resize(B);
             CUDA_CHECK(cudaMemcpyAsync(h_pool_ok.data(), d_pool_ok_, B * sizeof(int32_t),
                                        cudaMemcpyDeviceToHost));
@@ -2757,6 +2760,15 @@ public:
         if (!eval_pool_reported_) {
             report_pool_ok(h_pool_ok.data(), B, false);
             eval_pool_reported_ = true;
+        }
+        // All-row per-batch pool_ok evidence under a1_pool=1 (every batch,
+        // not just the first report; od-review-4 ISSUE 2 / lead gap closure).
+        // The incumbent first-batch "eval_pool_ok" marker above is unchanged.
+        if (a1_mode) {
+            int pooled = 0;
+            for (int b = 0; b < B; b++) if (h_pool_ok[b] != 0) pooled++;
+            std::fprintf(stderr, "model diagnostic: eval_batch_pool_ok=%d/%d\n",
+                         pooled, B);
         }
         warn_missing_decide(h_found.data(), B);
     }

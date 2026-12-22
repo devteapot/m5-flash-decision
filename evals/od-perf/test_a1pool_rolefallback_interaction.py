@@ -398,7 +398,9 @@ class ModeAwareEnforcementTest(unittest.TestCase):
         self.assertIn('const bool enforce_pool_ok_zero = role_row_opt_in && !a1_mode;',
                       model_cu)
         self.assertIn('unambiguous final [DECIDE] at valid_len-1', model_cu)
-        self.assertIn('if (!eval_pool_reported_ || role_row_opt_in)', model_cu)
+        self.assertIn('if (!eval_pool_reported_ || role_row_opt_in || a1_mode)',
+                      model_cu)
+        self.assertIn('eval_batch_pool_ok=%d/%d', model_cu)
 
     def test_allowlist_not_expanded(self):
         model_h = (REPO / 'src' / 'model.h').read_text()

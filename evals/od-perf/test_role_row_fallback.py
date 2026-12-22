@@ -312,6 +312,20 @@ class CpuHarnessTest(unittest.TestCase):
             self.assertEqual(int(m.group(5)), 1, 'out-of-range K rejected at host')
             self.assertEqual(m.group(6), 'fires',
                              'canonical enforcement still fires on pooled')
+            mb = re.search(
+                r'multibatch: batches_run=(\d+) canonical_later_batch_negative=(\w+) '
+                r'a1_later_batch_negative=(\w+) '
+                r'default_off_later_batch=(\w+) fail_closed_stop=(\d+)', run.stdout)
+            self.assertIsNotNone(mb, 'multibatch aggregate line missing')
+            self.assertEqual(int(mb.group(1)), 2,
+                             'later-batch negative fires at batch 2 and stops')
+            self.assertEqual(mb.group(2), 'fires',
+                             'canonical later-batch negative fires')
+            self.assertEqual(mb.group(3), 'fires',
+                             'A1 later-batch negative fires')
+            self.assertEqual(mb.group(4), 'unchecked_by_design',
+                             'default-off later batch unchecked (narrowed claim)')
+            self.assertEqual(int(mb.group(5)), 1, 'fail-closed stop')
 
 
 class A1ModeAwareTest(unittest.TestCase):
@@ -368,8 +382,11 @@ class A1ModeAwareTest(unittest.TestCase):
         # A1 fallback guard: unambiguous final [DECIDE] at valid_len-1 or exit.
         self.assertIn('unambiguous final [DECIDE] at valid_len-1', model_cu)
         self.assertIn('h_decide_pos[b] != lens[b] - 1', model_cu)
-        # Per-row copy under any opt-in (every batch, not first-only).
-        self.assertIn('if (!eval_pool_reported_ || role_row_opt_in)', model_cu)
+        # Per-row copy under any opt-in or a1_mode (every batch, not first-only).
+        self.assertIn('if (!eval_pool_reported_ || role_row_opt_in || a1_mode)',
+                      model_cu)
+        # All-row per-batch pool_ok evidence under a1_pool=1.
+        self.assertIn('eval_batch_pool_ok=%d/%d', model_cu)
         # The opt-in remains allowlist-scoped and infer-only.
         self.assertIn('role_row_fallback_split_allowed', model_cu)
         self.assertIn('is infer-only; train hard-rejects it', model_cu)
@@ -404,6 +421,26 @@ class A1ModeAwareTest(unittest.TestCase):
             collect.check_eval_pool_ok_marker('rga', 1, log0)
         with self.assertRaises(ValueError):
             collect.check_eval_pool_ok_marker('overt', 1, 'no marker\n')
+
+    def test_collector_batch_pool_ok_markers_all_row(self):
+        """All-row per-batch pool_ok evidence at a1_pool=1 (lead gap closure)."""
+        line = 'model diagnostic: eval_batch_pool_ok=1/1\n'
+        # a1_pool=1: exactly n fully-pooled lines required.
+        collect.check_eval_batch_pool_ok_markers('overt', 1, 3, line * 3)
+        collect.check_eval_batch_pool_ok_markers('rga', 1, 1, line)
+        # No-op for canonical / baseline.
+        collect.check_eval_batch_pool_ok_markers('overt', 0, 3, '')
+        collect.check_eval_batch_pool_ok_markers('baseline', 1, 3, '')
+        # Fail closed: missing lines, wrong count, partially-pooled line.
+        with self.assertRaises(ValueError):
+            collect.check_eval_batch_pool_ok_markers('overt', 1, 3, line * 2)
+        with self.assertRaises(ValueError):
+            collect.check_eval_batch_pool_ok_markers('overt', 1, 2, line * 3)
+        with self.assertRaises(ValueError):
+            collect.check_eval_batch_pool_ok_markers(
+                'overt', 1, 2, line + 'model diagnostic: eval_batch_pool_ok=0/1\n')
+        with self.assertRaises(ValueError):
+            collect.check_eval_batch_pool_ok_markers('rga', 1, 1, 'no lines\n')
 
 
 PARENT_SHA = 'a62bcd5dc3772a1e8ac56f46cc122336a72aac39'

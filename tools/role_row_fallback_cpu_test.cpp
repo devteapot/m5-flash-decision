@@ -940,6 +940,157 @@ static void check_a1_grammar_suite(const OptionRoleView& view,
                 fail_rows, fallback_allowed, fallback_exit, host_rejected);
 }
 
+// ---------------------------------------------------------------------------
+// Later-batch negative repro (od-review-4 ISSUE 2 / lead gap closure):
+// simulates the production per-batch eval_probs loop at the port level.
+// Batch 1 contains only passing rows; batch 2 contains a violation; the run
+// must fire on batch 2 (a LATER batch — not the first report) and stop
+// fail-closed. Also mirrors the production copy condition
+// ("!eval_pool_reported_ || role_row_opt_in || a1_mode"): under the opt-in
+// or a1_mode every batch is copied/checked; default-off copies only the
+// first batch (no later-batch host check — the documented narrowed claim;
+// the collector's all-row marker check fails closed at a1_pool=1).
+// ---------------------------------------------------------------------------
+
+// Mirror of the eval_probs pool_ok copy condition. first_batch models
+// "!eval_pool_reported_".
+static bool pool_ok_copied_this_batch(bool first_batch, bool role_row_opt_in,
+                                      int a1_mode) {
+    return first_batch || role_row_opt_in || a1_mode;
+}
+
+static void check_multibatch_later_batch_negative(const OptionRoleView& view,
+                                                 const MetaInfo& meta,
+                                                 const std::string& label) {
+    const int k_max = meta.k_max;
+    const int d = 16;
+    const int prose = find_prose_token(view, meta);
+    check(prose >= 0, label + ": multibatch prose token available");
+    const uint16_t P = (uint16_t)prose, S = (uint16_t)meta.sep_id,
+                   D = (uint16_t)meta.decide_id;
+    const int kw = view.option_keyword_ids[0];
+    const int colon = view.colon_ids[0];
+    const int num1 = view.option_number_ids[0];
+    const int num2 = view.option_number_ids[1];
+    int numeric = -1;
+    for (int id = 0; id < meta.vocab_size; id++) {
+        const bool special = id == meta.sep_id || id == meta.decide_id ||
+            id == meta.pad_id || id == kw || id == colon || id == num1 ||
+            id == num2 || option_role_number_value(view, id) > 0;
+        if (option_role_numeric_token(view, id) && !special) { numeric = id; break; }
+    }
+    check(numeric >= 0, label + ": multibatch numeric token available");
+
+    // Row shapes (all programmatic, no raw data):
+    // - good fallback row: plain prose, final [DECIDE] only; canonical
+    //   pool_ok=0, A1 pool_ok=0 with unambiguous final-D (guard allows).
+    const std::vector<uint16_t> good_fb = {P, P, S, P, D};
+    // - canonical pooled row (positive control shape): canonical pool_ok=1
+    //   (fires canonical opt-in); A1 pool_ok=0 with final-D (A1 guard allows).
+    const std::vector<uint16_t> canon_pooled = {
+        P, (uint16_t)kw, (uint16_t)num1, (uint16_t)colon, (uint16_t)numeric, P,
+        (uint16_t)kw, (uint16_t)num2, (uint16_t)colon, (uint16_t)numeric, S, P, D};
+    // - A1 complete row: A1 pool_ok=1 (pooled, allowed); canonical pool_ok=0.
+    const std::vector<uint16_t> a1_complete = {P, S, P, S, P, P, S, P, S, D};
+    // - early-plus-final-D row (reviewer counterexample): A1 pool_ok=0 with
+    //   early [DECIDE] -> A1 opt-in guard FIRES; canonical pool_ok=0 (passes).
+    const std::vector<uint16_t> early_d = {P, S, D, S, P, S, D};
+
+    struct SimRow {
+        std::vector<uint16_t> tokens;
+        int K;
+    };
+    // Runs one simulated batch under (opt_in, a1_mode): ports detect +
+    // fallback readout per row, applies the enforcement mirror per row, and
+    // returns true when any row fires (production would exit(1)).
+    auto run_batch = [&](const std::vector<SimRow>& rows, bool opt_in,
+                         int a1_mode, bool first_batch) {
+        check(pool_ok_copied_this_batch(first_batch, opt_in, a1_mode) ||
+                  !first_batch,
+              label + ": multibatch copy-condition mirror sane");
+        const bool copied = pool_ok_copied_this_batch(first_batch, opt_in, a1_mode);
+        bool any_fire = false;
+        for (const SimRow& r : rows) {
+            const int len = (int)r.tokens.size();
+            std::vector<float> lnfinal = synthetic_lnfinal(len, d);
+            std::vector<float> w_head = synthetic_w_head(d, k_max);
+            PoolDetect canon = ported_option_pool_kernel(
+                view, r.tokens.data(), len, len, r.K, k_max, lnfinal.data(), d);
+            PoolDetect a1 = ported_option_pool_kernel_a1(
+                view, r.tokens.data(), len, len, r.K, k_max, meta.decide_id,
+                lnfinal.data(), d);
+            FallbackReadout fb = ported_head_forward_fallback(
+                r.tokens.data(), len, meta.decide_id, lnfinal.data(), d,
+                w_head.data(), k_max, r.K);
+            if (!copied) continue;  // default-off later batch: no host check
+            const int32_t pool_ok = a1_mode ? a1.ok : canon.ok;
+            if (pool_ok_enforcement_fires(pool_ok, fb.found, fb.decide_pos,
+                                          len, opt_in, a1_mode)) {
+                any_fire = true;
+            }
+        }
+        return any_fire;
+    };
+
+    // Copy-condition assertions (production source mirror).
+    check(pool_ok_copied_this_batch(true, false, 0),
+          label + ": first batch always copied");
+    check(!pool_ok_copied_this_batch(false, false, 0),
+          label + ": default-off later batch NOT copied (narrowed claim)");
+    check(pool_ok_copied_this_batch(false, true, 0),
+          label + ": opt-in later batch copied (canonical)");
+    check(pool_ok_copied_this_batch(false, false, 1),
+          label + ": a1_mode later batch copied (all-row evidence)");
+    check(pool_ok_copied_this_batch(false, true, 1),
+          label + ": opt-in+a1 later batch copied");
+
+    // Scenario A (canonical opt-in, a1_mode=0): batch 1 passes, batch 2 has a
+    // pooled row -> fires on the LATER batch; loop stops fail-closed.
+    {
+        int batches_run = 0;
+        bool fired = false;
+        const std::vector<std::vector<SimRow>> batches = {
+            {{good_fb, 1}},
+            {{canon_pooled, 2}},
+            {{canon_pooled, 2}},  // never reached: production exits at batch 2
+        };
+        for (size_t i = 0; i < batches.size(); i++) {
+            batches_run++;
+            if (run_batch(batches[i], true, 0, i == 0)) { fired = true; break; }
+        }
+        check(fired && batches_run == 2,
+              label + ": canonical later-batch negative fires at batch 2 and stops");
+    }
+    // Scenario B (A1 opt-in, a1_mode=1): batch 1 passes (good fallback row +
+    // A1 complete row), batch 2 has the early-D row -> fires at batch 2.
+    {
+        int batches_run = 0;
+        bool fired = false;
+        const std::vector<std::vector<SimRow>> batches = {
+            {{good_fb, 1}, {a1_complete, 2}},
+            {{early_d, 2}},
+            {{early_d, 2}},  // never reached
+        };
+        for (size_t i = 0; i < batches.size(); i++) {
+            batches_run++;
+            if (run_batch(batches[i], true, 1, i == 0)) { fired = true; break; }
+        }
+        check(fired && batches_run == 2,
+              label + ": A1 later-batch negative fires at batch 2 and stops");
+    }
+    // Scenario C (default-off): a later-batch violation is NOT host-checked
+    // (copy condition false) — the documented narrowed claim; the collector's
+    // all-row marker check fails closed at a1_pool=1 instead.
+    {
+        const bool fired = run_batch({{canon_pooled, 2}}, false, 0, false);
+        check(!fired,
+              label + ": default-off later batch unchecked by design (narrowed claim)");
+    }
+    std::printf("multibatch: batches_run=2 canonical_later_batch_negative=fires "
+                "a1_later_batch_negative=fires default_off_later_batch=unchecked_by_design "
+                "fail_closed_stop=1\n");
+}
+
 static void run_role_row_suite(const std::string& dir, const std::string& split,
                                const std::string& label) {
     RowHooks h(dir, split);
@@ -959,6 +1110,7 @@ static void run_control_suite(const std::string& dir, const std::string& split,
     }
     check_pooled_positive_control(h.image.view, h.meta, label);
     check_a1_grammar_suite(h.image.view, h.meta, label);
+    check_multibatch_later_batch_negative(h.image.view, h.meta, label);
     std::printf("controls=%d off_on_identity=bit-identical pool_ok_all_zero=1\n",
                 control_count);
 }
