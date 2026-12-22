@@ -304,9 +304,20 @@ def validate_args(parser, args) -> None:
     if head_dim > 380:
         parser.error(f"head dim {head_dim} > 380 exceeds attn tile shared "
                      f"memory (remote model init check)")
-    if args.batch_size * args.n_heads > 65535:
-        parser.error(f"batch {args.batch_size} * n_heads {args.n_heads} exceeds "
-                     f"gridDim.z limit 65535 (remote model init check)")
+    # Remote gridDim.z parity (verified first-hand against src/model.cu):
+    # init() sets max_B_=32 and fails if 32*n_heads > 65535. This init runs
+    # for BOTH train and infer (single create_model()->init() path), so
+    # n_heads >= 2048 is rejected in both modes regardless of batch size.
+    if 32 * args.n_heads > 65535:
+        parser.error(f"32 * n_heads {args.n_heads} exceeds gridDim.z limit "
+                     f"65535 (remote model init check, train and infer)")
+    # forward()->ensure_capacity(B,T) grows max_B_ to max(32,B) and fails if
+    # max_B_*n_heads > 65535. infer.cpp is batch-1 only and never parses
+    # --batch-size, so the batch-dependent check applies to train only.
+    if not args.infer and max(32, args.batch_size) * args.n_heads > 65535:
+        parser.error(f"max(32, batch {args.batch_size}) * n_heads "
+                     f"{args.n_heads} exceeds gridDim.z limit 65535 "
+                     f"(remote ensure_capacity check)")
 
 
 def _preflight_fail(msg: str) -> None:
@@ -342,12 +353,28 @@ def _strict_int(value, field: str) -> int:
 
 
 def _get_int(root: dict, keys, name: str, required: bool, default: int) -> int:
-    for k in keys:
-        if k in root:
-            return _strict_int(root[k], f"meta.json {name}")
-    if required:
-        _preflight_fail(f"meta.json missing required field {name!r}")
-    return default
+    """Mirror common.h meta_detail::get_int (:336-366): root keys match the
+    alias list case-insensitively (to_lower on both sides); a second root key
+    matching any alias of this field is a duplicate-key error (the remote
+    check is pointer-based, so even a null first value counts); a missing
+    required field fails, optional fields fall back to the default; the value
+    is validated by _strict_int (NUM / integral / int32 mirror). The root
+    option_roles key stays exact-case via member() (option_roles.h:188-196),
+    as do the nested option_roles fields via required_member."""
+    aliases = {k.lower() for k in keys}
+    sentinel = object()
+    found = sentinel
+    for key, value in root.items():
+        if key.lower() in aliases:
+            if found is not sentinel:
+                _preflight_fail(f"meta.json duplicate key {name!r} "
+                                f"(case-insensitive alias match)")
+            found = value
+    if found is sentinel:
+        if required:
+            _preflight_fail(f"meta.json missing required field {name!r}")
+        return default
+    return _strict_int(found, f"meta.json {name}")
 
 
 def _reject_json_constant(name):
@@ -651,9 +678,13 @@ def load_and_validate_meta(data_dir: str) -> dict:
     # meta's option_roles to match it field-by-field (expect_same), exactly as
     # src/option_roles.h load_roles does.
     expected = derive_roles(vocab, k_max)
-    roles_value = meta.get("option_roles")
-    if roles_value is None:
-        # Pinned legacy path only (src/option_roles.h:576-584).
+    if "option_roles" not in meta:
+        # Pinned legacy path only (src/option_roles.h:576-584). Key absence is
+        # distinguished from an explicit JSON null: remote member()
+        # (option_roles.h:188-196) returns the null-valued key, so a present
+        # value routes to parse_roles, which fails non-objects with
+        # "option_roles must be an object" (:534). A present-but-null
+        # option_roles must NOT take this legacy path (reviewer-od corner D).
         if (vocab_sha != LEGACY_V162_VOCAB_SHA256
                 or expected["role_image_sha256"] != LEGACY_V162_ROLE_IMAGE_SHA256):
             _preflight_fail("missing option_roles and vocab is not the pinned "
@@ -664,7 +695,7 @@ def load_and_validate_meta(data_dir: str) -> dict:
         expected_fingerprint = actual["role_image_sha256"]
         legacy_pinned = True
     else:
-        actual = parse_roles(roles_value)
+        actual = parse_roles(meta["option_roles"])
         validate_roles(actual, vocab_size, k_max, sep_id, decide_id)
         for field in _ROLE_FIELDS:
             if actual[field] != expected[field]:

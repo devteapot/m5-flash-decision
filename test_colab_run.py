@@ -269,6 +269,51 @@ class TestH1LocalFailClosed(unittest.TestCase):
                 self.parser, make_args(infer=True, d_model=512, n_heads=1,
                                        time_budget=None))
 
+    # --- gridDim.z parity (reviewer-od 6cf780a review corner C) ---
+
+    def test_grid_dim_init_check_applies_to_both_modes(self):
+        # Remote init (src/model.cu): max_B_=32, fail if 32*H > 65535; the
+        # init path is shared by train and infer. Fail-open repro: train
+        # batch 16 x heads 2048 passed the old local check (16*2048=32768)
+        # but remote init fails (32*2048=65536) — a billable doomed run.
+        # Valid time_budget for train so only the gridDim check can fire.
+        for mode in (dict(infer=False, time_budget=3600.0),
+                     dict(infer=True, time_budget=None)):
+            with self.subTest(mode=mode):
+                with self.assertRaises(SystemExit):
+                    colab_run.validate_args(
+                        self.parser, make_args(d_model=4096, n_heads=2048,
+                                               **mode))
+
+    def test_grid_dim_init_boundary_accepted(self):
+        # 32*2047 = 65504 <= 65535: init OK; train batch 16 grows to
+        # max(32,16)=32 -> 32*2047 = 65504 OK. d_model 4094 = 2*2047
+        # (head_dim 2, even, <= 380; d_model <= 4096).
+        colab_run.validate_args(
+            self.parser, make_args(d_model=4094, n_heads=2047,
+                                   time_budget=3600.0))  # no raise
+
+    def test_grid_dim_train_grow_check(self):
+        # ensure_capacity grows max_B_ to max(32, batch_size); train
+        # batch 64 x heads 1024 -> 64*1024 = 65536 > 65535 remote exit(1).
+        # Init alone (32*1024) would pass, isolating the grow check.
+        with self.assertRaises(SystemExit):
+            colab_run.validate_args(
+                self.parser, make_args(d_model=2048, n_heads=1024,
+                                       batch_size=64, time_budget=3600.0))
+        # Boundary positive: batch 32 x heads 2047 -> max(32,32)*2047 OK.
+        colab_run.validate_args(
+            self.parser, make_args(d_model=4094, n_heads=2047, batch_size=32,
+                                   time_budget=3600.0))  # no raise
+
+    def test_grid_dim_infer_ignores_batch_size(self):
+        # infer.cpp is batch-1 and never parses --batch-size; the old local
+        # check falsely rejected infer --batch-size 4096 --n-heads 32
+        # (4096*32=131072) although remote infer only checks 32*32=1024.
+        colab_run.validate_args(
+            self.parser, make_args(infer=True, batch_size=4096, n_heads=32,
+                                   d_model=128, time_budget=None))  # no raise
+
     # --- require_local_data preflight ---
 
     def _fake_repo(self, root, splits=(), meta=True, vocab=True):
@@ -848,6 +893,174 @@ class TestH1LocalFailClosed(unittest.TestCase):
                          '"option_roles": %s}'
                          % (roles["sep_id"], roles["decide_id"], json.dumps(roles)))
             (data / "meta.json").write_text(meta_text)
+            with self.assertRaises(SystemExit):
+                colab_run.load_and_validate_meta(str(data))
+
+
+    # --- option_roles null vs absent (reviewer-od 525db48 review corner D) ---
+
+    def test_explicit_null_option_roles_rejected_not_legacy(self):
+        # Remote member() (option_roles.h:188-196) returns the null-valued key,
+        # so a present null routes to parse_roles, which fails non-objects
+        # (:534). Old local code used meta.get("option_roles") and conflated
+        # explicit null with absence: pinned-V162 meta with "option_roles":
+        # null was ACCEPTED as legacy_pinned (fail-open, demonstrated by
+        # reviewer-od with the compiled C++ harness: remote rc=1, local accept).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._legacy_meta_info(root)  # pinned vocab + roles-absent meta OK
+            data = root / "data"
+            meta = json.loads((data / "meta.json").read_text())
+            meta["option_roles"] = None  # explicit JSON null
+            (data / "meta.json").write_text(json.dumps(meta))
+            with self.assertRaises(SystemExit):
+                colab_run.load_and_validate_meta(str(data))
+
+    def test_absent_option_roles_legacy_path_preserved(self):
+        # Regression: true key absence still takes the pinned legacy path.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mi = self._legacy_meta_info(root)  # validates; no raise
+            self.assertTrue(mi["legacy_pinned"])
+
+    def test_non_object_option_roles_rejected_cleanly(self):
+        # Present-but-non-object values route to parse_roles' object check:
+        # clean SystemExit (no traceback), mirroring remote option_roles.h:534.
+        for bad in (None, [], "x", 7):
+            with self.subTest(bad=bad):
+                with tempfile.TemporaryDirectory() as tmp:
+                    root = Path(tmp)
+                    data = root / "data"
+                    data.mkdir()
+                    vocab = self._build_vocab(180, 8)
+                    (data / "vocab.json").write_text(json.dumps(vocab))
+                    roles = colab_run.derive_roles(vocab, 8)
+                    meta = {"vocab_size": 180, "max_seq_len": 256, "k_max": 8,
+                            "pad_id": 0, "sep_id": roles["sep_id"],
+                            "decide_id": roles["decide_id"],
+                            "option_roles": bad}
+                    (data / "meta.json").write_text(json.dumps(meta))
+                    with self.assertRaises(SystemExit):
+                        colab_run.load_and_validate_meta(str(data))
+
+
+    # --- case-insensitive root key aliases (reviewer-od 525db48 review corner E) ---
+
+    _GET_INT_FIELDS = {"vocab_size", "max_seq_len", "k_max", "num_train",
+                       "num_val", "cls_id", "sep_id", "decide_id", "pad_id",
+                       "unk_id", "cls_token", "sep_token", "decide_token",
+                       "pad_token", "unk_token", "cls", "sep", "decide",
+                       "pad", "unk"}
+
+    def _roles_present_meta(self, root, transform=None, extra=None,
+                            vocab_size=180, k_max=8):
+        """Valid roles-present meta; transform renames keys (applied only to
+        get_int-read fields unless the caller says otherwise); extra adds or
+        overrides entries."""
+        data = root / "data"
+        data.mkdir(parents=True, exist_ok=True)
+        vocab = self._build_vocab(vocab_size, k_max)
+        (data / "vocab.json").write_text(json.dumps(vocab))
+        roles = colab_run.derive_roles(vocab, k_max)
+        meta = {"vocab_size": vocab_size, "max_seq_len": 256, "k_max": k_max,
+                "pad_id": 0, "sep_id": roles["sep_id"],
+                "decide_id": roles["decide_id"], "option_roles": roles}
+        if extra:
+            meta.update(extra)
+        if transform:
+            meta = {transform(k) if k in self._GET_INT_FIELDS else k: v
+                    for k, v in meta.items()}
+        (data / "meta.json").write_text(json.dumps(meta))
+        return meta
+
+    def test_uppercase_get_int_keys_accepted(self):
+        # Remote get_int lowercases root keys (common.h:336-366): "VOCAB_SIZE"
+        # satisfies vocab_size. Old local exact-case _get_int falsely rejected
+        # (safe direction; reviewer-od demonstrated rc=0 on compiled C++).
+        # option_roles stays exact-case remotely (member :188-196), so only
+        # the get_int fields are uppercased here.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._roles_present_meta(root, transform=str.upper)
+            mi = colab_run.load_and_validate_meta(str(root / "data"))  # no raise
+            self.assertEqual(mi["vocab_size"], 180)
+            self.assertEqual(mi["sep_id"], 3)
+
+    def test_mixed_case_alias_accepted(self):
+        # "Sep_Token" lowercases to the sep_token alias of the sep_id field.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._roles_present_meta(
+                root, transform=lambda k: "Sep_Token" if k == "sep_id" else k)
+            mi = colab_run.load_and_validate_meta(str(root / "data"))  # no raise
+            self.assertEqual(mi["sep_id"], 3)
+
+    def test_case_variant_duplicate_key_rejected(self):
+        # Remote get_int throws on a second key lowercasing to a matched alias
+        # (pointer-based: even a null first value counts). Old local took the
+        # exact-case key silently and ignored the variant (fail-open pin).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._roles_present_meta(root, extra={"VOCAB_SIZE": 180})
+            with self.assertRaises(SystemExit):
+                colab_run.load_and_validate_meta(str(root / "data"))
+
+    def test_alias_duplicate_key_rejected(self):
+        # "sep_token" + "sep_id" are two aliases of the same field: remote
+        # throws duplicate 'sep_token'; old local returned the first alias.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._roles_present_meta(root, extra={"sep_token": 3})
+            with self.assertRaises(SystemExit):
+                colab_run.load_and_validate_meta(str(root / "data"))
+
+    def test_reviewer_od_case_variant_dup_repros(self):
+        # reviewer-od 14:35:48Z battery, exact repros (upgrades minor E to a
+        # fail-open facet): remote get_int throws "duplicate key 'sep_token'"
+        # / "'num_train'" on case-variant alias collisions; 525db48 local
+        # silently ignored the variant key (ACCEPT). Closed by the ci
+        # _get_int mirror (common.h:336-366).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._roles_present_meta(
+                root, transform=lambda k: "sep_token" if k == "sep_id" else k,
+                extra={"SEP_TOKEN": 4})
+            with self.assertRaises(SystemExit):
+                colab_run.load_and_validate_meta(str(root / "data"))
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._roles_present_meta(
+                root, extra={"num_train": 5000, "NUM_TRAIN": 6000})
+            with self.assertRaises(SystemExit):
+                colab_run.load_and_validate_meta(str(root / "data"))
+
+    def test_uppercase_optional_field_bad_value_rejected(self):
+        # "NUM_VAL": "abc" ci-matches num_val remotely and fails strict_int;
+        # old local never matched the uppercase key and silently defaulted
+        # (fail-open on malformed optional fields).
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            self._roles_present_meta(root, extra={"NUM_VAL": "abc"})
+            with self.assertRaises(SystemExit):
+                colab_run.load_and_validate_meta(str(root / "data"))
+
+    def test_uppercase_option_roles_still_exact_case(self):
+        # Remote member() is exact-case: "OPTION_ROLES" does NOT satisfy
+        # option_roles, so the meta takes the roles-absent legacy path and
+        # fails on a non-pinned vocab. Guards against over-mirroring the
+        # case-insensitive lookup onto option_roles.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / "data"
+            data.mkdir(parents=True, exist_ok=True)
+            vocab = self._build_vocab(180, 8)
+            (data / "vocab.json").write_text(json.dumps(vocab))
+            roles = colab_run.derive_roles(vocab, 8)
+            meta = {"vocab_size": 180, "max_seq_len": 256, "k_max": 8,
+                    "pad_id": 0, "sep_id": roles["sep_id"],
+                    "decide_id": roles["decide_id"],
+                    "OPTION_ROLES": roles}  # uppercased: exact-case miss
+            (data / "meta.json").write_text(json.dumps(meta))
             with self.assertRaises(SystemExit):
                 colab_run.load_and_validate_meta(str(data))
 
