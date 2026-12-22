@@ -325,3 +325,29 @@ reviewer message and was repeated by lead; both owned append-only here.
 No other discrepancy in the reviewer targeted check. No ruling change.
 
 ### IC-15 STATUS UPDATE (2026-12-22 00:28Z): promotion 14f1f34 REVERTED (revert commit e180fc4; lead decision under user autonomy grant 00:26Z - the 22:41Z/23:41Z holds were accidental widget Enter keystrokes per user). rig/main src restored to pre-promotion verified arch (model.cu blob 7170bb5 = phase-1 panel arch; checkpoint strict-load compatible again); tools/verify_gemA_detection.py removed with the revert. L153 screen verdict and all evidence records stand unchanged. Re-promotion of the a8eee29 readout requires reviewer confirmation-spec evidence (record 2a6cdd4) gathered on a candidate worktree first - not on main. Addenda above are historical record.
+
+## IC-16: checkpoint vocab identity and explicit eval-only datasets (2026-12-22)
+
+- `ModelConfig` now carries required `vocab_sha256`, propagated from
+  `MetaInfo` by `model_config_from_meta`; CUDA init rejects a missing or
+  malformed value. New checkpoint saves store the 64-hex identity
+  `SHA256("m5-checkpoint-identity-v1\n" || role_image_sha256 || "\n" ||
+  vocab_sha256)` in the existing 92-byte header, alongside parameter count and
+  payload size. Same-role/different-vocab loads fail closed.
+- Compatibility is deliberately narrow: role-only headers are accepted only
+  for the exact pinned V162 role+vocab identity, and headerless raw payloads
+  additionally require the explicit raw gate. Other role-only/expanded legacy
+  headers fail closed. Old binaries reject the new identity; no migration tool
+  is claimed. Pre-Gem4 checkpoints also require their pinned old runtime
+  because the Gem4 parameter layout/count differs.
+- `Dataset::load` gains an optional eval-only flag (default false). Standard
+  loads still require and validate target/outcome files. Explicit eval-only
+  loads require those files to be absent, take `k_max` from metadata, and
+  reject target/outcome access. `infer --eval-only` emits per-example predicted
+  argmax/probabilities only and omits NLL/accuracy; pinned external scorers
+  remain responsible for label-based metrics.
+- Regression evidence: same-role A/B vocab directories reject end-to-end through
+  `load_meta`; exact V162 legacy controls, raw-gate controls, malformed-header
+  controls, Gem4 parameter-count oracles, and four standard/eval-only dataset
+  cases pass in `evals/od-adapter/checkpoint_cpu_test.cpp` and
+  `test_expanded_infrastructure.py`.

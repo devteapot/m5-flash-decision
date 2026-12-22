@@ -2,7 +2,8 @@
 //
 // Loads data/meta.json and a trained checkpoint, runs batch-1 eval_probs over a
 // configurable number of examples from a split, and prints per-example
-// distributions plus aggregate soft-target NLL and argmax accuracy.
+// distributions plus aggregate soft-target NLL and argmax accuracy. Explicit
+// --eval-only mode emits predictions only when target/outcome files are absent.
 //
 // Interface contract: docs/implementation-spec.md (section 7) and src/model.h
 // (MODEL_INTERFACE_JEV_V2). Architecture defaults are the canonical
@@ -35,6 +36,7 @@ struct InferArgs {
     int num_examples = 16;  // 0 = run the whole split
     int seq_len = 0;        // 0 = use max_seq_len from meta.json
     bool strict_seq_len = false;  // opt-in: reject any runtime row truncation
+    bool eval_only = false;       // opt-in: predictions only; target/outcome absent
     int d_model = 128;      // canonical architecture defaults
     int n_heads = 4;
     int n_layers = 4;
@@ -55,6 +57,7 @@ void parse_args(int argc, char** argv, InferArgs& args) {
         else if (a == "--num-examples") args.num_examples = std::stoi(next());
         else if (a == "--seq-len") args.seq_len = std::stoi(next());
         else if (a == "--strict-seq-len") args.strict_seq_len = true;
+        else if (a == "--eval-only") args.eval_only = true;
         else if (a == "--d-model") args.d_model = std::stoi(next());
         else if (a == "--n-heads") args.n_heads = std::stoi(next());
         else if (a == "--n-layers") args.n_layers = std::stoi(next());
@@ -63,12 +66,13 @@ void parse_args(int argc, char** argv, InferArgs& args) {
         else if (a == "--help" || a == "-h") {
             std::printf(
                 "usage: infer [--data DIR] [--checkpoint PATH] [--split NAME]\n"
-                "             [--num-examples N] [--seq-len T] [--strict-seq-len] [--seed S]\n"
+                "             [--num-examples N] [--seq-len T] [--strict-seq-len] [--eval-only] [--seed S]\n"
                 "             [--d-model D] [--n-heads H] [--n-layers L] [--d-ff F]\n"
                 "defaults: --data data --checkpoint checkpoint.bin --split val\n"
                 "          --num-examples 16 (0 = whole split) --seq-len 0 (meta)\n"
                 "          --strict-seq-len rejects T above meta, row truncation,\n"
                 "          and missing final [DECIDE] before model init\n"
+                "          --eval-only requires target/outcome absent; predictions only\n"
                 "          canonical arch --d-model 128 --n-heads 4 --n-layers 4 --d-ff 512\n");
             std::exit(0);
         }
@@ -120,7 +124,7 @@ int main(int argc, char** argv) {
     // --- Dataset split (Jev-style format; validated by Dataset::load) ---
     Dataset data;
     try {
-        data.load(args.data_dir, args.split, meta.k_max);
+        data.load(args.data_dir, args.split, meta.k_max, args.eval_only);
         validate_dataset_meta_seq_len(data, meta);
     } catch (const std::exception& e) {
         std::fprintf(stderr, "data load error: %s\n", e.what());
@@ -130,6 +134,7 @@ int main(int argc, char** argv) {
     std::printf("loaded split '%s': %d examples, max_seq_len=%d k_max=%d\n",
                 args.split.c_str(), data.num_examples, data.max_seq_len,
                 data.k_max);
+    if (data.eval_only) std::printf("eval_only_mode: predictions_only\n");
 
     // --- Sequence length ---
     int T = args.seq_len > 0 ? std::min(args.seq_len, meta.max_seq_len)
@@ -200,8 +205,12 @@ int main(int argc, char** argv) {
 
     std::printf("running eval_probs on %d examples (batch-1, fixed order)...\n",
                 n_run);
-    std::printf("per-example: K / len / predicted argmax / target argmax / "
-                "sampled outcome / option probabilities (sorted desc)\n");
+    if (data.eval_only)
+        std::printf("per-example: K / len / predicted argmax / "
+                    "option probabilities (sorted desc; predictions only)\n");
+    else
+        std::printf("per-example: K / len / predicted argmax / target argmax / "
+                    "sampled outcome / option probabilities (sorted desc)\n");
 
     double nll_sum = 0.0;
     long correct = 0;
@@ -213,20 +222,24 @@ int main(int argc, char** argv) {
 
         int K = data.seq_k(i);
         const float* p = probs.data();
-        const float* t = data.seq_target(i);
+        const float* t = data.eval_only ? nullptr : data.seq_target(i);
 
-        // Metrics identical to train.cpp's accumulate_example (host-side,
-        // double accumulation, log clamp).
+        // Standard metrics match train.cpp (host-side double accumulation,
+        // log clamp). Eval-only mode computes predictions and no label metric.
         double nll = 0.0;
         int argmax_p = 0, argmax_t = 0;
         for (int k = 0; k < K; k++) {
-            double pk = std::max((double)p[k], kLogClamp);
-            nll -= (double)t[k] * std::log(pk);
+            if (!data.eval_only) {
+                double pk = std::max((double)p[k], kLogClamp);
+                nll -= (double)t[k] * std::log(pk);
+                if (k > 0 && t[k] > t[argmax_t]) argmax_t = k;
+            }
             if (k > 0 && p[k] > p[argmax_p]) argmax_p = k;
-            if (k > 0 && t[k] > t[argmax_t]) argmax_t = k;
         }
-        nll_sum += nll;
-        correct += (argmax_p == argmax_t) ? 1 : 0;
+        if (!data.eval_only) {
+            nll_sum += nll;
+            correct += (argmax_p == argmax_t) ? 1 : 0;
+        }
 
         // Option probabilities sorted by model probability, descending.
         std::vector<int> order((size_t)K);
@@ -234,8 +247,12 @@ int main(int argc, char** argv) {
         std::stable_sort(order.begin(), order.end(),
                          [&](int a, int b) { return p[a] > p[b]; });
 
-        std::printf("example %d: K=%d len=%d pred=%d target=%d outcome=%d probs=",
-                    i, K, len, argmax_p, argmax_t, data.seq_outcome(i));
+        if (data.eval_only)
+            std::printf("example %d: K=%d len=%d pred=%d probs=",
+                        i, K, len, argmax_p);
+        else
+            std::printf("example %d: K=%d len=%d pred=%d target=%d outcome=%d probs=",
+                        i, K, len, argmax_p, argmax_t, data.seq_outcome(i));
         for (int k = 0; k < K; k++)
             std::printf("%s%d:%.4f", k == 0 ? "" : " ", order[(size_t)k],
                         p[order[(size_t)k]]);
@@ -246,8 +263,12 @@ int main(int argc, char** argv) {
     std::printf("---\n");
     std::printf("infer_split:     %s\n", args.split.c_str());
     std::printf("infer_examples:  %d\n", n_run);
-    std::printf("infer_nll:       %.6f\n", nll_sum / n);
-    std::printf("infer_acc:       %.6f\n", (double)correct / n);
+    if (data.eval_only)
+        std::printf("infer_metrics: predictions_only (no target/outcome files)\n");
+    else {
+        std::printf("infer_nll:       %.6f\n", nll_sum / n);
+        std::printf("infer_acc:       %.6f\n", (double)correct / n);
+    }
     std::printf("checkpoint:      %s\n", args.checkpoint.c_str());
     std::printf("device:          %s\n", model->device_name().c_str());
 

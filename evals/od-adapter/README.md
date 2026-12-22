@@ -203,17 +203,19 @@ maps, and appended SSM parameters). The file size is `92 + 4 * num_params`
 bytes. New saves bind `SHA256("m5-checkpoint-identity-v1\\n" || role_image ||
 "\\n" || vocab_sha256)`, parameter count, and payload size. Same-size vocab
 content swaps with identical role tables now fail closed. Role-only headers
-are accepted only for the exact pinned V162/V180 role+vocab identities;
-headerless raw loads require the exact pinned V162 identity and explicit gate.
+are accepted only for the exact pinned V162 role+vocab identity; headerless
+raw loads require that same identity and an explicit gate.
 Pre-Gem4 checkpoints have different parameter counts and require their pinned
 old runtime; they do not load into the Gem4 layout. Historical checkpoint sizes
 below do not describe current checkpoints.
 
 Pod-data's expanded eval-only producer intentionally omits `target/outcome`
-files. The current C++ `Dataset::load` and infer metrics still require them, so
-real-OD C++ inference remains BLOCKED. The synthetic CPU tests cover the
-metadata, role-image, mask, and checkpoint codec contract only. They do not
-establish eval-only runtime compatibility or model quality.
+files. Explicit `infer --eval-only` now accepts that shape and emits predicted
+argmax/probabilities only; it omits NLL/accuracy and rejects any target/outcome
+files so dummy labels cannot become metrics. Standard dataset loads remain
+strict and unchanged. Real-OD quality metrics must come from the pinned local
+scorer, not from C++ eval-only output. CPU tests cover this contract, not model
+quality.
 
 ## Scope limits
 
@@ -223,9 +225,10 @@ current pod-data manifest records preserve-and-append sizes 34,280 from V162 and
 V=180. The canonical prep input is pod-data
 `4dfd288afce9f7a85c4e9616b9bfb20d15401894` with manifest SHA256
 `69d40f5f6f239e09c429441d6ba6019d5aabfe01b49c430d97b9246fa4d8699d`.
-Expanded execution needs the direct session scope. Training on OD rows remains
-prohibited; any real-NL training requires the separate licensed, OD-disjoint
-gates in `REAL-NL-TRAINING-PLAN.md`.
+The direct session GO permits local eval-only OD scoring and licensed,
+OD-disjoint external real-NL training under `REAL-NL-TRAINING-PLAN.md`'s
+direct-GO addendum. Training on OD rows and committing raw/converted datasets
+remain prohibited.
 
 V changes only the token embedding (`128 * V` parameters at the canonical width);
 T changes activation/attention cost, not parameter count. Large-V backward and

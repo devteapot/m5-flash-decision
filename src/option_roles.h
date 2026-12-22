@@ -26,10 +26,6 @@ static constexpr const char* kLegacyV162VocabSha256 =
     "6694770a6dc46ea67fb407b25598acbf9bf65e2e48755c7da209eda9d036ab9a";
 static constexpr const char* kLegacyV162RoleImageSha256 =
     "95b408ac11581e3bce3416ae2b1f02c5f29ce1d3ef87d9073e809e9bbd4066e4";
-static constexpr const char* kPinnedV180VocabSha256 =
-    "50ac3558ab206b32ce888828980cfb2cf04277d6d7212fe4c011b28a507677dc";
-static constexpr const char* kPinnedV180RoleImageSha256 =
-    "c37cc58c197fb514d0b9d0527e0c4a6afc3d0435327a984a56b36399ebadf03b";
 
 [[noreturn]] inline void fail(const std::string& message) {
     throw std::runtime_error("option_roles: " + message);
@@ -702,8 +698,8 @@ inline bool validate_sequence_spans(const OptionRoleView& roles,
 
 // ---------------------------------------------------------------------------
 // Checkpoint provenance. New checkpoints bind the exact role image AND the
-// exact vocab.json bytes. Role-only headers remain readable only for the two
-// explicitly pinned legacy identities; raw float-only loads are pinned-V162 only.
+// exact vocab.json bytes. Role-only headers remain readable only for the
+// explicitly pinned legacy V162 identity; raw float-only loads are also V162-only.
 // ---------------------------------------------------------------------------
 
 static constexpr std::array<uint8_t, 8> kCheckpointMagic =
@@ -760,12 +756,9 @@ inline std::string checkpoint_identity_sha256(const CheckpointContext& ctx) {
 }
 
 inline bool pinned_legacy_role_checkpoint(const CheckpointContext& ctx) {
-    return (ctx.vocab_size == 162 &&
-            ctx.vocab_sha256 == kLegacyV162VocabSha256 &&
-            ctx.role_image_sha256 == kLegacyV162RoleImageSha256) ||
-           (ctx.vocab_size == 180 &&
-            ctx.vocab_sha256 == kPinnedV180VocabSha256 &&
-            ctx.role_image_sha256 == kPinnedV180RoleImageSha256);
+    return ctx.vocab_size == 162 &&
+           ctx.vocab_sha256 == kLegacyV162VocabSha256 &&
+           ctx.role_image_sha256 == kLegacyV162RoleImageSha256;
 }
 
 inline bool pinned_v162_raw_checkpoint(const CheckpointContext& ctx) {

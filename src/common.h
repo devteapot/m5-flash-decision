@@ -101,6 +101,13 @@ inline std::vector<uint8_t> read_bytes(const std::string& path) {
     return data;
 }
 
+inline bool file_exists(const std::string& path) {
+    FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    std::fclose(f);
+    return true;
+}
+
 inline std::vector<int32_t> read_int32s(const std::string& path) {
     auto bytes = read_bytes(path);
     if (bytes.size() % 4 != 0)
@@ -437,25 +444,28 @@ struct Dataset {
     int num_examples = 0;
     int max_seq_len = 0;
     int k_max = 0;
+    bool eval_only = false;
     std::vector<uint16_t> tokens;   // [num_examples * max_seq_len]
     std::vector<int32_t> lens;      // [num_examples]
-    std::vector<float> targets;     // [num_examples * k_max]
+    std::vector<float> targets;     // standard mode: [num_examples * k_max]
     std::vector<int32_t> ks;        // [num_examples]
-    std::vector<int32_t> outcomes;  // [num_examples]
+    std::vector<int32_t> outcomes;  // standard mode: [num_examples]
 
-    // expected_k_max > 0 cross-checks the target file width against meta.json;
-    // expected_k_max == 0 derives k_max from the target file.
-    void load(const std::string& dir, const std::string& split, int expected_k_max = 0) {
+    // Standard mode (default) requires and validates target/outcome files.
+    // Explicit eval-only mode requires them to be absent, takes k_max from
+    // meta.json, and exposes tokens/lens/K for predictions-only inference.
+    void load(const std::string& dir, const std::string& split, int expected_k_max = 0,
+              bool eval_only_mode = false) {
         const std::string base = dir + "/" + split;
-        tokens = read_uint16s(base + "_tokens.bin");
-        lens = read_int32s(base + "_len.bin");
-        targets = read_float32s(base + "_target.bin");
-        ks = read_int32s(base + "_k.bin");
-        outcomes = read_int32s(base + "_outcome.bin");
-
         auto err = [&](const std::string& msg) {
             throw std::runtime_error("dataset '" + split + "': " + msg);
         };
+        eval_only = eval_only_mode;
+        tokens = read_uint16s(base + "_tokens.bin");
+        lens = read_int32s(base + "_len.bin");
+        if (!eval_only) targets = read_float32s(base + "_target.bin");
+        ks = read_int32s(base + "_k.bin");
+        if (!eval_only) outcomes = read_int32s(base + "_outcome.bin");
 
         num_examples = (int)lens.size();
         if (num_examples == 0) err("empty length file");
@@ -464,20 +474,29 @@ struct Dataset {
                 " not divisible by num_examples " + std::to_string(num_examples));
         max_seq_len = (int)(tokens.size() / (size_t)num_examples);
         if (max_seq_len < 1) err("derived max_seq_len < 1");
-
-        if (targets.size() % (size_t)num_examples != 0)
-            err("target file size not divisible by num_examples");
-        int derived_k_max = (int)(targets.size() / (size_t)num_examples);
-        if (expected_k_max > 0 && derived_k_max != expected_k_max)
-            err("target row width " + std::to_string(derived_k_max) +
-                " != meta.json k_max " + std::to_string(expected_k_max));
-        k_max = derived_k_max;
-        if (k_max < 1) err("derived k_max < 1");
         if ((int)ks.size() != num_examples) err("k file length mismatch");
-        if ((int)outcomes.size() != num_examples) err("outcome file length mismatch");
 
-        // Full validation pass (cheap: ~N * K_MAX floats) so format bugs in
-        // prepare.py fail loudly here instead of silently corrupting training.
+        const bool has_target = file_exists(base + "_target.bin");
+        const bool has_outcome = file_exists(base + "_outcome.bin");
+        if (eval_only) {
+            if (has_target || has_outcome)
+                err("eval-only split must omit target/outcome files; use standard load for scored data");
+            if (expected_k_max < 1) err("eval-only load requires meta.json k_max >= 1");
+            k_max = expected_k_max;
+        } else {
+            if (targets.size() % (size_t)num_examples != 0)
+                err("target file size not divisible by num_examples");
+            int derived_k_max = (int)(targets.size() / (size_t)num_examples);
+            if (expected_k_max > 0 && derived_k_max != expected_k_max)
+                err("target row width " + std::to_string(derived_k_max) +
+                    " != meta.json k_max " + std::to_string(expected_k_max));
+            k_max = derived_k_max;
+            if ((int)outcomes.size() != num_examples) err("outcome file length mismatch");
+        }
+        if (k_max < 1) err("derived k_max < 1");
+
+        // Full validation pass so format bugs fail loudly instead of silently
+        // corrupting training or predictions.
         for (int i = 0; i < num_examples; i++) {
             int len = lens[i];
             int K = ks[i];
@@ -487,6 +506,7 @@ struct Dataset {
             if (K < 1 || K > k_max)
                 err("example " + std::to_string(i) + ": K " + std::to_string(K) +
                     " out of range [1, " + std::to_string(k_max) + "]");
+            if (eval_only) continue;
             if (outcomes[i] < 0 || outcomes[i] >= K)
                 err("example " + std::to_string(i) + ": outcome " +
                     std::to_string(outcomes[i]) + " out of range [0, K=" +
@@ -509,10 +529,16 @@ struct Dataset {
     }
 
     const uint16_t* seq_tokens(int i) const { return &tokens[(size_t)i * max_seq_len]; }
-    const float* seq_target(int i) const { return &targets[(size_t)i * k_max]; }
+    const float* seq_target(int i) const {
+        if (eval_only) throw std::runtime_error("eval-only dataset has no targets");
+        return &targets[(size_t)i * k_max];
+    }
     int seq_len(int i) const { return lens[i]; }
     int seq_k(int i) const { return ks[i]; }
-    int seq_outcome(int i) const { return outcomes[i]; }
+    int seq_outcome(int i) const {
+        if (eval_only) throw std::runtime_error("eval-only dataset has no outcomes");
+        return outcomes[i];
+    }
 };
 
 // Host-only sequence-length pre-flight used by the runners and CPU tests.

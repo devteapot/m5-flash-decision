@@ -489,6 +489,7 @@ class TestSeqLenCpp(unittest.TestCase):
         cls.option_binary = cls.build / "option_roles_cpu_test"
         cls.checkpoint_binary = cls.build / "checkpoint_cpu_test"
         cls.infer_binary = cls.build / "infer_strict_test"
+        cls.infer_eval_binary = cls.build / "infer_eval_only_test"
         cls.train_binary = cls.build / "train_strict_test"
         for source, output in ((SEQ_HARNESS, cls.seq_binary),
                                (OPTION_HARNESS, cls.option_binary),
@@ -509,6 +510,34 @@ class TestSeqLenCpp(unittest.TestCase):
         result = subprocess.run(
             [shutil.which("g++"), "-std=c++17", "-Wall", "-Wextra", "-Werror",
              "-I", str(REPO), str(driver), "-o", str(cls.infer_binary)],
+            capture_output=True, text=True, timeout=180)
+        if result.returncode != 0:
+            raise RuntimeError(result.stdout + result.stderr)
+        eval_driver = cls.build / "infer_eval_driver.cpp"
+        eval_driver.write_text(r'''#include "src/infer.cpp"
+class FakeModel final : public Model {
+public:
+    void init(const ModelConfig& cfg, uint64_t) override { config = cfg; num_params = 0; }
+    BatchResult train_batch(const uint16_t*, const int32_t*, const int32_t*,
+                            const float*, int, int) override { return {}; }
+    void eval_probs(const uint16_t*, const int32_t*, const int32_t* ks,
+                    int batch, int, float* out) override {
+        for (int b = 0; b < batch; b++)
+            for (int k = 0; k < config.k_max; k++)
+                out[b * config.k_max + k] = k < ks[b] ? 1.0f / ks[b] : 0.0f;
+    }
+    void zero_grad() override {}
+    void step(float) override {}
+    void save(const std::string&) const override {}
+    void load(const std::string&) override {}
+    std::string device_name() const override { return "cpu-stub"; }
+    float peak_memory_mb() const override { return 0.0f; }
+};
+Model* create_model() { return new FakeModel(); }
+''')
+        result = subprocess.run(
+            [shutil.which("g++"), "-std=c++17", "-Wall", "-Wextra", "-Werror",
+             "-I", str(REPO), str(eval_driver), "-o", str(cls.infer_eval_binary)],
             capture_output=True, text=True, timeout=180)
         if result.returncode != 0:
             raise RuntimeError(result.stdout + result.stderr)
@@ -621,6 +650,79 @@ class TestSeqLenCpp(unittest.TestCase):
         self.assertIn("mask_words=3", result.stdout)
         self.assertIn(roles["role_image_sha256"], result.stdout)
         self.assertIn(vocab_sha256, result.stdout)
+
+    def test_checkpoint_cross_vocab_load_meta_rejection(self):
+        def make_dir(name: str, change_filler: bool):
+            vocab = {token: index for index, token in enumerate(SPECIAL_TOKENS)}
+            for token in ("option", ":", *(str(k) for k in range(1, 9))):
+                vocab[token] = len(vocab)
+            for token_id in range(len(vocab), 130):
+                if token_id in {63, 64, 118, 119}:
+                    token = str(token_id)
+                elif change_filler and token_id == 100:
+                    token = "changed-filler-100"
+                else:
+                    token = f"filler{token_id}"
+                vocab[token] = token_id
+            roles = build_option_roles(vocab)
+            meta = build_metadata({"max_seq_len": 64}, vocab, roles=roles)
+            out = self.root / name
+            out.mkdir()
+            vocab_bytes = format_module._vocab_json_bytes(vocab)
+            (out / "vocab.json").write_bytes(vocab_bytes)
+            (out / "meta.json").write_text(json.dumps(meta, indent=2))
+            return roles, hashlib.sha256(vocab_bytes).hexdigest()
+
+        roles_a, sha_a = make_dir("checkpoint-a", False)
+        roles_b, sha_b = make_dir("checkpoint-b", True)
+        self.assertEqual(roles_a["role_image_sha256"], roles_b["role_image_sha256"])
+        self.assertNotEqual(sha_a, sha_b)
+        result = self.run_binary(
+            self.checkpoint_binary, "cross", self.root / "checkpoint-a",
+            self.root / "checkpoint-b")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("vocab_sha_differs=1 role_image_matches=1", result.stdout)
+        self.assertIn("cross_vocab_decode_accepted=0", result.stdout)
+        self.assertIn("CROSS_VOCAB_REJECTED", result.stdout)
+
+    def test_eval_only_infer_contract(self):
+        unlabeled = self.copy_fixture("eval-only-unlabeled")
+        (unlabeled / "val_target.bin").unlink()
+        (unlabeled / "val_outcome.bin").unlink()
+
+        predictions = self.run_binary(
+            self.infer_eval_binary, "--data", unlabeled, "--checkpoint", "unused",
+            "--split", "val", "--num-examples", 1, "--eval-only")
+        self.assertEqual(predictions.returncode, 0, predictions.stdout + predictions.stderr)
+        self.assertIn("eval_only_mode: predictions_only", predictions.stdout)
+        self.assertIn("infer_metrics: predictions_only", predictions.stdout)
+        self.assertIn("pred=", predictions.stdout)
+        self.assertNotIn("infer_nll:", predictions.stdout)
+        self.assertNotIn("infer_acc:", predictions.stdout)
+        self.assertNotIn("target=", predictions.stdout)
+        self.assertNotIn("outcome=", predictions.stdout)
+
+        missing_standard = self.run_binary(
+            self.infer_eval_binary, "--data", unlabeled, "--checkpoint", "unused",
+            "--split", "val", "--num-examples", 1)
+        self.assertEqual(missing_standard.returncode, 1)
+        self.assertIn("data load error:", missing_standard.stderr)
+        self.assertIn("val_target.bin", missing_standard.stderr)
+
+        labeled_eval_only = self.run_binary(
+            self.infer_eval_binary, "--data", self.fixture, "--checkpoint", "unused",
+            "--split", "val", "--num-examples", 1, "--eval-only")
+        self.assertEqual(labeled_eval_only.returncode, 1)
+        self.assertIn("eval-only split must omit target/outcome files", labeled_eval_only.stderr)
+
+        standard = self.run_binary(
+            self.infer_eval_binary, "--data", self.fixture, "--checkpoint", "unused",
+            "--split", "val", "--num-examples", 1)
+        self.assertEqual(standard.returncode, 0, standard.stdout + standard.stderr)
+        self.assertIn("infer_nll:", standard.stdout)
+        self.assertIn("infer_acc:", standard.stdout)
+        self.assertIn("target=", standard.stdout)
+        self.assertIn("outcome=", standard.stdout)
 
     def test_strict_overlong_and_missing_decide_fail_before_model(self):
         result = self.run_binary(

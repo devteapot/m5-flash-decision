@@ -86,12 +86,6 @@ void self_test() {
     check(std::string(roles::kLegacyV162RoleImageSha256) ==
               "95b408ac11581e3bce3416ae2b1f02c5f29ce1d3ef87d9073e809e9bbd4066e4",
           "pinned V162 role-image SHA256 constant");
-    check(std::string(roles::kPinnedV180VocabSha256) ==
-              "50ac3558ab206b32ce888828980cfb2cf04277d6d7212fe4c011b28a507677dc",
-          "pinned V180 vocab SHA256 constant");
-    check(std::string(roles::kPinnedV180RoleImageSha256) ==
-              "c37cc58c197fb514d0b9d0527e0c4a6afc3d0435327a984a56b36399ebadf03b",
-          "pinned V180 role-image SHA256 constant");
     check(canonical_num_params(162) == 941440ULL, "canonical Gem4 V162 num_params");
     check(canonical_num_params(180) == 943744ULL, "canonical Gem4 V180 num_params");
     check(canonical_num_params(34282) == 5308800ULL, "canonical Gem4 V34282 num_params");
@@ -202,18 +196,17 @@ void self_test() {
     expect_throw([&] { (void)roles::decode_checkpoint(role_only162, wrong_size162); },
                  "role-only pin requires exact vocab size");
 
-    const auto pinned180 = make_context(180, payload.size(),
-                                        roles::kPinnedV180RoleImageSha256,
-                                        roles::kPinnedV180VocabSha256);
+    const std::string v180_role =
+        "c37cc58c197fb514d0b9d0527e0c4a6afc3d0435327a984a56b36399ebadf03b";
+    const std::string v180_vocab =
+        "50ac3558ab206b32ce888828980cfb2cf04277d6d7212fe4c011b28a507677dc";
+    const auto pinned180 = make_context(180, payload.size(), v180_role, v180_vocab);
     const auto encoded180 = roles::encode_checkpoint(pinned180, payload.data(), sizeof(payload));
-    const auto role_only180 = with_header_fingerprint(
-        encoded180, roles::kPinnedV180RoleImageSha256);
-    check(roles::decode_checkpoint(role_only180, pinned180).legacy_role_only,
-          "exact pinned V180 role-only header accepted and labeled");
-    auto cross180 = pinned180;
-    cross180.vocab_sha256 = std::string(64, 'c');
-    expect_throw([&] { (void)roles::decode_checkpoint(role_only180, cross180); },
-                 "V180 role-only header rejected under cross-vocab identity");
+    check(!roles::decode_checkpoint(encoded180, pinned180).legacy_role_only,
+          "new V180 identity checkpoint round-trip is not legacy");
+    const auto role_only180 = with_header_fingerprint(encoded180, v180_role);
+    expect_throw([&] { (void)roles::decode_checkpoint(role_only180, pinned180); },
+                 "V180 role-only header rejected; legacy compatibility is V162-only");
     auto nonpinned = ctx;
     const auto nonpinned_role_only = with_header_fingerprint(encoded, role);
     expect_throw([&] { (void)roles::decode_checkpoint(nonpinned_role_only, nonpinned); },
@@ -325,6 +318,37 @@ int expanded_contract(const std::string& dir, const std::string& expected_finger
     return failures == 0 ? 0 : 1;
 }
 
+int cross_vocab_contract(const std::string& dir_a, const std::string& dir_b) {
+    const MetaInfo a = load_meta(dir_a);
+    const MetaInfo b = load_meta(dir_b);
+    const ModelConfig cfg_a = model_config_from_meta(a);
+    const ModelConfig cfg_b = model_config_from_meta(b);
+    const uint64_t num_params_a = (uint64_t)param_init::compute_layout(cfg_a).num_params;
+    const uint64_t num_params_b = (uint64_t)param_init::compute_layout(cfg_b).num_params;
+    const bool compatible = a.vocab_size == b.vocab_size &&
+        a.option_roles.role_image_sha256 == b.option_roles.role_image_sha256 &&
+        a.vocab_sha256 != b.vocab_sha256 && num_params_a == num_params_b;
+    check(compatible,
+          "A/B load_meta precondition: same role/size/count, different vocab bytes");
+    if (!compatible) return 1;
+
+    std::vector<float> params((size_t)num_params_a, 0.25f);
+    const size_t payload_bytes = roles::checked_checkpoint_payload_size(num_params_a);
+    const auto ctx_a = checkpoint_context_from_meta(a, num_params_a);
+    const auto ctx_b = checkpoint_context_from_meta(b, num_params_b);
+    const auto encoded = roles::encode_checkpoint(ctx_a, params.data(), payload_bytes);
+    const auto control = roles::decode_checkpoint(encoded, ctx_a);
+    check(control.size == payload_bytes &&
+              std::memcmp(control.data, params.data(), payload_bytes) == 0,
+          "A/A checkpoint control accepted");
+    expect_throw([&] { (void)roles::decode_checkpoint(encoded, ctx_b); },
+                 "A checkpoint encoded under A rejected end-to-end under B");
+    std::cout << "cross_vocab: vocab_sha_differs=1 role_image_matches=1 num_params="
+              << num_params_a << " cross_vocab_decode_accepted=0\n";
+    std::cout << "CROSS_VOCAB_REJECTED\n";
+    return failures == 0 ? 0 : 1;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -335,8 +359,11 @@ int main(int argc, char** argv) {
         }
         if (argc == 5 && std::string(argv[1]) == "expanded")
             return expanded_contract(argv[2], argv[3], argv[4]);
+        if (argc == 4 && std::string(argv[1]) == "cross")
+            return cross_vocab_contract(argv[2], argv[3]);
         std::cerr << "usage: checkpoint_cpu_test self-test | "
-                     "expanded DIR EXPECTED_ROLE_SHA256 EXPECTED_VOCAB_FILE_SHA256\n";
+                     "expanded DIR EXPECTED_ROLE_SHA256 EXPECTED_VOCAB_FILE_SHA256 | "
+                     "cross DIR_A DIR_B\n";
         return 2;
     } catch (const std::exception& e) {
         std::cerr << "checkpoint test error: " << e.what() << "\n";

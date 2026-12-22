@@ -1,8 +1,31 @@
 # Licensed, OD-disjoint real-NL training plan
 
-**Status: PLAN ONLY.** This document does not authorize external downloads,
-training, a Gate-C probe, or publication. No external training data was downloaded
-and no OD row was used for training. OpenDecisions remains eval-only.
+## Direct-GO addendum (2026-12-22)
+
+The user directly authorized permissive external real-NL training now; no
+separate training-GO wait remains. This addendum supersedes the historical
+PLAN ONLY status and stage gates below, but not their safety constraints.
+Lead execution requires exact reviewed code/data hashes and:
+
+- pinned `jgeuter/DecisionBank` commit
+  `fbeee67758966fe78bfb008b28fc771924c0bc71`, with exact `source_license`
+  labels only: `apache-2.0`, `mit`, `cc0-1.0`, `cc-by-4.0`, `cc-by-3.0`;
+- zero OD overlap in the strengthened audit, with every quarantined or
+  insufficient-evidence row excluded rather than waived; related components
+  and groups stay disjoint across train/validation;
+- an external-only training vocab (never OD-derived V34282), initial K<=8 and
+  T=1024 subset, and an actual-shape smoke before scale; Colab is preferred
+  for training and real-NL work receives queue priority over synthetic controls.
+
+Never train on OD rows. Never commit or publish raw OD, raw external data, or
+converted datasets; aggregate code/manifests only. Local eval-only OD scoring
+with the pinned scorer remains allowed. No quality, promotion, or release claim
+follows without same-provider evaluation and reviewer disposition.
+
+**Historical status (superseded by the addendum above): PLAN ONLY.** This document
+originally did not authorize external downloads, training, a Gate-C probe, or
+publication. No external training data had been downloaded and no OD row was
+used for training. OpenDecisions remains eval-only.
 
 ## 1. Verdict and scope
 
@@ -61,24 +84,26 @@ readout width fits this census; larger K requires a separate design review.
 At the canonical width:
 
 ```text
-num_params = 1,051,008 + 128 * V
+num_params = 920,704 + 128 * V                  # canonical Gem4 L=4 layout
 checkpoint_payload_bytes = 4 * num_params       # float32
-checkpoint_file_bytes = 92 + checkpoint_payload_bytes  # current role-aware header
+checkpoint_file_bytes = 92 + checkpoint_payload_bytes
 ```
 
-- V changes only `tok_emb [V, 128]`. The encoder body, final norm, readout, and
-  both shared mu/tau maps do not depend on V. At the canonical width this gives
-  1,071,744 params for V162 and 1,074,048 for V180.
+- V changes only `tok_emb [V, 128]`. The encoder body, final norm, readout,
+  shared mu/tau maps, and appended Gem4 SSM parameters do not depend on V.
+  Canonical Gem4 counts are 941,440 for V162 and 943,744 for V180. Pre-Gem4
+  checkpoints require their pinned old runtime because the layout/count differs.
 - T changes RoPE range, activation storage, and attention cost, not parameter
   count. There is no learned position-embedding table.
 - `role_image_sha256` binds the vocab-derived role tables and `vocab_size`.
   Expanded V also changes the embedding payload shape. An old V162/V180
   checkpoint therefore does **not** load into an expanded-vocab model.
-- Open provenance issue: the current 92-byte checkpoint header binds the role
-  fingerprint, parameter count, and payload size, but not `MetaInfo.vocab_sha256`.
-  Same-size vocab content swaps with identical role tables are not yet rejected
-  by the checkpoint codec. Expanded execution remains blocked pending contract
-  review; the CPU tests do not claim this gap is cured.
+- New checkpoints bind `SHA256("m5-checkpoint-identity-v1\\n" || role_image ||
+  "\\n" || vocab_sha256)`, parameter count, and payload size. Same-role
+  cross-vocab swaps fail closed, including end-to-end A/B `load_meta` tests.
+  Role-only headers are accepted only for the exact pinned V162 identity;
+  headerless raw loads require that identity and an explicit gate. Other
+  legacy/expanded role-only headers fail closed; no migration tool is claimed.
 - The default training path is a newly initialized, explicitly seeded checkpoint.
   Any embedding/body migration from an incumbent checkpoint needs a separate
   reviewed migration tool and provenance record; no migration is implemented or
@@ -174,7 +199,9 @@ production.
 
 ## 8. Training stages after approval
 
-Each stage needs its own explicit GO and preregistered comparison. Same-provider
+The stages below are the original plan. The direct-GO addendum removes the
+separate training-GO wait but not the contract, disjointness, actual-shape,
+or same-provider evidence requirements. Each comparison remains preregistered. Same-provider
 A/B pairs are required; cross-provider quality comparisons are not confirmatory.
 
 1. **Contract stage:** synthetic/CPU formatter, role, boundary, tamper, and strict
@@ -193,6 +220,9 @@ A/B pairs are required; cross-provider quality comparisons are not confirmatory.
 Proposed step counts are planning parameters, not authorization or a schedule.
 
 ## 9. Ordered acceptance gates
+
+Historical checklist; the direct-GO addendum is the current authorization and
+records the exact source allowlist. Unchecked items are not evidence of completion.
 
 - [ ] Exact external source and per-item training licenses approved.
 - [ ] Synthetic infrastructure tests and independent code review pass.

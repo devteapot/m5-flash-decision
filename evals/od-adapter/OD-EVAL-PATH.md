@@ -1,14 +1,14 @@
 # OD Eval-Only Path — Preparation Document (Wave 2 Task 2)
 
-> **Current addendum (2026-12-22, lead 13:18:34Z):** canonical prep input is
+> **Current addendum (2026-12-22 direct GO):** local eval-only OD scoring and
+> licensed, OD-disjoint external real-NL training are authorized under
+> `REAL-NL-TRAINING-PLAN.md`'s direct-GO addendum. OD training and raw/generated-data
+> commits or publication remain prohibited. The historical canonical prep input is
 > pod-data `4dfd288afce9f7a85c4e9616b9bfb20d15401894`; manifest SHA256 is
 > `69d40f5f6f239e09c429441d6ba6019d5aabfe01b49c430d97b9246fa4d8699d`.
-> Scope is local-eval preparation and code/tests only. Expanded execution needs
-> the direct session scope; OD training and raw/generated-data commits or
-> publication remain prohibited. P1 keeps the state prefix; verbatim roles use
-> exact option spans and existing per-vocab IDs. See `README.md` and
-> `REAL-NL-TRAINING-PLAN.md`. Gate-B/Gate-C and any training GO remain separate.
-> Historical preparation notes follow.
+> P1 keeps the state prefix; verbatim roles use exact option spans and existing
+> per-vocab IDs. Actual-shape smoke and same-provider evidence still precede any
+> quality or promotion claim. Historical preparation notes follow.
 
 **Status**: PREPARED — no OD processing performed. License table from metadata
 and vocab design from aggregate measurements only. Actual OD dataset use and
@@ -53,16 +53,18 @@ Measured on pinned OD cache (2,352 rows, aggregate-only, reviewer-2 GO'd):
 | 16,384 | 0.0281 | 12.59 MB | — |
 | **34,273** | **0.0** | **21.75 MB** | **Full coverage** |
 
-Checkpoint-size entries are rounded payload estimates; current role-aware files
-add a 92-byte header.
+Checkpoint-size entries above are historical rounded payload estimates. Current
+Gem4 files add a 92-byte header and bind role+vocab identity.
 
-**Model architecture facts** (pod-model confirmed, GATE-B-GAPS.md §2):
-- V enters ONLY via tok_emb [V, 128]; the V-agnostic body is 1,051,008 params
-- num_params = 1,051,008 + 128·V (includes final norm, readout, and both shared mu/tau maps)
-- Checkpoint payload = 4 bytes/param (float32); the current role-aware file adds a 92-byte header
-- T enters via activation memory/attention window, not parameter count
-- T=1024: ~1.07 GB attention buffers (fits T4 16 GB), but 16× FLOPs on
-  full-attention layers — **T=1024 training NOT cleared** (Gate-C probe required)
+**Current model architecture facts** (canonical Gem4 L=4):
+- V enters ONLY via tok_emb [V, 128]; the V-agnostic body is 920,704 params,
+  including final norm, readout, shared mu/tau maps, and appended SSM parameters.
+- num_params = 920,704 + 128·V; payload = 4 bytes/param (float32).
+- New checkpoints bind domain-separated role+vocab identity, parameter count,
+  and payload size. Role-only compatibility is exact pinned V162 only.
+- T enters via activation memory/attention window, not parameter count.
+  T=512/T=1024 inference probes passed, but **T=1024 training is not cleared**
+  until an actual-shape training smoke measures step time, VRAM, and determinism.
 
 **Sequence length**: T=1024 + P1 state-truncation covers 100% of OD rows
 (0 infeasible, 1.7% truncated) — measured in od-measure/results.json.
@@ -86,17 +88,18 @@ OD item (JSONL)
 - test_e2e.py: full pipeline integration ✓ (55/55 tests)
 - Real-model e2e: VERIFIED with V=180 synthetic items ✓ (WIN #5)
 
-**Gap**: model checkpoint with V=34,273 vocab. Requires:
-1. Vocab expansion (build V=34,273 vocab from OD metadata — license-gated)
-2. Training on OD-compatible data (license-gated — OD is eval-only, so
-   training data must come from permissive sources or synthetic data with
-   expanded vocab)
-3. Gate-C probe (T=1024 timing/VRAM — lead approval required)
+**Current execution contract**:
+1. `infer --eval-only` accepts token/len/K files with target/outcome absent and
+   emits predictions only; standard labeled loads remain strict.
+2. Real-OD labels stay in the pinned local scorer; C++ eval-only output carries
+   no NLL/accuracy claim. No OD row is used for training.
+3. A new external-trained checkpoint and actual-shape smoke are required before
+   quality claims; OD-derived vocabularies remain eval-only, never training vocabs.
 
-## 4. What's Needed from User (Wave 2 Task 3)
+## 4. Historical user decision (superseded by the direct-GO addendum)
 
-**Vocab word for OD scoring**: The user is being asked whether to approve
-vocab expansion for OD eval scoring. The proposal:
+**Historical vocab proposal**: The user was originally asked whether to approve
+vocab expansion for OD eval scoring. The proposal was:
 
 - Build V=34,273 vocab from OD metadata (token frequency analysis — already
   measured in od-measure, aggregate-only)
@@ -105,9 +108,9 @@ vocab expansion for OD eval scoring. The proposal:
 - Eval-only use: inference + aggregate scoring, no training on OD data
 - No OD data processing until user approves
 
-**Decision needed**: approve vocab expansion design + Gate-C probe for
-T=1024 timing, so the eval-only OD path can be activated when the user
-is ready.
+**Historical decision request**: approve vocab expansion design + Gate-C probe
+for T=1024 timing. The later direct GO supersedes this wait; safety constraints
+and the OD-training/raw-data bans remain active.
 
 ---
 
