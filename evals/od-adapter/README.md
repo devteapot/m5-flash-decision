@@ -11,10 +11,10 @@ training, converted-dataset publication, or vocabulary expansion.
 3. `adapter.py` maps position probabilities to the labels expected by `score.py`.
 4. The official `score.py` computes aggregate metrics.
 
-`format.py` writes `tokens.bin`, `len.bin`, `k.bin`, `target.bin`,
-`outcome.bin`, `meta.json`, and, when applicable, `vocab.json`. This adapter fixes
-K_MAX=8. The adapter maps option positions to the labels used by the official
-scorer.
+`format.py` writes `{split}_tokens.bin`, `{split}_len.bin`, `{split}_k.bin`,
+`{split}_target.bin`, `{split}_outcome.bin`, `meta.json`, and, when applicable,
+`vocab.json`. This adapter fixes K_MAX=8. The adapter maps option positions to
+the labels used by the official scorer.
 
 ## Mapping conventions
 
@@ -111,10 +111,11 @@ checks. Historical checkpoint sizes below do not describe current checkpoints.
 
 ## Scope limits
 
-Full OpenDecisions natural-language coverage needs V>=34,273 according to
-`od-measure/results.json`. Current synthetic checkpoints use V=162 or V=180.
-Vocabulary expansion and training on OpenDecisions-compatible data remain
-license-gated.
+Full OpenDecisions natural-language coverage needs V >= 34,273. The derivation in
+`evals/od-measure/README.md` adds 5 special tokens to the 34,268 unique tokens
+recorded in `evals/od-measure/results.json`. Current synthetic checkpoints use
+V=162 or V=180. Vocabulary expansion and training on OpenDecisions-compatible
+data remain license-gated.
 
 ## Tests
 
