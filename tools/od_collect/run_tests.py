@@ -407,29 +407,39 @@ def check_prefix_attacks(suite, fixture_factory, run_case, result_rel, dest_rel)
         finally:
             fx.cleanup()
 
-    # Positive control: the byte-exact real production URL as the very first
-    # bytes of the log (start-of-string boundary) must still be accepted
-    # end-to-end; guards the start-or-whitespace semantics against a
-    # whitespace-only lookbehind regression rejecting string-start URLs.
-    fx = fixture_factory(f'{suite}-prefix-start-positive')
-    try:
-        clean_real = f'https://modal.com/apps/carlid-dev/main/{REAL_APP_ID}'
-        clean_syn = f'https://modal.com/apps/carlid-dev/main/{APP_ID}'
+    # Positive controls (od-review-4 superseding verdict SHA964f4c80010d):
+    # the byte-exact real production URL must be accepted end-to-end both at
+    # string start and at mid-log line start (immediately after a newline).
+    # Together with the pre-existing per-suite exact-real-URL tests (URL
+    # after a space) this pins the start-or-whitespace left boundary against
+    # a whitespace-only lookbehind regression.
+    clean_real = f'https://modal.com/apps/carlid-dev/main/{REAL_APP_ID}'
+    clean_syn = f'https://modal.com/apps/carlid-dev/main/{APP_ID}'
 
-        def mut(log, fx):
-            assert clean_syn in log
-            return clean_real + '\n' + log.replace(clean_syn, '')
+    def _pos_string_start(log, fx):
+        assert clean_syn in log
+        return clean_real + '\n' + log.replace(clean_syn, '')
 
-        proc = run_case(fx, mut)
-        res_path = fx.root / result_rel
-        res = json.loads(res_path.read_text()) if res_path.is_file() else {}
-        ok = (proc.returncode == 0 and res.get('verdict') == 'PASS'
-              and res.get('modal_app_id') == REAL_APP_ID
-              and (fx.root / dest_rel).is_file())
-        check(f'{suite}: exact real URL at string start still PASS', ok,
-              (proc.stdout.strip() + proc.stderr.strip())[:300])
-    finally:
-        fx.cleanup()
+    def _pos_line_start(log, fx):
+        assert clean_syn in log and '✓ Created objects.\n' in log
+        return (log.replace('✓ Created objects.\n',
+                            '✓ Created objects.\n' + clean_real + '\n')
+                .replace(clean_syn, ''))
+
+    for where, mut in (('string start', _pos_string_start),
+                       ('line start', _pos_line_start)):
+        fx = fixture_factory(f'{suite}-prefix-{where.replace(" ", "-")}-positive')
+        try:
+            proc = run_case(fx, mut)
+            res_path = fx.root / result_rel
+            res = json.loads(res_path.read_text()) if res_path.is_file() else {}
+            ok = (proc.returncode == 0 and res.get('verdict') == 'PASS'
+                  and res.get('modal_app_id') == REAL_APP_ID
+                  and (fx.root / dest_rel).is_file())
+            check(f'{suite}: exact real URL at {where} still PASS', ok,
+                  (proc.stdout.strip() + proc.stderr.strip())[:300])
+        finally:
+            fx.cleanup()
 
 
 def test_modal_fail_closed():
