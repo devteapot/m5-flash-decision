@@ -905,6 +905,33 @@ class TestOptionRoleCppConsumer(unittest.TestCase):
         self.assertIn("vocab=180", loaded.stdout)
         self.assertIn(V180_ROLE_SHA, loaded.stdout)
 
+    def test_synthetic_v180_generator_output_is_role_complete_compatible(self):
+        """synthetic_v180.py items must pass the role-complete contract.
+
+        Regression: the generator's pre-SEP state prose used 'option N has ...'
+        phrasing, which format.py --emit-option-roles and the C++ span validator
+        (validate_sequence_spans) both reject fail-closed as option-header
+        candidates — making the approved synthetic V180 real-model benchmark
+        unrunnable on current main (legacy output also fails C++ load_meta).
+        State prose now uses 'choice N has ...', so no header candidate exists
+        and every row keeps the ordinary A1 [DECIDE] fallback readout.
+        """
+        import synthetic_v180
+        items = synthetic_v180.generate_items(num_per_type=2)
+        self.assertEqual(len(items), 6)
+        stats = synthetic_v180.verify_v180_compatible(items)
+        self.assertGreaterEqual(stats["coverage"], 0.97)
+        self.assertEqual(stats["oov_tokens"], ["false", "true"])
+        out = self.make_fixture("v180-gen", items=items,
+                                vocab=PHASE1_GEN.build_vocab())
+        loaded = self.run_harness("load", out)
+        self.assertIn("vocab=180", loaded.stdout)
+        self.assertIn(V180_ROLE_SHA, loaded.stdout)
+        spans = self.run_harness("expect-spans-accept", out, "val")
+        self.assertIn("rejected=0", spans.stdout)
+        self.assertIn("headers=0", spans.stdout)
+        self.assertIn(f"zero_header_rows={len(items)}", spans.stdout)
+
     def test_unicode_digit_is_nonnumeric_in_python_and_cpp(self):
         item = make_synthetic_item("choice", "unicode-digit")
         item["state"] = "unicode ١"

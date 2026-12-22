@@ -55,6 +55,14 @@ Role-complete mode emits the metadata required by the merged C++ loader:
 		--emit-option-roles
 ```
 
+On current main this is the only format mode the C++ loader accepts: legacy
+default output fails `load_meta` (missing `sep_token`/`option_roles`, and no
+`vocab.json` when `--vocab` is supplied). The synthetic V=180 benchmark items
+(`synthetic_v180.py`) use `choice N has ...` state prose, so they pass the
+role-complete guard and the C++ span validator with zero pre-SEP headers;
+every row keeps the ordinary A1 `[DECIDE]` fallback readout — the same readout
+path the historical real-model e2e benchmark exercised.
+
 Use `--vocab vocab.json` to supply an existing vocabulary. Legacy default mode
 reads it with `json.load` and does not write `vocab.json`. Role-complete mode
 validates the supplied vocabulary, appends missing role tokens without remapping
@@ -125,13 +133,14 @@ Run all adapter tests:
 	python3 -m unittest discover -s evals/od-adapter -p 'test_*.py' -v
 ```
 
-The suite discovers 72 tests. Without the licensed cache, 64 tests pass and 8
-cache-dependent tests skip. With the explicitly licensed pinned cache, all 72
+The suite discovers 73 tests. Without the licensed cache, 65 tests pass and 8
+cache-dependent tests skip. With the explicitly licensed pinned cache, all 73
 tests pass with zero skips.
 
-- `test_format.py` has 42 tests for tokenization, A1 layout, binary output,
+- `test_format.py` has 43 tests for tokenization, A1 layout, binary output,
   vocabulary handling, legacy byte preservation, role metadata, fail-closed
-  validation, and the C++ consumer contract.
+  validation, the C++ consumer contract, and synthetic_v180.py role-complete
+  compatibility.
 - `test_adapter.py` has 22 tests for noul, choice, and score mappings, error
   handling, and licensed-data conventions.
 - `test_e2e.py` has 8 end-to-end tests with synthetic items and a deterministic

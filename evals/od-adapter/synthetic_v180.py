@@ -3,19 +3,28 @@
 evals/od-adapter/synthetic_v180.py — generate V=180-compatible synthetic OD-schema items.
 
 Creates synthetic OpenDecisions-schema items whose text content uses ONLY tokens
-from the phase-1 V=180 vocab (frozen m5-p1-ref/data/vocab.json). This enables
-real-model inference without OD data (zero license exposure).
+from the phase-1 V=180 vocab (frozen panel vocab, built repo-locally from
+tasks/phase1/gen.py — byte-identical to the historical m5-p1-ref/data/vocab.json).
+This enables real-model inference without OD data (zero license exposure).
 
 V=180 vocab coverage:
   - Numbers: 0-99 (single + double digit tokens)
   - Attribute names: quality, cost, safety, speed, size, power, reliability, etc.
   - Function words: the, with, is, has, not, one, which, per, best, highest
-  - Domain terms: option, options, select, choose, decision, task
+  - Domain terms: option, options, choice, choose, select, decision, task
   - Punctuation: + , - . : = ?
 
 NOT in vocab (map to [UNK]): true, false, yes, no, and, a, an, to, of, for, in, on, at.
 For noul items, the "true:"/"false:" option prefixes map to [UNK] — acceptable
 for pipeline testing (the model sees [UNK] at those positions).
+
+Role-complete compatibility: pre-SEP state prose says "choice N has ...", never
+"option N ...". The word "option" followed by a number or colon pre-SEP is an
+option-header candidate that format.py --emit-option-roles and the C++ span
+validator (src/option_roles.h validate_sequence_spans) both reject fail-closed.
+With "choice N" phrasing no header candidate exists, so every row keeps the
+ordinary A1 [DECIDE] fallback readout — the same readout path the historical
+real-model e2e benchmark (commit c92fc43) exercised.
 
 Usage:
   python3 evals/od-adapter/synthetic_v180.py --out items.jsonl --num-per-type 10
@@ -24,12 +33,30 @@ Usage:
 from __future__ import annotations
 
 import argparse
+import importlib.util
 import json
 import sys
 from pathlib import Path
 
-# V=180 vocab path (frozen panel data)
-V180_VOCAB_PATH = Path("/home/carlid/dev/m5-p1-ref/data/vocab.json")
+
+def _phase1_gen_module():
+    """Load the repo-local phase-1 generator (source of the frozen V=180 vocab)."""
+    path = Path(__file__).resolve().parents[2] / "tasks" / "phase1" / "gen.py"
+    spec = importlib.util.spec_from_file_location("_synthetic_v180_phase1_gen", path)
+    if spec is None or spec.loader is None:
+        raise ImportError(f"cannot load phase-1 generator from {path}")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def default_v180_vocab() -> dict[str, int]:
+    """Frozen V=180 vocab from the repo-local phase-1 generator contract.
+
+    Verified byte-identical to the historical m5-p1-ref/data/vocab.json; building
+    it from tasks/phase1/gen.py removes the machine-local absolute-path dependency.
+    """
+    return _phase1_gen_module().build_vocab()
 
 # Attribute names available in V=180 vocab
 ATTRIBUTES = ["quality", "cost", "safety", "speed", "size", "power",
@@ -48,7 +75,7 @@ def _val(v: int) -> str:
 def make_choice_item(idx: int) -> dict:
     """Create a V=180-compatible choice item.
 
-    State: 'option 1 has quality 0.X cost 0.Y . option 2 has quality 0.Z cost 0.W .'
+    State: 'choice 1 has quality 0.X cost 0.Y . choice 2 has quality 0.Z cost 0.W .'
     Instructions: 'which option is best'
     Criteria: {'1': 'quality 0.X cost 0.Y', '2': 'quality 0.Z cost 0.W'}
     """
@@ -60,8 +87,8 @@ def make_choice_item(idx: int) -> dict:
     attr = ATTRIBUTES[idx % len(ATTRIBUTES)]
     attr2 = ATTRIBUTES[(idx + 3) % len(ATTRIBUTES)]
 
-    state = (f"option 1 has {attr} {_val(q1)} {attr2} {_val(c1)} . "
-             f"option 2 has {attr} {_val(q2)} {attr2} {_val(c2)} .")
+    state = (f"choice 1 has {attr} {_val(q1)} {attr2} {_val(c1)} . "
+             f"choice 2 has {attr} {_val(q2)} {attr2} {_val(c2)} .")
     crit1 = f"{attr} {_val(q1)} {attr2} {_val(c1)}"
     crit2 = f"{attr} {_val(q2)} {attr2} {_val(c2)}"
 
@@ -85,7 +112,7 @@ def make_choice_item(idx: int) -> dict:
 def make_score_item(idx: int) -> dict:
     """Create a V=180-compatible score item.
 
-    State: 'option 1 has quality 0.X'
+    State: 'choice 1 has quality 0.X'
     Instructions: 'select the quality standard'
     Criteria: ['quality 0.A', 'quality 0.B', 'quality 0.C'] (3 levels)
     """
@@ -96,7 +123,7 @@ def make_score_item(idx: int) -> dict:
     mid = q
     high = min(99, q + 30)
 
-    state = f"option 1 has {attr} {_val(q)} ."
+    state = f"choice 1 has {attr} {_val(q)} ."
     criteria = [
         f"{attr} {_val(low)}",
         f"{attr} {_val(mid)}",
@@ -125,14 +152,18 @@ def make_noul_item(idx: int) -> dict:
     Note: 'true'/'false' prefix tokens map to [UNK] (not in V=180 vocab).
     The rest of the text uses only V=180 tokens.
 
-    State: 'option 1 has safety 0.X'
+    State: 'choice 1 has safety 0.X'
     Instructions: 'is option 1 the best'
     Criteria: {'true': 'option 1 is best', 'false': 'option 1 is not best'}
+
+    The instructions/criteria prose sits after the first SEP in the A1 layout,
+    where neither the format.py opt-in guard nor the C++ span validator scans
+    (both stop at the first SEP), so it cannot activate option-header roles.
     """
     q = 50 + (idx * 7) % 50
     attr = ATTRIBUTES[idx % len(ATTRIBUTES)]
 
-    state = f"option 1 has {attr} {_val(q)} ."
+    state = f"choice 1 has {attr} {_val(q)} ."
     # The criteria descriptions use only V=180 tokens.
     # The 'true:'/'false:' prefixes (added by options()) map to [UNK].
     crit_true = f"option 1 is best"
@@ -165,10 +196,14 @@ def generate_items(num_per_type: int = 10) -> list[dict]:
     return items
 
 
-def verify_v180_compatible(items: list[dict], vocab_path: Path = V180_VOCAB_PATH) -> dict:
-    """Verify all item text tokens are in the V=180 vocab. Returns coverage stats."""
-    with open(vocab_path) as f:
-        vocab = set(json.load(f).keys())
+def verify_v180_compatible(items: list[dict], vocab: dict[str, int] | None = None) -> dict:
+    """Verify all item text tokens are in the V=180 vocab. Returns coverage stats.
+
+    Defaults to the repo-local phase-1 generator vocab (see default_v180_vocab).
+    """
+    if vocab is None:
+        vocab = default_v180_vocab()
+    vocab_tokens = set(vocab.keys())
 
     import re
     TOKEN_RE = re.compile(r"[a-z0-9]+|[^\sa-z0-9]")
@@ -181,7 +216,7 @@ def verify_v180_compatible(items: list[dict], vocab_path: Path = V180_VOCAB_PATH
         nonlocal total_tokens
         for tok in TOKEN_RE.findall(text.lower()):
             total_tokens += 1
-            if tok not in vocab:
+            if tok not in vocab_tokens:
                 oov_tokens.add(tok)
                 oov_counts[tok] = oov_counts.get(tok, 0) + 1
 
@@ -206,6 +241,8 @@ def main() -> int:
     parser.add_argument("--out", required=True, help="output JSONL path")
     parser.add_argument("--num-per-type", type=int, default=10)
     parser.add_argument("--verify", action="store_true", help="verify V=180 compatibility")
+    parser.add_argument("--vocab", help="optional vocab.json override for --verify "
+                                        "(default: repo-local phase-1 generator vocab)")
     args = parser.parse_args()
 
     items = generate_items(args.num_per_type)
@@ -217,7 +254,11 @@ def main() -> int:
     print(f"wrote {len(items)} items to {args.out}", file=sys.stderr)
 
     if args.verify:
-        stats = verify_v180_compatible(items)
+        vocab = None
+        if args.vocab:
+            with open(args.vocab) as f:
+                vocab = json.load(f)
+        stats = verify_v180_compatible(items, vocab)
         print(f"V=180 coverage: {stats['coverage']:.4f} "
               f"({stats['total_tokens']} tokens, {stats['oov_unique']} unique OOV)",
               file=sys.stderr)
