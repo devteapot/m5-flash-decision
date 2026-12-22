@@ -211,12 +211,12 @@ class UnifiedConverterTests(unittest.TestCase):
     def test_score_verbatim_no_double_prefix(self):
         """Issue 3: score descriptions already have 'id:' prefix — used as-is."""
         row = make_db_row("r1", "state", "q",
-                          {"-3": "-3: response 1 is much better",
+                          {"-3": "-3: synthetic response 7f3c9e2a",
                            "0": "0: about equal"},
                           "mit", qtype="score")
         c = db.convert_row(row)
         # No double prefix: "-3: -3: ..." would be wrong
-        self.assertEqual(c["option_lines"][0], "-3: response 1 is much better")
+        self.assertEqual(c["option_lines"][0], "-3: synthetic response 7f3c9e2a")
         self.assertEqual(c["option_lines"][1], "0: about equal")
         self.assertNotIn("-3: -3:", c["option_lines"][0])
 
@@ -344,9 +344,9 @@ class UnifiedConverterTests(unittest.TestCase):
         """Lead addendum: 56,669 options already start 'id: ' — prefix exactly once."""
         # Score option with existing prefix — should NOT get double prefix
         row = make_db_row("r1", "state", "q",
-                          {"-3": "-3: response 1 is much better"}, "mit", qtype="score")
+                          {"-3": "-3: synthetic response 7f3c9e2a"}, "mit", qtype="score")
         c = db.convert_row(row)
-        self.assertEqual(c["option_lines"][0], "-3: response 1 is much better")
+        self.assertEqual(c["option_lines"][0], "-3: synthetic response 7f3c9e2a")
         self.assertNotIn("-3: -3:", c["option_lines"][0])
 
         # Choice option where desc already starts with "id: "
