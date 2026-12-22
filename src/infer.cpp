@@ -39,8 +39,9 @@ struct InferArgs {
     bool eval_only = false;       // opt-in: predictions only; target/outcome absent
     // Infer-only opt-in (od-review-2 ruling 2026-12-22): allow the device
     // detect+fallback path to handle rows whose pre-SEP prose trips the host
-    // span guard, ONLY for the pinned one-row recovery splits
-    // (odrec_rg_a/odrec_rg_b). Default off; any other split hard-exits.
+    // span guard, ONLY for pinned one-row recovery splits in the original
+    // (odrec_rg_*) and Arm2 (odarm2_rg_*) layouts. Default off; any other
+    // split hard-exits.
     // Pool-state enforcement is mode-aware (od-role-a1): canonical a1_pool=0
     // hard-requires pool_ok=0 per row; a1_pool=1 allows the complete-A1-
     // grammar pooled readout and keeps the fail-closed [DECIDE] fallback.
@@ -87,8 +88,8 @@ void parse_args(int argc, char** argv, InferArgs& args) {
                 "          --strict-seq-len rejects T above meta, row truncation,\n"
                 "          and missing final [DECIDE] before model init\n"
                 "          --eval-only requires target/outcome absent; predictions only\n"
-                "          --role-row-fallback infer-only opt-in for the pinned one-row\n"
-                "          recovery splits odrec_rg_a/odrec_rg_b only; skips just the host\n"
+                "          --role-row-fallback infer-only opt-in for allowlisted one-row\n"
+                "          recovery splits (odrec_rg_* and odarm2_rg_*); skips just the host\n"
                 "          span-guard header exit; canonical mode hard-requires device\n"
                 "          pool_ok=0 per row, --a1-pool mode allows the A1-grammar pooled\n"
                 "          readout (pool_ok=1) and allows a fallback row (pool_ok=0) only\n"
@@ -159,7 +160,7 @@ int main(int argc, char** argv) {
     if (data.eval_only) std::printf("eval_only_mode: predictions_only\n");
 
     // --- Role-row fallback opt-in enforcement (od-review-2 ruling) ---
-    // Condition 2: honored ONLY for the two pinned one-row recovery splits;
+    // Condition 2: honored ONLY for allowlisted one-row recovery splits;
     // flag + any other split exits 1. The one-row requirement preserves the
     // one-row-run isolation so the first-batch eval_pool_ok marker IS the
     // row (condition 4). CudaModel::validate_inputs re-checks the allowlist
@@ -167,8 +168,8 @@ int main(int argc, char** argv) {
     if (args.role_row_fallback) {
         if (!role_row_fallback_split_allowed(args.split)) {
             std::fprintf(stderr,
-                         "data error: %s is honored only for the pinned one-row "
-                         "recovery splits odrec_rg_a/odrec_rg_b; got split '%s'\n",
+                         "data error: %s is honored only for allowlisted one-row "
+                         "recovery splits (odrec_rg_* and odarm2_rg_*); got split '%s'\n",
                          kRoleRowFallbackFlag, args.split.c_str());
             return 1;
         }

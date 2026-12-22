@@ -391,11 +391,13 @@ class A1ModeAwareTest(unittest.TestCase):
         self.assertIn('role_row_fallback_split_allowed', model_cu)
         self.assertIn('is infer-only; train hard-rejects it', model_cu)
 
-    def test_allowlist_not_expanded(self):
+    def test_allowlist_exact_four_splits(self):
         model_h = (REPO / 'src' / 'model.h').read_text()
-        self.assertIn('return split == "odrec_rg_a" || split == "odrec_rg_b";',
-                      model_h)
+        for split in ('odrec_rg_a', 'odrec_rg_b', 'odarm2_rg_a', 'odarm2_rg_b'):
+            self.assertIn(f'split == "{split}"', model_h)
         self.assertNotIn('odrec_rg_c', model_h)
+        self.assertNotIn('odarm2_rg_c', model_h)
+        self.assertNotIn('split == "odarm2"', model_h)
 
     def test_default_off_bit_identical_source(self):
         """Default-off config defaults unchanged (bit-identity by construction)."""
@@ -678,7 +680,7 @@ class CliEnforcementTest(unittest.TestCase):
         r = self.run_infer('--data', str(self.fix), '--split', 'odrec',
                            '--num-examples', '0', FLAG)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn('odrec_rg_a/odrec_rg_b', r.stderr)
+        self.assertIn('odrec_rg_* and odarm2_rg_*', r.stderr)
         self.assertNotIn('STUB_CREATE_MODEL_REACHED', r.stdout)
 
     def test_flag_rejected_on_multirow_allowlisted_split(self):

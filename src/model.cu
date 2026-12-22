@@ -2093,15 +2093,15 @@ public:
     // Host-side input validation (cheap: O(B*T) for the token scan).
     void validate_inputs(const uint16_t* tokens, const int32_t* lens,
                          const int32_t* ks, int B, int T) {
-        // od-review-2 ruling condition 2: the opt-in is honored only for the
-        // pinned one-row recovery splits; flag + any other split exits here,
+        // od-review-2 ruling condition 2: the opt-in is honored only for
+        // allowlisted one-row recovery splits; flag + any other split exits here,
         // before any launch, even if every row would pass the span guard.
         const bool role_row_opt_in = config.role_row_fallback != 0;
         if (role_row_opt_in &&
             !role_row_fallback_split_allowed(config.role_row_split)) {
             std::fprintf(stderr,
                          "model error: %s opt-in requires an allowlisted one-row "
-                         "recovery split (odrec_rg_a/odrec_rg_b); got split '%s'\n",
+                         "recovery split (odrec_rg_* or odarm2_rg_*); got split '%s'\n",
                          kRoleRowFallbackFlag, config.role_row_split.c_str());
             std::exit(1);
         }

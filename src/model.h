@@ -13,14 +13,16 @@
 inline constexpr int kOptionPoolMaxK = 16;
 
 // od-review-2 (2026-12-22) design ruling, condition 2: the infer-only
-// role-row runtime fallback opt-in is honored ONLY for the two pinned
-// one-row recovery splits below. The flag combined with any other split
-// name hard-exits (enforced in infer.cpp and again in
-// CudaModel::validate_inputs). Single source of truth for the allowlist;
-// runners and collectors must not duplicate it.
+// role-row runtime fallback opt-in is honored ONLY for pinned one-row
+// recovery splits in the original (odrec_rg_*) and Arm2 (odarm2_rg_*)
+// layouts. The flag combined with any other split name hard-exits
+// (enforced in infer.cpp and again in CudaModel::validate_inputs).
+// Single source of truth for the allowlist; runners and collectors must
+// not duplicate it.
 inline constexpr const char* kRoleRowFallbackFlag = "--role-row-fallback";
 inline bool role_row_fallback_split_allowed(const std::string& split) {
-    return split == "odrec_rg_a" || split == "odrec_rg_b";
+    return split == "odrec_rg_a" || split == "odrec_rg_b" ||
+           split == "odarm2_rg_a" || split == "odarm2_rg_b";
 }
 
 struct ModelConfig {

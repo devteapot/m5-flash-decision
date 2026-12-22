@@ -434,8 +434,11 @@ struct RowHooks {
 static void check_allowlist_predicate() {
     check(role_row_fallback_split_allowed("odrec_rg_a"), "allowlist odrec_rg_a");
     check(role_row_fallback_split_allowed("odrec_rg_b"), "allowlist odrec_rg_b");
-    for (const char* bad : {"odrec", "val", "train", "", "odrec_rg_c",
-                            "ODREC_RG_A", "odrec_rg_a ", " odrec_rg_a"}) {
+    check(role_row_fallback_split_allowed("odarm2_rg_a"), "allowlist odarm2_rg_a");
+    check(role_row_fallback_split_allowed("odarm2_rg_b"), "allowlist odarm2_rg_b");
+    for (const char* bad : {"odrec", "odarm2", "val", "train", "", "odrec_rg_c",
+                            "odarm2_rg_c", "ODREC_RG_A", "ODARM2_RG_A",
+                            "odrec_rg_a ", " odrec_rg_a", "odarm2_rg_a ", " odarm2_rg_a"}) {
         check(!role_row_fallback_split_allowed(bad),
               std::string("allowlist rejects '") + bad + "'");
     }

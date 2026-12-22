@@ -402,11 +402,13 @@ class ModeAwareEnforcementTest(unittest.TestCase):
                       model_cu)
         self.assertIn('eval_batch_pool_ok=%d/%d', model_cu)
 
-    def test_allowlist_not_expanded(self):
+    def test_allowlist_exact_four_splits(self):
         model_h = (REPO / 'src' / 'model.h').read_text()
-        self.assertIn('return split == "odrec_rg_a" || split == "odrec_rg_b";',
-                      model_h)
+        for split in ('odrec_rg_a', 'odrec_rg_b', 'odarm2_rg_a', 'odarm2_rg_b'):
+            self.assertIn(f'split == "{split}"', model_h)
         self.assertNotIn('odrec_rg_c', model_h)
+        self.assertNotIn('odarm2_rg_c', model_h)
+        self.assertNotIn('split == "odarm2"', model_h)
 
     def test_training_use_stays_rejected(self):
         model_cu = (REPO / 'src' / 'model.cu').read_text()
