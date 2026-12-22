@@ -344,6 +344,32 @@ def test_modal_pass_and_idempotent():
         fx.cleanup()
 
 
+REAL_APP_ID = 'ap-E6b1AmsGmjvQNBe6RJOBx0'  # exact id from the real bfd3fc6a production log
+
+
+def test_modal_exact_real_url():
+    """Exact real-URL synthetic case (review request): the fixture log carries
+    the byte-exact production URL form https://modal.com/apps/carlid-dev/main/
+    ap-E6b1AmsGmjvQNBe6RJOBx0 (two path segments, real app id) and the
+    collector must extract that id and PASS end-to-end."""
+    fx = Fixture('modal-realurl')
+    try:
+        fx.write_p0(log_mut=lambda log, fx: log.replace(APP_ID, REAL_APP_ID))
+        log_text = (fx.pool / 'logs' / f'{JOB_P0}.log').read_text()
+        assert f'https://modal.com/apps/carlid-dev/main/{REAL_APP_ID}' in log_text
+        pins = fx.pins_json(checkpoint_sha256=fx.ckpt_sha)
+        p = run_collector(MODAL_COLLECTOR, *modal_argv(fx, pins))
+        res_path = fx.root / 'logs/lead-o1-p0-repeat-collection-result.json'
+        res = json.loads(res_path.read_text()) if res_path.is_file() else {}
+        ok = (p.returncode == 0 and res.get('verdict') == 'PASS'
+              and res.get('modal_app_id') == REAL_APP_ID
+              and res.get('modal_image_ids') == [IMAGE_ID])
+        check('modal: exact real-URL case (carlid-dev/main/ap-...) PASS', ok,
+              (p.stdout.strip() + p.stderr.strip())[:300])
+    finally:
+        fx.cleanup()
+
+
 def test_modal_fail_closed():
     result_rel = 'logs/lead-o1-p0-repeat-collection-result.json'
 
@@ -398,11 +424,29 @@ def test_modal_fail_closed():
              extra_assert=lambda: True)
     run_case('modal query failure', 'modal_query_nonzero_exit',
              env={'MODAL_STUB_MODE': 'fail'})
-    run_case('non-unique app id', 'app_id_not_unique',
+    run_case('non-unique app id', 'app_id_count_not_one',
              write_kwargs={'log_mut': lambda log, fx: log.replace(
                  '✓ Created objects.\n',
                  '✓ Created objects.\n'
                  '✓ Initialized. View run at https://modal.com/apps/carlid-dev/main/ap-OTHERAPP999\n')})
+    # fail-closed on malformed app-URL segment counts / id prefix (review fix:
+    # regex must accept ONLY the exact real two-segment form
+    # https://modal.com/apps/<workspace>/<env>/ap-<id>)
+    run_case('app URL one segment', 'app_id_count_not_one',
+             write_kwargs={'log_mut': lambda log, fx: log.replace(
+                 'https://modal.com/apps/carlid-dev/main/',
+                 'https://modal.com/apps/main/')})
+    run_case('app URL zero segments', 'app_id_count_not_one',
+             write_kwargs={'log_mut': lambda log, fx: log.replace(
+                 'https://modal.com/apps/carlid-dev/main/',
+                 'https://modal.com/apps/')})
+    run_case('app URL three segments', 'app_id_count_not_one',
+             write_kwargs={'log_mut': lambda log, fx: log.replace(
+                 'https://modal.com/apps/carlid-dev/main/',
+                 'https://modal.com/apps/carlid-dev/main/extra/')})
+    run_case('app URL wrong id prefix', 'app_id_count_not_one',
+             write_kwargs={'log_mut': lambda log, fx: log.replace(
+                 '/main/ap-', '/main/xx-')})
     run_case('inconsistent local marker', 'local_marker_mismatch',
              write_kwargs={'log_mut': lambda log, fx: log.replace(
                  f'local  size={CKPT_SIZE} sha256={fx.ckpt_sha}',
@@ -476,7 +520,9 @@ def test_colab_pass_and_idempotent():
                   and order.get('verify_ok_line') < order.get('retained_line')
                   and order.get('retained_line') < order.get('stopping_session_line')
                   and res.get('raw_content_included') is False
-                  and res.get('eval_submission_performed') is False)
+                  and res.get('eval_submission_performed') is False
+                  and res.get('session_stop_evidence', {}).get('scope') == 'log-only'
+                  and res.get('session_stop_evidence', {}).get('server_side_confirmed') is False)
             check(f'colab {arm}: PASS happy path (modes, SHAs, order, result)', ok,
                   (p1.stdout.strip() + p1.stderr.strip())[:300])
 
@@ -604,6 +650,7 @@ def test_colab_fail_closed():
 
 def main():
     test_modal_pass_and_idempotent()
+    test_modal_exact_real_url()
     test_modal_fail_closed()
     test_colab_pass_and_idempotent()
     test_colab_fail_closed()

@@ -13,6 +13,16 @@ checkpoints/ 0700) and writes an aggregate-only result JSON (mode 0600) with
 done/log SHAs. Any mismatch, missing evidence, or unparseable input -> FAIL,
 exit 1. Idempotent, aggregate-only, no eval submission, no raw content.
 
+Session-stop evidence scope (LOG-ONLY, documented per review): colab_run.py
+prints `stopping session '<name>'...` (colab_run.py:410) immediately BEFORE
+issuing `run_colab(auth, ["stop", "-s", session])` (colab_run.py:411); the stop
+command's return code is not checked and its output is not logged (real pool
+logs end at the marker line). This collector therefore verifies only that the
+marker exists exactly once, names `pool-<job>`, and sits after the retained
+marker in log order. It does NOT independently confirm server-side session
+termination; no live Colab API query is performed (aggregate-only, no real
+access). Server-side confirmation is out of scope for this collector.
+
 Test hooks (used only by the synthetic test suite, recorded in the result):
   --root/--pool   redirect the rig root and pool directories
   --pins-json     override builtin pins from a JSON file (pins_source recorded)
@@ -301,6 +311,16 @@ def main(argv):
         'checkpoint_chain_sha256': collected['chain_sha256'],
         'checkpoint': collected['checkpoint'],
         'log_order': collected['order'],
+        'session_stop_evidence': {
+            'scope': 'log-only',
+            'detail': ("stopping-session marker verified exactly once, named "
+                       "pool-<job>, ordered after the retained marker; "
+                       "colab_run.py:410-411 prints the marker before issuing "
+                       "the stop command and does not check its return code, "
+                       "so server-side session termination is NOT independently "
+                       "confirmed by this collector"),
+            'server_side_confirmed': False,
+        },
         'raw_content_included': False,
         'eval_submission_performed': False,
     }
