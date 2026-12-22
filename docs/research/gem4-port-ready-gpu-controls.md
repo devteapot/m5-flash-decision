@@ -44,9 +44,13 @@ two-stage reduction; CPU math evidence: tools/verify_ssm_sim.py [4]/[4b]).
 
 P1 (V180 phase1, 12k train) and P2 (V180 phase2, 24k train), 38400 steps,
 seed 42, modal T4, time-budget 10800, arms A=@49c7ed2 vs B=@ported-sha, data
-byte-verified per arm worktree (existing V180 data dirs: P1 12k =
-/home/carlid/dev/m5-rig/wt/pod-model/data; P2 24k =
-/home/carlid/dev/m5-rig/wt/lead-gem4-readout-p2/data):
+byte-verified per arm worktree. Staged per lead directive (sources never
+edited; P2 arm A live): this worktree carries byte-identical copies
+`data-p1/` (meta 37250fefccbb8b6f, from wt/lead-gem4-build-b572021/data) and
+`data-p2/` (meta bfeb6a97f8e87af0, from wt/lead-gem4-readout-p2/data); both
+re-validated with the shipping C++ span validator (0 bad / 16,000 and 32,000
+examples, role sha c37cc58c197f). At submit time point the arm worktree's
+`data` link at the matching copy (e.g. `ln -sfn data-p1 data` for a P1 arm):
 
 ```bash
 python3 /home/carlid/dev/m5-flash-decision/pool/pool.py submit \

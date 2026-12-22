@@ -1,5 +1,7 @@
 build/
 data/
+data-p1/
+data-p2/
 checkpoint.bin
 results.tsv
 run.log
