@@ -182,7 +182,7 @@ def pack_tarball(dest, data_dir, checkpoint):
     return count
 
 
-def main():
+def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--data-dir", required=True,
                    help="synthetic/local dataset dir packed at arcname data/ (no raw OD)")
@@ -201,7 +201,7 @@ def main():
     p.add_argument("--keep-session", action="store_true")
     p.add_argument("--dry-run", action="store_true",
                    help="print plan + tarball listing; create no session")
-    args = p.parse_args()
+    args = p.parse_args(argv)
 
     if not SPLIT_RE.fullmatch(args.split or ""):
         p.error(f"--split {args.split!r} outside [A-Za-z0-9_.-] (interpolated into remote bash -c)")

@@ -206,6 +206,18 @@ def build_parser() -> argparse.ArgumentParser:
                         help="colab CLI auth provider (default: adc)")
     parser.add_argument("--exec-timeout", type=float, default=3600.0,
                         help="Local timeout (s) for the remote exec call")
+    # --- v2 inference delegation args (used only with --infer) ---
+    parser.add_argument("--infer", action="store_true",
+                        help="inference-only run: delegate to tools/infer_probe_run.py "
+                             "(sampled nvidia-smi peak); never trains")
+    parser.add_argument("--checkpoint", default="checkpoint.bin",
+                        help="local checkpoint file, shipped as checkpoint.bin (--infer)")
+    parser.add_argument("--split", default="val",
+                        help="dataset split name (--infer; charset validated downstream)")
+    parser.add_argument("--num-examples", type=int, default=0,
+                        help="examples to run, 0 = whole split (--infer)")
+    parser.add_argument("--data-dir", default="data",
+                        help="dataset dir packed at arcname data/ (--infer)")
     return parser
 
 
@@ -244,6 +256,35 @@ def build_run_command(args) -> str:
 def main():
     parser = build_parser()
     args = parser.parse_args()
+    if args.infer:
+        # v2 inference delegation (lead directive): pool run_job executes
+        # `cd <wt> && python3 colab_run.py ... <extra>` under its EXISTING flock
+        # (/tmp/m5-gpu-lock); this branch adds no lock of its own and must not be
+        # used for direct unlocked runs. Forwards to tools/infer_probe_run.py
+        # (sampled nvidia-smi peak runner), which re-validates split/seq-len/
+        # num-examples/remote-timeout/checkpoint/data-dir fail-closed.
+        if args.build_only:
+            parser.error("--build-only and --infer are mutually exclusive")
+        import os as _os
+        import sys as _sys
+        _tools = _os.path.join(_os.path.dirname(_os.path.abspath(__file__)), "tools")
+        if _tools not in _sys.path:
+            _sys.path.insert(0, _tools)
+        import infer_probe_run
+        _fwd = ["--data-dir", args.data_dir,
+                "--checkpoint", args.checkpoint,
+                "--split", args.split,
+                "--num-examples", str(args.num_examples),
+                "--seq-len", str(args.seq_len),
+                "--seed", str(args.seed),
+                "--session", args.session,
+                "--gpu", args.gpu,
+                "--auth", args.auth,
+                "--exec-timeout", str(int(args.exec_timeout)),
+                "--remote-timeout", str(int(args.exec_timeout))]
+        if args.keep_session:
+            _fwd.append("--keep-session")
+        return infer_probe_run.main(_fwd)
     validate_args(parser, args)
 
     auth = args.auth
