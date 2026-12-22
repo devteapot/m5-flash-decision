@@ -161,8 +161,8 @@ def format_a1_tokens(item: dict, vocab: dict[str, int],
 def validate_a1_state_for_option_roles(item: dict) -> None:
     """Reject pre-SEP header candidates instead of risking silent pooled activation.
 
-    This is an opt-in CLI guard only. Plain prose and all text after the first SEP
-    retain the ordinary A1 [DECIDE] fallback path.
+    Role-complete producers call this before writing output. Plain prose and all
+    text after the first SEP retain the ordinary A1 [DECIDE] fallback path.
     """
     tokens = tokenize(state_text(item["state"]))
     for index, token in enumerate(tokens):
@@ -196,6 +196,9 @@ def build_split(items: list[dict], vocab: dict[str, int], max_seq_len: int,
         targets: optional per-item target distributions (list of K_MAX floats).
                  If None, uniform targets are generated (1/K for valid positions).
         outcomes: optional per-item outcome indices. If None, zeros are used.
+        validate_k_bounds: when True, also reject option-like pre-SEP state prose
+                 before formatting. Role-complete producers must keep this enabled;
+                 legacy default output leaves it False for byte compatibility.
     """
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
@@ -209,6 +212,8 @@ def build_split(items: list[dict], vocab: dict[str, int], max_seq_len: int,
     all_outcomes = []
 
     for idx, item in enumerate(items):
+        if validate_k_bounds:
+            validate_a1_state_for_option_roles(item)
         ids, valid_len = format_a1_tokens(item, vocab, max_seq_len)
         tokens.extend(ids)
         lens.append(valid_len)

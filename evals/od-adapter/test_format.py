@@ -804,10 +804,11 @@ class TestOptionRoleCppConsumer(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return out
 
-    def make_direct_role_fixture(self, name, item, vocab):
-        """Bypass the CLI prose guard to test legacy/direct consumer behavior."""
+    def make_direct_role_fixture(self, name, item, vocab, *, validate_k_bounds=True):
+        """Build a direct role fixture; False intentionally bypasses the adapter guard."""
         out = self.root / name
-        split_meta = build_split([item], vocab, 256, "val", out, validate_k_bounds=True)
+        split_meta = build_split([item], vocab, 256, "val", out,
+                                 validate_k_bounds=validate_k_bounds)
         meta = build_metadata(split_meta, vocab)
         with open(out / "vocab.json", "w", encoding="utf-8") as f:
             json.dump(vocab, f, ensure_ascii=False)
@@ -980,17 +981,30 @@ class TestOptionRoleCppConsumer(unittest.TestCase):
         self.assertFalse((legacy_out / "vocab.json").exists())
         self.assertNotIn("option_roles", json.loads((legacy_out / "meta.json").read_text()))
 
-        # Direct fixtures intentionally bypass the CLI guard. The malformed row
-        # still fails closed in the real consumer.
+        # Role-complete direct producers are guarded before any binary write.
         item = copy.deepcopy(base_item)
-        out = self.make_direct_role_fixture("a1-prose-direct", item, vocab)
+        for name, candidate in (("malformed", item), ("canonical", canonical)):
+            with self.subTest(direct_role_prose=name):
+                guarded_out = self.root / f"a1-{name}-direct-guarded"
+                with self.assertRaisesRegex(ValueError, "rejects option-like pre-SEP state prose"):
+                    build_split([candidate], vocab, 256, "val", guarded_out,
+                                validate_k_bounds=True)
+                self.assertEqual(list(guarded_out.glob("*.bin")), [])
+                self.assertFalse((guarded_out / "meta.json").exists())
+                self.assertFalse((guarded_out / "vocab.json").exists())
+
+        # Raw C++ controls intentionally bypass the adapter guard with hand-built
+        # role-complete metadata. Malformed input fails closed; canonical prose
+        # records the remaining raw-consumer pooling hazard.
+        out = self.make_direct_role_fixture("a1-prose-direct", item, vocab,
+                                            validate_k_bounds=False)
         self.run_harness("load", out)
         rejected = self.run_harness("expect-spans-reject", out, "val")
         self.assertIn("rejected=1", rejected.stdout)
         self.assertIn("error=", rejected.stdout)
 
-        # The canonical direct control records the remaining direct-caller hazard.
-        canonical_out = self.make_direct_role_fixture("a1-canonical-direct", canonical, vocab)
+        canonical_out = self.make_direct_role_fixture("a1-canonical-direct", canonical, vocab,
+                                                      validate_k_bounds=False)
         canonical_span = self.run_harness("expect-spans-accept", canonical_out, "val")
         self.assertIn("headers=1", canonical_span.stdout)
 
