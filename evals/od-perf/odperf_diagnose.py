@@ -193,6 +193,62 @@ def simulate_pool_ok(ids: list[int], valid_len: int, k: int, roles: dict,
     return {'pool_ok': ok, 'headers_found': n, 'first_fail': fail}
 
 
+def simulate_a1_pool_ok(ids: list[int], valid_len: int, k: int, roles: dict,
+                        k_max: int) -> dict:
+    """Port of option_pool_kernel's a1_mode branch (model.cu) pool_ok
+    determination (O-arm A1 post-SEP option-line pooling, od-role-a1).
+
+    Exact port of the device A1 grammar: second SEP present, final token
+    [DECIDE], SEP-delimited non-empty spans after the second SEP, span
+    count == K, no tokens between the last SEP and [DECIDE], count within
+    k_max/kOptionPoolMaxK. Returns aggregate diagnostics only: pool_ok
+    flag, span count, and the first failing condition class. No token
+    values or positions are emitted.
+    """
+    sep_id = roles['sep_id']
+    decide_id = roles['decide_id']
+
+    def find_sep(start: int) -> int:
+        for t in range(start, valid_len):
+            if ids[t] == sep_id:
+                return t
+        return -1
+
+    n = 0
+    ok = 1
+    fail = None
+    sep1 = find_sep(1)
+    sep2 = find_sep(sep1 + 1) if sep1 >= 0 else -1
+    if sep2 < 0 or valid_len < 1 or ids[valid_len - 1] != decide_id:
+        ok = 0
+        fail = 'missing_sep2_or_final_decide'
+    else:
+        start = sep2 + 1
+        for t in range(sep2 + 1, valid_len):
+            if ids[t] != sep_id:
+                continue
+            if n >= k_max or n >= K_OPTION_POOL_MAX_K:
+                ok = 0
+                fail = fail or 'too_many_spans'
+                break
+            if t <= start:
+                ok = 0
+                fail = fail or 'empty_span'
+                break
+            n += 1
+            start = t + 1
+        if ok and start < valid_len - 1:
+            ok = 0
+            fail = fail or 'trailing_tokens_before_decide'
+        if ok and n != k:
+            ok = 0
+            fail = fail or 'k_mismatch'
+        if ok and n < 1:
+            ok = 0
+            fail = fail or 'no_spans'
+    return {'pool_ok': ok, 'spans_found': n, 'first_fail': fail}
+
+
 # --- feasibility pipeline (mirrors prepare_eval.py exactly) ------------------
 
 def classify_guard_exception(exc: Exception) -> str:

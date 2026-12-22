@@ -14,10 +14,14 @@ Covers:
      decision (shared code with src/model.cu), narrow-bypass proof (lens/ks/
      token/role-image checks still fire under the opt-in), split allowlist,
      exact device detect+fallback port (pool_ok=0 on malformed rows, live
-     pooled positive control), hard per-row pool_ok=0 enforcement predicate,
-     and flag-OFF vs flag-ON bit-identity on control rows.
-  2. Cross-implementation check: harness pool_ok/headers_found vs the
-     independent Python port diag.simulate_pool_ok on the same fixtures.
+     pooled positive control), MODE-AWARE per-row pool_ok enforcement
+     predicate (od-role-a1: canonical a1_mode=0 pool_ok=0-only; a1_mode=1
+     allows the complete-A1-grammar pooled readout and keeps the fail-closed
+     [DECIDE] fallback), the A1 grammar port with every fail class, and
+     flag-OFF vs flag-ON bit-identity on control rows (canonical and A1).
+  2. Cross-implementation check: harness pool_ok/headers_found (canonical)
+     and a1_pool_ok/spans (A1) vs the independent Python ports
+     diag.simulate_pool_ok / diag.simulate_a1_pool_ok on the same fixtures.
   3. CLI enforcement end-to-end: infer.cpp/train.cpp compiled with a stub
      create_model — flag + non-allowlisted split exits 1; flag + multi-row
      allowlisted split exits 1; flag + pinned one-row split reaches model
@@ -271,6 +275,124 @@ class CpuHarnessTest(unittest.TestCase):
                         self.assertEqual(int(observed[split][1]),
                                          sim['headers_found'],
                                          f'{split} harness/sim headers agree')
+
+            # A1 mode (od-role-a1): the harness A1 port must agree with the
+            # independent Python A1 port diag.simulate_a1_pool_ok on the same
+            # rows, and the mode-aware enforcement aggregates must hold.
+            observed_a1 = {m[0]: m[1:] for m in re.findall(
+                r'row_a1 (\S+): a1_pool_ok=(\d+) a1_spans=(\d+) '
+                r'a1_enforcement=(\w+) canon_enforcement=(\w+)', run.stdout)}
+            self.assertEqual(set(observed_a1), {'odrec_rg_a', 'odrec_rg_b'})
+            for split in ('odrec_rg_a', 'odrec_rg_b'):
+                rows, _ = read_split_rows(fix, split)
+                tokens, valid_len, k = rows[0]
+                sim_a1 = diag.simulate_a1_pool_ok(tokens, valid_len, k, roles,
+                                                  K_MAX)
+                self.assertEqual(int(observed_a1[split][0]), sim_a1['pool_ok'],
+                                 f'{split} harness/sim A1 pool_ok agree')
+                self.assertEqual(int(observed_a1[split][1]),
+                                 sim_a1['spans_found'],
+                                 f'{split} harness/sim A1 spans agree')
+                # a1_mode=1 enforcement allows every pool state; canonical
+                # enforcement stays pool_ok=0-only (pass on these rows).
+                self.assertEqual(observed_a1[split][2], 'allow')
+                self.assertEqual(observed_a1[split][3], 'pass')
+            m = re.search(
+                r'a1_grammar_suite: complete_pool_ok=(\d+) fail_class_rows=(\d+) '
+                r'all_fail_pool_ok_zero=(\d+) a1_mode1_enforcement=(\w+) '
+                r'fallback_readout_safe=(\d+) '
+                r'canonical_enforcement_on_pooled=(\w+)', run.stdout)
+            self.assertIsNotNone(m, 'a1_grammar_suite aggregate line missing')
+            self.assertEqual(int(m.group(1)), 1, 'complete A1 grammar pools')
+            self.assertEqual(int(m.group(2)), 7, 'every A1 fail class covered')
+            self.assertEqual(int(m.group(3)), 1, 'all fail classes pool_ok=0')
+            self.assertEqual(m.group(4), 'allow_all',
+                             'a1_mode=1 enforcement allows all pool states')
+            self.assertEqual(int(m.group(5)), 6,
+                             'fail-closed fallback readout proven safe')
+            self.assertEqual(m.group(6), 'fires',
+                             'canonical enforcement still fires on pooled')
+
+
+class A1ModeAwareTest(unittest.TestCase):
+    """od-role-a1 mode-aware role-fallback semantics (a1_pool=1 x rrf).
+
+    Covers the new enforcement cell: under the allowlisted opt-in, canonical
+    a1_pool=0 keeps the pool_ok=0-only hard exit; a1_pool=1 allows the
+    complete-A1-grammar pooled readout (pool_ok=1) and keeps the fail-closed
+    [DECIDE] fallback (pool_ok=0). Every A1 fail class stays fail-closed.
+    """
+
+    def _a1_cases(self, ids, k_max):
+        """Programmatic A1-contract rows: complete grammar + every fail class."""
+        P, S, D = ids['prose'], ids['sep'], ids['decide']
+        stop = min(k_max, 16)  # kOptionPoolMaxK
+        too_many = [P, S, P, S] + [P, S] * (stop + 1) + [D]
+        return [
+            ('complete', [P, S, P, S, P, P, S, P, S, D], 2, 1, None),
+            ('missing_sep2', [P, S, P, P, D], 1, 0,
+             'missing_sep2_or_final_decide'),
+            ('missing_final_decide', [P, S, P, S, P, S, P], 1, 0,
+             'missing_sep2_or_final_decide'),
+            ('empty_span', [P, S, P, S, S, P, S, D], 2, 0, 'empty_span'),
+            ('too_many_spans', too_many, k_max, 0, 'too_many_spans'),
+            ('trailing_tokens', [P, S, P, S, P, S, P, P, D], 1, 0,
+             'trailing_tokens_before_decide'),
+            ('k_mismatch', [P, S, P, S, P, S, D], 2, 0, 'k_mismatch'),
+            ('no_spans', [P, S, P, S, D], 0, 0, 'no_spans'),
+        ]
+
+    def test_a1_sim_complete_and_every_fail_class(self):
+        with tempfile.TemporaryDirectory(prefix='rr-a1sim-') as tmp:
+            fix = Path(tmp) / 'fixtures'
+            ids = build_fixtures(fix)
+            meta = json.loads((fix / 'meta.json').read_text())
+            roles = meta['option_roles']
+            for name, tokens, k, expect_ok, expect_fail in self._a1_cases(ids, K_MAX):
+                sim = diag.simulate_a1_pool_ok(tokens, len(tokens), k, roles,
+                                               K_MAX)
+                self.assertEqual(sim['pool_ok'], expect_ok, name)
+                self.assertEqual(sim['first_fail'], expect_fail, name)
+
+    def test_mode_aware_enforcement_source(self):
+        """model.cu enforcement is mode-aware; canonical cell unchanged."""
+        model_cu = (REPO / 'src' / 'model.cu').read_text()
+        self.assertIn('config.role_row_fallback != 0 && config.a1_pool == 0',
+                      model_cu)
+        # The opt-in remain allowlist-scoped and infer-only.
+        self.assertIn('role_row_fallback_split_allowed', model_cu)
+        self.assertIn('is infer-only; train hard-rejects it', model_cu)
+
+    def test_allowlist_not_expanded(self):
+        model_h = (REPO / 'src' / 'model.h').read_text()
+        self.assertIn('return split == "odrec_rg_a" || split == "odrec_rg_b";',
+                      model_h)
+        self.assertNotIn('odrec_rg_c', model_h)
+
+    def test_default_off_bit_identical_source(self):
+        """Default-off config defaults unchanged (bit-identity by construction)."""
+        model_h = (REPO / 'src' / 'model.h').read_text()
+        self.assertIn('int a1_pool = 0;', model_h)
+        self.assertIn('int role_row_fallback = 0;', model_h)
+
+    def test_collector_pool_ok_marker_mode_aware(self):
+        """The eval_pool_ok marker expectation follows the arm mode."""
+        log0 = 'model diagnostic: eval_pool_ok=0/1\n'
+        log1 = 'model diagnostic: eval_pool_ok=1/1\n'
+        collect.check_eval_pool_ok_marker('rga', 0, log0)
+        collect.check_eval_pool_ok_marker('rgb', 0, log0)
+        collect.check_eval_pool_ok_marker('overt', 0, log0)
+        collect.check_eval_pool_ok_marker('rga', 1, log1)
+        collect.check_eval_pool_ok_marker('rgb', 1, log1)
+        collect.check_eval_pool_ok_marker('overt', 1, log1)
+        collect.check_eval_pool_ok_marker('baseline', 0, '')
+        collect.check_eval_pool_ok_marker('baseline', 1, '')
+        with self.assertRaises(ValueError):
+            collect.check_eval_pool_ok_marker('rga', 0, log1)
+        with self.assertRaises(ValueError):
+            collect.check_eval_pool_ok_marker('rga', 1, log0)
+        with self.assertRaises(ValueError):
+            collect.check_eval_pool_ok_marker('overt', 1, 'no marker\n')
 
 
 class CliEnforcementTest(unittest.TestCase):

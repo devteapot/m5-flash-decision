@@ -38,9 +38,12 @@ struct InferArgs {
     bool strict_seq_len = false;  // opt-in: reject any runtime row truncation
     bool eval_only = false;       // opt-in: predictions only; target/outcome absent
     // Infer-only opt-in (od-review-2 ruling 2026-12-22): allow the device
-    // pool_ok=0 fallback to handle rows whose pre-SEP prose trips the host
+    // detect+fallback path to handle rows whose pre-SEP prose trips the host
     // span guard, ONLY for the pinned one-row recovery splits
     // (odrec_rg_a/odrec_rg_b). Default off; any other split hard-exits.
+    // Pool-state enforcement is mode-aware (od-role-a1): canonical a1_pool=0
+    // hard-requires pool_ok=0 per row; a1_pool=1 allows the complete-A1-
+    // grammar pooled readout and keeps the fail-closed [DECIDE] fallback.
     bool role_row_fallback = false;
     int d_model = 128;      // canonical architecture defaults
     int n_heads = 4;
@@ -86,8 +89,11 @@ void parse_args(int argc, char** argv, InferArgs& args) {
                 "          --eval-only requires target/outcome absent; predictions only\n"
                 "          --role-row-fallback infer-only opt-in for the pinned one-row\n"
                 "          recovery splits odrec_rg_a/odrec_rg_b only; skips just the host\n"
-                "          span-guard header exit and hard-requires device pool_ok=0 per\n"
-                "          row; any other split or a multi-row split exits 1\n"
+                "          span-guard header exit; canonical mode hard-requires device\n"
+                "          pool_ok=0 per row, --a1-pool mode allows the A1-grammar pooled\n"
+                "          readout (pool_ok=1) and keeps the fail-closed [DECIDE]\n"
+                "          fallback (pool_ok=0); any other split or a multi-row split\n"
+                "          exits 1\n"
                 "          canonical arch --d-model 128 --n-heads 4 --n-layers 4 --d-ff 512\n");
             std::exit(0);
         }

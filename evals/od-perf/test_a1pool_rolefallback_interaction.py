@@ -19,10 +19,17 @@ Interaction matrix (all CPU/hermetic, no GPU, no CUDA, no OD data):
   0       0        bit-identical incumbent (default-off identity)
   1       0        A1 pooling active; no role-row enforcement
   0       1        host bypass + pool_ok=0 enforcement; canonical grammar
-  1       1        host bypass + A1 pooling + pool_ok=0 enforcement;
-                   A1 pool_ok=1 on a recovery row would exit(1) (fail-closed)
+  1       1        host bypass + A1 pooling + MODE-AWARE enforcement
+                   (od-role-a1): complete-A1-grammar pool_ok=1 allowed
+                   (pooled readout); pool_ok=0 keeps the fail-closed
+                   [DECIDE] fallback; every A1 fail class stays fail-closed
   *       1        non-allowlisted split: hard exit 1 regardless of a1_pool
   1       *        train: a1_pool accepted; rrf hard-rejected (exit 1)
+
+The collector's first-batch eval_pool_ok marker expectation follows the arm
+mode (check_eval_pool_ok_marker): a1_pool=0 requires eval_pool_ok=0/1,
+a1_pool=1 requires eval_pool_ok=1/1 (CPU-proven per-package pool states;
+a mismatched marker fails closed — never mix a1_pool modes).
 
 Run from the repo root:
     python3 evals/od-perf/test_a1pool_rolefallback_interaction.py -v
@@ -377,6 +384,43 @@ class CollectorInteractionTest(unittest.TestCase):
         with self.assertRaises(ValueError):
             collect.check_a1_pool_flag(extra, cmds, infer_log, 0,
                                        train_log_text=train_log)
+
+
+class ModeAwareEnforcementTest(unittest.TestCase):
+    """od-role-a1: the (a1_pool=1, rrf=1) cell is mode-aware, fail-closed."""
+
+    def test_model_cu_enforcement_is_mode_aware(self):
+        """Canonical cell keeps pool_ok=0-only; a1 cell allows the A1 pool."""
+        model_cu = (REPO / 'src' / 'model.cu').read_text()
+        self.assertIn('config.role_row_fallback != 0 && config.a1_pool == 0',
+                      model_cu)
+
+    def test_allowlist_not_expanded(self):
+        model_h = (REPO / 'src' / 'model.h').read_text()
+        self.assertIn('return split == "odrec_rg_a" || split == "odrec_rg_b";',
+                      model_h)
+        self.assertNotIn('odrec_rg_c', model_h)
+
+    def test_training_use_stays_rejected(self):
+        model_cu = (REPO / 'src' / 'model.cu').read_text()
+        train_cpp = (REPO / 'src' / 'train.cpp').read_text()
+        self.assertIn('is infer-only; train hard-rejects it', model_cu)
+        self.assertIn('infer-only', train_cpp)
+
+    def test_collector_pool_ok_marker_follows_arm_mode(self):
+        """a1_pool=0 requires eval_pool_ok=0/1; a1_pool=1 requires 1/1."""
+        log0 = 'model diagnostic: eval_pool_ok=0/1\n'
+        log1 = 'model diagnostic: eval_pool_ok=1/1\n'
+        collect.check_eval_pool_ok_marker('rga', 0, log0)
+        collect.check_eval_pool_ok_marker('rga', 1, log1)
+        collect.check_eval_pool_ok_marker('overt', 1, log1)
+        collect.check_eval_pool_ok_marker('baseline', 1, '')
+        with self.assertRaises(ValueError):
+            collect.check_eval_pool_ok_marker('rga', 0, log1)
+        with self.assertRaises(ValueError):
+            collect.check_eval_pool_ok_marker('rgb', 1, log0)
+        with self.assertRaises(ValueError):
+            collect.check_eval_pool_ok_marker('overt', 1, 'no marker\n')
 
 
 class DefaultOffBitIdentityTest(unittest.TestCase):

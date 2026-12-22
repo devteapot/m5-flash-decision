@@ -2147,14 +2147,27 @@ public:
                 // validate_sequence_spans malformed-header exit is skipped,
                 // and only under the allowlisted opt-in. Every other check
                 // above (lens range, ks range, token id < vocab, role image
-                // present) remains active. The device detect+fallback path
-                // must observe pool_ok=0 for this row; eval_probs hard-exits
-                // otherwise (ruling condition 4).
-                std::fprintf(stderr,
-                             "model diagnostic: %s bypasses the host span guard for "
-                             "example %d (%s); device fallback must report pool_ok=0 "
-                             "or the run exits\n",
-                             kRoleRowFallbackFlag, b, error.c_str());
+                // present) remains active. The device readout path is
+                // mode-aware (od-role-a1): under canonical a1_pool=0 the
+                // device fallback must report pool_ok=0 for this row or the
+                // run exits (ruling condition 4); under a1_pool=1 the
+                // complete post-SEP A1 grammar decides the readout
+                // (pool_ok=1 pooled, pool_ok=0 fail-closed [DECIDE]
+                // fallback), independent of the bypassed pre-SEP header.
+                if (config.a1_pool != 0) {
+                    std::fprintf(stderr,
+                                 "model diagnostic: %s bypasses the host span guard for "
+                                 "example %d (%s); a1_pool=1: device A1 grammar decides "
+                                 "the readout (pool_ok=1 pooled, pool_ok=0 [DECIDE] "
+                                 "fallback)\n",
+                                 kRoleRowFallbackFlag, b, error.c_str());
+                } else {
+                    std::fprintf(stderr,
+                                 "model diagnostic: %s bypasses the host span guard for "
+                                 "example %d (%s); device fallback must report pool_ok=0 "
+                                 "or the run exits\n",
+                                 kRoleRowFallbackFlag, b, error.c_str());
+                }
             }
         }
     }
@@ -2673,11 +2686,23 @@ public:
         validate_inputs(tokens, lens, ks, B, T);
         forward(tokens, lens, ks, nullptr, B, T, false);
         int k_max = config.k_max;
-        // Ruling condition 4: under the opt-in, pool_ok is copied and checked
-        // for EVERY row of EVERY batch (not just the first report): a
-        // bypassed row that the device nevertheless pools (pool_ok=1) yields
-        // an ill-defined pooled readout and hard-exits the run.
-        const bool enforce_pool_ok_zero = config.role_row_fallback != 0;
+        // Mode-aware per-row pool_ok enforcement under the opt-in
+        // (od-role-a1, extends od-review-2 ruling condition 4):
+        // - canonical a1_pool=0 (incumbent): pool_ok is copied and checked
+        //   for EVERY row of EVERY batch; a bypassed row that the canonical
+        //   device grammar nevertheless pools (pool_ok=1) yields an
+        //   ill-defined pooled readout and hard-exits the run.
+        // - a1_pool=1: the device pool_ok is determined by the complete A1
+        //   post-SEP grammar (second SEP present, final [DECIDE], non-empty
+        //   verbatim spans, span count == K, no trailing tokens before
+        //   [DECIDE], count within k_max/kOptionPoolMaxK) together with the
+        //   host-side K/role-image guards in validate_inputs — and is
+        //   independent of the pre-SEP header the span guard bypasses.
+        //   pool_ok=1 therefore certifies a well-defined pooled readout and
+        //   is allowed; pool_ok=0 keeps the designed fail-closed per-row
+        //   [DECIDE] fallback (unchanged from the incumbent opt-in).
+        const bool enforce_pool_ok_zero =
+            config.role_row_fallback != 0 && config.a1_pool == 0;
         std::vector<int32_t> h_found(B), h_pool_ok;
         CUDA_CHECK(cudaMemcpyAsync(out_probs, d_probs_head_,
                                    (size_t)B * k_max * sizeof(float),

@@ -1,19 +1,27 @@
 #!/usr/bin/env python3
 """od-perf seat: pre-GPU CPU no-UB gate for the role-row runtime fallback.
 
-Implements od-review-2 (2026-12-22) design ruling condition 6: before ANY
-GPU submit for the role-row recovery arm, port the exact device
-detect+fallback path (ASan/UBSan harness pattern, tools/role_row_fallback_cpu_test.cpp)
-on BOTH pinned one-row splits' ACTUAL token sequences from the recovery
-private dir, proving no UB and pool_ok=0. Also proves condition 5's
-flag-OFF vs flag-ON identity on the same control rows (overt split) at the
-detect+fallback-path level, and cross-checks the C++ port against the
-independent Python port (odperf_diagnose.simulate_pool_ok).
+Implements od-review-2 (2026-12-22) design ruling condition 6 plus the
+od-role-a1 mode-aware extension: before ANY GPU submit for the role-row
+recovery arm, port the exact device detect+fallback path (ASan/UBSan harness
+pattern, tools/role_row_fallback_cpu_test.cpp) on BOTH pinned one-row
+splits' ACTUAL token sequences from the recovery private dir, proving no UB
+and — mode-aware — that
+  - canonical a1_mode=0 still observes pool_ok=0 on the actual rows with the
+    pool_ok=0-only hard enforcement unchanged, and
+  - a1_mode=1 observes the complete A1 post-SEP grammar (pool_ok=1) on the
+    actual rows, which the mode-aware enforcement ALLOWS (pooled readout),
+    while every A1 fail class keeps pool_ok=0 with the fail-closed [DECIDE]
+    fallback (safe behavior proven on programmatic rows).
+Also proves condition 5's flag-OFF vs flag-ON identity on the same control
+rows (overt split) at the detect+fallback-path level (canonical and A1
+ports), and cross-checks the C++ ports against the independent Python ports
+(odperf_diagnose.simulate_pool_ok / simulate_a1_pool_ok).
 
 Fail-closed: any hash mismatch, sanitizer-unavailable build, harness
-failure, or C++/Python disagreement -> status BLOCKED, exit 1. No GPU, no
-provider, no pool interaction. The report is aggregate-only: no row IDs, no
-token values, no prose, no token positions.
+failure, C++/Python disagreement, or a missing compliant A1 pooled path ->
+status BLOCKED, exit 1. No GPU, no provider, no pool interaction. The report
+is aggregate-only: no row IDs, no token values, no prose, no token positions.
 
 Usage:
   python3 evals/od-perf/odperf_role_row_cpu_gate.py \
@@ -94,7 +102,8 @@ def main() -> int:
         'raw_rows_ids_tokens_or_positions_in_report': False,
         'seat': 'od-perf',
         'gate': 'pre-gpu-cpu-no-ub-role-row-fallback',
-        'ruling': 'od-review-2 2026-12-22 conditions 3/4/5/6',
+        'ruling': 'od-review-2 2026-12-22 conditions 3/4/5/6 + od-role-a1 '
+                  'mode-aware a1_pool=1 extension',
     }
 
     def blocked(reason: str) -> int:
@@ -203,14 +212,34 @@ def main() -> int:
             r'enforcement=(\w+)', run.stdout)}
         if set(row_lines) != {splits['rga'], splits['rgb']}:
             return blocked('harness row lines missing for the pinned splits')
+        row_a1_lines = {m[0]: m[1:] for m in re.findall(
+            r'row_a1 (\S+): a1_pool_ok=(\d+) a1_spans=(\d+) '
+            r'a1_enforcement=(\w+) canon_enforcement=(\w+)', run.stdout)}
+        if set(row_a1_lines) != {splits['rga'], splits['rgb']}:
+            return blocked('harness A1 row lines missing for the pinned splits')
         pooled = re.search(r'pooled_positive_control: pool_ok=(\d+) '
                            r'headers_found=(\d+) enforcement=(\w+)',
                            run.stdout)
+        a1_suite = re.search(
+            r'a1_grammar_suite: complete_pool_ok=(\d+) fail_class_rows=(\d+) '
+            r'all_fail_pool_ok_zero=(\d+) a1_mode1_enforcement=(\w+) '
+            r'fallback_readout_safe=(\d+) '
+            r'canonical_enforcement_on_pooled=(\w+)', run.stdout)
         controls_line = re.search(
             r'controls=(\d+) off_on_identity=(\S+) pool_ok_all_zero=(\d+)',
             run.stdout)
-        if not pooled or not controls_line:
+        if not pooled or not controls_line or not a1_suite:
             return blocked('harness aggregate lines missing')
+        # Mode-aware A1 suite gate (od-role-a1): the complete grammar pools,
+        # every fail class stays pool_ok=0, a1_mode=1 enforcement allows all
+        # pool states (pooled readout / fail-closed fallback), and canonical
+        # a1_mode=0 still fires on a pooled row.
+        if (int(a1_suite.group(1)) != 1 or int(a1_suite.group(3)) != 1
+                or a1_suite.group(4) != 'allow_all'
+                or a1_suite.group(6) != 'fires'
+                or int(a1_suite.group(2)) < 7
+                or int(a1_suite.group(5)) < 6):
+            return blocked('A1 grammar suite aggregate mismatch')
 
         # --- 5. independent Python port cross-check on the same binaries ---
         sim_report = {}
@@ -231,6 +260,28 @@ def main() -> int:
                 return blocked(f'{phase}: C++ port and Python sim disagree')
             if sim['pool_ok'] != 0:
                 return blocked(f'{phase}: pool_ok != 0 on the actual row')
+            # A1 mode (od-role-a1): the complete post-SEP A1 grammar must
+            # pool the actual row (pool_ok=1) — the compliant pooled path —
+            # and the mode-aware enforcement must allow it while the
+            # canonical enforcement stays pool_ok=0-only.
+            sim_a1 = diag.simulate_a1_pool_ok(tokens, valid_len, k,
+                                              meta['option_roles'],
+                                              meta['k_max'])
+            observed_a1 = row_a1_lines[splits[phase]]
+            a1_agree = (int(observed_a1[0]) == sim_a1['pool_ok']
+                        and int(observed_a1[1]) == sim_a1['spans_found'])
+            if not a1_agree:
+                return blocked(f'{phase}: C++ A1 port and Python A1 sim disagree')
+            if sim_a1['pool_ok'] != 1:
+                return blocked(f'{phase}: no compliant A1 pooled path at '
+                               f'a1_mode=1 (A1 grammar pool_ok=0, '
+                               f'class={sim_a1["first_fail"]})')
+            if observed_a1[2] != 'allow':
+                return blocked(f'{phase}: a1_mode=1 enforcement did not allow '
+                               'the complete-grammar pooled row')
+            if observed_a1[3] != 'pass':
+                return blocked(f'{phase}: canonical enforcement changed on '
+                               'the actual row')
             sim_report[phase] = {
                 'pool_ok': sim['pool_ok'],
                 'headers_found': sim['headers_found'],
@@ -239,6 +290,11 @@ def main() -> int:
                 'decide_found': int(observed[4]),
                 'enforcement': observed[5],
                 'cpp_python_sim_agree': agree,
+                'a1_pool_ok': sim_a1['pool_ok'],
+                'a1_spans_found': sim_a1['spans_found'],
+                'a1_enforcement': observed_a1[2],
+                'canon_enforcement': observed_a1[3],
+                'a1_cpp_python_sim_agree': a1_agree,
             }
         # Controls: Python sim must also show pool_ok=0 on every control row.
         d = staging / 'overt'
@@ -258,6 +314,21 @@ def main() -> int:
 
         report['status'] = 'PASS'
         report['role_rows'] = sim_report
+        report['mode_aware_enforcement'] = {
+            'canonical_a1_mode_0': 'pool_ok=0-only hard exit unchanged '
+                                   '(actual rows pool_ok=0, enforcement pass)',
+            'a1_mode_1': 'complete-A1-grammar pooled readout allowed '
+                         '(actual rows pool_ok=1, enforcement allow); '
+                         'pool_ok=0 keeps the fail-closed [DECIDE] fallback',
+            'a1_grammar_suite': {
+                'complete_pool_ok': int(a1_suite.group(1)),
+                'fail_class_rows': int(a1_suite.group(2)),
+                'all_fail_pool_ok_zero': bool(int(a1_suite.group(3))),
+                'a1_mode1_enforcement': a1_suite.group(4),
+                'fallback_readout_safe': int(a1_suite.group(5)),
+                'canonical_enforcement_on_pooled': a1_suite.group(6),
+            },
+        }
         report['controls'] = {
             'count': control_count,
             'off_vs_on_identity': 'bit-identical',
@@ -278,6 +349,9 @@ def main() -> int:
                       'harness_checks': report.get('harness_checks'),
                       'role_rows_pool_ok': {
                           k: v['pool_ok']
+                          for k, v in report['role_rows'].items()},
+                      'role_rows_a1_pool_ok': {
+                          k: v['a1_pool_ok']
                           for k, v in report['role_rows'].items()},
                       'controls_off_on_identity':
                           report['controls']['off_vs_on_identity']},

@@ -10,15 +10,17 @@ clean packages/private storage, with phase-specific cross-checks:
               aggregates and prediction-stream SHA.
   overt     - 42-row T_PROBE recovery run (3 controls + 39 over-T) under the
               full guard chain and --strict-seq-len; requires the first-batch
-              "model diagnostic: eval_pool_ok=0/1" marker and cross-checks the
+              "model diagnostic: eval_pool_ok=<mode>/1" marker (mode-aware,
+              see check_eval_pool_ok_marker) and cross-checks the
               3 control rows' probabilities against the baseline phase
               (control-probability identity across T, preflight item 3).
   rga/rgb   - one-row T=1024 role-guard runs (documented guard bypass); each
-              row is example 0 of its own run so the eval_pool_ok=0/1 marker
-              confirms pool_ok=0 per row on GPU (preflight items 2-3). These
-              phases MUST carry the infer-only --role-row-fallback opt-in
-              (job extra + remote infer command + logged opt-in state);
-              baseline/overt MUST show it absent (od-review-2 ruling).
+              row is example 0 of its own run so the eval_pool_ok marker
+              confirms that row's per-row pool state on GPU (preflight items
+              2-3). These phases MUST carry the infer-only
+              --role-row-fallback opt-in (job extra + remote infer command +
+              logged opt-in state); baseline/overt MUST show it absent
+              (od-review-2 ruling).
 
 All recovery phases must show --strict-seq-len in the remote infer command.
 All derived artifacts stay in the private directory; the aggregate report
@@ -205,6 +207,34 @@ def check_a1_pool_flag(extra: str, infer_commands: list[str], log_text: str,
                 '(train/eval must match)')
 
 
+def check_eval_pool_ok_marker(phase: str, expected_a1_pool: int,
+                             log_text: str) -> None:
+    """Fail-closed first-batch eval_pool_ok marker enforcement (mode-aware).
+
+    infer runs batch-1, so the first eval batch's "model diagnostic:
+    eval_pool_ok=<pooled>/1" line IS example 0's per-row pool state (the
+    marker is printed once, on the first eval batch only). The recovery
+    packages are CPU-proven (od-bfd-cover a1mode1 proof, exact grammar
+    ports on the actual staged tokens): at a1_pool=0 every row of all
+    three packages is a canonical pool_ok=0 fallback row
+    (canonical_pool_ok_1_rows_cross_ref=0), and at a1_pool=1 every row
+    passes the complete A1 post-SEP grammar (pool_ok=1). The expected
+    first-row marker therefore equals the arm mode; any other state fails
+    closed — a [DECIDE]-fallback readout inside an a1_pool=1 arm, or a
+    pooled readout inside a canonical arm, would mix readout modes
+    (lead ruling: never mix a1_pool modes).
+    """
+    if phase == 'baseline':
+        return
+    expected = f'model diagnostic: eval_pool_ok={expected_a1_pool}/1'
+    wrong = f'model diagnostic: eval_pool_ok={1 - expected_a1_pool}/1'
+    if wrong in log_text:
+        raise ValueError(f'eval_pool_ok marker shows the wrong arm mode: '
+                         f'{wrong!r} (expected a1_pool={expected_a1_pool})')
+    if expected not in log_text:
+        raise ValueError(f'eval_pool_ok marker missing: {expected!r}')
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument('--phase', required=True,
@@ -323,10 +353,11 @@ def main() -> int:
         f'infer_examples:  {n}',
     ]
     if args.phase != 'baseline':
-        required_log_lines.append('model diagnostic: eval_pool_ok=0/1')
+        required_log_lines.append('model diagnostic: eval_pool_ok=')
     for line in required_log_lines:
         if line not in log_text:
             raise ValueError(f'log marker missing: {line!r}')
+    check_eval_pool_ok_marker(args.phase, args.expected_a1_pool, log_text)
     if 'REMOTE_EXIT_CODE=0' not in log_text and 'REMOTE EXIT: 0' not in log_text:
         raise ValueError('remote success marker absent')
 

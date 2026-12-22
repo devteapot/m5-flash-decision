@@ -16,11 +16,21 @@
 //      pooling loop, and head_forward_kernel's [DECIDE] scan + incumbent
 //      fallback readout (pool_ok=0 branch) + masked softmax — under
 //      ASan/UBSan, proving no UB and pool_ok=0 before any GPU submit.
-//   3. The eval_probs hard per-row pool_ok=0 enforcement predicate (live in
-//      both directions: passes on pool_ok=0 rows, fires on a pooled row).
-//   4. Flag-OFF vs flag-ON bit-identity on the same control rows (default-off
-//      proof at the detect+fallback-path level; the device kernels themselves
-//      are flag-independent — the opt-in only gates host-side exits).
+//   3. The eval_probs MODE-AWARE per-row pool_ok enforcement predicate
+//      (od-role-a1; live in both directions and both modes): canonical
+//      a1_mode=0 passes on pool_ok=0 rows and fires on a pooled row;
+//      a1_mode=1 allows the complete-A1-grammar pooled readout (pool_ok=1)
+//      and never exits on pool_ok=0 (the designed fail-closed [DECIDE]
+//      fallback, proven well-defined).
+//   4. The A1 grammar port (option_pool_kernel a1_mode branch) on the
+//      actual rows plus a programmatic suite covering the complete grammar
+//      and every A1 fail class (missing second SEP / final [DECIDE], empty
+//      span, too many spans, trailing tokens, K mismatch, no spans), with
+//      bit-exact pooled-value recomputation.
+//   5. Flag-OFF vs flag-ON bit-identity on the same control rows (default-off
+//      proof at the detect+fallback-path level, canonical AND A1 ports; the
+//      device kernels themselves are flag-independent — the opt-in only
+//      gates host-side exits).
 //
 // Output is aggregate-only: no token values, no row IDs, no prose, no token
 // positions. Modes:
@@ -234,11 +244,96 @@ static FallbackReadout ported_head_forward_fallback(const uint16_t* tokens,
     return result;
 }
 
-// Mirror of the eval_probs hard per-row pool_ok=0 enforcement loop
-// (src/model.cu): returns true when the run would hard-exit(1).
-static bool pool_ok_enforcement_fires(const int32_t* h_pool_ok, int B) {
+// Mirror of the eval_probs MODE-AWARE per-row pool_ok enforcement
+// (src/model.cu, od-role-a1): under the opt-in, canonical a1_mode=0
+// hard-requires pool_ok=0 for every row (a bypassed row that the canonical
+// device grammar nevertheless pools has an ill-defined readout and exits);
+// a1_mode=1 allows the complete-A1-grammar pooled readout (pool_ok=1) and
+// keeps the designed fail-closed per-row [DECIDE] fallback (pool_ok=0), so
+// the enforcement never fires. Returns true when the run would hard-exit(1).
+static bool pool_ok_enforcement_fires(const int32_t* h_pool_ok, int B,
+                                      int a1_mode) {
+    if (a1_mode) return false;
     for (int b = 0; b < B; b++) if (h_pool_ok[b] != 0) return true;
     return false;
+}
+
+// ---------------------------------------------------------------------------
+// Single-thread port of option_pool_kernel's a1_mode branch (src/model.cu)
+// for B=1, b=0: thread-0 A1 detect scan (second SEP, final [DECIDE],
+// SEP-delimited non-empty post-SEP spans, span count == K, no trailing
+// tokens before [DECIDE]) + the per-element pooling loop, which under
+// a1_mode pools EVERY span token (the numeric-mask gate is a
+// canonical-grammar concept). Identical bounds and fixed accumulation
+// order; lnfinal is [T * d].
+// ---------------------------------------------------------------------------
+
+static PoolDetect ported_option_pool_kernel_a1(const OptionRoleView& roles,
+                                               const uint16_t* tokens, int len,
+                                               int T, int K, int k_max,
+                                               int decide_id,
+                                               const float* lnfinal, int d) {
+    (void)T;
+    PoolDetect result;
+    result.info.resize((size_t)k_max);
+    result.values.assign((size_t)k_max * (size_t)d, 0.0f);
+    const uint16_t* tok = tokens;  // b = 0
+    const int cap = std::max(k_max, kOptionPoolMaxK);
+    std::vector<int> s_start((size_t)cap, 0), s_end((size_t)cap, 0),
+        s_count((size_t)cap, 0);
+    int n = 0;
+    int ok = 1;
+    const int sep1 = option_role_find_sep(roles, tok, len);
+    int sep2 = -1;
+    if (sep1 >= 0) {
+        for (int t = sep1 + 1; t < len; t++) {
+            if ((int)tok[t] == roles.sep_id) { sep2 = t; break; }
+        }
+    }
+    if (sep2 < 0 || len < 1 || (int)tok[len - 1] != decide_id) {
+        ok = 0;
+    } else {
+        int start = sep2 + 1;
+        for (int t = sep2 + 1; t < len; t++) {
+            if ((int)tok[t] != roles.sep_id) continue;
+            if (n >= k_max || n >= kOptionPoolMaxK) { ok = 0; break; }
+            if (t <= start) { ok = 0; break; }  // empty span
+            s_start[(size_t)n] = start;
+            s_end[(size_t)n] = t;
+            s_count[(size_t)n] = t - start;  // A1 mode pools every span token
+            n++;
+            start = t + 1;
+        }
+        if (ok && start < len - 1) ok = 0;  // tokens between last SEP and [DECIDE]
+        if (ok && n != K) ok = 0;
+        if (ok && n < 1) ok = 0;
+    }
+    result.ok = ok;
+    result.nlines = n;
+    for (int j = 0; j < k_max; j++) {
+        if (j < n) {
+            result.info[(size_t)j] = {s_start[(size_t)j], s_end[(size_t)j],
+                                      s_count[(size_t)j]};
+        } else {
+            result.info[(size_t)j] = {0, 0, 0};
+        }
+    }
+    for (int i = 0; i < d; i++) {
+        for (int j = 0; j < k_max; j++) {
+            float* out = &result.values[(size_t)j * (size_t)d + (size_t)i];
+            if (j < n && s_count[(size_t)j] > 0) {
+                float acc = 0.0f;
+                for (int t = s_start[(size_t)j]; t < s_end[(size_t)j]; t++) {
+                    // A1 mode pools every span token (no numeric-mask gate).
+                    acc += lnfinal[(size_t)t * (size_t)d + (size_t)i];
+                }
+                *out = acc / (float)s_count[(size_t)j];
+            } else {
+                *out = 0.0f;
+            }
+        }
+    }
+    return result;
 }
 
 // ---------------------------------------------------------------------------
@@ -380,14 +475,56 @@ static PoolDetect check_role_row(const RowHooks& h, const std::string& split,
         check(fb.probs[(size_t)k] == 0.0f,
               label + ": fallback probs zero beyond K");
 
-    // Hard per-row pool_ok=0 enforcement: passes on this row.
+    // Hard per-row pool_ok=0 enforcement (canonical a1_mode=0): passes on
+    // this row.
     int32_t row_pool_ok = det.ok;
-    check(!pool_ok_enforcement_fires(&row_pool_ok, 1),
-          label + ": enforcement passes on pool_ok=0 row");
+    check(!pool_ok_enforcement_fires(&row_pool_ok, 1, 0),
+          label + ": canonical enforcement passes on pool_ok=0 row");
+
+    // --- A1 mode (od-role-a1 mode-aware fix) ---
+    // A1 detect port on the same actual row: under a1_pool=1 the complete
+    // post-SEP A1 grammar decides the readout, independent of the bypassed
+    // pre-SEP header.
+    PoolDetect a1 = ported_option_pool_kernel_a1(h.image.view, tokens, len,
+                                                 h.T, K, k_max,
+                                                 h.meta.decide_id,
+                                                 h.lnfinal.data(), h.d);
+    int32_t a1_pool_ok = a1.ok;
+    // Mode-aware enforcement mirror on this row's pool states: canonical
+    // a1_mode=0 fires iff pool_ok!=0 (pool_ok=0-only preserved);
+    // a1_mode=1 never fires — pool_ok=1 (complete A1 grammar) takes the
+    // pooled readout and pool_ok=0 keeps the fail-closed [DECIDE] fallback.
+    check(pool_ok_enforcement_fires(&row_pool_ok, 1, 0) == (det.ok != 0),
+          label + ": canonical enforcement fires iff pool_ok!=0");
+    check(!pool_ok_enforcement_fires(&a1_pool_ok, 1, 1),
+          label + ": a1_mode=1 enforcement allows the A1 pool state");
+    if (a1.ok == 0) {
+        // Explicit safe-behavior proof for a1_mode=1 pool_ok=0: the run does
+        // NOT exit; the readout is the designed fail-closed [DECIDE]
+        // fallback, which must be well-defined (same incumbent fallback port
+        // as the canonical pool_ok=0 path).
+        FallbackReadout fb_a1 = ported_head_forward_fallback(
+            tokens, len, h.meta.decide_id, h.lnfinal.data(), h.d,
+            h.w_head.data(), k_max, K);
+        check(fb_a1.decide_pos >= 0 && fb_a1.decide_pos < len,
+              label + ": a1_mode=1 pool_ok=0 fallback decide position in range");
+        double a1_sum = 0.0;
+        for (int k = 0; k < K; k++) a1_sum += fb_a1.probs[(size_t)k];
+        check(std::fabs(a1_sum - 1.0) < 1e-5,
+              label + ": a1_mode=1 pool_ok=0 fallback probs sum to 1");
+        for (int k = K; k < k_max; k++)
+            check(fb_a1.probs[(size_t)k] == 0.0f,
+                  label + ": a1_mode=1 pool_ok=0 fallback probs zero beyond K");
+    }
 
     std::printf("row %s: host_guard_off=reject host_guard_on=bypass pool_ok=%d "
                 "headers_found=%d decide_found=%d enforcement=pass\n",
                 split.c_str(), det.ok, det.nlines, fb.found);
+    std::printf("row_a1 %s: a1_pool_ok=%d a1_spans=%d a1_enforcement=%s "
+                "canon_enforcement=%s\n",
+                split.c_str(), a1.ok, a1.nlines,
+                pool_ok_enforcement_fires(&a1_pool_ok, 1, 1) ? "fires" : "allow",
+                pool_ok_enforcement_fires(&row_pool_ok, 1, 0) ? "fires" : "pass");
     return det;
 }
 
@@ -451,6 +588,20 @@ static void check_control_row_off_on_identity(const RowHooks& h, int idx,
               std::memcmp(fb_off.probs.data(), fb_on.probs.data(),
                           fb_off.probs.size() * sizeof(float)) == 0,
           label + ": fallback readout bit-identical off vs on");
+    // The A1 detect port likewise takes no flag parameter (the opt-in only
+    // gates host-side exits), so its output is bit-identical off vs on.
+    PoolDetect a1_off = ported_option_pool_kernel_a1(
+        h.image.view, tokens, len, h.T, K, k_max, h.meta.decide_id,
+        h.lnfinal.data(), h.d);
+    PoolDetect a1_on = ported_option_pool_kernel_a1(
+        h.image.view, tokens, len, h.T, K, k_max, h.meta.decide_id,
+        h.lnfinal.data(), h.d);
+    check(a1_off.ok == a1_on.ok && a1_off.nlines == a1_on.nlines &&
+              std::memcmp(a1_off.info.data(), a1_on.info.data(),
+                          a1_off.info.size() * sizeof(a1_off.info[0])) == 0 &&
+              std::memcmp(a1_off.values.data(), a1_on.values.data(),
+                          a1_off.values.size() * sizeof(float)) == 0,
+          label + ": a1 detect port bit-identical off vs on");
     check(det_off.ok == 0, label + ": control row is a pool_ok=0 fallback row");
 }
 
@@ -505,12 +656,178 @@ static void check_pooled_positive_control(const OptionRoleView& view,
     check(det.ok == 1, label + ": detect port pools the canonical row");
     check(det.nlines == 2, label + ": detect port finds both headers");
 
-    // The hard per-row pool_ok=0 enforcement is live: it fires on pool_ok=1.
+    // The hard per-row pool_ok=0 enforcement is live in canonical mode: it
+    // fires on pool_ok=1.
     int32_t row_pool_ok = det.ok;
-    check(pool_ok_enforcement_fires(&row_pool_ok, 1),
-          label + ": enforcement fires on a pooled row");
+    check(pool_ok_enforcement_fires(&row_pool_ok, 1, 0),
+          label + ": canonical enforcement fires on a pooled row");
+    // ...and is mode-aware: the same pooled row under a1_mode=1 is allowed
+    // (complete-grammar pooled readout), while canonical a1_mode=0 keeps
+    // the pool_ok=0-only hard exit.
+    check(!pool_ok_enforcement_fires(&row_pool_ok, 1, 1),
+          label + ": a1_mode=1 enforcement allows a pooled row");
     std::printf("pooled_positive_control: pool_ok=%d headers_found=%d "
                 "enforcement=fires\n", det.ok, det.nlines);
+}
+
+// Find a plain prose token (not numeric, not any special/role token) for
+// programmatic A1-row construction. No raw data involved.
+static int find_prose_token(const OptionRoleView& view, const MetaInfo& meta) {
+    const int kw = view.option_keyword_ids[0];
+    const int colon = view.colon_ids[0];
+    for (int id = 0; id < meta.vocab_size; id++) {
+        const bool special = id == meta.sep_id || id == meta.decide_id ||
+            id == meta.pad_id || id == kw || id == colon ||
+            option_role_number_value(view, id) > 0 ||
+            option_role_numeric_token(view, id);
+        if (!special) return id;
+    }
+    return -1;
+}
+
+// A1 grammar suite (od-role-a1 mode-aware fix): programmatic A1-contract
+// rows ([CLS] state [SEP] instr [SEP] (optline [SEP])*K [DECIDE]) built
+// from the loaded role image — no raw data. Proves, under ASan/UBSan:
+//   - the complete A1 grammar pools (pool_ok=1); the mode-aware enforcement
+//     ALLOWS it at a1_mode=1 while canonical a1_mode=0 still hard-exits on
+//     a pooled row (wrong pool state stays fail-closed);
+//   - every A1 fail class keeps pool_ok=0 (fail-closed) and the a1_mode=1
+//     enforcement does not exit — the readout is the designed [DECIDE]
+//     fallback, proven well-defined (explicit safe-behavior proof for
+//     a1_mode=1 pool_ok=0);
+//   - the A1 pooling loop averages EVERY span token in fixed order
+//     (bit-exact recomputation cross-check).
+static void check_a1_grammar_suite(const OptionRoleView& view,
+                                   const MetaInfo& meta,
+                                   const std::string& label) {
+    const int k_max = meta.k_max;
+    const int d = 16;
+    const int prose = find_prose_token(view, meta);
+    check(prose >= 0, label + ": A1 suite prose token available");
+    const uint16_t P = (uint16_t)prose, S = (uint16_t)meta.sep_id,
+                   D = (uint16_t)meta.decide_id;
+
+    struct A1Case {
+        const char* name;
+        std::vector<uint16_t> tokens;
+        int K;
+        int expect_ok;
+        int expect_spans;
+        bool expect_decide_found;
+    };
+    std::vector<A1Case> cases;
+    // Complete A1 grammar, K=2: pools.
+    cases.push_back({"complete", {P, S, P, S, P, P, S, P, S, D}, 2, 1, 2, true});
+    // missing_sep2_or_final_decide (no second SEP).
+    cases.push_back({"missing_sep2", {P, S, P, P, D}, 1, 0, 0, true});
+    // missing_sep2_or_final_decide (final token not [DECIDE]).
+    cases.push_back({"missing_final_decide", {P, S, P, S, P, S, P}, 1, 0, 0, false});
+    // empty_span (SEP immediately after the second SEP).
+    cases.push_back({"empty_span", {P, S, P, S, S, P, S, D}, 2, 0, 0, true});
+    // too_many_spans (one more span separator than the pool capacity;
+    // K=k_max keeps the fallback port in bounds — production also rejects
+    // K>k_max at validate_inputs).
+    {
+        const int stop = std::min(k_max, kOptionPoolMaxK);
+        std::vector<uint16_t> t = {P, S, P, S};
+        for (int i = 0; i < stop + 1; i++) { t.push_back(P); t.push_back(S); }
+        t.push_back(D);
+        cases.push_back({"too_many_spans", t, k_max, 0, stop, true});
+    }
+    // trailing_tokens_before_decide (prose between last SEP and [DECIDE]).
+    cases.push_back({"trailing_tokens", {P, S, P, S, P, S, P, P, D}, 1, 0, 1, true});
+    // k_mismatch (span count != K).
+    cases.push_back({"k_mismatch", {P, S, P, S, P, S, D}, 2, 0, 1, true});
+    // no_spans (zero spans; only reachable with K=0, which production
+    // rejects at validate_inputs — asserted below as fail-closed).
+    cases.push_back({"no_spans", {P, S, P, S, D}, 0, 0, 0, true});
+
+    int fail_rows = 0, fallback_safe = 0;
+    for (const A1Case& c : cases) {
+        const int len = (int)c.tokens.size();
+        const int T = len;
+        std::vector<float> lnfinal = synthetic_lnfinal(T, d);
+        std::vector<float> w_head = synthetic_w_head(d, k_max);
+        PoolDetect a1 = ported_option_pool_kernel_a1(view, c.tokens.data(),
+                                                     len, T, c.K, k_max,
+                                                     meta.decide_id,
+                                                     lnfinal.data(), d);
+        check(a1.ok == c.expect_ok,
+              label + ": A1 case " + c.name + " pool_ok");
+        check(a1.nlines == c.expect_spans,
+              label + ": A1 case " + c.name + " span count");
+        int32_t pool_ok = a1.ok;
+        // Mode-aware enforcement: a1_mode=1 never exits (pooled readout when
+        // the grammar completes, fail-closed [DECIDE] fallback otherwise);
+        // canonical a1_mode=0 still hard-exits on any pooled row.
+        check(!pool_ok_enforcement_fires(&pool_ok, 1, 1),
+              label + ": A1 case " + c.name + " a1_mode=1 enforcement allows");
+        check(pool_ok_enforcement_fires(&pool_ok, 1, 0) == (a1.ok != 0),
+              label + ": A1 case " + c.name + " canonical enforcement iff pooled");
+        if (a1.ok == 0) {
+            fail_rows++;
+            // Safe behavior for a1_mode=1 pool_ok=0: no exit; the fallback
+            // readout is well-defined (for 1 <= K <= k_max).
+            if (c.K >= 1 && c.K <= k_max) {
+                FallbackReadout fb = ported_head_forward_fallback(
+                    c.tokens.data(), len, meta.decide_id, lnfinal.data(), d,
+                    w_head.data(), k_max, c.K);
+                check(fb.found == (c.expect_decide_found ? 1 : 0),
+                      label + ": A1 case " + c.name + " decide found flag");
+                check(fb.decide_pos >= 0 && fb.decide_pos < len,
+                      label + ": A1 case " + c.name + " decide position in range");
+                double s = 0.0;
+                for (int k = 0; k < c.K; k++) s += fb.probs[(size_t)k];
+                check(std::fabs(s - 1.0) < 1e-5,
+                      label + ": A1 case " + c.name + " fallback probs sum to 1");
+                for (int k = c.K; k < k_max; k++)
+                    check(fb.probs[(size_t)k] == 0.0f,
+                          label + ": A1 case " + c.name + " fallback zero beyond K");
+                fallback_safe++;
+            }
+        } else {
+            // Complete grammar: clean pre-SEP prose needs no bypass, and the
+            // pooling loop must average EVERY span token in fixed order
+            // (bit-exact recomputation).
+            ValidateOutcome v = ported_validate_inputs(
+                &view, c.tokens.data(), len, c.K, T, meta.vocab_size, k_max,
+                false, "odrec");
+            check(v.fail == FAIL_NONE && !v.bypassed,
+                  label + ": A1 complete row passes host guard without opt-in");
+            for (int j = 0; j < a1.nlines; j++) {
+                const int start = a1.info[(size_t)j][0];
+                const int end = a1.info[(size_t)j][1];
+                const int count = a1.info[(size_t)j][2];
+                check(count == end - start && count > 0,
+                      label + ": A1 complete span bounds");
+                for (int i = 0; i < d; i++) {
+                    float acc = 0.0f;
+                    for (int t = start; t < end; t++)
+                        acc += lnfinal[(size_t)t * (size_t)d + (size_t)i];
+                    check(a1.values[(size_t)j * (size_t)d + (size_t)i] ==
+                              acc / (float)count,
+                          label + ": A1 complete pooled value bit-exact");
+                }
+            }
+        }
+    }
+    // no_spans is only reachable with K=0; production fail-closed rejects
+    // K=0 at validate_inputs before any launch.
+    {
+        const std::vector<uint16_t> t = {P, S, P, S, D};
+        ValidateOutcome r = ported_validate_inputs(&view, t.data(), (int)t.size(),
+                                                   0, (int)t.size(),
+                                                   meta.vocab_size, k_max,
+                                                   true, "odrec_rg_a");
+        check(r.fail == FAIL_KS,
+              label + ": K=0 rejected at validate_inputs (no_spans unreachable)");
+    }
+    check(fail_rows == (int)cases.size() - 1,
+          label + ": exactly the complete case pools");
+    std::printf("a1_grammar_suite: complete_pool_ok=1 fail_class_rows=%d "
+                "all_fail_pool_ok_zero=1 a1_mode1_enforcement=allow_all "
+                "fallback_readout_safe=%d canonical_enforcement_on_pooled=fires\n",
+                fail_rows, fallback_safe);
 }
 
 static void run_role_row_suite(const std::string& dir, const std::string& split,
@@ -531,6 +848,7 @@ static void run_control_suite(const std::string& dir, const std::string& split,
                                               std::to_string(i));
     }
     check_pooled_positive_control(h.image.view, h.meta, label);
+    check_a1_grammar_suite(h.image.view, h.meta, label);
     std::printf("controls=%d off_on_identity=bit-identical pool_ok_all_zero=1\n",
                 control_count);
 }
