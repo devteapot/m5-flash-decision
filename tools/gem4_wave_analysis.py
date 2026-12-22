@@ -169,6 +169,11 @@ def validate_metrics(data: dict) -> dict:
     for key in DESCRIPTIVE:
         if key in metrics:
             require_finite_number(metrics[key], key)
+    # pool.py writes elapsed_sec at the done-record top level, not in metrics.
+    if "elapsed_sec" in data:
+        elapsed = require_finite_number(data["elapsed_sec"], "elapsed_sec")
+        if elapsed < 0:
+            raise EvidenceError("elapsed_sec must be nonnegative")
     return metrics
 
 
@@ -196,7 +201,10 @@ def exit_display(data: dict) -> str:
 
 
 def finished_time(data: dict) -> float:
-    return require_finite_number(data.get("finished"), "finished")
+    finished = require_finite_number(data.get("finished"), "finished")
+    if finished <= 0:
+        raise EvidenceError("finished must be positive")
+    return finished
 
 
 def run(args: argparse.Namespace) -> int:
@@ -282,6 +290,7 @@ def run(args: argparse.Namespace) -> int:
         try:
             status = done_status(data)
             validate_metrics(data)
+            finished_time(data)
         except EvidenceError as error:
             fail(key + ("evidence",), f"{lane:4s} {arm:6s} {job_id}: INVALID {error}")
             continue

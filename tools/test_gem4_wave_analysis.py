@@ -360,6 +360,49 @@ class WaveAnalysisTest(unittest.TestCase):
         self.assertIn("delta val_nll must be finite", output)
         self.assertNotIn("Traceback", output)
 
+    def test_nonpositive_finished_is_rejected(self):
+        for finished in (0.0, -1.0):
+            with self.subTest(finished=finished):
+                self.tearDown()
+                self.setUp()
+                path = self.write_job("r", "repeat", finished=finished)
+                data = json.loads(path.read_text())
+                with self.assertRaisesRegex(wave.EvidenceError, "finished must be positive"):
+                    wave.finished_time(data)
+                rc, output = self.run_wave(["P1:repeat=r"])
+                self.assertEqual(rc, 1, output)
+                self.assertIn("finished must be positive", output)
+                self.assertNotIn("VERDICT: COMPLETE", output)
+
+    def test_nonpositive_discovered_finished_is_not_selected(self):
+        for finished in (0.0, -1.0):
+            with self.subTest(finished=finished):
+                self.tearDown()
+                self.setUp()
+                self.write_job("m", "main")
+                self.write_job("p", "port")
+                self.write_job("r", "repeat", finished=finished)
+                rc, output = self.run_wave(["P1:main=m", "P1:port=p"], discover=True)
+                self.assertIn("ignored invalid r: finished must be positive", output)
+                self.assertNotIn("[discover] P1:repeat=r", output)
+                self.assertNotIn("DETERMINISM PASS", output)
+
+    def test_top_level_elapsed_is_validated(self):
+        for elapsed in ("bad", -1.0, math.nan):
+            with self.subTest(elapsed=elapsed):
+                self.tearDown()
+                self.setUp()
+                self.write_p1_wave()
+                path = self.pool / "done" / "r.json"
+                data = json.loads(path.read_text())
+                data["elapsed_sec"] = elapsed
+                path.write_text(json.dumps(data))
+                rc, output = self.run_wave(["P1:main=m", "P1:port=p", "P1:repeat=r"])
+                self.assertEqual(rc, 1, output)
+                self.assertIn("elapsed_sec", output)
+                self.assertNotIn("VERDICT: COMPLETE", output)
+                self.assertNotIn("Traceback", output)
+
 
 if __name__ == "__main__":
     unittest.main()
