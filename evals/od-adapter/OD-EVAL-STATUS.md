@@ -1,6 +1,7 @@
 # OD eval seat status — synthetic V180 benchmark on current main
 
-Seat `od-eval`, branch `rig/od-eval` @ `539afec` (rig/main `49c7ed2` + fix).
+Seat `od-eval`, branch `rig/od-eval` (rig/main `49c7ed2` + fix `539afec`;
+benchmark run @ `539afec`, this report committed on top).
 Date: 2026-12-22. Scope: synthetic V180 only — no raw OD rows, no vocab
 expansion, no OD training, no converted-data publication, no T=1024 probe.
 
@@ -38,38 +39,70 @@ Regression test `test_synthetic_v180_generator_output_is_role_complete_compatibl
 `expect-spans-accept` (`rejected=0, headers=0, zero_header_rows=N`); verified it
 fails on the unfixed generator with the original guard error.
 
-## 3. Local benchmark metrics (current main, no GPU)
+## 3. Benchmark metrics — real-model run COMPLETED on current main
 
-| Check | Result | Evidence |
+Run under lead GO (2026-12-22 11:43Z), worktree `/home/carlid/dev/m5-od-eval-bench`
+@ `539afec`, Modal T4. Jobs: train `edffd9e5` (exit 0, 254.3 s), infer `4ea2dc60`
+(exit 0, 28.9 s). Evidence files: `evals/od-adapter/results/current_main_v180/`
+(score_metrics.json, position_probs.jsonl, predictions.jsonl,
+synthetic_v180_items.jsonl, train/infer log excerpts).
+
+**Train** (2000 steps, seed 42, phase-1 V180 role-complete data, byte-identical
+tokens to the historical dataset): val_nll **0.359660**, val_acc **0.908000**,
+val_brier 0.056239, val_kl 0.109487, val_ece 0.014743, latency 1.597 ms,
+peak VRAM 743.4 MB; `train_pool_ok=16/16`, `eval_pool_ok=16/16` (span pooling
+active on the role-complete phase-1 data). Historical `c8a101c1` (old code):
+val_nll 0.7915, val_acc 0.6715 — current main is substantially better.
+
+**Checkpoint** (first current-format V180 checkpoint): 4,296,284 bytes =
+92-byte header + 1,074,048 params × 4 (loop14 mu+tau included), sha256
+`66225d1c603b122c34b2d44f28030e1508ab135fccf4bd16d9721fbb8f26b588`,
+`--keep` download VERIFY OK against the volume sidecar; header parsed locally:
+magic `M5CKPT1\0`, role_image_sha256 `c37cc58c197f…` (matches the data).
+
+**Infer** (60 synthetic items, `odval` split, `[DECIDE]` fallback readout —
+`eval_pool_ok=0/1` as designed for header-free items): infer_nll **1.220002**,
+infer_acc 0.0 vs the uniform-target argmax (format.py writes uniform targets;
+a trained model disagrees with them — pipeline-sanity metric, not task
+accuracy). Historical `f8a5db3c`: infer_nll 1.2057, infer_acc 0.8667.
+
+**Official score.py** (pinned cache, lead license/hash PASS 11:43:47Z; run with
+`--data` = the synthetic items file only, never `opendecisions.jsonl`):
+
+| Metric | Current main @539afec | Historical c92fc43 (reference) |
 |---|---|---|
-| Test suite | 73 tests, 65 pass + 8 licensed-cache skips | unittest discover |
-| Synthetic item V180 coverage | 98.08% (only `true`/`false` OOV) | `synthetic_v180.py --verify` |
-| Role-complete format of 60 items | 60 examples, vocab=180, len=[32,54], K∈{2,3} | `format.py --emit-option-roles` |
-| C++ consumer load + spans (odval) | `rejected=0 headers=0 zero_header_rows=60` | `option_roles_cpu_test` harness |
-| C++ consumer load + spans (phase-1 val/train) | val: 2000 rows, 0 rejected, 8037 headers; train: 12000 rows, 0 rejected | harness `expect-spans-accept` |
-| Infer data-path dry-run on exact `odval` binaries | `Dataset::load` validation all pass (lens, K, outcomes, target sums, token range, `[DECIDE]` at len−1, PAD-right); mock forward pass → 60/60 adapter predictions, exact label sets, prob sums = 1 | local dry-run script |
-| `parse_infer.py` vs current `infer.cpp` output format | parses header lines + example lines correctly | local simulated log |
+| capability | **27.96** | 31.41 |
+| intelligence | **21.76** | 18.18 |
+| calibration | **34.16** | 44.64 |
+| accuracy choice / noul / score | **55% / 40% / 90%** | 40% / 60% / 0% |
+| items / predicted | 60 / 60 | 60 / 60 |
 
-Real-model metrics (capability / intelligence / calibration / infer_nll /
-infer_acc on current main) are **not yet produced** — they require the two GPU
-jobs in §5, held pending lead GO (requested 11:41Z + 11:42Z, unanswered).
+Attribution: scored with the official OpenDecisions scorer
+(jgeuter/OpenDecisions, CC-BY-SA-4.0, eval-only use). All 60 items are
+project-generated synthetic V180 items — no OD rows were processed, and no
+converted OD data exists or is published. noul accuracy near chance is
+expected: the `true:`/`false:` option prefixes map to [UNK] in V180
+(documented in `synthetic_v180.py`), so the model cannot distinguish the two
+noul option lines. Metrics verify the end-to-end pipeline on current main,
+not model quality (2000-step checkpoint, 60 synthetic items).
 
-Historical real-model metrics (commit `c92fc43`, old pipeline, **not** current
-main — listed for reference only): capability 31.41, intelligence 18.18,
-calibration 44.64, infer_nll 1.2057, infer_acc 0.8667, 60 items
-(train job `c8a101c1` 2000 steps seed 42; infer job `f8a5db3c`).
+**Local pre-GPU verification** (all on current main): V180 coverage 98.08%;
+role-complete format of the 60 items (vocab=180, len=[32,54], K∈{2,3}); C++
+harness `rejected=0 headers=0 zero_header_rows=60` on `odval` and 0 rejected
+on phase-1 val/train; `Dataset::load` validation all-pass on the exact `odval`
+binaries (lens, K, outcomes, target sums, token range, `[DECIDE]` at len−1,
+PAD-right) with a mock forward pass producing 60/60 valid adapter predictions;
+`parse_infer.py` verified against the current `infer.cpp` output format.
 
 ## 4. Exact remaining code/checkpoint gaps for a future licensed real-OD eval
 
-1. **Checkpoint format**: current `decode_checkpoint` (src/option_roles.h)
-   requires the 92-byte header (`M5CKPT1\0` + role-image sha256 + num_params +
-   payload bytes); raw float32 checkpoints load only for the pinned V=162
-   image. The historical V180 checkpoint (4,295,168 B, sha256 `a8a051f7…`,
-   Modal volume `m5-checkpoints/20261222-021426-6ec0ce/checkpoint.bin`) fails
-   closed. **No current-format V180 checkpoint exists** — a fresh GPU train run
-   on current main is required (staged, see §5).
+1. **Checkpoint format — CLOSED for V180 synthetic** (2026-12-22): the first
+   current-format V180 checkpoint now exists (job `edffd9e5`, §3). Raw
+   float32 checkpoints still load only for the pinned V=162 image; any future
+   vocab size needs its own training run. **Still open for real OD**: no
+   V ≥ 34,273 checkpoint exists (see gap 2).
 2. **Vocabulary**: full OpenDecisions coverage needs V ≥ 34,273
-   (od-measure/results.json); current synthetic checkpoints are V=162/V=180
+   (od-measure/results.json); current checkpoints are V=162/V=180
    (~95%+ OOV on real OD text). Vocab expansion is license-gated.
 3. **Real OD prose vs the role-complete guard**: real OD rows are verbatim
    licensed data and cannot be reworded. Any row whose pre-SEP state prose
@@ -81,13 +114,14 @@ calibration 44.64, infer_nll 1.2057, infer_acc 0.8667, 60 items
 4. **Sequence length**: T=256 current; T=1024 + P1 state-truncation covers 100%
    of OD rows (od-measure) but the T=1024 Gate-C timing/VRAM probe is unapproved.
 5. **Official scoring**: `score.py` lives in the licensed pinned cache
-   (`evals/phase0/.cache/ff0b640b…`); use requires the applicable license and
-   lead approval. With `--data` pointed at synthetic items only, no raw OD rows
-   are processed.
+   (`evals/phase0/.cache/ff0b640b…`). Lead granted eval-only use 2026-12-22
+   11:43:47Z restricted to `--data` = synthetic items files (never
+   `opendecisions.jsonl`); real-OD scoring still needs the applicable license
+   and lead approval per use.
 6. **K_MAX=8** fixed in adapter and model head (role-complete mode rejects
    K outside [1,8]).
 
-## 5. Staged real-model benchmark run (awaiting lead GO)
+## 5. Real-model benchmark run — COMPLETED 2026-12-22 (lead GO 11:43Z)
 
 Worktree `/home/carlid/dev/m5-od-eval-bench` (detached @ `539afec`):
 
@@ -97,21 +131,10 @@ Worktree `/home/carlid/dev/m5-od-eval-bench` (detached @ `539afec`):
   meta carries `option_roles` (role image `c37cc58c197f…`).
 - `data/odval_*.bin`: the 60 synthetic items as split `odval` (role-complete,
   same vocab/fingerprint); `bench_items.jsonl` alongside.
-- C++ harness: all splits load, 0 rejected (see §3).
-
-Commands (historical actuals: train 284 s / 743 MB peak VRAM; infer 30 s):
-
-```
-python3 /home/carlid/dev/m5-flash-decision/pool/pool.py submit \
-  --worktree /home/carlid/dev/m5-od-eval-bench --provider modal --gpu T4 \
-  --time-budget 1800 --extra "--max-steps 2000 --seed 42 --keep" \
-  --desc "od-eval: synthetic V180 real-model e2e TRAIN (lead GO)"
-python3 /home/carlid/dev/m5-flash-decision/pool/pool.py submit \
-  --worktree /home/carlid/dev/m5-od-eval-bench --provider modal --gpu T4 \
-  --time-budget 600 --extra "--infer --num-examples 60 --split odval --seq-len 256" \
-  --desc "od-eval: synthetic V180 real-model e2e INFER (lead GO)"
-```
-
-Then locally: `parse_infer.py` on the infer log → `adapter.py` → pinned
-`score.py predictions.jsonl --data bench_items.jsonl --json` (cache use needs
-lead approval; `--data` is the synthetic items file, no raw OD rows).
+- Jobs (both exit 0): train `edffd9e5` (`--max-steps 2000 --seed 42 --keep`,
+  254.3 s), infer `4ea2dc60` (`--infer --num-examples 60 --split odval
+  --seq-len 256`, 28.9 s). Post-processing: `parse_infer.py` → `adapter.py` →
+  pinned `score.py --data bench_items.jsonl --json` (synthetic only).
+- Reproduce: see job descs in `/home/carlid/dev/m5-flash-decision/pool/done/`
+  and logs in `pool/logs/`; evidence copies in
+  `evals/od-adapter/results/current_main_v180/`.

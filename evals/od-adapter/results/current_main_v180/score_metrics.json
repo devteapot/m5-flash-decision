@@ -1,0 +1,24 @@
+{
+ "capability": 27.961825424044513,
+ "intelligence": 21.76354451094544,
+ "calibration": 34.16010633714358,
+ "competence_per_type": {
+  "choice": 6.666666666666665,
+  "noul": 0.0,
+  "score": 58.62396686616966
+ },
+ "calibration_per_type": {
+  "choice": null,
+  "noul": 12.059999999999981,
+  "score": 56.26021267428719
+ },
+ "accuracy_per_type": {
+  "choice": 55.00000000000001,
+  "noul": 40.0,
+  "score": 90.0
+ },
+ "items": 60,
+ "predicted": 60,
+ "calibration_items_tvd": null,
+ "calibration_items": 0
+}

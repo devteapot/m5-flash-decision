@@ -1,0 +1,60 @@
+{"id": "v180-choice-0", "position_probs": [0.0892, 0.9108]}
+{"id": "v180-score-0", "position_probs": [0.0629, 0.557, 0.3801]}
+{"id": "v180-noul-0", "position_probs": [0.1579, 0.8421]}
+{"id": "v180-choice-1", "position_probs": [0.1348, 0.8652]}
+{"id": "v180-score-1", "position_probs": [0.0501, 0.6257, 0.3242]}
+{"id": "v180-noul-1", "position_probs": [0.1412, 0.8588]}
+{"id": "v180-choice-2", "position_probs": [0.1029, 0.8971]}
+{"id": "v180-score-2", "position_probs": [0.0683, 0.6031, 0.3286]}
+{"id": "v180-noul-2", "position_probs": [0.1381, 0.8619]}
+{"id": "v180-choice-3", "position_probs": [0.0797, 0.9203]}
+{"id": "v180-score-3", "position_probs": [0.0648, 0.617, 0.3182]}
+{"id": "v180-noul-3", "position_probs": [0.1461, 0.8539]}
+{"id": "v180-choice-4", "position_probs": [0.1732, 0.8268]}
+{"id": "v180-score-4", "position_probs": [0.1433, 0.3694, 0.4874]}
+{"id": "v180-noul-4", "position_probs": [0.2584, 0.7416]}
+{"id": "v180-choice-5", "position_probs": [0.1056, 0.8944]}
+{"id": "v180-score-5", "position_probs": [0.0735, 0.5496, 0.3769]}
+{"id": "v180-noul-5", "position_probs": [0.152, 0.848]}
+{"id": "v180-choice-6", "position_probs": [0.1025, 0.8975]}
+{"id": "v180-score-6", "position_probs": [0.0761, 0.5664, 0.3575]}
+{"id": "v180-noul-6", "position_probs": [0.1768, 0.8232]}
+{"id": "v180-choice-7", "position_probs": [0.1, 0.9]}
+{"id": "v180-score-7", "position_probs": [0.0536, 0.6599, 0.2865]}
+{"id": "v180-noul-7", "position_probs": [0.1373, 0.8627]}
+{"id": "v180-choice-8", "position_probs": [0.0642, 0.9358]}
+{"id": "v180-score-8", "position_probs": [0.0545, 0.6517, 0.2938]}
+{"id": "v180-noul-8", "position_probs": [0.1578, 0.8422]}
+{"id": "v180-choice-9", "position_probs": [0.0712, 0.9288]}
+{"id": "v180-score-9", "position_probs": [0.0815, 0.565, 0.3535]}
+{"id": "v180-noul-9", "position_probs": [0.1583, 0.8417]}
+{"id": "v180-choice-10", "position_probs": [0.0927, 0.9073]}
+{"id": "v180-score-10", "position_probs": [0.056, 0.5693, 0.3746]}
+{"id": "v180-noul-10", "position_probs": [0.1847, 0.8153]}
+{"id": "v180-choice-11", "position_probs": [0.0972, 0.9028]}
+{"id": "v180-score-11", "position_probs": [0.0551, 0.6412, 0.3037]}
+{"id": "v180-noul-11", "position_probs": [0.1463, 0.8537]}
+{"id": "v180-choice-12", "position_probs": [0.0756, 0.9244]}
+{"id": "v180-score-12", "position_probs": [0.0474, 0.6617, 0.291]}
+{"id": "v180-noul-12", "position_probs": [0.1331, 0.8669]}
+{"id": "v180-choice-13", "position_probs": [0.094, 0.906]}
+{"id": "v180-score-13", "position_probs": [0.0462, 0.6467, 0.3071]}
+{"id": "v180-noul-13", "position_probs": [0.1589, 0.8411]}
+{"id": "v180-choice-14", "position_probs": [0.1008, 0.8992]}
+{"id": "v180-score-14", "position_probs": [0.0698, 0.5395, 0.3907]}
+{"id": "v180-noul-14", "position_probs": [0.1599, 0.8401]}
+{"id": "v180-choice-15", "position_probs": [0.1201, 0.8799]}
+{"id": "v180-score-15", "position_probs": [0.0556, 0.6045, 0.3399]}
+{"id": "v180-noul-15", "position_probs": [0.1424, 0.8576]}
+{"id": "v180-choice-16", "position_probs": [0.1079, 0.8921]}
+{"id": "v180-score-16", "position_probs": [0.0678, 0.575, 0.3572]}
+{"id": "v180-noul-16", "position_probs": [0.1382, 0.8618]}
+{"id": "v180-choice-17", "position_probs": [0.102, 0.898]}
+{"id": "v180-score-17", "position_probs": [0.0678, 0.641, 0.2912]}
+{"id": "v180-noul-17", "position_probs": [0.1412, 0.8588]}
+{"id": "v180-choice-18", "position_probs": [0.132, 0.868]}
+{"id": "v180-score-18", "position_probs": [0.123, 0.4297, 0.4472]}
+{"id": "v180-noul-18", "position_probs": [0.2255, 0.7745]}
+{"id": "v180-choice-19", "position_probs": [0.0913, 0.9087]}
+{"id": "v180-score-19", "position_probs": [0.0774, 0.5602, 0.3624]}
+{"id": "v180-noul-19", "position_probs": [0.1519, 0.8481]}
