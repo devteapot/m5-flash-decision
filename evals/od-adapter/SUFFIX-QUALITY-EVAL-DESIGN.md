@@ -75,7 +75,8 @@ reviewer disposition. Neither is a promotion claim.
 ## Current blockers
 
 - Pod-data `fafdbaa` has review ISSUES and needs a new SHA and re-review.
-- The checkpoint codec does not bind the exact vocab file SHA.
+- Expanded checkpoints must use the domain-separated M5CKPT2 binding. Legacy
+  role-only loads require exact pinned V162 or V180 provenance.
 - The current C++ dataset and infer path is incompatible with eval-only files.
 - A compatible expanded checkpoint, exact-HEAD reviews, insertion GO, and Gate-C
   evidence are absent.

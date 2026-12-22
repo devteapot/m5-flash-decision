@@ -25,6 +25,7 @@ struct ModelConfig {
     int decide_id = 0;       // v2: DECIDE token id (readout position)
     float brier_aux = 0.0f;  // v2: auxiliary Brier loss weight (0 = off)
     OptionRoles option_roles;  // validated MetaInfo role image; required at init
+    std::string vocab_sha256;  // exact vocab.json bytes; required for M5CKPT2
 
     int d_head() const { return d_model / n_heads; }
 
@@ -44,6 +45,7 @@ inline ModelConfig model_config_from_meta(const MetaInfo& meta) {
     cfg.sep_id = meta.sep_id;
     cfg.decide_id = meta.decide_id;
     cfg.option_roles = meta.option_roles;
+    cfg.vocab_sha256 = meta.vocab_sha256;
     return cfg;
 }
 

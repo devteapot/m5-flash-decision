@@ -188,23 +188,24 @@ validation applies in both modes; it is not an approved OD eval contract.
 
 The vocab ceiling is 65,536 IDs; the sequence ceiling is 65,535. `load_meta`,
 Python metadata validation, and `CudaModel::init` now agree on those bounds.
-Expanded vocab changes the role fingerprint and embedding shape, so an old
-checkpoint does not load into an expanded-vocab model; a new trained checkpoint
-is required.
+Expanded vocab changes the role fingerprint, vocab file SHA, and embedding
+shape, so an old checkpoint does not load into an expanded-vocab model; a new
+trained checkpoint is required.
 
 Raw hand-built C++ metadata can bypass the Python checks. That path remains a
 documented hazard. Use the generator or the role-complete CLI instead. No
 universal A1 activation or legacy-A1 safety claim applies.
 
-Current model code uses a 92-byte checkpoint header and role-aware metadata
-checks. At the canonical architecture, `num_params = 1,051,008 + 128 * V`
-(including final norm, readout, and both shared mu/tau maps). The current
-role-aware file size is `92 + 4 * num_params` bytes. Pinned legacy raw V162
-checkpoints remain headerless. The header binds the role fingerprint,
-parameter count, and payload size, but **not** `MetaInfo.vocab_sha256`.
-Same-size vocab content swaps with identical role tables therefore remain an
-open provenance issue; expanded execution is blocked pending contract review.
-Historical checkpoint sizes below do not describe current checkpoints.
+Current model code writes M5CKPT2 checkpoints with a 92-byte header. At the
+canonical architecture, `num_params = 1,051,008 + 128 * V` (including final
+norm, readout, and both shared mu/tau maps). The file size is
+`92 + 4 * num_params` bytes. The header stores
+`SHA256(domain||role_image||vocab_sha)` and checks the parameter count and
+payload size. Legacy M5CKPT1 role-only loads require an explicit allowance and
+exact pinned V162 or V180 provenance. Same-role cross-vocab loads outside that
+allowlist fail closed. Headerless raw loads remain limited to the exact pinned
+V162 vocab and role. Historical checkpoint sizes below do not describe current
+checkpoints.
 
 Pod-data's expanded eval-only producer intentionally omits `target/outcome`
 files. The current C++ `Dataset::load` and infer metrics still require them, so
@@ -244,8 +245,8 @@ Run all adapter tests:
 	python3 -m unittest discover -s evals/od-adapter -p 'test_*.py' -v
 ```
 
-The suite discovers 112 tests. In the synthetic/no-cache verification run, 104
-tests pass and the 8 pre-existing licensed-cache tests skip. The 35 expanded-
+The suite discovers 113 tests. In the synthetic/no-cache verification run, 105
+tests pass and the 8 pre-existing licensed-cache tests skip. The 36 expanded-
 infrastructure tests and 5 suffix-quality tests are synthetic and need no cache;
 a cached run must separately pass those 8.
 
@@ -256,10 +257,11 @@ a cached run must separately pass those 8.
   handling, and licensed-data conventions.
 - `test_e2e.py` has 8 end-to-end tests with synthetic items and a deterministic
   mock model.
-- `test_expanded_infrastructure.py` has 26 synthetic/CPU tests for ranked
+- `test_expanded_infrastructure.py` has 27 synthetic/CPU tests for ranked
   expansion, uint16 bounds, P1 and independent census cross-checks, exact
   verbatim spans, aggregate reports, strict runner pre-flight, expanded
-  role/checkpoint contracts, and fail-before-model/output behavior.
+  role/checkpoint contracts, cross-vocab rejection, and fail-before-model/output
+  behavior.
 - `test_prep_additional.py` has 9 synthetic tests for the 96-case legacy and
   384-case P1 matrix, full-state guard scanning, incomplete/empty/mismatched
   count rejection (including plain input without full-coverage mode), source

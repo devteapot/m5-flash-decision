@@ -59,7 +59,7 @@ add a 92-byte header.
 **Model architecture facts** (pod-model confirmed, GATE-B-GAPS.md §2):
 - V enters ONLY via tok_emb [V, 128]; the V-agnostic body is 1,051,008 params
 - num_params = 1,051,008 + 128·V (includes final norm, readout, and both shared mu/tau maps)
-- Checkpoint payload = 4 bytes/param (float32); the current role-aware file adds a 92-byte header
+- Checkpoint payload = 4 bytes/param (float32); M5CKPT2 adds a 92-byte header storing SHA256(domain||role_image||vocab_sha)
 - T enters via activation memory/attention window, not parameter count
 - T=1024: ~1.07 GB attention buffers (fits T4 16 GB), but 16× FLOPs on
   full-attention layers — **T=1024 training NOT cleared** (Gate-C probe required)

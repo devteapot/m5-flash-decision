@@ -608,58 +608,125 @@ static void test_k16(const fs::path& root) {
 static void test_checkpoints(const fs::path& root) {
     const MetaInfo v180 = load_meta((root / "v180").string());
     const MetaInfo v162 = load_meta((root / "v162").string());
+    const MetaInfo reordered = load_meta((root / "v180_reordered").string());
     const std::vector<float> params = {1.0f, -2.5f, 3.25f, 8.0f};
     const auto encoded = option_roles_detail::encode_checkpoint(
-        v180.option_roles.role_image_sha256, params.size(),
+        v180.option_roles.role_image_sha256, v180.vocab_sha256, params.size(),
         params.data(), params.size() * sizeof(float));
     const auto encoded_again = option_roles_detail::encode_checkpoint(
-        v180.option_roles.role_image_sha256, params.size(),
+        v180.option_roles.role_image_sha256, v180.vocab_sha256, params.size(),
         params.data(), params.size() * sizeof(float));
-    check(encoded == encoded_again, "checkpoint encoding/fingerprint stability");
+    check(encoded == encoded_again, "checkpoint encoding/provenance stability");
     const auto payload = option_roles_detail::decode_checkpoint(
-        encoded, v180.option_roles.role_image_sha256, params.size(), false);
-    check(!payload.legacy_raw && payload.size == params.size() * sizeof(float) &&
+        encoded, v180.option_roles.role_image_sha256, v180.vocab_sha256,
+        params.size(), false);
+    check(!payload.legacy_raw && !payload.legacy_role_only &&
+          payload.size == params.size() * sizeof(float) &&
           std::memcmp(payload.data, params.data(), payload.size) == 0,
           "checkpoint roundtrip payload");
     expect_throw([&] {
         option_roles_detail::decode_checkpoint(
-            encoded, v162.option_roles.role_image_sha256, params.size(), true);
+            encoded, v162.option_roles.role_image_sha256, v162.vocab_sha256,
+            params.size(), true);
     }, "checkpoint role fingerprint mismatch rejected");
+    check(reordered.option_roles.role_image_sha256 == v180.option_roles.role_image_sha256 &&
+          reordered.vocab_sha256 != v180.vocab_sha256,
+          "reordered vocab precondition: same role and different file SHA");
+    expect_throw([&] {
+        option_roles_detail::decode_checkpoint(
+            encoded, reordered.option_roles.role_image_sha256, reordered.vocab_sha256,
+            params.size(), false);
+    }, "same-role reordered vocab file SHA rejected");
     auto tampered = encoded;
     tampered[12] ^= 1;
     expect_throw([&] {
         option_roles_detail::decode_checkpoint(
-            tampered, v180.option_roles.role_image_sha256, params.size(), false);
-    }, "tampered checkpoint fingerprint rejected");
+            tampered, v180.option_roles.role_image_sha256, v180.vocab_sha256,
+            params.size(), false);
+    }, "tampered checkpoint binding hash rejected");
+    auto tampered_params = encoded;
+    tampered_params[76] ^= 1;
+    expect_throw([&] {
+        option_roles_detail::decode_checkpoint(
+            tampered_params, v180.option_roles.role_image_sha256, v180.vocab_sha256,
+            params.size(), false);
+    }, "tampered checkpoint parameter count rejected");
     auto truncated = encoded;
     truncated.pop_back();
     expect_throw([&] {
         option_roles_detail::decode_checkpoint(
-            truncated, v180.option_roles.role_image_sha256, params.size(), false);
+            truncated, v180.option_roles.role_image_sha256, v180.vocab_sha256,
+            params.size(), false);
     }, "truncated checkpoint rejected");
 
     std::vector<uint8_t> raw(params.size() * sizeof(float));
     std::memcpy(raw.data(), params.data(), raw.size());
     expect_throw([&] {
         option_roles_detail::decode_checkpoint(
-            raw, v180.option_roles.role_image_sha256, params.size(), false);
-    }, "raw non-pinned checkpoint rejected");
+            raw, v180.option_roles.role_image_sha256, v180.vocab_sha256,
+            params.size(), true);
+    }, "raw V180 checkpoint rejected even with legacy allowance");
     const auto legacy = option_roles_detail::decode_checkpoint(
-        raw, v162.option_roles.role_image_sha256, params.size(), true);
+        raw, v162.option_roles.role_image_sha256, v162.vocab_sha256,
+        params.size(), true);
     check(legacy.legacy_raw && legacy.size == raw.size(),
-          "raw checkpoint allowed only by exact pinned V162 fingerprint");
+          "raw checkpoint allowed only by exact pinned V162 vocab and role");
     expect_throw([&] {
         option_roles_detail::decode_checkpoint(
-            raw, v162.option_roles.role_image_sha256, params.size(), false);
+            raw, v162.option_roles.role_image_sha256, v162.vocab_sha256,
+            params.size(), false);
     }, "raw V162 checkpoint rejected without explicit pinned allowance");
+    expect_throw([&] {
+        option_roles_detail::decode_checkpoint(
+            raw, v162.option_roles.role_image_sha256, v180.vocab_sha256,
+            params.size(), true);
+    }, "raw V162 checkpoint rejected with wrong vocab SHA");
+
+    auto make_legacy_v1 = [&](const MetaInfo& meta) {
+        std::vector<uint8_t> out;
+        out.insert(out.end(), option_roles_detail::kLegacyCheckpointMagicV1.begin(),
+                   option_roles_detail::kLegacyCheckpointMagicV1.end());
+        option_roles_detail::append_u32(out, 64);
+        out.insert(out.end(), meta.option_roles.role_image_sha256.begin(),
+                   meta.option_roles.role_image_sha256.end());
+        option_roles_detail::append_u64(out, params.size());
+        option_roles_detail::append_u64(out, params.size() * sizeof(float));
+        const uint8_t* bytes = (const uint8_t*)params.data();
+        out.insert(out.end(), bytes, bytes + params.size() * sizeof(float));
+        return out;
+    };
+    const auto legacy_v180_bytes = make_legacy_v1(v180);
+    const auto legacy_v180 = option_roles_detail::decode_checkpoint(
+        legacy_v180_bytes, v180.option_roles.role_image_sha256, v180.vocab_sha256,
+        params.size(), true);
+    check(legacy_v180.legacy_role_only && !legacy_v180.legacy_raw,
+          "pinned V180 role-only legacy control accepted");
+    expect_throw([&] {
+        option_roles_detail::decode_checkpoint(
+            legacy_v180_bytes, reordered.option_roles.role_image_sha256,
+            reordered.vocab_sha256, params.size(), true);
+    }, "same-role reordered legacy role-only checkpoint rejected");
+    expect_throw([&] {
+        option_roles_detail::decode_checkpoint(
+            legacy_v180_bytes, v180.option_roles.role_image_sha256, v180.vocab_sha256,
+            params.size(), false);
+    }, "pinned V180 role-only legacy checkpoint rejected without allowance");
+    const auto legacy_v162_bytes = make_legacy_v1(v162);
+    const auto legacy_v162 = option_roles_detail::decode_checkpoint(
+        legacy_v162_bytes, v162.option_roles.role_image_sha256, v162.vocab_sha256,
+        params.size(), true);
+    check(legacy_v162.legacy_role_only && !legacy_v162.legacy_raw,
+          "pinned V162 role-only legacy control accepted");
 
     expect_throw([&] {
         option_roles_detail::encode_checkpoint(
-            v180.option_roles.role_image_sha256,
+            v180.option_roles.role_image_sha256, v180.vocab_sha256,
             std::numeric_limits<uint64_t>::max(), params.data(), params.size() * sizeof(float));
     }, "checkpoint parameter-count overflow rejected");
 
     ModelConfig cfg = model_config_from_meta(v180);
+    check(cfg.vocab_sha256 == v180.vocab_sha256,
+          "ModelConfig carries exact vocab file SHA");
     cfg.option_roles.role_image_sha256.assign(64, '0');
     expect_throw([&] { OptionRoleImage bad(cfg.option_roles, cfg.vocab_size,
                                           cfg.k_max, cfg.sep_id, cfg.decide_id); },

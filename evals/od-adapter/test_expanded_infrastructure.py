@@ -620,6 +620,40 @@ class TestSeqLenCpp(unittest.TestCase):
         self.assertIn(roles["role_image_sha256"], result.stdout)
         self.assertIn(vocab_sha256, result.stdout)
 
+    def test_cross_vocab_checkpoint_rejected(self):
+        vocab_a = {token: index for index, token in enumerate(SPECIAL_TOKENS)}
+        for token in ("option", ":", *(str(k) for k in range(1, 9))):
+            vocab_a[token] = len(vocab_a)
+        for token_id in range(len(vocab_a), 130):
+            token = (str(token_id) if token_id in {63, 64, 118, 119}
+                     else f"filler{token_id}")
+            vocab_a[token] = token_id
+        vocab_b = dict(vocab_a)
+        vocab_b["changed129"] = vocab_b.pop("filler129")
+        roles_a = build_option_roles(vocab_a)
+        roles_b = build_option_roles(vocab_b)
+        self.assertEqual(roles_a["role_image_sha256"], roles_b["role_image_sha256"])
+
+        dirs = {}
+        for name, vocab, roles in (("a", vocab_a, roles_a), ("b", vocab_b, roles_b)):
+            out = self.root / f"cross-vocab-{name}"
+            out.mkdir()
+            vocab_bytes = format_module._vocab_json_bytes(vocab)
+            (out / "vocab.json").write_bytes(vocab_bytes)
+            meta = build_metadata({"max_seq_len": 64}, vocab, roles=roles)
+            (out / "meta.json").write_text(json.dumps(meta, indent=2))
+            dirs[name] = (out, hashlib.sha256(vocab_bytes).hexdigest())
+        self.assertNotEqual(dirs["a"][1], dirs["b"][1])
+        result = self.run_binary(
+            self.checkpoint_binary, "cross", dirs["a"][0], dirs["b"][0])
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("CROSS_VOCAB_REJECT_OK", result.stdout)
+        self.assertIn("cross-vocab checkpoint rejected", result.stdout)
+        self.assertIn("reverse cross-vocab checkpoint rejected", result.stdout)
+        self.assertIn("same-vocab control accepted", result.stdout)
+        self.assertIn("non-pinned legacy role-only control rejected", result.stdout)
+        self.assertIn("cross-vocab legacy role-only checkpoint rejected", result.stdout)
+
     def test_strict_overlong_and_missing_decide_fail_before_model(self):
         result = self.run_binary(
             self.infer_binary, "--data", self.fixture, "--checkpoint", "unused",

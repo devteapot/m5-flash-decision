@@ -2468,18 +2468,25 @@ public:
         CUDA_CHECK(cudaMemcpy(host_params.data(), d_params_, payload_bytes,
                               cudaMemcpyDeviceToHost));
         const auto bytes = option_roles_detail::encode_checkpoint(
-            config.option_roles.role_image_sha256, num_params,
+            config.option_roles.role_image_sha256, config.vocab_sha256, num_params,
             host_params.data(), payload_bytes);
         write_bytes(path, bytes.data(), bytes.size());
     }
 
     void load(const std::string& path) override {
         auto data = read_bytes(path);
-        const bool allow_pinned_raw = config.vocab_size == 162 &&
-            config.option_roles.role_image_sha256 ==
-                option_roles_detail::kLegacyV162RoleImageSha256;
+        const bool allow_pinned_legacy =
+            (config.vocab_size == 162 &&
+             config.vocab_sha256 == option_roles_detail::kLegacyV162VocabSha256 &&
+             config.option_roles.role_image_sha256 ==
+                 option_roles_detail::kLegacyV162RoleImageSha256) ||
+            (config.vocab_size == 180 &&
+             config.vocab_sha256 == option_roles_detail::kPinnedV180VocabSha256 &&
+             config.option_roles.role_image_sha256 ==
+                 option_roles_detail::kPinnedV180RoleImageSha256);
         const auto payload = option_roles_detail::decode_checkpoint(
-            data, config.option_roles.role_image_sha256, num_params, allow_pinned_raw);
+            data, config.option_roles.role_image_sha256, config.vocab_sha256,
+            num_params, allow_pinned_legacy);
         CUDA_CHECK(cudaMemcpy(d_params_, payload.data, payload.size,
                               cudaMemcpyHostToDevice));
     }

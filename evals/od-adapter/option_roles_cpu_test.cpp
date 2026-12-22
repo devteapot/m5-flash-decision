@@ -17,6 +17,7 @@ int load_and_check(const std::string& dir) {
     if (cfg.vocab_size != meta.vocab_size || cfg.max_seq_len != meta.max_seq_len ||
         cfg.k_max != meta.k_max || cfg.pad_id != meta.pad_id ||
         cfg.sep_id != meta.sep_id || cfg.decide_id != meta.decide_id ||
+        cfg.vocab_sha256 != meta.vocab_sha256 ||
         image.view.vocab_size != meta.vocab_size) {
         throw std::runtime_error("MetaInfo -> ModelConfig -> OptionRoleImage mismatch");
     }
@@ -24,6 +25,7 @@ int load_and_check(const std::string& dir) {
               << " max_seq_len=" << meta.max_seq_len
               << " k_max=" << meta.k_max
               << " fingerprint=" << meta.option_roles.role_image_sha256
+              << " vocab_sha256=" << meta.vocab_sha256
               << " mask_words=" << image.view.mask_words << "\n";
     return 0;
 }

@@ -325,3 +325,23 @@ reviewer message and was repeated by lead; both owned append-only here.
 No other discrepancy in the reviewer targeted check. No ruling change.
 
 ### IC-15 STATUS UPDATE (2026-12-22 00:28Z): promotion 14f1f34 REVERTED (revert commit e180fc4; lead decision under user autonomy grant 00:26Z - the 22:41Z/23:41Z holds were accidental widget Enter keystrokes per user). rig/main src restored to pre-promotion verified arch (model.cu blob 7170bb5 = phase-1 panel arch; checkpoint strict-load compatible again); tools/verify_gemA_detection.py removed with the revert. L153 screen verdict and all evidence records stand unchanged. Re-promotion of the a8eee29 readout requires reviewer confirmation-spec evidence (record 2a6cdd4) gathered on a candidate worktree first - not on main. Addenda above are historical record.
+
+## Candidate: expanded OD eval and checkpoint provenance (2026-12-22)
+
+Status: candidate on `rig/pod-model-od`; not adopted on `rig/main`.
+
+The candidate interface adds opt-in `--strict-seq-len` checks, dataset/meta
+width validation, the T<=65535 metadata bound, and expanded role metadata.
+Default plain remains unverified.
+
+New M5CKPT2 saves store `SHA256("M5CKPT2\0"||role_image||vocab_sha)` in the
+92-byte checkpoint header. New loads require that binding. M5CKPT1 role-only
+loads require an explicit allowance and exact pinned V162 or V180 provenance.
+Headerless raw loads remain limited to exact pinned V162. `ModelConfig` now
+carries `MetaInfo.vocab_sha256` into save and load.
+
+Regression coverage includes same-role/different-vocab A/B rejection, pinned
+legacy controls, and a host-only probe of checkpoint
+`66225d1c603b122c34b2d44f28030e1508ab135fccf4bd16d9721fbb8f26b588`.
+No GPU or merge action is authorized by this entry. V180 seq jobs remain
+lead-pinned.
