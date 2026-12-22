@@ -61,17 +61,24 @@ readout width fits this census; larger K requires a separate design review.
 At the canonical width:
 
 ```text
-num_params = 1,050,752 + 128 * V
-checkpoint_payload_bytes = 4 * num_params       # float32, before header
+num_params = 1,051,008 + 128 * V
+checkpoint_payload_bytes = 4 * num_params       # float32
+checkpoint_file_bytes = 92 + checkpoint_payload_bytes  # current role-aware header
 ```
 
-- V changes only `tok_emb [V, 128]`. The encoder body and readout shapes do not
-  depend on V.
+- V changes only `tok_emb [V, 128]`. The encoder body, final norm, readout, and
+  both shared mu/tau maps do not depend on V. At the canonical width this gives
+  1,071,744 params for V162 and 1,074,048 for V180.
 - T changes RoPE range, activation storage, and attention cost, not parameter
   count. There is no learned position-embedding table.
-- `role_image_sha256` binds the exact vocab-derived role image. Expanded V also
-  changes the embedding payload shape. An old V162/V180 checkpoint therefore
-  does **not** load into an expanded-vocab model.
+- `role_image_sha256` binds the vocab-derived role tables and `vocab_size`.
+  Expanded V also changes the embedding payload shape. An old V162/V180
+  checkpoint therefore does **not** load into an expanded-vocab model.
+- Open provenance issue: the current 92-byte checkpoint header binds the role
+  fingerprint, parameter count, and payload size, but not `MetaInfo.vocab_sha256`.
+  Same-size vocab content swaps with identical role tables are not yet rejected
+  by the checkpoint codec. Expanded execution remains blocked pending contract
+  review; the CPU tests do not claim this gap is cured.
 - The default training path is a newly initialized, explicitly seeded checkpoint.
   Any embedding/body migration from an incumbent checkpoint needs a separate
   reviewed migration tool and provenance record; no migration is implemented or

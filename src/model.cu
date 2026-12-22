@@ -1660,7 +1660,7 @@ public:
         //                gate/up [d, ff], down [ff, d]
         //   ln_final [d]
         //   head [d, k_max]
-        //   util [d]          (experiment A: shared per-option utility map)
+        //   mu [d], tau [d]   (loop14 combo: two shared utility maps)
         auto checked_int_mul = [this](int a, int b) {
             const int64_t n = (int64_t)a * (int64_t)b;
             if (n < 0 || n > std::numeric_limits<int>::max())

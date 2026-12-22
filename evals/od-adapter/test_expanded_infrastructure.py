@@ -34,6 +34,7 @@ from test_format import FORMAT_PY, REPO, make_synthetic_item, write_items  # noq
 
 OPTION_HARNESS = Path(__file__).with_name("option_roles_cpu_test.cpp")
 SEQ_HARNESS = Path(__file__).with_name("seq_len_cpu_test.cpp")
+CHECKPOINT_HARNESS = Path(__file__).with_name("checkpoint_cpu_test.cpp")
 
 
 def run_format(items_path: Path, out: Path, *args) -> subprocess.CompletedProcess:
@@ -486,10 +487,12 @@ class TestSeqLenCpp(unittest.TestCase):
         cls.build = Path(cls._build_tmp.name)
         cls.seq_binary = cls.build / "seq_len_cpu_test"
         cls.option_binary = cls.build / "option_roles_cpu_test"
+        cls.checkpoint_binary = cls.build / "checkpoint_cpu_test"
         cls.infer_binary = cls.build / "infer_strict_test"
         cls.train_binary = cls.build / "train_strict_test"
         for source, output in ((SEQ_HARNESS, cls.seq_binary),
-                               (OPTION_HARNESS, cls.option_binary)):
+                               (OPTION_HARNESS, cls.option_binary),
+                               (CHECKPOINT_HARNESS, cls.checkpoint_binary)):
             result = subprocess.run(
                 [shutil.which("g++"), "-std=c++17", "-Wall", "-Wextra", "-Werror",
                  "-I", str(REPO), str(source), "-o", str(output)],
@@ -576,6 +579,46 @@ class TestSeqLenCpp(unittest.TestCase):
         result = self.run_binary(self.seq_binary)
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertIn("SEQ_LEN_CPU_OK", result.stdout)
+
+    def test_checkpoint_codec_self_test(self):
+        result = self.run_binary(self.checkpoint_binary, "self-test")
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("CHECKPOINT_CPU_OK", result.stdout)
+
+    def test_expanded_role_checkpoint_contract(self):
+        # Synthetic preserve-append-shaped vocab: existing role IDs stay fixed,
+        # content is appended contiguously, and numeric IDs cross mask words.
+        vocab = {token: index for index, token in enumerate(SPECIAL_TOKENS)}
+        for token in ("option", ":", *(str(k) for k in range(1, 9))):
+            vocab[token] = len(vocab)
+        for token_id in range(len(vocab), 130):
+            token = (str(token_id) if token_id in {63, 64, 118, 119}
+                     else f"filler{token_id}")
+            vocab[token] = token_id
+        self.assertEqual(len(vocab), 130)
+        roles = build_option_roles(vocab)
+        numeric_ids = set(roles["numeric_value_ids"])
+        self.assertTrue({63, 64, 118, 119}.issubset(numeric_ids))
+        # Header/value overlap is intentional and span-scoped, not disjointness.
+        self.assertTrue(set(roles["option_number_ids"].values()).issubset(numeric_ids))
+
+        meta = build_metadata({"max_seq_len": 64}, vocab, roles=roles)
+        out = self.root / "checkpoint-expanded"
+        out.mkdir()
+        vocab_bytes = format_module._vocab_json_bytes(vocab)
+        vocab_sha256 = hashlib.sha256(vocab_bytes).hexdigest()
+        (out / "vocab.json").write_bytes(vocab_bytes)
+        (out / "meta.json").write_text(json.dumps(meta, indent=2))
+        result = self.run_binary(
+            self.checkpoint_binary, "expanded", out,
+            roles["role_image_sha256"], vocab_sha256)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        self.assertIn("CHECKPOINT_EXPANDED_OK", result.stdout)
+        self.assertIn("vocab=130", result.stdout)
+        self.assertIn("num_params=1067648", result.stdout)
+        self.assertIn("mask_words=3", result.stdout)
+        self.assertIn(roles["role_image_sha256"], result.stdout)
+        self.assertIn(vocab_sha256, result.stdout)
 
     def test_strict_overlong_and_missing_decide_fail_before_model(self):
         result = self.run_binary(

@@ -196,8 +196,21 @@ Raw hand-built C++ metadata can bypass the Python checks. That path remains a
 documented hazard. Use the generator or the role-complete CLI instead. No
 universal A1 activation or legacy-A1 safety claim applies.
 
-Current model code also uses a 92-byte checkpoint header and role-aware metadata
-checks. Historical checkpoint sizes below do not describe current checkpoints.
+Current model code uses a 92-byte checkpoint header and role-aware metadata
+checks. At the canonical architecture, `num_params = 1,051,008 + 128 * V`
+(including final norm, readout, and both shared mu/tau maps). The current
+role-aware file size is `92 + 4 * num_params` bytes. Pinned legacy raw V162
+checkpoints remain headerless. The header binds the role fingerprint,
+parameter count, and payload size, but **not** `MetaInfo.vocab_sha256`.
+Same-size vocab content swaps with identical role tables therefore remain an
+open provenance issue; expanded execution is blocked pending contract review.
+Historical checkpoint sizes below do not describe current checkpoints.
+
+Pod-data's expanded eval-only producer intentionally omits `target/outcome`
+files. The current C++ `Dataset::load` and infer metrics still require them, so
+real-OD C++ inference remains BLOCKED. The synthetic CPU tests cover the
+metadata, role-image, mask, and checkpoint codec contract only. They do not
+establish eval-only runtime compatibility or model quality.
 
 ## Scope limits
 
@@ -224,8 +237,8 @@ Run all adapter tests:
 	python3 -m unittest discover -s evals/od-adapter -p 'test_*.py' -v
 ```
 
-The suite discovers 105 tests. In the synthetic/no-cache verification run, 97
-tests pass and the 8 pre-existing licensed-cache tests skip. The 33 expanded-
+The suite discovers 107 tests. In the synthetic/no-cache verification run, 99
+tests pass and the 8 pre-existing licensed-cache tests skip. The 35 expanded-
 infrastructure tests are synthetic and need no cache; a cached run must
 separately pass those 8.
 
@@ -236,17 +249,19 @@ separately pass those 8.
   handling, and licensed-data conventions.
 - `test_e2e.py` has 8 end-to-end tests with synthetic items and a deterministic
   mock model.
-- `test_expanded_infrastructure.py` has 24 synthetic/CPU tests for ranked
+- `test_expanded_infrastructure.py` has 26 synthetic/CPU tests for ranked
   expansion, uint16 bounds, P1 and independent census cross-checks, exact
-  verbatim spans, aggregate reports, strict runner pre-flight, and fail-before-
-  model/output behavior.
+  verbatim spans, aggregate reports, strict runner pre-flight, expanded
+  role/checkpoint contracts, and fail-before-model/output behavior.
 - `test_prep_additional.py` has 9 synthetic tests for the 96-case legacy and
   384-case P1 matrix, full-state guard scanning, incomplete/empty/mismatched
   count rejection (including plain input without full-coverage mode), source
   SHA/row provenance binding, the real-OD structured-manifest gate, explicit
   verified/unverified report fields, and superset reporting.
-- `option_roles_cpu_test.cpp` and `seq_len_cpu_test.cpp` check the C++ metadata,
-  sequence pre-flight, and boundary contracts with `-Wall -Wextra -Werror`.
+- `option_roles_cpu_test.cpp`, `seq_len_cpu_test.cpp`, and
+  `checkpoint_cpu_test.cpp` check the C++ metadata, sequence pre-flight,
+  expanded role/mask, and checkpoint boundary contracts with
+  `-Wall -Wextra -Werror`.
 
 Synthetic tests release no OpenDecisions data. Real cache use requires the
 applicable license and lead approval. The licensed pinned-cache suite leaves the
@@ -261,8 +276,9 @@ sanity, not model quality.
 - `format.py` converts OpenDecisions-schema items to A1 binary input and emits
   expansion/P1 aggregate reports with explicit source-provenance status.
 - `adapter.py` maps position probabilities to scorer labels.
-- `option_roles_cpu_test.cpp` and `seq_len_cpu_test.cpp` test C++ consumers and
-  sequence guards without CUDA.
+- `option_roles_cpu_test.cpp`, `seq_len_cpu_test.cpp`, and
+  `checkpoint_cpu_test.cpp` test C++ consumers, sequence guards, expanded role
+  images, and checkpoint guards without CUDA.
 - `test_format.py`, `test_adapter.py`, `test_e2e.py`,
   `test_expanded_infrastructure.py`, and `test_prep_additional.py` contain the
   test suites.
