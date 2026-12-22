@@ -1,0 +1,50 @@
+{
+  "arm": "P2",
+  "checkpoint_preservation_mode": "0600",
+  "checkpoint_preservation_path": "/home/carlid/dev/m5-rig/checkpoints/a88b2ea2.bin",
+  "checkpoint_sha256": "644e83abc07c7fced3f693a6954dd5abfdbad525a2a826b7896570a0d99d2dac",
+  "collection_allowed": false,
+  "collector": "/home/carlid/dev/m5-rig/od_model2_eval_collect_p2_v7.py",
+  "collector_sha256": "7daf4546b2485e10e1722869c808371a8b2c4c44a5e5ae47a0a3f1fd3b35ec7b",
+  "compute_ruling": "STAGED ONLY; lead manual full-pin submit after od-review-5 package PASS and final live preflight",
+  "contrast_vs_ca6074d3": {
+    "note": "P2 eval uses the SAME eval config as ca6074d3 (O1 full lowerlr eval): same code 5945f3bc, same 7 data inputs, same score.py, same infer extra, same provider/gpu/budget. ONLY the checkpoint differs: ca6074d3 evaluated bfd3fc6a ckpt 3bcea5cf; this record evaluates P2 a88b2ea2 ckpt 644e83ab.",
+    "reference_eval_job": "ca6074d3",
+    "reference_checkpoint_sha256": "3bcea5cf23a5ebd23ab4d527be64649c39e90a4366aa2f37d6461dff0f36c329",
+    "single_factor": "checkpoint 3bcea5cf... (bfd3fc6a) -> 644e83ab... (a88b2ea2) ONLY"
+  },
+  "desc": "lead: P2 a88b2ea2 common2311 pinned OD eval a1-pool (staged by od-p2-eval as 9959a4ed; code/data/config identical to ca6074d3, checkpoint 644e83ab only)",
+  "eval_scope": "common2311 only; full-file score PARTIAL 2311/2352, 41 missing",
+  "extra": "--infer --num-examples 0 --split odreal --seq-len 1024 --checkpoint checkpoint.bin --a1-pool",
+  "gpu": "T4",
+  "id": "9959a4ed",
+  "job_id_allocation": {
+    "absent_from_authoritative_pool": true,
+    "evidence": "uuid4().hex[:8]; absent from all distinct 8-hex tokens across /home/carlid/dev/m5-flash-decision/pool (queue/claimed/done/hold/hold-archive/logs + JSON contents); grep -rl 9959a4ed over pool rc=1; grep -rl over /home/carlid/dev/m5-rig rc=1; checkpoints/9959a4ed.bin does not exist",
+    "method": "uuid.uuid4().hex[:8] (same as pool.py submit)"
+  },
+  "notify": "lead",
+  "owner": "lead",
+  "package_manifest_path": "/home/carlid/dev/m5-rig/logs/od-p2-eval-final-manifest.json",
+  "package_manifest_sha256": "2c05e1f70ce18ec86a92b259341979bdd8484d1efc8078b29ae90bbbe498f346",
+  "pinned_commit": "5945f3bc15276c34b18389802b0f0ee0958a6c0c",
+  "provider": "modal",
+  "raw_data_policy": "OD eval-only; private predictions 0700/0600; aggregate-only reports; never train on OD; no raw publication/merge",
+  "reference_training_job": "a88b2ea2",
+  "reference_training_worktree": "/home/carlid/dev/m5-rig/wt/od-p2-r1-lr3e4",
+  "review_links": {
+    "collector_gate": "b8e786d0 PASS (final collector gate)",
+    "launch_release_preflight": "logs/od-p2-launch-release-preflight.json SHA5f2d47c8d20cc01b696f6b564c87345463e40e6e05f957d9ffb439dab76a4193 (PASS 26/26)",
+    "launch_release_worktree": "/home/carlid/dev/m5-rig/wt/od-p2-launch-release (detached 5945f3bc, 8/8 staged)",
+    "od_review_5_collector_verdict": "logs/od-review-5-verdict-collect-ce0cebf.md (PASS)",
+    "package_manifest": "logs/od-p2-eval-final-manifest.json SHA2c05e1f70ce18ec86a92b259341979bdd8484d1efc8078b29ae90bbbe498f346",
+    "preservation_result": "logs/lead-od-p2-collection-result.json (verdict PASS, result9832ef56)"
+  },
+  "staged_by": "od-p2-eval",
+  "staged_utc": "2026-12-22T20:50:00Z",
+  "state": "STAGED_OUTSIDE_LIVE_POOL_NO_SUBMIT",
+  "submission_allowed": false,
+  "submit_authorization": "HELD_FOR_OD_REVIEW_5_PACKAGE_PASS_AND_LEAD_GO; staged outside live pool (m5-rig logs/staged-queue/, NOT /home/carlid/dev/m5-flash-decision/pool/); NO submit/GPU/queue/merge/push/raw publication by od-p2-eval",
+  "time_budget": 600.0,
+  "worktree": "/home/carlid/dev/m5-rig/wt/od-p2-launch-release"
+}

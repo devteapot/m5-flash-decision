@@ -1,0 +1,72 @@
+{
+  "schema": "od-p2-eval-submit-record-receipt-v1",
+  "package": "od-p2-eval",
+  "seat": "od-p2-eval",
+  "created_utc": "2026-12-22T20:52:00Z",
+  "created_by": "od-p2-eval",
+  "verdict": "STAGED_READY_FOR_REVIEW_NO_SUBMIT",
+  "submission_allowed": false,
+  "aggregate_only": true,
+  "raw_rows_ids_or_predictions_in_report": false,
+
+  "job_id": {
+    "id": "9959a4ed",
+    "method": "uuid.uuid4().hex[:8] (same as pool.py submit)",
+    "absent_from_pool": true,
+    "absent_from_m5_rig": true,
+    "checkpoint_path_absent": true
+  },
+
+  "pins": {
+    "worktree": "/home/carlid/dev/m5-rig/wt/od-p2-launch-release",
+    "pinned_commit": "5945f3bc15276c34b18389802b0f0ee0958a6c0c",
+    "checkpoint_sha256": "644e83abc07c7fced3f693a6954dd5abfdbad525a2a826b7896570a0d99d2dac",
+    "eval_scope": "common2311 only",
+    "a1_pool": 1,
+    "extra": "--infer --num-examples 0 --split odreal --seq-len 1024 --checkpoint checkpoint.bin --a1-pool",
+    "provider": "modal",
+    "gpu": "T4",
+    "time_budget": 600.0
+  },
+
+  "artifacts": {
+    "staged_queue_record": {
+      "path": "/home/carlid/dev/m5-rig/logs/staged-queue/14-od-p2-eval-9959a4ed.json",
+      "sha256": "76f0e0d7424117396d77aaf683c8b6f2e656fb70a715e3a21e5395d5c930b759",
+      "mode": "0600",
+      "submission_allowed": false,
+      "state": "STAGED_OUTSIDE_LIVE_POOL_NO_SUBMIT"
+    },
+    "collector": {
+      "path": "/home/carlid/dev/m5-rig/od_model2_eval_collect_p2_v7.py",
+      "sha256": "7daf4546b2485e10e1722869c808371a8b2c4c44a5e5ae47a0a3f1fd3b35ec7b",
+      "mode": "0600",
+      "cloned_from": "od_model2_eval_collect_o1_v7.py SHA6f1e42079f39032e3c2c06582bc4564ce782428057e05dfa2f2b7adf0b7f3b60",
+      "changes": [
+        "REQUIRED_TRAINING_JOB: bfd3fc6a -> a88b2ea2",
+        "REQUIRED_TRAINING_WORKTREE: o1-full-lr1e4-38400 -> od-p2-r1-lr3e4",
+        "docstring: race arm -> P2 a88b2ea2 arm"
+      ],
+      "syntax_check": "PASS (ast.parse)"
+    },
+    "dry_run_release_script": {
+      "path": "/home/carlid/dev/m5-rig/logs/od-p2-eval-dryrun-release-9959a4ed.sh",
+      "sha256": "5db7f75fa30047b1d954bf5735513dacad87619f556c61847d1ed07e25535493",
+      "mode": "0700",
+      "default_mode": "DRY-RUN (zero side effects)",
+      "execute_gate": "requires BOTH --execute AND --confirm-lead-go",
+      "executed_by_od-p2-eval": false,
+      "verification_performed": "bash -n syntax check only (parse, no execution)"
+    }
+  },
+
+  "review_links": {
+    "package_manifest": "logs/od-p2-eval-final-manifest.json SHA2c05e1f70ce18ec86a92b259341979bdd8484d1efc8078b29ae90bbbe498f346",
+    "launch_release_preflight": "logs/od-p2-launch-release-preflight.json SHA5f2d47c8d20cc01b696f6b564c87345463e40e6e05f957d9ffb439dab76a4193 (PASS 26/26)",
+    "preservation_result": "logs/lead-od-p2-collection-result.json (verdict PASS, result9832ef56)",
+    "collector_gate": "b8e786d0 PASS",
+    "od_review_5_collector_verdict": "logs/od-review-5-verdict-collect-ce0cebf.md (PASS)"
+  },
+
+  "policy": "aggregate-only; no raw per-example probabilities/predictions; no raw OD/external data committed; no GPU; no pool submit; no queue entry; no promotion claim. Lead owns any later submit."
+}
