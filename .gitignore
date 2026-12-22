@@ -1,5 +1,6 @@
 build/
 data/
+/arm1-package/
 checkpoint.bin
 results.tsv
 run.log

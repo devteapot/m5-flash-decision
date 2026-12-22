@@ -126,12 +126,12 @@ EXTRACT_SCHEMA_KEYS = _COMMON_KEYS | {
     "canonical_rows_sha256", "od_reference_canonical_sha256", "source_sha256",
     "members", "salt_used", "split_rows", "vocab_rebuild_sha256",
     "role_image_rebuild_sha256", "coverage_aggregates", "token_occurrences",
-    "unique_tokens", "v2_manifest_sha256", "code_hashes",
+    "unique_tokens", "v2_manifest_sha256", "code_hashes", "module",
     "code_hash_cross_check", "changed_code_modules", "items_sha256_cross_check",
     "shard_hash_cross_check", "canonical_rows_cross_check",
     "od_reference_cross_check", "members_cross_check", "salt_cross_check",
     "split_cross_check", "vocab_rebuild_cross_check", "role_image_cross_check",
-    "coverage_aggregate_cross_check", "train", "val", "test",
+    "coverage_aggregate_cross_check", "train", "val", "test", "file", "dir",
 }
 BUILD_SCHEMA_KEYS = _COMMON_KEYS | {
     "arm_vocab_sha256", "arm_vocab_size", "arm_role_image_sha256",
@@ -144,8 +144,11 @@ BUILD_SCHEMA_KEYS = _COMMON_KEYS | {
     "byte_exact_reproduction", "files_verified", "data_arm1", "data_control",
     "row_mask", "shared_row_mask", "arm_native_feasible", "meta_sha256",
     "vocab_sha256", "role_image_sha256", "order_proof_sha256",
-    "serialization_proof", "arm1_rule", "state_instructions_base_tokenization",
+    "serialization_proof", "state_instructions_base_tokenization",
     "option_value_spans_only", "digit_splitting", "value_markers",
+    "train", "val", "test", "arm1", "control", "exclusions",
+    "over_t", "k_out_of_range", "role_guard", "file", "dir",
+    "reload_validation",
 }
 EVAL_SCHEMA_KEYS = _COMMON_KEYS | {
     "layout", "split", "max_seq_len", "k_max", "strict_T", "p1_truncation",
@@ -158,9 +161,11 @@ EVAL_SCHEMA_KEYS = _COMMON_KEYS | {
     "control", "baseline", "equal_step", "same_provider", "pre_registered",
     "stop_conditions", "over_t_threshold", "probe_pins_cross_check",
     "eval_only_binaries", "no_target_outcome_files", "adapter_mapping_unchanged",
+    "exclusions", "over_t", "k_out_of_range", "role_guard",
+    "serialization_proof", "file", "dir",
 }
 WARMSTART_SCHEMA_KEYS = _COMMON_KEYS | {
-    "source_checkpoint_sha256", "source_checkpoint_path",
+    "source_checkpoint_sha256",
     "source_identity", "target_identity", "num_params_src", "num_params_tgt",
     "appended_tokens", "append_seed", "out_sha256", "out_bytes",
     "self_check", "identity_cpp_check", "fail_closed", "old_v_rejected",
@@ -168,6 +173,7 @@ WARMSTART_SCHEMA_KEYS = _COMMON_KEYS | {
     "fresh_optimizer", "data_arm1_init", "data_control_init",
     "source_vocab_sha256", "target_vocab_sha256", "source_role_image_sha256",
     "target_role_image_sha256", "tool", "asan_ubsan", "deterministic",
+    "file", "dir",
 }
 ARM1_LABELS = {
     "arm1", "extract", "build", "eval-layout", "warmstart", "probe",
@@ -188,6 +194,21 @@ ARM1_LABELS = {
     "adapter_mapping_unchanged", "shared_row_mask", "arm_native_feasible",
     "serialization_proof", "baseline_control", "probe_pins_cross_check",
     "stop_conditions", "over_t_threshold", "identity_cpp_check",
+    "none", "arm1_option_span", "reload_validation",
+    # emitted file names (aggregate manifests reference artifacts by name only)
+    "train_items.jsonl", "val_items.jsonl", "test_items.jsonl",
+    "train_targets.jsonl", "val_targets.jsonl", "test_targets.jsonl",
+    "base_vocab.json", "vocab.json", "meta.json", "init_checkpoint.bin",
+    "train_tokens.bin", "train_len.bin", "train_k.bin", "train_target.bin",
+    "train_outcome.bin", "val_tokens.bin", "val_len.bin", "val_k.bin",
+    "val_target.bin", "val_outcome.bin", "test_tokens.bin", "test_len.bin",
+    "test_k.bin", "test_target.bin", "test_outcome.bin",
+    "odarm1_tokens.bin", "odarm1_len.bin", "odarm1_k.bin",
+    # code module names (code-hash re-pinning record)
+    "decisionbank_pipeline.py", "external_disjoint.py",
+    "od_external_measure_compat.py", "od_external_compat.py", "measure.py",
+    "od-adapter/format.py", "tasks/phase1/gen.py",
+    "realnl_training_producer.py",
 }
 
 
@@ -500,28 +521,30 @@ def cmd_extract(args) -> int:
     _require_git_ignored(out_dir)
     out_dir.mkdir(parents=True, exist_ok=False)
 
-    output_files = {}
+    written = {}
     for s in SPLITS:
-        output_files[f"{s}_items"] = _write_jsonl(
+        written[f"{s}_items.jsonl"] = _write_jsonl(
             out_dir / f"{s}_items.jsonl", split_items[s])
         targets_rows = [
             {"target_distribution": deduped[i]["row"]["target_distribution"],
              "label": deduped[i]["row"]["label"]}
             for i in split_member_idx[s]
         ]
-        output_files[f"{s}_targets"] = _write_jsonl(
+        written[f"{s}_targets.jsonl"] = _write_jsonl(
             out_dir / f"{s}_targets.jsonl", targets_rows)
     base_vocab_bytes = json.dumps(vocab, ensure_ascii=False).encode("utf-8")
     (out_dir / "base_vocab.json").write_bytes(base_vocab_bytes)
-    output_files["base_vocab"] = {"sha256": _sha256_bytes(base_vocab_bytes),
+    written["base_vocab.json"] = {"sha256": _sha256_bytes(base_vocab_bytes),
                                   "bytes": len(base_vocab_bytes)}
 
     # Independent reproduction anchor: the published item-file pins.
     items_pin_ok = all(
-        output_files[f"{s}_items"]["sha256"] == EXTRACT_ITEM_PINS[s] for s in SPLITS)
+        written[f"{s}_items.jsonl"]["sha256"] == EXTRACT_ITEM_PINS[s]
+        for s in SPLITS)
     checks["items_sha256_cross_check"] = bool(items_pin_ok)
     if not items_pin_ok:
         raise ValueError("extracted item files do not reproduce the published pins")
+    output_files = [{"file": name, **info} for name, info in sorted(written.items())]
 
     result = {
         "probe": "probe",
@@ -543,7 +566,8 @@ def cmd_extract(args) -> int:
         "coverage_aggregates": {
             s: {"token_occurrences": coverage[s][0], "unique_tokens": coverage[s][1]}
             for s in SPLITS},
-        "code_hashes": code_hashes,
+        "code_hashes": [{"module": name, "sha256": h}
+                        for name, h in sorted(code_hashes.items())],
         "changed_code_modules": sorted(changed),
         "cross_checks": checks,
         "all_checks_pass": True,
@@ -554,7 +578,8 @@ def cmd_extract(args) -> int:
     print(json.dumps({"all_checks_pass": True, "members": len(members),
                       "split_rows": result["split_rows"],
                       "changed_code_modules": sorted(changed),
-                      "output_files": {k: v["sha256"] for k, v in output_files.items()}},
+                      "output_files": {e["file"]: e["sha256"]
+                                       for e in output_files}},
                      indent=1))
     return 0
 
@@ -562,25 +587,31 @@ def cmd_extract(args) -> int:
 # ---------------------------------------------------------------------------
 # build
 # ---------------------------------------------------------------------------
+def _output_file_map(record: dict) -> dict:
+    """Map the list-form output_files record to {file: {sha256, bytes}}."""
+    return {entry["file"]: entry for entry in record.get("output_files", [])}
+
+
 def _load_extract(args):
     """Load and verify the extract record + private split files (fail-closed)."""
     extract_report = json.loads(Path(args.extract_report).read_text())
     if not extract_report.get("all_checks_pass"):
         raise ValueError("extraction record does not carry all_checks_pass")
+    pins = _output_file_map(extract_report)
     extract_dir = Path(args.extract_dir)
     split_items = {}
     split_targets = {}
     for s in SPLITS:
         items_path = extract_dir / f"{s}_items.jsonl"
         targets_path = extract_dir / f"{s}_targets.jsonl"
-        if ac.sha256_file(items_path) != extract_report["output_files"][f"{s}_items"]["sha256"]:
+        if ac.sha256_file(items_path) != pins[f"{s}_items.jsonl"]["sha256"]:
             raise ValueError(f"{s} items sha mismatch vs extraction record pin")
-        if ac.sha256_file(targets_path) != extract_report["output_files"][f"{s}_targets"]["sha256"]:
+        if ac.sha256_file(targets_path) != pins[f"{s}_targets.jsonl"]["sha256"]:
             raise ValueError(f"{s} targets sha mismatch vs extraction record pin")
         split_items[s] = _load_jsonl(items_path)
         split_targets[s] = _load_jsonl(targets_path)
     base_vocab_path = extract_dir / "base_vocab.json"
-    if ac.sha256_file(base_vocab_path) != extract_report["output_files"]["base_vocab"]["sha256"]:
+    if ac.sha256_file(base_vocab_path) != pins["base_vocab.json"]["sha256"]:
         raise ValueError("base vocab sha mismatch vs extraction record pin")
     return extract_report, split_items, split_targets, base_vocab_path
 
@@ -638,9 +669,14 @@ def cmd_build(args) -> int:
 
     package_dir = Path(args.out_dir)
     _require_git_ignored(package_dir)
-    package_dir.mkdir(parents=True, exist_ok=False)
+    if not package_dir.is_dir():
+        raise ValueError(f"package dir must already exist (holds the extract): "
+                         f"{package_dir}")
     data_arm1 = package_dir / "data_arm1"
     data_control = package_dir / "data_control"
+    # Fail closed on stale outputs: refuse to overwrite an existing build.
+    data_arm1.mkdir(exist_ok=False)
+    data_control.mkdir(exist_ok=False)
 
     # Pass 1: arm-1 feasibility mask per split (strict-T; shared row mask so
     # arm and control see the same rows in the same order). arm-1 sequences
@@ -730,7 +766,6 @@ def cmd_build(args) -> int:
     files_verified = 0
     with tempfile.TemporaryDirectory(prefix="arm1-control-") as tmp:
         tmp_path = Path(tmp)
-        producer = ac.load_producer()
         # Rebuild the full-split membership from the extract dir: the extract
         # items are already in split order; targets align by row index.
         full_metas = {}
@@ -775,12 +810,13 @@ def cmd_build(args) -> int:
             order_proof.update(struct.pack(f"<{len(ids)}H", *ids))
     order_proof_sha = order_proof.hexdigest()
 
-    output_files = {}
+    output_files = []
     for data_dir, tag in ((data_arm1, "data_arm1"), (data_control, "data_control")):
         for path in sorted(data_dir.iterdir()):
             data = path.read_bytes()
-            output_files[f"{tag}/{path.name}"] = {
-                "sha256": _sha256_bytes(data), "bytes": len(data)}
+            output_files.append({"dir": tag, "file": path.name,
+                                 "sha256": _sha256_bytes(data),
+                                 "bytes": len(data)})
 
     result = {
         "probe": "probe",
@@ -804,7 +840,8 @@ def cmd_build(args) -> int:
         "strict_T": True,
         "p1_truncation": False,
         "suffix_truncation": "none",
-        "arm1_rule": "digit_splitting+value_markers",
+        "digit_splitting": True,
+        "value_markers": True,
         "state_instructions_base_tokenization": True,
         "option_value_spans_only": True,
         "serialization_proof": "PASS",
@@ -830,7 +867,8 @@ def cmd_build(args) -> int:
         "split_rows_written": {s: split_meta[s]["written_rows"] for s in SPLITS},
         "split_exclusions": {s: split_meta[s]["exclusions"] for s in SPLITS},
         "arm_vocab_sha256": ARM1_VOCAB_SHA256,
-        "output_files": {k: v["sha256"] for k, v in output_files.items()},
+        "output_files": {f"{e['dir']}/{e['file']}": e["sha256"]
+                         for e in output_files},
     }, indent=1))
     return 0
 
@@ -838,30 +876,14 @@ def cmd_build(args) -> int:
 # ---------------------------------------------------------------------------
 # eval-layout
 # ---------------------------------------------------------------------------
-def cmd_eval_layout(args) -> int:
-    fmt = ac.load_format()
-    gen = ac.load_gen()
-    validate = _validator(EVAL_SCHEMA_KEYS)
-    max_seq_len = args.max_seq_len
-    k_max = ac.K_MAX
+def compute_eval_layout_rows(fmt, probe_mod, arm_vocab, od_rows, max_seq_len,
+                             k_max):
+    """Core eval-layout computation over OD rows (eval-only; in-memory).
 
-    # Arm-1 vocab from the build output (pinned) or a direct path.
-    arm_vocab_path = Path(args.arm_vocab)
-    ac.verified_bytes(arm_vocab_path, ARM1_VOCAB_SHA256, "arm-1 vocab")
-    arm_vocab = fmt.load_vocab_json(arm_vocab_path)
-    arm_roles = gen.build_option_roles(arm_vocab, k_max)
-    if arm_roles["role_image_sha256"] != ARM1_ROLE_IMAGE_SHA256:
-        raise ValueError("arm-1 role image mismatch vs pin")
-
-    od_rows = ac.load_pinned_od_rows()
-    probe_mod = ac.load_probe()
-
-    out_dir = Path(args.out_dir)
-    _require_git_ignored(out_dir)
-    out_dir.mkdir(parents=True, exist_ok=False)
-
-    # Full-view arm-1 lengths for every pinned row (strict-T accounting) and
-    # the feasible eval set in pinned source order.
+    Returns (stats, feasible_ids, feasible_lens, feasible_ks). Strict-T: no
+    truncation; over-T/K/role-guard rows are counted exclusions. Pinned
+    source row order is preserved in the feasible lists.
+    """
     full_rows = len(od_rows)
     over_t_baseline_full = 0
     over_t_arm_full = 0
@@ -893,27 +915,30 @@ def cmd_eval_layout(args) -> int:
         feasible_ids.append(ids)
         feasible_lens.append(len(ids))
         feasible_ks.append(len(fmt.options(item["question"])))
+    stats = {
+        "full_rows": full_rows,
+        "over_t_baseline_full": over_t_baseline_full,
+        "over_t_arm_full": over_t_arm_full,
+        "max_len_baseline": max_len_baseline,
+        "max_len_arm": max_len_arm,
+        "published_feasible": published_feasible,
+        "arm_native_feasible": len(feasible_ids),
+        "exclusions": exclusions,
+    }
+    return stats, feasible_ids, feasible_lens, feasible_ks
 
-    # Fail-closed cross-check against the pre-registered CPU probe pins.
-    arm_native_feasible = len(feasible_ids)
-    pins_ok = (
-        full_rows == EVAL_LAYOUT_PINS["full_rows"]
-        and published_feasible == EVAL_LAYOUT_PINS["published_feasible_rows"]
-        and arm_native_feasible == EVAL_LAYOUT_PINS["arm_native_feasible_rows"]
-        and over_t_baseline_full == EVAL_LAYOUT_PINS["over_t_baseline_full"]
-        and over_t_arm_full == EVAL_LAYOUT_PINS["over_t_arm_full"]
-        and max_len_baseline == EVAL_LAYOUT_PINS["max_seq_len_baseline_full"]
-        and max_len_arm == EVAL_LAYOUT_PINS["max_seq_len_arm_full"]
-    )
-    if not pins_ok:
-        raise ValueError("eval-layout aggregates do not reproduce the "
-                         "pre-registered arm-1 CPU probe pins")
 
-    # Eval-only binaries: tokens/len/k ONLY (no target/outcome files, so
-    # infer --eval-only accepts the split; OD targets never touch training).
+def write_eval_layout_dir(fmt, arm_vocab, arm_roles, out_dir: Path,
+                          feasible_ids, feasible_lens, feasible_ks,
+                          max_seq_len: int, k_max: int) -> dict:
+    """Write the eval-only layout dir (tokens/len/k ONLY; no target/outcome
+    files, so infer --eval-only accepts the split). Returns file SHAs."""
+    out_dir.mkdir(parents=True, exist_ok=True)
     n = len(feasible_ids)
     flat = []
     for ids in feasible_ids:
+        if len(ids) > max_seq_len:
+            raise ValueError("eval row exceeds max_seq_len (strict-T violated)")
         flat.extend(ids)
         flat.extend([fmt.PAD_ID] * (max_seq_len - len(ids)))
     with open(out_dir / f"{EVAL_SPLIT}_tokens.bin", "wb") as f:
@@ -935,17 +960,72 @@ def cmd_eval_layout(args) -> int:
     meta = fmt.build_metadata(agg_meta, arm_vocab, k_max=k_max, roles=arm_roles)
     (out_dir / "meta.json").write_bytes(
         json.dumps(meta, indent=2, ensure_ascii=False).encode("utf-8") + b"\n")
+    output_files = []
+    for path in sorted(out_dir.iterdir()):
+        data = path.read_bytes()
+        output_files.append({"file": path.name,
+                             "sha256": _sha256_bytes(data),
+                             "bytes": len(data)})
+    return output_files
+
+
+def cmd_eval_layout(args) -> int:
+    fmt = ac.load_format()
+    gen = ac.load_gen()
+    validate = _validator(EVAL_SCHEMA_KEYS)
+    max_seq_len = args.max_seq_len
+    k_max = ac.K_MAX
+
+    # Arm-1 vocab from the build output (pinned) or a direct path.
+    arm_vocab_path = Path(args.arm_vocab)
+    ac.verified_bytes(arm_vocab_path, ARM1_VOCAB_SHA256, "arm-1 vocab")
+    arm_vocab = fmt.load_vocab_json(arm_vocab_path)
+    arm_roles = gen.build_option_roles(arm_vocab, k_max)
+    if arm_roles["role_image_sha256"] != ARM1_ROLE_IMAGE_SHA256:
+        raise ValueError("arm-1 role image mismatch vs pin")
+
+    od_rows = ac.load_pinned_od_rows()
+    probe_mod = ac.load_probe()
+
+    out_dir = Path(args.out_dir)
+    _require_git_ignored(out_dir)
+    out_dir.mkdir(parents=True, exist_ok=False)
+
+    stats, feasible_ids, feasible_lens, feasible_ks = compute_eval_layout_rows(
+        fmt, probe_mod, arm_vocab, od_rows, max_seq_len, k_max)
+    full_rows = stats["full_rows"]
+    over_t_baseline_full = stats["over_t_baseline_full"]
+    over_t_arm_full = stats["over_t_arm_full"]
+    max_len_baseline = stats["max_len_baseline"]
+    max_len_arm = stats["max_len_arm"]
+    published_feasible = stats["published_feasible"]
+    exclusions = stats["exclusions"]
+
+    # Fail-closed cross-check against the pre-registered CPU probe pins.
+    arm_native_feasible = stats["arm_native_feasible"]
+    pins_ok = (
+        full_rows == EVAL_LAYOUT_PINS["full_rows"]
+        and published_feasible == EVAL_LAYOUT_PINS["published_feasible_rows"]
+        and arm_native_feasible == EVAL_LAYOUT_PINS["arm_native_feasible_rows"]
+        and over_t_baseline_full == EVAL_LAYOUT_PINS["over_t_baseline_full"]
+        and over_t_arm_full == EVAL_LAYOUT_PINS["over_t_arm_full"]
+        and max_len_baseline == EVAL_LAYOUT_PINS["max_seq_len_baseline_full"]
+        and max_len_arm == EVAL_LAYOUT_PINS["max_seq_len_arm_full"]
+    )
+    if not pins_ok:
+        raise ValueError("eval-layout aggregates do not reproduce the "
+                         "pre-registered arm-1 CPU probe pins")
+
+    output_files = write_eval_layout_dir(
+        fmt, arm_vocab, arm_roles, out_dir, feasible_ids, feasible_lens,
+        feasible_ks, max_seq_len, k_max)
+    n = len(feasible_ids)
 
     # Order proof: hash chain over the ordered valid-length sequence (hex
     # only; binds row order and content without emitting row data).
     order_proof = hashlib.sha256()
     order_proof.update(struct.pack(f"<{n}i", *feasible_lens))
     order_proof.update(struct.pack(f"<{n}i", *feasible_ks))
-
-    output_files = {}
-    for path in sorted(out_dir.iterdir()):
-        data = path.read_bytes()
-        output_files[path.name] = {"sha256": _sha256_bytes(data), "bytes": len(data)}
 
     result = {
         "probe": "probe",
@@ -996,7 +1076,8 @@ def cmd_eval_layout(args) -> int:
     print(json.dumps({"all_checks_pass": True, "feasible_rows": n,
                       "excluded_rows": full_rows - n,
                       "over_t_arm_full": over_t_arm_full,
-                      "output_files": {k: v["sha256"] for k, v in output_files.items()}},
+                      "output_files": {e["file"]: e["sha256"]
+                                       for e in output_files}},
                      indent=1))
     return 0
 
@@ -1098,7 +1179,6 @@ def cmd_warmstart(args) -> int:
             "external_train_only": True,
             "od_eval_only": True,
             "source_checkpoint_sha256": BASE_CHECKPOINT_SHA256,
-            "source_checkpoint_path": str(source_checkpoint),
             "source_vocab_sha256": ac.TRAIN_VOCAB_SHA256,
             "target_vocab_sha256": ARM1_VOCAB_SHA256,
             "source_role_image_sha256": ac.TRAIN_ROLE_IMAGE_SHA256,
@@ -1129,12 +1209,12 @@ def cmd_warmstart(args) -> int:
                              "embedding_prefix_verbatim": "PASS",
                              "non_embedding_verbatim": "PASS"},
             "all_checks_pass": True,
-            "output_files": {
-                "data_arm1/init_checkpoint.bin": {
-                    "sha256": _sha256_bytes(out_bytes), "bytes": len(out_bytes)},
-                "data_control/init_checkpoint.bin": {
-                    "sha256": BASE_CHECKPOINT_SHA256, "bytes": len(src_bytes)},
-            },
+            "output_files": [
+                {"dir": "data_arm1", "file": "init_checkpoint.bin",
+                 "sha256": _sha256_bytes(out_bytes), "bytes": len(out_bytes)},
+                {"dir": "data_control", "file": "init_checkpoint.bin",
+                 "sha256": BASE_CHECKPOINT_SHA256, "bytes": len(src_bytes)},
+            ],
         }
         ac.emit_record(result, validate, Path(args.out) if args.out else None)
         print(json.dumps({"all_checks_pass": True,

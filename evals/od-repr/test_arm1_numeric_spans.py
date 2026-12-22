@@ -270,7 +270,8 @@ class TestArm1Identity(unittest.TestCase):
         self.assertEqual(rc, 0, out + err)
         self.assertIn("identity fail-closed OK", out)
 
-    @unittest.skipUnless(ac.TRAIN_VOCAB_PATH.exists(), "pinned train vocab absent")
+    @unittest.skipUnless(ac.resolve_train_vocab_path().exists(),
+                         "pinned train vocab absent")
     def test_real_pinned_vocab_identity_fail_closed(self):
         base = ac.load_pinned_train_vocab(fmt)
         ac.check_pinned_vocab_canonical_form(fmt, base)
