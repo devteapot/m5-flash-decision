@@ -1,15 +1,15 @@
 # CORRECTION: d1ee891 "numerics-preserving" claim is WRONG — treatment is INERT on V=180 data
 
-**Filed**: 2026-12-22 ~06:08Z | **Filed by**: pod-data
+**Filed**: 2026-12-22 06:08Z | **Updated**: 2026-12-22 06:20Z (perf claims removed per addendum 7bcd8456c2)
+**Filed by**: pod-data
 **Supersedes**: the "numerics-preserving" conclusion in
 `full_38400steps_d1ee891_analysis.md` (commits cdb3a26 / 5a1b247)
 
 ## What was wrong
 
 The analysis in `full_38400steps_d1ee891_analysis.md` concluded that
-d1ee891 (loop14 winner: probit Case-V quadrature aggregation + P7+P8) is
-"numerics-preserving" because all 5 val metrics were bit-identical to the
-old architecture. This conclusion is **incorrect**.
+d1ee891 (loop14 winner) is "numerics-preserving" because all 5 val metrics
+were bit-identical to the old architecture. This conclusion is **incorrect**.
 
 ## Root cause: gem readout detector is inert on V=180 data
 
@@ -44,26 +44,38 @@ The bit-identical metrics between old arch (6a41cfd8) and d1ee891
 of numerics-preservation; it is evidence that the treatment cannot be
 evaluated on V=180 data.
 
-The 26% speedup is attributable to P7+P8 CUDA optimizations (which are
-vocab-agnostic), not to the gem readout.
+**Model-lane ruling** (reviewer, c5a47d8098): pool_ok=0 on 22,000/22,000
+V=180 examples — gem path confirmed inert. Bit-identity is a **fallback
+artifact**, not numerics-preservation.
+
+## Performance claims: WITHDRAWN
+
+Any performance comparison between old arch (6a41cfd8, Colab/CUDA 13.0)
+and d1ee891 (2c6e60a9, Modal/CUDA 12.4) is **confounded by cross-provider
+and cross-CUDA-version differences**. No causal performance attribution
+is possible from this data. A same-provider controlled A/B would be
+required for any performance claim. **No performance claim is made.**
+
+Per performance addendum (reviewer, 7bcd8456c2): cross-provider
+Modal/CUDA12.4 vs Colab/CUDA13.0 confounds causation. Same-provider
+controlled A/B required.
 
 ## Impact
 
-1. **5a1b247 / cdb3a26 merge**: HOLD — the "numerics-preserving" framing
-   is misleading. The results are valid as a P7+P8 performance measurement
-   but INVALID as a gem-readout arch comparison.
+1. **All merge requests**: HELD — no arch comparison, no performance
+   claim, no adoption claim can be made from this data.
 
 2. **Phase-1 panel @ d1ee891** (jobs e9d36ebc/f7aff0ba/ac9e49b5): All 3
-   jobs run d1ee891 on V=180 data — the gem readout is equally inert.
-   Results will be bit-identical to the old arch panel (L139/L154/L156).
-   These jobs cannot evaluate the gem readout treatment.
+   jobs ran d1ee891 on V=180 data — the gem readout was equally inert.
+   All 3 were technically stopped (config-based, exit=1) per lead
+   directive 06:12:32Z. Artifacts preserved as fallback diagnostics only.
 
-3. **Path forward** (requires model-lane ruling from reviewer):
-   - Option A: Fix the detector to use V=180 token IDs (requires model.cu
-     change + re-verification)
+3. **Path forward** (requires model-lane + lead decision):
+   - Option A: Fix the detector to use V=180 token IDs + activation
+     proof + same-provider controlled A/B
    - Option B: Generate V=162-compatible phase-1/phase-2 data
    - Option C: Accept that d1ee891 gem readout cannot be evaluated on
-     V=180 data and record P7+P8-only performance results
+     V=180 data
 
 ## Verification
 
