@@ -36,6 +36,7 @@ Notes:
 """
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -58,6 +59,10 @@ SPLIT_RE = re.compile(r"[A-Za-z0-9_.-]+")
 SPLIT_FILE_SUFFIXES = ("tokens", "len", "k", "target", "outcome")
 CHECKPOINT_MAGIC = b"M5CKPT1\x00"
 CHECKPOINT_HEADER_LEN = 92  # 8 magic + 4 fp_len + 64 fingerprint + 8 num_params + 8 payload_size
+# Pinned legacy V=162 image (src/option_roles.h:25-28). The remote decoder
+# accepts raw (headerless) payloads ONLY for this exact legacy contract.
+LEGACY_V162_VOCAB_SHA256 = "6694770a6dc46ea67fb407b25598acbf9bf65e2e48755c7da209eda9d036ab9a"
+LEGACY_V162_ROLE_IMAGE_SHA256 = "95b408ac11581e3bce3416ae2b1f02c5f29ce1d3ef87d9073e809e9bbd4066e4"
 
 # Repo files needed for the remote build (data/ is added separately).
 FILE_PATHS = [
@@ -298,13 +303,171 @@ def validate_args(parser, args) -> None:
     if head_dim > 380:
         parser.error(f"head dim {head_dim} > 380 exceeds attn tile shared "
                      f"memory (remote model init check)")
+    if args.batch_size * args.n_heads > 65535:
+        parser.error(f"batch {args.batch_size} * n_heads {args.n_heads} exceeds "
+                     f"gridDim.z limit 65535 (remote model init check)")
+
+
+def _preflight_fail(msg: str) -> None:
+    sys.exit(f"error: {msg}; failing before any session is created")
+
+
+def _json_no_dupes(pairs):
+    """object_pairs_hook mirroring validate_unique_keys (src/common.h)."""
+    out = {}
+    for k, v in pairs:
+        if k in out:
+            _preflight_fail(f"duplicate key {k!r} in JSON")
+        out[k] = v
+    return out
+
+
+def _strict_int(value, field: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int):
+        _preflight_fail(f"{field} must be an integer (got {type(value).__name__})")
+    return value
+
+
+def _get_int(root: dict, keys, name: str, required: bool, default: int) -> int:
+    for k in keys:
+        if k in root:
+            return _strict_int(root[k], f"meta.json {name}")
+    if required:
+        _preflight_fail(f"meta.json missing required field {name!r}")
+    return default
+
+
+def load_and_validate_meta(data_dir: str) -> dict:
+    """Mirror src/common.h load_meta + src/option_roles.h load_roles/parse_vocab
+    fail-closed behavior LOCALLY (reviewer-2 findings 2 and 4): parse and
+    schema/type/range-validate meta.json and vocab.json before any session.
+    Returns derived expectations used by validate_local_checkpoint.
+    Scope note: for roles-present metas the remote additionally re-derives the
+    full option_roles contract from vocab.json (expect_same field-by-field);
+    that derivation remains a remote gate. Locally we strictly validate the
+    explicit role_image_sha256 field and resolve the roles-absent case to the
+    pinned legacy constants exactly as the remote decoder does (derivation is
+    deterministic from the pinned vocab, so the vocab-sha check is equivalent).
+    """
+    meta_path = os.path.join(data_dir, "meta.json")
+    vocab_path = os.path.join(data_dir, "vocab.json")
+    try:
+        with open(meta_path, "rb") as f:
+            meta = json.loads(f.read().decode("utf-8"),
+                              object_pairs_hook=_json_no_dupes)
+    except SystemExit:
+        raise
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+        _preflight_fail(f"meta.json unreadable or malformed JSON: {e}")
+    if not isinstance(meta, dict):
+        _preflight_fail("meta.json root must be an object")
+
+    vocab_size = _get_int(meta, ["vocab_size"], "vocab_size", True, 0)
+    if not 1 <= vocab_size <= 65536:
+        _preflight_fail(f"meta.json vocab_size out of range [1, 65536]: {vocab_size}")
+    max_seq_len = _get_int(meta, ["max_seq_len"], "max_seq_len", True, 0)
+    # common.h permits 65536 but model init (src/model.cu:1652) rejects > 65535;
+    # enforce the stricter model-init limit locally (reviewer-2 finding 2).
+    if not 1 <= max_seq_len <= 65535:
+        _preflight_fail(f"meta.json max_seq_len out of range [1, 65535] "
+                        f"(model init limit): {max_seq_len}")
+    k_max = _get_int(meta, ["k_max"], "k_max", True, 0)
+    # meta parser allows up to 4096 but model init caps k_max at 16
+    # (kOptionPoolMaxK, src/model.cu:1646-1647); enforce the stricter limit.
+    if not 1 <= k_max <= 16:
+        _preflight_fail(f"meta.json k_max out of range [1, 16] "
+                        f"(model init limit): {k_max}")
+    sep_id = _get_int(meta, ["sep_token", "sep_id", "sep"], "sep_token", True, -1)
+    decide_id = _get_int(meta, ["decide_token", "decide_id", "decide"],
+                         "decide_token", True, -1)
+    pad_id = _get_int(meta, ["pad_token", "pad_id", "pad"], "pad_token", True, -1)
+    cls_id = _get_int(meta, ["cls_token", "cls_id", "cls"], "cls_token", False, -1)
+    unk_id = _get_int(meta, ["unk_token", "unk_id", "unk"], "unk_token", False, -1)
+    for name, tid in (("pad", pad_id), ("sep", sep_id), ("decide", decide_id)):
+        if not 0 <= tid < vocab_size:
+            _preflight_fail(f"meta.json {name} token id out of range "
+                            f"[0, vocab_size): {tid}")
+    for name, tid in (("cls", cls_id), ("unk", unk_id)):
+        if not -1 <= tid < vocab_size:
+            _preflight_fail(f"meta.json optional {name} token id out of range: {tid}")
+    _get_int(meta, ["num_train"], "num_train", False, 0)
+    _get_int(meta, ["num_val"], "num_val", False, 0)
+
+    try:
+        with open(vocab_path, "rb") as f:
+            vocab_bytes = f.read()
+        vocab = json.loads(vocab_bytes.decode("utf-8"),
+                           object_pairs_hook=_json_no_dupes)
+    except SystemExit:
+        raise
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as e:
+        _preflight_fail(f"vocab.json unreadable or malformed JSON: {e}")
+    if not isinstance(vocab, dict):
+        _preflight_fail("vocab.json root must be an object")
+    ids = []
+    for tok, tid in vocab.items():
+        tid = _strict_int(tid, f"vocab.json {tok!r}")
+        if tid < 0:
+            _preflight_fail(f"vocab.json negative token ID for {tok!r}")
+        ids.append(tid)
+    if not vocab:
+        _preflight_fail("vocab.json is empty")
+    if len(vocab) > 65536:
+        _preflight_fail("vocab.json vocab_size exceeds uint16 token interface")
+    if len(set(ids)) != len(ids):
+        _preflight_fail("vocab.json duplicate token ID")
+    if sorted(ids) != list(range(len(ids))):
+        _preflight_fail("vocab.json token IDs are not contiguous from 0")
+    if len(vocab) != vocab_size:
+        _preflight_fail(f"vocab.json/root vocab_size mismatch "
+                        f"({len(vocab)} != {vocab_size})")
+    vocab_sha = hashlib.sha256(vocab_bytes).hexdigest()
+
+    roles = meta.get("option_roles")
+    if roles is not None:
+        if not isinstance(roles, dict):
+            _preflight_fail("meta.json option_roles must be an object")
+        role_image = roles.get("role_image_sha256")
+        if (not isinstance(role_image, str) or len(role_image) != 64
+                or any(c not in "0123456789abcdef" for c in role_image)):
+            _preflight_fail("meta.json option_roles.role_image_sha256 must be a "
+                            "64-char lowercase hex string")
+        expected_fingerprint = role_image
+        legacy_pinned = False
+    else:
+        # Roles-absent: the remote accepts ONLY the pinned V=162 legacy image
+        # (src/option_roles.h:576-584). Derivation is deterministic from the
+        # pinned vocab, so the vocab-sha check is equivalent locally.
+        if vocab_size != 162 or vocab_sha != LEGACY_V162_VOCAB_SHA256:
+            _preflight_fail("missing option_roles and vocab is not the pinned "
+                            "V=162 legacy image")
+        expected_fingerprint = LEGACY_V162_ROLE_IMAGE_SHA256
+        legacy_pinned = True
+
+    return {
+        "vocab_size": vocab_size, "max_seq_len": max_seq_len, "k_max": k_max,
+        "pad_id": pad_id, "sep_id": sep_id, "decide_id": decide_id,
+        "cls_id": cls_id, "unk_id": unk_id, "vocab_sha256": vocab_sha,
+        "expected_fingerprint": expected_fingerprint, "legacy_pinned": legacy_pinned,
+    }
+
+
+def expected_num_params(meta_info: dict, args) -> int:
+    """Mirror the src/model.cu:1664-1695 parameter layout exactly:
+    tok_emb [V,d] + per layer (ln1[d] + q/k/v/out [d,d]x4 + ln2[d] +
+    gate/up [d,ff] + down [ff,d]) + ln_final[d] + head [d,k_max] + mu[d] + tau[d].
+    Verified: V180/d128/L4/ff512/k8 -> 1,074,048; V162 same arch -> 1,071,744."""
+    V = meta_info["vocab_size"]
+    d, L, ff = args.d_model, args.n_layers, args.d_ff
+    k_max = meta_info["k_max"]
+    per_layer = 4 * d * d + 2 * d + 3 * d * ff
+    return V * d + L * per_layer + d * (3 + k_max)
 
 
 def require_local_data(args) -> None:
     """H1 hardening (reviewer-2): fail closed LOCALLY before any Colab session
-    is created. The remote requires data/meta.json, data/vocab.json and the
-    five per-split binaries; missing files used to surface only after session
-    creation + build (a billable doomed run)."""
+    is created. Verifies the per-split binaries exist (meta.json/vocab.json are
+    parsed and schema-validated by load_and_validate_meta)."""
     if args.build_only:
         return  # the remote build step does not read data/
     data_dir = os.path.join(REPO_ROOT, "data")
@@ -325,49 +488,60 @@ def require_local_data(args) -> None:
                  f"session creation + build (billable doomed run)")
 
 
-def validate_local_checkpoint(path: str) -> None:
-    """H1 hardening (reviewer-2): validate the M5CKPT1 header LOCALLY before
-    upload. The remote decoder fail-closes on magic/fingerprint/num_params/
-    payload size, but only after session creation + build. Also cross-checks
-    the role fingerprint against data/meta.json when available."""
+def validate_local_checkpoint(path: str, meta_info: dict, args) -> None:
+    """Mirror src/option_roles.h decode_checkpoint + src/model.cu load LOCALLY
+    (reviewer-2 findings 1, 3, 4): the raw pinned-V162 exception, the
+    architecture-derived num_params check, and the fingerprint check against
+    the resolved (explicit or pinned-legacy) role image — all before any
+    session exists."""
     if not os.path.isfile(path):
         sys.exit(f"error: --infer requires a local checkpoint at "
                  f"{path} (train with --keep or fetch one first); "
                  f"failing before any session is created")
+    size = os.path.getsize(path)
+    expected_params = expected_num_params(meta_info, args)
+    expected_payload = expected_params * 4
     with open(path, "rb") as f:
-        header = f.read(CHECKPOINT_HEADER_LEN)
-    if len(header) < CHECKPOINT_HEADER_LEN or header[:8] != CHECKPOINT_MAGIC:
-        sys.exit(f"error: checkpoint {path} lacks the M5CKPT1 header "
-                 f"(raw loads are pinned-V162 only); failing before any session")
-    fp_len = int.from_bytes(header[8:12], "little")
-    fingerprint = header[12:76].decode("ascii", errors="replace")
+        head = f.read(CHECKPOINT_HEADER_LEN)
+    has_magic = len(head) >= 8 and head[:8] == CHECKPOINT_MAGIC
+    if not has_magic:
+        # Raw path — mirror src/option_roles.h decode_checkpoint :767-777.
+        allow_pinned_raw = (meta_info["vocab_size"] == 162
+                            and meta_info["expected_fingerprint"]
+                            == LEGACY_V162_ROLE_IMAGE_SHA256)
+        if size == expected_payload and allow_pinned_raw:
+            return  # pinned legacy raw load accepted by the remote decoder
+        if size == expected_payload:
+            _preflight_fail(f"checkpoint {path} lacks role_image_sha256 "
+                            f"(raw load is pinned-V162 only)")
+        _preflight_fail(f"checkpoint {path} size mismatch or invalid header "
+                        f"({size} bytes; expected raw payload {expected_payload} "
+                        f"for the current architecture)")
+    if len(head) < CHECKPOINT_HEADER_LEN:
+        _preflight_fail(f"checkpoint {path} truncated header")
+    fp_len = int.from_bytes(head[8:12], "little")
+    fingerprint = head[12:76].decode("ascii", errors="replace")
     if fp_len != 64 or len(fingerprint) != 64 or any(
             c not in "0123456789abcdef" for c in fingerprint):
-        sys.exit(f"error: checkpoint {path} has a malformed role fingerprint "
-                 f"header; failing before any session")
-    num_params = int.from_bytes(header[76:84], "little")
-    payload_size = int.from_bytes(header[84:92], "little")
+        _preflight_fail(f"checkpoint {path} has a malformed role fingerprint header")
+    num_params = int.from_bytes(head[76:84], "little")
+    payload_size = int.from_bytes(head[84:92], "little")
     if num_params < 1 or payload_size != num_params * 4:
-        sys.exit(f"error: checkpoint {path} parameter/payload mismatch "
-                 f"(num_params={num_params}, payload_size={payload_size}); "
-                 f"failing before any session")
-    actual = os.path.getsize(path)
-    if actual != CHECKPOINT_HEADER_LEN + payload_size:
-        sys.exit(f"error: checkpoint {path} is {actual} bytes but the header "
-                 f"declares {CHECKPOINT_HEADER_LEN}+{payload_size}; truncated "
-                 f"or trailing bytes; failing before any session")
-    meta_path = os.path.join(REPO_ROOT, "data", "meta.json")
-    if os.path.isfile(meta_path):
-        try:
-            with open(meta_path) as f:
-                meta = json.load(f)
-        except (OSError, json.JSONDecodeError):
-            meta = {}
-        role_image = (meta.get("option_roles") or {}).get("role_image_sha256")
-        if role_image and fingerprint != role_image:
-            sys.exit(f"error: checkpoint role fingerprint {fingerprint[:12]}... "
-                     f"!= data/meta.json role_image_sha256 {role_image[:12]}...; "
-                     f"failing before any session")
+        _preflight_fail(f"checkpoint {path} parameter/payload mismatch "
+                        f"(num_params={num_params}, payload_size={payload_size})")
+    if size != CHECKPOINT_HEADER_LEN + payload_size:
+        _preflight_fail(f"checkpoint {path} is {size} bytes but the header declares "
+                        f"{CHECKPOINT_HEADER_LEN}+{payload_size}; truncated or "
+                        f"trailing bytes")
+    if num_params != expected_params:
+        _preflight_fail(f"checkpoint {path} num_params {num_params} != current "
+                        f"architecture count {expected_params} (meta V"
+                        f"{meta_info['vocab_size']}/k_max={meta_info['k_max']} + "
+                        f"CLI arch); the remote decoder rejects this at load")
+    if fingerprint != meta_info["expected_fingerprint"]:
+        _preflight_fail(f"checkpoint role fingerprint {fingerprint[:12]}... != "
+                        f"current role image "
+                        f"{meta_info['expected_fingerprint'][:12]}...")
 
 
 def build_run_command(args) -> str:
@@ -410,12 +584,16 @@ def main():
 
     run_cmd = build_run_command(args)
 
-    require_local_data(args)  # H1: local data presence, fail closed pre-session
+    meta_info = None
+    if not args.build_only:
+        require_local_data(args)  # H1: split-binary presence, fail closed pre-session
+        meta_info = load_and_validate_meta(os.path.join(REPO_ROOT, "data"))
 
     checkpoint = None
     if args.infer:
         checkpoint = os.path.join(REPO_ROOT, args.checkpoint)
-        validate_local_checkpoint(checkpoint)  # H1: local header validation
+        # H1: full local decode mirror (raw-V162 path, arch num_params, fingerprint)
+        validate_local_checkpoint(checkpoint, meta_info, args)
 
     tmpdir = tempfile.mkdtemp(prefix="colab_run_")
     tarball_path = os.path.join(tmpdir, "repo.tar.gz")

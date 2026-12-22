@@ -14,6 +14,7 @@ Run: python3 -m unittest test_colab_run -v   (from the repo root)
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import sys
@@ -326,9 +327,59 @@ class TestH1LocalFailClosed(unittest.TestCase):
             colab_run.require_local_data(
                 make_args(build_only=True, time_budget=None))  # no raise
 
-    # --- validate_local_checkpoint header gates ---
+    # --- checkpoint validation (reviewer-2 findings 1, 3, 4) ---
+    # Small arch for hermetic tests: d=8, L=1, ff=16 -> per_layer = 656.
+    # expected params: V180/k8 -> 180*8 + 656 + 8*11 = 2184 (payload 8736)
+    #                  V162/k8 -> 162*8 + 656 + 8*11 = 2040 (payload 8160)
+    SMALL_ARCH = dict(d_model=8, n_heads=2, n_layers=1, d_ff=16)
 
-    def _write_ckpt(self, path, fingerprint="a" * 64, num_params=4,
+    def _args(self, **over):
+        over.setdefault("infer", True)
+        over.setdefault("time_budget", None)
+        over.update(self.SMALL_ARCH)
+        return make_args(**over)
+
+    def _meta_info(self, root, vocab_size=180, k_max=8, roles=True,
+                   role_image="a" * 64, max_seq_len=256):
+        """Write a minimal valid meta.json+vocab.json and return the validated
+        meta_info from colab_run.load_and_validate_meta."""
+        data = root / "data"
+        data.mkdir(parents=True, exist_ok=True)
+        vocab = {f"t{i}": i for i in range(vocab_size)}
+        (data / "vocab.json").write_text(json.dumps(vocab))
+        meta = {"vocab_size": vocab_size, "max_seq_len": max_seq_len,
+                "k_max": k_max, "pad_id": 0, "sep_id": 3, "decide_id": 4}
+        if roles:
+            meta["option_roles"] = {"role_image_sha256": role_image}
+        (data / "meta.json").write_text(json.dumps(meta))
+        return colab_run.load_and_validate_meta(str(data))
+
+    def _legacy_meta_info(self, root, k_max=8):
+        """Roles-absent pinned-V162 meta; patches the legacy vocab-sha constant
+        to this fake vocab so the pinned-legacy path is exercised hermetically."""
+        data = root / "data"
+        data.mkdir(parents=True, exist_ok=True)
+        vocab = {f"t{i}": i for i in range(162)}
+        vocab_bytes = json.dumps(vocab).encode()
+        (data / "vocab.json").write_bytes(vocab_bytes)
+        sha = hashlib.sha256(vocab_bytes).hexdigest()
+        old = colab_run.LEGACY_V162_VOCAB_SHA256
+        colab_run.LEGACY_V162_VOCAB_SHA256 = sha
+        self.addCleanup(setattr, colab_run, "LEGACY_V162_VOCAB_SHA256", old)
+        meta = {"vocab_size": 162, "max_seq_len": 256, "k_max": k_max,
+                "pad_id": 0, "sep_id": 3, "decide_id": 4}  # no option_roles
+        (data / "meta.json").write_text(json.dumps(meta))
+        return colab_run.load_and_validate_meta(str(data))
+
+    def _write_meta_raw(self, root, meta_text, vocab_obj=None, vocab_size=180):
+        data = root / "data"
+        data.mkdir(parents=True, exist_ok=True)
+        (data / "meta.json").write_text(meta_text)
+        vocab = vocab_obj if vocab_obj is not None else {f"t{i}": i for i in range(vocab_size)}
+        (data / "vocab.json").write_text(json.dumps(vocab))
+        return str(data)
+
+    def _write_ckpt(self, path, fingerprint="a" * 64, num_params=2184,
                     payload=None, magic=colab_run.CHECKPOINT_MAGIC):
         payload = num_params * 4 if payload is None else payload
         header = (magic + (64).to_bytes(4, "little") + fingerprint.encode()
@@ -337,68 +388,259 @@ class TestH1LocalFailClosed(unittest.TestCase):
         path.write_bytes(header + b"\x00" * payload)
 
     def test_missing_checkpoint_exits(self):
-        with self.assertRaises(SystemExit):
-            colab_run.validate_local_checkpoint("/nonexistent/ck.bin")
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mi = self._meta_info(root)
+            with self.assertRaises(SystemExit):
+                colab_run.validate_local_checkpoint(
+                    str(root / "nope.bin"), mi, self._args())
 
     def test_valid_checkpoint_passes(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            self._with_root(root)  # no data/meta.json -> cross-check skipped
+            mi = self._meta_info(root)  # role image "a"*64, V180/k8
             ckpt = root / "ck.bin"
-            self._write_ckpt(ckpt)
-            colab_run.validate_local_checkpoint(str(ckpt))  # no raise
+            self._write_ckpt(ckpt, fingerprint="a" * 64, num_params=2184)
+            colab_run.validate_local_checkpoint(str(ckpt), mi, self._args())
 
     def test_bad_magic_rejected(self):
+        # No M5CKPT1 magic -> raw path; size != expected payload -> rejected.
         with tempfile.TemporaryDirectory() as tmp:
-            ckpt = Path(tmp) / "ck.bin"
-            self._write_ckpt(ckpt, magic=b"XXXXXXXX")
+            root = Path(tmp)
+            mi = self._meta_info(root)
+            ckpt = root / "ck.bin"
+            self._write_ckpt(ckpt, magic=b"XXXXXXXX", num_params=2184)
             with self.assertRaises(SystemExit):
-                colab_run.validate_local_checkpoint(str(ckpt))
+                colab_run.validate_local_checkpoint(str(ckpt), mi, self._args())
 
     def test_bad_fingerprint_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
-            ckpt = Path(tmp) / "ck.bin"
-            self._write_ckpt(ckpt, fingerprint="Z" * 64)  # not lowercase hex
+            root = Path(tmp)
+            mi = self._meta_info(root)
+            ckpt = root / "ck.bin"
+            self._write_ckpt(ckpt, fingerprint="Z" * 64, num_params=2184)
             with self.assertRaises(SystemExit):
-                colab_run.validate_local_checkpoint(str(ckpt))
+                colab_run.validate_local_checkpoint(str(ckpt), mi, self._args())
 
     def test_payload_mismatch_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
-            ckpt = Path(tmp) / "ck.bin"
+            root = Path(tmp)
+            mi = self._meta_info(root)
+            ckpt = root / "ck.bin"
             self._write_ckpt(ckpt, num_params=4, payload=999)
             with self.assertRaises(SystemExit):
-                colab_run.validate_local_checkpoint(str(ckpt))
+                colab_run.validate_local_checkpoint(str(ckpt), mi, self._args())
 
     def test_truncated_checkpoint_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
-            ckpt = Path(tmp) / "ck.bin"
-            self._write_ckpt(ckpt, num_params=4)
+            root = Path(tmp)
+            mi = self._meta_info(root)
+            ckpt = root / "ck.bin"
+            self._write_ckpt(ckpt, num_params=2184)
             ckpt.write_bytes(ckpt.read_bytes()[:-4])
             with self.assertRaises(SystemExit):
-                colab_run.validate_local_checkpoint(str(ckpt))
+                colab_run.validate_local_checkpoint(str(ckpt), mi, self._args())
 
-    def test_fingerprint_mismatch_with_meta_rejected(self):
+    def test_fingerprint_mismatch_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            self._with_root(root)
-            (root / "data").mkdir()
-            (root / "data" / "meta.json").write_text(
-                json.dumps({"option_roles": {"role_image_sha256": "b" * 64}}))
+            mi = self._meta_info(root, role_image="a" * 64)
             ckpt = root / "ck.bin"
-            self._write_ckpt(ckpt, fingerprint="a" * 64)
+            self._write_ckpt(ckpt, fingerprint="b" * 64, num_params=2184)
             with self.assertRaises(SystemExit):
-                colab_run.validate_local_checkpoint(str(ckpt))
+                colab_run.validate_local_checkpoint(str(ckpt), mi, self._args())
 
-    def test_fingerprint_match_with_meta_passes(self):
+    # Finding 3: num_params must match the architecture-derived count.
+
+    def test_num_params_arch_mismatch_rejected(self):
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp)
-            self._with_root(root)
-            (root / "data").mkdir()
-            (root / "data" / "meta.json").write_text(
-                json.dumps({"option_roles": {"role_image_sha256": "a" * 64}}))
+            mi = self._meta_info(root)  # expects 2184 for small arch
             ckpt = root / "ck.bin"
-            self._write_ckpt(ckpt, fingerprint="a" * 64)
-            colab_run.validate_local_checkpoint(str(ckpt))  # no raise
+            self._write_ckpt(ckpt, fingerprint="a" * 64, num_params=4, payload=16)
+            with self.assertRaises(SystemExit):
+                colab_run.validate_local_checkpoint(str(ckpt), mi, self._args())
+
+    # Finding 1: raw pinned-V162 path mirrors the remote decoder exactly.
+
+    def test_raw_legacy_v162_accepted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mi = self._legacy_meta_info(root)  # V162, roles-absent, pinned vocab
+            self.assertTrue(mi["legacy_pinned"])
+            raw = root / "raw.bin"
+            raw.write_bytes(b"\x00" * 8160)  # 2040 params * 4
+            colab_run.validate_local_checkpoint(str(raw), mi, self._args())
+
+    def test_raw_wrong_size_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mi = self._legacy_meta_info(root)
+            raw = root / "raw.bin"
+            raw.write_bytes(b"\x00" * 8164)
+            with self.assertRaises(SystemExit):
+                colab_run.validate_local_checkpoint(str(raw), mi, self._args())
+
+    def test_raw_nonlegacy_rejected(self):
+        # Correct size for the V180 arch but not the pinned legacy contract.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mi = self._meta_info(root)  # V180, roles present
+            raw = root / "raw.bin"
+            raw.write_bytes(b"\x00" * 8736)  # 2184 * 4
+            with self.assertRaises(SystemExit):
+                colab_run.validate_local_checkpoint(str(raw), mi, self._args())
+
+    def test_raw_roles_absent_nonlegacy_vocab_rejected(self):
+        # V162 meta without option_roles but vocab is NOT the pinned legacy image.
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = self._write_meta_raw(
+                root, json.dumps({"vocab_size": 162, "max_seq_len": 256,
+                                  "k_max": 8, "pad_id": 0, "sep_id": 3,
+                                  "decide_id": 4}),
+                vocab_obj={f"t{i}": i for i in range(162)}, vocab_size=162)
+            with self.assertRaises(SystemExit):
+                colab_run.load_and_validate_meta(data)
+
+    # Finding 4: derived legacy fingerprint validated when option_roles absent.
+
+    def test_legacy_fingerprint_wrong_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mi = self._legacy_meta_info(root)
+            ckpt = root / "ck.bin"
+            self._write_ckpt(ckpt, fingerprint="b" * 64, num_params=2040)
+            with self.assertRaises(SystemExit):
+                colab_run.validate_local_checkpoint(str(ckpt), mi, self._args())
+
+    def test_legacy_fingerprint_correct_passes(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mi = self._legacy_meta_info(root)
+            ckpt = root / "ck.bin"
+            self._write_ckpt(ckpt,
+                             fingerprint=colab_run.LEGACY_V162_ROLE_IMAGE_SHA256,
+                             num_params=2040)
+            colab_run.validate_local_checkpoint(str(ckpt), mi, self._args())
+
+    # Finding 2: meta/vocab parse + schema/type/range validation, clean exits.
+
+    def test_malformed_meta_json_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._write_meta_raw(Path(tmp), "not json{")
+            with self.assertRaises(SystemExit):
+                colab_run.load_and_validate_meta(data)
+
+    def test_meta_root_list_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._write_meta_raw(Path(tmp), "[1, 2]")
+            with self.assertRaises(SystemExit):
+                colab_run.load_and_validate_meta(data)
+
+    def test_option_roles_non_object_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = {"vocab_size": 180, "max_seq_len": 256, "k_max": 8,
+                    "pad_id": 0, "sep_id": 3, "decide_id": 4,
+                    "option_roles": ["x"]}
+            data = self._write_meta_raw(Path(tmp), json.dumps(meta))
+            with self.assertRaises(SystemExit):
+                colab_run.load_and_validate_meta(data)
+
+    def test_role_image_non_string_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = {"vocab_size": 180, "max_seq_len": 256, "k_max": 8,
+                    "pad_id": 0, "sep_id": 3, "decide_id": 4,
+                    "option_roles": {"role_image_sha256": 123}}
+            data = self._write_meta_raw(Path(tmp), json.dumps(meta))
+            with self.assertRaises(SystemExit):
+                colab_run.load_and_validate_meta(data)
+
+    def test_role_image_missing_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            meta = {"vocab_size": 180, "max_seq_len": 256, "k_max": 8,
+                    "pad_id": 0, "sep_id": 3, "decide_id": 4,
+                    "option_roles": {}}
+            data = self._write_meta_raw(Path(tmp), json.dumps(meta))
+            with self.assertRaises(SystemExit):
+                colab_run.load_and_validate_meta(data)
+
+    def test_max_seq_len_boundary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mi = self._meta_info(root, max_seq_len=65535)  # boundary passes
+            self.assertEqual(mi["max_seq_len"], 65535)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(SystemExit):
+                self._meta_info(root, max_seq_len=65536)  # model-init limit
+
+    def test_k_max_boundary(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            mi = self._meta_info(root, k_max=16)  # boundary passes
+            self.assertEqual(mi["k_max"], 16)
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            with self.assertRaises(SystemExit):
+                self._meta_info(root, k_max=17)  # model-init cap is 16
+
+    def test_vocab_size_mismatch_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data = root / "data"
+            data.mkdir()
+            (data / "vocab.json").write_text(
+                json.dumps({f"t{i}": i for i in range(179)}))  # 179 entries
+            (data / "meta.json").write_text(json.dumps(
+                {"vocab_size": 180, "max_seq_len": 256, "k_max": 8,
+                 "pad_id": 0, "sep_id": 3, "decide_id": 4,
+                 "option_roles": {"role_image_sha256": "a" * 64}}))
+            with self.assertRaises(SystemExit):
+                colab_run.load_and_validate_meta(str(data))
+
+    def test_vocab_root_list_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._write_meta_raw(
+                Path(tmp),
+                json.dumps({"vocab_size": 2, "max_seq_len": 256, "k_max": 8,
+                            "pad_id": 0, "sep_id": 1, "decide_id": 1,
+                            "option_roles": {"role_image_sha256": "a" * 64}}),
+                vocab_obj=["a", "b"])
+            with self.assertRaises(SystemExit):
+                colab_run.load_and_validate_meta(data)
+
+    def test_vocab_duplicate_ids_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._write_meta_raw(
+                Path(tmp),
+                json.dumps({"vocab_size": 2, "max_seq_len": 256, "k_max": 8,
+                            "pad_id": 0, "sep_id": 1, "decide_id": 1,
+                            "option_roles": {"role_image_sha256": "a" * 64}}),
+                vocab_obj={"a": 0, "b": 0})
+            with self.assertRaises(SystemExit):
+                colab_run.load_and_validate_meta(data)
+
+    def test_vocab_noncontiguous_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._write_meta_raw(
+                Path(tmp),
+                json.dumps({"vocab_size": 2, "max_seq_len": 256, "k_max": 8,
+                            "pad_id": 0, "sep_id": 1, "decide_id": 1,
+                            "option_roles": {"role_image_sha256": "a" * 64}}),
+                vocab_obj={"a": 0, "b": 2})
+            with self.assertRaises(SystemExit):
+                colab_run.load_and_validate_meta(data)
+
+    def test_duplicate_json_keys_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = self._write_meta_raw(
+                Path(tmp),
+                '{"vocab_size": 180, "vocab_size": 181, "max_seq_len": 256,'
+                ' "k_max": 8, "pad_id": 0, "sep_id": 3, "decide_id": 4,'
+                ' "option_roles": {"role_image_sha256": "' + "a" * 64 + '"}}')
+            with self.assertRaises(SystemExit):
+                colab_run.load_and_validate_meta(data)
 
 
 if __name__ == "__main__":
