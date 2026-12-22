@@ -29,3 +29,8 @@ evals/phase0/__pycache__/
 
 # Phase-1 generated dataset binaries are local only.
 tasks/phase1/data/
+
+# Row-level eval items/predictions are private local artifacts, never source.
+evals/od-adapter/results/*.jsonl
+predictions.jsonl
+position_probs.jsonl
