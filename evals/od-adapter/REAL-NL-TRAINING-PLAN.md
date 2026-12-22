@@ -186,10 +186,12 @@ T=1024/P1 is the first full-coverage candidate, not an approved training shape.
 T=4096 avoids truncation in this census but needs its own actual-shape memory
 and timing measurement. Gate-B must select V and T before Gate-C.
 
-P1 keeps the state prefix. This can discard decisive suffix evidence, so synthetic
-suffix-sensitivity fixtures and a later quality evaluation are required. Do not
-silently switch to runtime tail truncation: it can remove `[DECIDE]` or role spans.
-Use separate formatted directories per T and `--strict-seq-len`.
+P1 keeps the state prefix and can discard decisive suffix evidence. See
+`SUFFIX-QUALITY-EVAL-DESIGN.md` for the synthetic T512 fixture and gated T1024
+evaluation design. Pod-model owns that fixture and design. Pod-data owns the
+later real-OD implementation and evidence after its `fafdbaa` fix and re-review.
+Do not silently switch to runtime tail truncation. It can remove `[DECIDE]` or
+role spans. Use separate formatted directories per T and `--strict-seq-len`.
 
 A1 option lines remain after the first `[SEP]` on the `[DECIDE]` fallback. Do not
 synthesize numeric Gem4 headers for arbitrary real-NL option IDs. Numeric masking
