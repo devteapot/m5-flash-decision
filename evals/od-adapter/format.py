@@ -127,21 +127,52 @@ def format_a1_tokens(item: dict, vocab: dict[str, int],
 
 
 def build_split(items: list[dict], vocab: dict[str, int], max_seq_len: int,
-                split: str, out_dir: str | Path) -> dict:
-    """Build binary format files for one split. Returns meta dict."""
+                split: str, out_dir: str | Path,
+                targets: list[list[float]] | None = None,
+                outcomes: list[int] | None = None) -> dict:
+    """Build binary format files for one split. Returns meta dict.
+
+    Args:
+        items: OD-schema items.
+        vocab: token -> id mapping.
+        max_seq_len: maximum sequence length (PAD-right).
+        split: split name (e.g., "val").
+        out_dir: output directory.
+        targets: optional per-item target distributions (list of K_MAX floats).
+                 If None, uniform targets are generated (1/K for valid positions).
+        outcomes: optional per-item outcome indices. If None, zeros are used.
+    """
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
 
     n = len(items)
+    k_max = 8  # model readout head width
     tokens = []
     lens = []
     ks = []
+    all_targets = []
+    all_outcomes = []
 
-    for item in items:
+    for idx, item in enumerate(items):
         ids, valid_len = format_a1_tokens(item, vocab, max_seq_len)
         tokens.extend(ids)
         lens.append(valid_len)
-        ks.append(len(options(item["question"])))
+        k = len(options(item["question"]))
+        ks.append(k)
+
+        # Target distribution (K_MAX floats, zero-padded beyond K)
+        if targets is not None:
+            t = list(targets[idx]) + [0.0] * (k_max - len(targets[idx]))
+        else:
+            # Uniform target over valid K positions
+            t = [1.0 / k] * k + [0.0] * (k_max - k)
+        all_targets.extend(t[:k_max])
+
+        # Outcome (int32 index)
+        if outcomes is not None:
+            all_outcomes.append(outcomes[idx])
+        else:
+            all_outcomes.append(0)
 
     # Write binary files
     with open(out / f"{split}_tokens.bin", "wb") as f:
@@ -150,6 +181,10 @@ def build_split(items: list[dict], vocab: dict[str, int], max_seq_len: int,
         f.write(struct.pack(f"<{n}i", *lens))
     with open(out / f"{split}_k.bin", "wb") as f:
         f.write(struct.pack(f"<{n}i", *ks))
+    with open(out / f"{split}_target.bin", "wb") as f:
+        f.write(struct.pack(f"<{len(all_targets)}f", *all_targets))
+    with open(out / f"{split}_outcome.bin", "wb") as f:
+        f.write(struct.pack(f"<{n}i", *all_outcomes))
 
     return {
         "split": split,
