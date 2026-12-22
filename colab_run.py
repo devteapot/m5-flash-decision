@@ -8,6 +8,9 @@ Usage:
     python3 colab_run.py --gpu T4 --time-budget 7200 --max-steps 38400 --seed 42
         # canonical training run (an explicit --time-budget is REQUIRED for training)
     python3 colab_run.py --gpu T4 --time-budget 600 --max-steps 50 ...   # short diagnostic run
+    python3 colab_run.py --gpu T4 --time-budget 600 --infer --split odreal \
+        --num-examples 0 --seq-len 1024 --checkpoint checkpoint.bin
+        # batch-1 eval_probs inference over a whole split (ships checkpoint.bin)
 
 Auth:
     Every colab CLI invocation passes --auth=adc (Application Default Credentials)
@@ -71,8 +74,12 @@ def run_colab(auth, args, timeout=120):
     )
 
 
-def make_tarball(dest):
-    """Pack the repo files needed for the remote build into a single tar.gz."""
+def make_tarball(dest, include_checkpoint=False):
+    """Pack the repo files needed for the remote build into a single tar.gz.
+
+    With include_checkpoint=True (infer runs) the local checkpoint file is
+    shipped as checkpoint.bin at the tarball root, mirroring modal_run.py.
+    """
     count = 0
     with tarfile.open(dest, "w:gz") as tar:
         for rel in FILE_PATHS:
@@ -87,6 +94,11 @@ def make_tarball(dest):
                 if os.path.isfile(full):
                     tar.add(full, arcname=f"data/{fname}")
                     count += 1
+        if include_checkpoint:
+            full = os.path.join(REPO_ROOT, "checkpoint.bin")
+            if os.path.isfile(full):
+                tar.add(full, arcname="checkpoint.bin")
+                count += 1
     return count
 
 
@@ -264,6 +276,16 @@ def build_parser() -> argparse.ArgumentParser:
                              "GPU are refused because the build requires CUDA; "
                              "only used when creating a new session")
     parser.add_argument("--build-only", action="store_true")
+    parser.add_argument("--infer", action="store_true",
+                        help="Run ./build/infer (batch-1 eval_probs) instead of "
+                             "training; ships the local --checkpoint file as "
+                             "checkpoint.bin in the tarball (mirrors modal_run.py)")
+    parser.add_argument("--split", default="val",
+                        help="Dataset split name for --infer (default: val)")
+    parser.add_argument("--num-examples", type=int, default=16,
+                        help="Examples to run for --infer (0 = whole split)")
+    parser.add_argument("--checkpoint", default="checkpoint.bin",
+                        help="Local checkpoint file shipped for --infer")
     parser.add_argument("--time-budget", type=float, default=None,
                         help="Training time budget in seconds. REQUIRED for "
                              "training runs (canonical: 7200 with --max-steps "
@@ -307,22 +329,42 @@ def validate_args(parser, args) -> None:
                      "requires nvcc and fails clearly without it). Choose a "
                      "GPU, e.g. --gpu T4")
     if not args.build_only and args.time_budget is None:
-        parser.error("--time-budget is required for training runs "
-                     "(canonical: --time-budget 7200 --max-steps 38400); "
+        parser.error("--time-budget is required for training and infer runs "
+                     "(canonical training: --time-budget 7200 --max-steps 38400); "
                      "--build-only does not need one")
     if args.time_budget is not None and args.time_budget <= 0:
         parser.error("--time-budget must be > 0")
     if args.build_only and args.checkpoint_out:
         parser.error("--checkpoint-out requires a training run (--build-only "
                      "produces no checkpoint)")
+    if args.infer and args.build_only:
+        parser.error("--infer and --build-only are mutually exclusive")
+    if args.infer and args.checkpoint_out:
+        parser.error("--checkpoint-out is for training runs; --infer ships the "
+                     "local --checkpoint file and produces no new checkpoint")
+    if args.infer and not os.path.isfile(os.path.join(REPO_ROOT, args.checkpoint)):
+        parser.error(f"--infer requires the local checkpoint file "
+                     f"{args.checkpoint!r} (no volume fallback on Colab)")
 
 
 def build_run_command(args) -> str:
-    """Build (+ train) command executed on the VM (cwd = REMOTE_WORKDIR)."""
+    """Build (+ train/infer) command executed on the VM (cwd = REMOTE_WORKDIR)."""
     build_cmd = ("cmake -B build -S . -DCMAKE_BUILD_TYPE=Release && "
                  "cmake --build build -j$(nproc)")
     if args.build_only:
         return build_cmd
+    if args.infer:
+        # Mirrors modal_run.py build_command(): the local checkpoint is shipped
+        # as checkpoint.bin at the workdir root (see make_tarball).
+        return (
+            build_cmd + " && "
+            f"./build/infer --data data --checkpoint checkpoint.bin "
+            f"--split {args.split} --num-examples {args.num_examples} "
+            f"--seq-len {args.seq_len} "
+            f"--d-model {args.d_model} --n-heads {args.n_heads} "
+            f"--n-layers {args.n_layers} --d-ff {args.d_ff} "
+            f"--seed {args.seed}"
+        )
     return (
         build_cmd + " && "
         f"./build/train --data data --time-budget {args.time_budget} "
@@ -351,7 +393,7 @@ def main():
     runner_path = os.path.join(tmpdir, "runner.py")
     try:
         # 1. Pack the repo
-        n = make_tarball(tarball_path)
+        n = make_tarball(tarball_path, include_checkpoint=args.infer)
         size_kb = os.path.getsize(tarball_path) / 1024
         print(f"packed {n} files into tarball ({size_kb:.0f} KB)")
 
