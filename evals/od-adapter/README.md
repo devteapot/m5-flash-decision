@@ -163,8 +163,8 @@ Role-complete mode provides these checks:
 `build_split(..., validate_k_bounds=True)` applies the producer and verbatim-span
 guards to direct role-complete callers. Default mode and unguarded direct
 `format_a1_tokens()` calls do not add those guards. Legacy K handling and
-sequence-length behavior remain unchanged for byte compatibility. Accepted
-ordinary rows use the `[DECIDE]` fallback.
+formatting remain byte-compatible. Accepted ordinary rows use the `[DECIDE]`
+fallback.
 
 For OD runners, add `--strict-seq-len` to `train` or `infer`. Before model
 initialization, strict mode rejects a requested T above `meta.max_seq_len`
@@ -174,8 +174,8 @@ Strict `--fit-temperature` also preloads and checks `cal` before model init;
 non-strict retains the later calibration load with width validation. Format a
 separate P1 dataset at each probe T instead of relying on runtime tail
 truncation. Dataset/meta width mismatches are rejected even without the flag.
-Legacy non-strict behavior is unchanged for existing callers but is not an
-approved OD eval contract.
+Legacy non-strict control flow remains separate, but dataset/meta width
+validation applies in both modes; it is not an approved OD eval contract.
 
 The vocab ceiling is 65,536 IDs; the sequence ceiling is 65,535. `load_meta`,
 Python metadata validation, and `CudaModel::init` now agree on those bounds.

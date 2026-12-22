@@ -95,7 +95,7 @@ def make_synthetic_item(qtype: str, item_id: str = "syn-1") -> dict:
                 "type": "choice",
                 "instructions": "Classify the task type.",
                 "criteria": {
-                    "creative": "Compose original text.",
+                    "creative": 'synthetic criterion zz',
                     "analysis": "Compute statistics.",
                     "chat": "Casual conversation.",
                 },
