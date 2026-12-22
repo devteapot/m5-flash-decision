@@ -299,6 +299,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-steps", type=int, default=0)
+    parser.add_argument("--eval-only", action="store_true",
+                        help="Forward --eval-only to ./build/infer; requires unlabeled tokens/len/K data")
     parser.add_argument("--strict-seq-len", action="store_true",
                         help="Forward --strict-seq-len to ./build/train and "
                              "./build/infer: reject any runtime row truncation, "
@@ -359,6 +361,8 @@ def validate_args(parser, args) -> None:
     if args.infer and not os.path.isfile(os.path.join(REPO_ROOT, args.checkpoint)):
         parser.error(f"--infer requires the local checkpoint file "
                      f"{args.checkpoint!r} (no volume fallback on Colab)")
+    if getattr(args, "eval_only", False) and not args.infer:
+        parser.error("--eval-only requires --infer and unlabeled tokens/len/K data")
     if args.role_row_fallback and not args.infer:
         parser.error("--role-row-fallback is infer-only (od-review-2 ruling); "
                      "training runs hard-reject it")
@@ -378,6 +382,7 @@ def build_run_command(args) -> str:
             f"./build/infer --data data --checkpoint checkpoint.bin "
             f"--split {args.split} --num-examples {args.num_examples} "
             f"--seq-len {args.seq_len} "
+            + ("--eval-only " if getattr(args, "eval_only", False) else "")
             + ("--strict-seq-len " if args.strict_seq_len else "")
             + ("--role-row-fallback " if args.role_row_fallback else "")
             + ("--a1-pool " if args.a1_pool else "")

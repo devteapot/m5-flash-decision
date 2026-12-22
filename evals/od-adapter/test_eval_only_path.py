@@ -25,6 +25,7 @@ def load_module(name: str, path: Path):
 
 
 fmt = load_module("od_eval_only_format", HERE / "format.py")
+REPO = HERE.parents[1]
 
 
 def synthetic_item() -> dict:
@@ -121,6 +122,34 @@ class EvalOnlyParseTest(unittest.TestCase):
         for text in bad:
             with self.subTest(text=text), self.assertRaises(ValueError):
                 collect.strict_eval_examples(text, items, 64)
+
+
+class RunnerEvalOnlyTest(unittest.TestCase):
+    def test_modal_and_colab_forward_flag_only_for_infer(self):
+        for name, builder_name in (("modal_run.py", "build_command"),
+                                   ("colab_run.py", "build_run_command")):
+            with self.subTest(runner=name), tempfile.NamedTemporaryFile() as checkpoint:
+                module = load_module(f"od_eval_only_{name}", REPO / name)
+                parser = module.build_parser()
+                argv = ["--infer", "--eval-only", "--checkpoint", checkpoint.name,
+                        "--split", "odreal", "--num-examples", "0",
+                        "--seq-len", "1024", "--strict-seq-len", "--time-budget", "600"]
+                args = parser.parse_args(argv)
+                module.validate_args(parser, args)
+                command = getattr(module, builder_name)(args)
+                self.assertIn("./build/infer", command)
+                self.assertIn("--eval-only", command)
+                self.assertNotIn("./build/train", command)
+
+                default_args = parser.parse_args([a for a in argv if a != "--eval-only"])
+                module.validate_args(parser, default_args)
+                default_command = getattr(module, builder_name)(default_args)
+                self.assertNotIn("--eval-only", default_command)
+
+                bad_args = parser.parse_args(["--eval-only", "--time-budget", "600",
+                                              "--checkpoint", checkpoint.name])
+                with self.assertRaises(SystemExit):
+                    module.validate_args(parser, bad_args)
 
 
 if __name__ == "__main__":
