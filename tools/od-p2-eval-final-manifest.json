@@ -2,21 +2,21 @@
   "schema": "od-p2-eval-final-manifest-v1",
   "package": "od-p2-eval",
   "seat": "od-p2-eval",
-  "status": "HELD_PRESERVED_AWAITING_FINAL_REVIEW_AND_GO",
-  "status_reason": "Final 8/8 ckpt-inclusive package prepared and preflight-verified. od-review-5 collector PASS (ce0cebf). Lead preserved a88b2ea2.bin at checkpoints/ (verdict PASS, logs/lead-od-p2-collection-result.json). Awaiting: final review + lead GO for eval submit. NO copy/submit by this seat.",
+  "status": "READY_FOR_REVIEW",
+  "status_reason": "Launch-release worktree wt/od-p2-launch-release created detached at 5945f3bc with all 8 inputs staged (7 data + score.py + preserved checkpoint). Preflight PASS 26/26 with NO override. Collector gate PASS b8e786d0. Preservation verified result9832ef56. Awaiting: od-review-5 final review + lead GO for eval submit. submission_allowed=false. NO pool submit/GPU.",
   "aggregate_only": true,
   "raw_rows_ids_or_predictions_in_report": false,
   "collection_allowed": false,
   "submission_allowed": false,
   "created_utc": "2026-12-22T20:33:55Z",
-  "updated_utc": "2026-12-22T20:40:00Z",
+  "updated_utc": "2026-12-22T20:45:00Z",
   "created_by": "od-p2-eval",
   "supersedes": null,
 
   "code_identity": {
     "pinned_commit": "5945f3bc15276c34b18389802b0f0ee0958a6c0c",
     "submission_mode": "detached HEAD at exact SHA (like ca6074d3/P1); NOT a branch tip",
-    "evidence_commit": "73a306759a304faf8f5e4bc2ab67b8b87eef4993 (this seat's branch rebased onto 5945f3bc; evidence only, not submission code)",
+    "evidence_commit": "0f4fbb2072bfaad2e92ab82bc7f187b7a7a5038d (this seat's branch rebased onto 5945f3bc; evidence only, not submission code)",
     "branch_base_reset": "Branch rig/od-p2-eval reset from d09565e to 5945f3bc per lead instruction 20:34:26Z; evidence commits re-applied on top",
     "reference_pattern": "P1 od-p1-eval final manifest logs/od-p1-eval-final-manifest.json SHA4541e113cb93de08f042d4fbff0d11bbfa2f941679b8ddd25d25e210b9b6f2af"
   },
@@ -142,15 +142,43 @@
     "evidence": "logs/od-p2-eval-preflight-verification.json"
   },
 
+  "launch_release_staging": {
+    "worktree": "/home/carlid/dev/m5-rig/wt/od-p2-launch-release",
+    "head": "5945f3bc15276c34b18389802b0f0ee0958a6c0c",
+    "detached": true,
+    "created_utc": "2026-12-22T20:44:00Z",
+    "created_by": "od-p2-eval (per lead instruction)",
+    "inputs_staged": {
+      "data_files": 7,
+      "score_py": true,
+      "checkpoint_bin": true,
+      "checkpoint_source": "/home/carlid/dev/m5-rig/checkpoints/a88b2ea2.bin (PRESERVED)",
+      "checkpoint_staged_as": "checkpoint.bin (mode 0600)",
+      "total": "8/8"
+    },
+    "preflight_result": {
+      "command": "python3 tools/od-p2-eval-final-preflight.py --worktree /home/carlid/dev/m5-rig/wt/od-p2-launch-release (NO --checkpoint override)",
+      "exit_code": 0,
+      "result": "PASS 26/26",
+      "evidence_path": "logs/od-p2-launch-release-preflight.json",
+      "evidence_sha256": "5f2d47c8d20cc01b696f6b564c87345463e40e6e05f957d9ffb439dab76a4193"
+    },
+    "git_status": "clean (all staged inputs gitignored/untracked)",
+    "pool_submit": false,
+    "gpu_used": false
+  },
+
   "unhold_procedure": [
     "1. od-review-5 PASS on collector (URL-fix ce0cebf) — DONE",
-    "2. Lead executes reviewed collector: preserve a88b2ea2.bin -> checkpoints/a88b2ea2.bin (mode 0600) — DONE (verdict PASS)",
+    "2. Lead executes reviewed collector: preserve a88b2ea2.bin -> checkpoints/a88b2ea2.bin (mode 0600) — DONE (verdict PASS, result9832ef56)",
     "3. Verify preserved SHA == 644e83abc07c7fced3f693a6954dd5abfdbad525a2a826b7896570a0d99d2dac — DONE",
-    "4. Create detached worktree at exactly 5945f3bc15276c34b18389802b0f0ee0958a6c0c — PENDING (lead)",
-    "5. Stage 7 eval data files + score.py + checkpoint.bin (from preserved path) in detached worktree — PENDING (lead)",
-    "6. Run: python3 tools/od-p2-eval-final-preflight.py --worktree <detached-wt> -> expect PASS 26/26 — PENDING (lead)",
-    "7. Lead + reviewer GO for eval submit (this seat does not submit) — PENDING"
+    "4. Collector gate PASS b8e786d0 — DONE",
+    "5. Create detached worktree wt/od-p2-launch-release at 5945f3bc — DONE",
+    "6. Stage 8/8 inputs (7 data + score.py + preserved checkpoint) — DONE",
+    "7. Run preflight with NO override -> PASS 26/26 — DONE",
+    "8. od-review-5 final review of launch-release staging — PENDING",
+    "9. Lead GO for eval submit (this seat does not submit) — PENDING"
   ],
 
-  "policy": "aggregate-only; no raw per-example probabilities/predictions; no raw OD/external data committed; no GPU; no pool submit; no checkpoint copy by this seat; no promotion claim"
+  "policy": "aggregate-only; no raw per-example probabilities/predictions; no raw OD/external data committed; no GPU; no pool submit; checkpoint staged from PRESERVED path per lead instruction; no promotion claim"
 }
