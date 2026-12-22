@@ -29,3 +29,4 @@ evals/phase0/__pycache__/
 
 # Phase-1 generated dataset binaries are local only.
 tasks/phase1/data/
+private/
