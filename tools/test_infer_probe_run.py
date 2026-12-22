@@ -98,5 +98,120 @@ class InferProbeRunTest(unittest.TestCase):
                 r = subprocess.run(base + extra, capture_output=True, text=True, timeout=60)
                 self.assertNotEqual(r.returncode, 0, extra)
 
+    def _run_template_local(self, run_cmd, remote_timeout=30, with_smi=False, timeout=90):
+        """Execute RUNNER_TEMPLATE on host with a fake toolchain (+ optional fake
+        nvidia-smi) to functionally test sampler / timeout / exit-code paths."""
+        with tempfile.TemporaryDirectory() as d:
+            bindir = os.path.join(d, "bin"); os.makedirs(bindir)
+            for tool in ("cmake", "g++", "make"):
+                p = os.path.join(bindir, tool)
+                with open(p, "w") as f:
+                    f.write("#!/bin/sh\nexit 0\n")
+                os.chmod(p, 0o755)
+            if with_smi:
+                p = os.path.join(bindir, "nvidia-smi")
+                with open(p, "w") as f:
+                    f.write("#!/bin/sh\necho 743\n")
+                os.chmod(p, 0o755)
+            payload = os.path.join(d, "payload.txt")
+            with open(payload, "w") as f:
+                f.write("x\n")
+            tar = os.path.join(d, "r.tar.gz")
+            with tarfile.open(tar, "w:gz") as t:
+                t.add(payload, arcname="payload.txt")
+            runner = os.path.join(d, "runner.py")
+            with open(runner, "w") as f:
+                f.write(self.mod.RUNNER_TEMPLATE.format(
+                    workdir=os.path.join(d, "w"), tarball=tar, run_cmd=run_cmd,
+                    smi_interval=0.1, remote_timeout=remote_timeout))
+            env = dict(os.environ)
+            env["PATH"] = bindir + ":/usr/bin:/bin"  # host has no real nvidia-smi
+            return subprocess.run([sys.executable, runner], capture_output=True,
+                                  text=True, timeout=timeout, env=env, cwd=d)
+
+    def test_template_no_smi_samples_exits_3(self):
+        # review fix: sampler failure must not print a misleading peak 0.0
+        r = self._run_template_local("true")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("no nvidia-smi samples", r.stderr)
+
+    def test_template_fake_smi_peak_with_sample_counts(self):
+        r = self._run_template_local("sleep 1", with_smi=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("nvidia_smi_peak_mb: 743.0", r.stdout)
+        self.assertRegex(r.stdout, r"samples=[1-9]\d*")
+        self.assertIn("=== REMOTE EXIT: 0 ===", r.stdout)
+
+    def test_template_final_sample_not_dropped(self):
+        # review fix: instant command -> only the post-wait synchronous sample
+        # can succeed; join must not drop it
+        r = self._run_template_local("true", with_smi=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("nvidia_smi_peak_mb: 743.0", r.stdout)
+        self.assertRegex(r.stdout, r"samples=[1-9]\d*")
+
+    def test_template_remote_timeout_self_terminates(self):
+        # review fix: VM job self-kills at remote timeout (no orphan billing)
+        r = self._run_template_local("sleep 30", remote_timeout=1, with_smi=True, timeout=60)
+        self.assertEqual(r.returncode, 124, r.stdout + r.stderr)
+        self.assertIn("=== REMOTE EXIT: 124 ===", r.stdout)
+
+    def test_template_has_remote_timeout_wrapper(self):
+        tpl = self.mod.RUNNER_TEMPLATE
+        self.assertIn('["timeout", str(REMOTE_TIMEOUT), "bash", "-c", RUN_CMD]', tpl)
+        self.assertIn("{remote_timeout!r}", tpl)
+
+    def test_main_finally_stops_session_on_local_timeout(self):
+        # review fix: local exec timeout must still stop the session (try/finally)
+        calls = []
+        def fake_run_colab(auth, argv, timeout=120):
+            calls.append(list(argv))
+            if argv[0] == "exec":
+                raise subprocess.TimeoutExpired(argv, timeout)
+            return mock.Mock(returncode=0, stdout="", stderr="")
+        with tempfile.TemporaryDirectory() as d:
+            data, ckpt = self._mk(d)
+            argv = ["infer_probe_run.py", "--data-dir", data, "--checkpoint", ckpt,
+                    "--split", "val", "--seq-len", "256", "--session", "s",
+                    "--exec-timeout", "1"]
+            with mock.patch.object(sys, "argv", argv), \
+                 mock.patch.object(self.mod.colab_run, "ensure_session"), \
+                 mock.patch.object(self.mod.colab_run, "upload_tarball"), \
+                 mock.patch.object(self.mod.colab_run, "run_colab", side_effect=fake_run_colab), \
+                 mock.patch("sys.stderr", new_callable=io.StringIO):
+                code = self.mod.main()
+            self.assertEqual(code, 124)
+            self.assertTrue(any(c[0] == "stop" for c in calls), calls)
+
+    def test_main_finally_stops_session_on_error(self):
+        calls = []
+        def fake_run_colab(auth, argv, timeout=120):
+            calls.append(list(argv))
+            if argv[0] == "exec":
+                raise RuntimeError("boom")
+            return mock.Mock(returncode=0, stdout="", stderr="")
+        with tempfile.TemporaryDirectory() as d:
+            data, ckpt = self._mk(d)
+            argv = ["infer_probe_run.py", "--data-dir", data, "--checkpoint", ckpt,
+                    "--split", "val", "--seq-len", "256", "--session", "s"]
+            with mock.patch.object(sys, "argv", argv), \
+                 mock.patch.object(self.mod.colab_run, "ensure_session"), \
+                 mock.patch.object(self.mod.colab_run, "upload_tarball"), \
+                 mock.patch.object(self.mod.colab_run, "run_colab", side_effect=fake_run_colab), \
+                 mock.patch("sys.stderr", new_callable=io.StringIO):
+                with self.assertRaises(RuntimeError):
+                    self.mod.main()
+            self.assertTrue(any(c[0] == "stop" for c in calls), calls)
+
+    def test_main_rejects_bad_remote_timeout(self):
+        with tempfile.TemporaryDirectory() as d:
+            data, ckpt = self._mk(d)
+            argv = ["infer_probe_run.py", "--data-dir", data, "--checkpoint", ckpt,
+                    "--split", "val", "--seq-len", "256", "--session", "s",
+                    "--remote-timeout", "5", "--dry-run"]
+            with mock.patch.object(sys, "argv", argv):
+                with self.assertRaises(SystemExit):
+                    self.mod.main()
+
 if __name__ == "__main__":
     unittest.main()

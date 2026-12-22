@@ -6,10 +6,17 @@ colab_run.py at this base (build+train only, no --infer yet), this runner:
   1. packs a tarball of the repo build files + a chosen DATA DIR (arcname
      data/) + a local checkpoint (arcname checkpoint.bin),
   2. creates/uses a Colab GPU session via colab_run helpers,
-  3. runs ./build/infer ONLY (never train) with --strict-seq-len,
+  3. runs ./build/infer ONLY (never train) with --strict-seq-len, wrapped in
+     a remote `timeout` so the VM job self-terminates (no orphan billing if
+     the local process dies),
   4. samples `nvidia-smi --query-gpu=memory.used` every SMI_INTERVAL seconds
-     during the run and prints `nvidia_smi_peak_mb: <max>` (true sampled peak,
-     cross-checkable against infer's own point-in-time peak_vram_mb line).
+     during the run plus one final sample after the run, and prints
+     `nvidia_smi_peak_mb: <max> (samples=N errors=M)`; if ZERO samples were
+     collected it exits 3 with an error instead of printing a misleading 0.0.
+
+Local exec is wrapped in try/except/finally: the session is always stopped
+(unless --keep-session) even on local timeout (rc=124) or error, and the
+temp dir is always removed.
 
 Constraints honored: inference only (no train-based VRAM probes); the caller
 must pass a synthetic/local data dir (no raw OD); nothing is committed or
@@ -18,6 +25,7 @@ published; GPU spend happens only under lead insertion GO.
 import argparse
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -36,13 +44,14 @@ WORKDIR = {workdir!r}
 TARBALL = {tarball!r}
 RUN_CMD = {run_cmd!r}
 SMI_INTERVAL = {smi_interval!r}
+REMOTE_TIMEOUT = {remote_timeout!r}
 
 # 1. Extract the repo
 if os.path.isdir(WORKDIR):
     shutil.rmtree(WORKDIR)
 os.makedirs(WORKDIR, exist_ok=True)
 with tarfile.open(TARBALL) as t:
-    t.extractall(WORKDIR, filter="data")
+    t.extractall(WORKDIR)  # self-packed trusted tarball; no filter kwarg (py-version safe)
 os.remove(TARBALL)
 os.chdir(WORKDIR)
 print("extracted repo to", WORKDIR, flush=True)
@@ -54,41 +63,71 @@ if missing:
     subprocess.run(["apt-get", "update", "-qq"], check=False)
     subprocess.run(["apt-get", "install", "-y", "-qq", "cmake", "build-essential"], check=False)
 
-# 3. Sampled nvidia-smi peak VRAM during the run
+# 3. Sampled nvidia-smi peak VRAM during the run (errors counted, never silent)
 peak = [0.0]
+samples = [0]
+errors = [0]
 stop = threading.Event()
+
+def sample_once():
+    r = subprocess.run(["nvidia-smi", "--query-gpu=memory.used",
+                        "--format=csv,noheader,nounits"],
+                       capture_output=True, text=True, timeout=10)
+    vals = []
+    for line in r.stdout.splitlines():
+        line = line.strip()
+        if line:
+            try:
+                vals.append(float(line))
+            except ValueError:
+                pass
+    return vals
 
 def sampler():
     while not stop.is_set():
         try:
-            r = subprocess.run(["nvidia-smi", "--query-gpu=memory.used",
-                                "--format=csv,noheader,nounits"],
-                               capture_output=True, text=True, timeout=10)
-            for line in r.stdout.splitlines():
-                line = line.strip()
-                if line:
-                    try:
-                        peak[0] = max(peak[0], float(line))
-                    except ValueError:
-                        pass
+            vals = sample_once()
+            if vals:
+                samples[0] += len(vals)
+                peak[0] = max(peak[0], max(vals))
+            else:
+                errors[0] += 1
         except Exception:
-            pass
+            errors[0] += 1
         stop.wait(SMI_INTERVAL)
 
 t = threading.Thread(target=sampler, daemon=True)
 t.start()
 
-# 4. Build + inference ONLY (never train)
+# 4. Build + inference ONLY (never train), wrapped in remote `timeout` so the
+#    VM job self-terminates even if the local process dies (no orphan billing)
 print("running:", RUN_CMD, flush=True)
-proc = subprocess.Popen(["bash", "-c", RUN_CMD],
+proc = subprocess.Popen(["timeout", str(REMOTE_TIMEOUT), "bash", "-c", RUN_CMD],
                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                         text=True, errors="replace")
 for line in proc.stdout:
     print(line, end="", flush=True)
 rc = proc.wait()
+
+# 5. Final synchronous sample so the last moment is not dropped, then stop
+try:
+    vals = sample_once()
+    if vals:
+        samples[0] += len(vals)
+        peak[0] = max(peak[0], max(vals))
+    else:
+        errors[0] += 1
+except Exception:
+    errors[0] += 1
 stop.set()
-t.join(timeout=5)
-print(f"nvidia_smi_peak_mb: {{peak[0]:.1f}}", flush=True)
+t.join()
+
+if samples[0] == 0:
+    print(f"ERROR: no nvidia-smi samples collected (errors={{errors[0]}}); "
+          "VRAM peak unavailable", file=sys.stderr, flush=True)
+    print(f"=== REMOTE EXIT: {{rc}} ===", flush=True)
+    sys.exit(3)
+print(f"nvidia_smi_peak_mb: {{peak[0]:.1f}} (samples={{samples[0]}} errors={{errors[0]}})", flush=True)
 print(f"=== REMOTE EXIT: {{rc}} ===", flush=True)
 sys.exit(rc)
 '''
@@ -155,7 +194,10 @@ def main():
     p.add_argument("--session", required=True)
     p.add_argument("--gpu", default="T4")
     p.add_argument("--auth", default="adc")
-    p.add_argument("--exec-timeout", type=int, default=3600)
+    p.add_argument("--exec-timeout", type=int, default=3600,
+                   help="local bound on the colab exec call (seconds)")
+    p.add_argument("--remote-timeout", type=int, default=3600,
+                   help="remote `timeout` wrapper seconds; VM job self-kills at this bound")
     p.add_argument("--keep-session", action="store_true")
     p.add_argument("--dry-run", action="store_true",
                    help="print plan + tarball listing; create no session")
@@ -167,6 +209,8 @@ def main():
         p.error("--seq-len must be >= 1")
     if args.num_examples < 0:
         p.error("--num-examples must be >= 0 (0 = whole split)")
+    if args.remote_timeout < 30:
+        p.error("--remote-timeout must be >= 30 seconds")
     if not os.path.isdir(args.data_dir):
         p.error(f"--data-dir not a directory: {args.data_dir}")
     if not os.path.isfile(args.checkpoint):
@@ -182,9 +226,11 @@ def main():
     print("tarball arcnames:", ", ".join(sorted(names)[:8]), "..." if len(names) > 8 else "")
     assert "checkpoint.bin" in names and any(n.startswith("data/") for n in names)
     print("run cmd:", run_cmd)
+    print(f"remote timeout: {args.remote_timeout}s (VM self-terminates; no orphan billing)")
 
     if args.dry_run:
         print("DRY-RUN: no session created, nothing submitted")
+        shutil.rmtree(tmpdir, ignore_errors=True)
         return 0
 
     colab_run.ensure_session(args.auth, args.session, args.gpu)
@@ -194,17 +240,31 @@ def main():
     with open(runner_path, "w") as f:
         f.write(RUNNER_TEMPLATE.format(
             workdir=colab_run.REMOTE_WORKDIR, tarball=colab_run.REMOTE_TARBALL,
-            run_cmd=run_cmd, smi_interval=SMI_INTERVAL))
+            run_cmd=run_cmd, smi_interval=SMI_INTERVAL,
+            remote_timeout=args.remote_timeout))
     print(f"running on Colab session '{args.session}' (inference only, sampled nvidia-smi peak)...")
-    result = colab_run.run_colab(
-        args.auth,
-        ["exec", "-s", args.session, "-f", runner_path, "--timeout", "0"],
-        timeout=args.exec_timeout)
-    sys.stdout.write(result.stdout or "")
-    sys.stderr.write(result.stderr or "")
-    if not args.keep_session:
-        colab_run.run_colab(args.auth, ["stop", "-s", args.session], timeout=120)
-    return result.returncode
+    rc = 1
+    try:
+        result = colab_run.run_colab(
+            args.auth,
+            ["exec", "-s", args.session, "-f", runner_path, "--timeout", "0"],
+            timeout=args.exec_timeout)
+        sys.stdout.write(result.stdout or "")
+        sys.stderr.write(result.stderr or "")
+        rc = result.returncode
+    except subprocess.TimeoutExpired:
+        print(f"ERROR: local exec timeout after {args.exec_timeout}s; remote job "
+              f"self-terminates via remote timeout {args.remote_timeout}s",
+              file=sys.stderr)
+        rc = 124
+    finally:
+        if not args.keep_session:
+            try:
+                colab_run.run_colab(args.auth, ["stop", "-s", args.session], timeout=60)
+            except Exception as e:
+                print(f"WARNING: session stop failed: {e}", file=sys.stderr)
+        shutil.rmtree(tmpdir, ignore_errors=True)
+    return rc
 
 
 if __name__ == "__main__":
