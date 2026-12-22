@@ -110,13 +110,13 @@ stay in ignored storage.
 `--require-full-coverage` recomputes counts from the actual item text, requires
 every actual token to have its exact supplied count, and fails before binary
 output if any actual token remains OOV. Extra superset count tokens are allowed
-and reported separately. For real-OD expansion, use `--real-od` (alias
-`--require-structured-manifest`) together with full coverage. The gate rejects
-plain objects and requires structured `source_data_sha256` and `source_rows`
-values to match the items file exactly; mismatches fail before output.
-`source_provenance_verified` is true only after that binding. Otherwise the
-report keeps source fields null and never substitutes `items_sha256` for an
-unverified source.
+and reported separately. For real-OD expansion, `--real-od` (alias
+`--require-structured-manifest`) rejects plain objects and requires structured
+`source_data_sha256` and `source_rows`, an actual-token count match, and zero
+actual OOV. This gate is independent of the optional `--require-full-coverage`
+flag. `source_provenance_verified` is true only after structured source binding,
+actual-count matching, and zero actual OOV. Otherwise the report keeps source
+fields null and never substitutes `items_sha256` for an unverified source.
 `--p1-truncate` keeps the state-token prefix and drops only the suffix.
 Instructions, every option line, all specials, and final `[DECIDE]` stay
 token-identical. If the non-state portion alone exceeds T, the row is infeasible

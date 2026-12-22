@@ -217,7 +217,7 @@ class TestAdditionalPrep(unittest.TestCase):
         self.assertIn("count", result.stderr.lower())
         self.assert_no_outputs(out)
 
-    def test_empty_counts_fail_even_without_full_coverage(self):
+    def test_empty_expand_inputs_fail_closed(self):
         items_sha = hashlib.sha256(self.items_path.read_bytes()).hexdigest()
         cases = (
             ("plain", {}),
@@ -237,6 +237,21 @@ class TestAdditionalPrep(unittest.TestCase):
                     self.items_path, out, "--emit-option-roles",
                     "--expand-counts", counts_path,
                     "--vocab-target", len(SPECIAL_TOKENS), "--max-seq-len", 512)
+                self.assertNotEqual(result.returncode, 0,
+                                    result.stdout + result.stderr)
+                self.assertIn("empty", result.stderr.lower())
+                self.assert_no_outputs(out)
+
+        for name, flags in (
+                ("plain-path", ()),
+                ("full-coverage-path", ("--require-full-coverage",)),
+                ("p1-path", ("--p1-truncate",))):
+            with self.subTest(empty_expand_path=name):
+                out = self.root / f"empty-{name}-out"
+                result = run_format(
+                    self.items_path, out, "--emit-option-roles",
+                    "--expand-counts", "", "--vocab-target", len(SPECIAL_TOKENS),
+                    "--max-seq-len", 512, *flags)
                 self.assertNotEqual(result.returncode, 0,
                                     result.stdout + result.stderr)
                 self.assertIn("empty", result.stderr.lower())
@@ -274,6 +289,18 @@ class TestAdditionalPrep(unittest.TestCase):
                                     result.stdout + result.stderr)
                 self.assertIn("source_data_sha256", result.stderr)
                 self.assert_no_outputs(out)
+
+        structured_path = self.write_counts("real-od-no-full.json", self.actual_counts)
+        out = self.root / "real-od-no-full-out"
+        result = run_format(
+            self.items_path, out, "--emit-option-roles",
+            "--expand-counts", structured_path,
+            "--vocab-target", len(SPECIAL_TOKENS), "--real-od",
+            "--max-seq-len", 512)
+        self.assertNotEqual(result.returncode, 0,
+                            result.stdout + result.stderr)
+        self.assertIn("verified", result.stderr.lower())
+        self.assert_no_outputs(out)
 
     def test_source_provenance_report_distinguishes_unverified_input(self):
         target = len(SPECIAL_TOKENS) + len(self.actual_counts)

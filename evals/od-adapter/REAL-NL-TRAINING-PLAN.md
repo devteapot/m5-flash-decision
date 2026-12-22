@@ -42,7 +42,7 @@ measurements cover 2,352 pinned rows at
 | Area | Contract |
 |---|---|
 | Vocab | Preserve specials 0..4 and every supplied ID. Append contiguous uint16 IDs by `(-occurrence_count, blake2b-128 token hash)`, then append missing existing role tokens. Recompute `option_roles` and its fingerprint from the actual output vocab. |
-| Coverage | `--require-full-coverage` recomputes actual item-text counts, requires exact supplied counts for those tokens, and fails before output on any actual OOV. Structured manifests require source SHA/rows; `--real-od`/`--require-structured-manifest` rejects plain or unverified inputs. `source_provenance_verified` is true only after exact source binding; unverified source fields remain null. Empty counts fail closed. Extra superset tokens and binding differences are aggregate-reported; no token strings or row IDs are emitted. |
+| Coverage | `--require-full-coverage` recomputes actual item-text counts, requires exact supplied counts for those tokens, and fails before output on any actual OOV. Structured manifests require source SHA/rows; `--real-od`/`--require-structured-manifest` rejects plain or unverified inputs and independently requires an actual-count match and zero OOV. `source_provenance_verified` is true only after structured source binding, actual-count matching, and zero OOV; unverified source fields remain null. Empty expand paths and counts fail closed. Extra superset tokens and binding differences are aggregate-reported; no token strings or row IDs are emitted. |
 | Sequence | Optional P1 keeps the state prefix and drops only the suffix. Instructions, options, specials, and final `[DECIDE]` remain token-identical. Non-state-only overflow is fatal. |
 | Verbatim roles | Exact option ID/description spans and order come from pinned `options()` and use existing span-scoped role IDs. Normalization is only for disjointness hashes, never role text or span IDs. |
 | Runtime | `--strict-seq-len` rejects requested T above metadata, overlong rows, and missing final `[DECIDE]` before model initialization, including `cal` for strict temperature fitting. Dataset/meta width mismatches fail closed. Legacy non-strict behavior remains separate. |
@@ -128,11 +128,12 @@ checks do not prove external disjointness.
 - A separately approved OD-eval vocab may be generated only in ignored local-eval
   storage. It must be labeled eval-only and must never become a training vocab or
   a committed artifact. Real-OD count input must use `--real-od` (or
-  `--require-structured-manifest`) with `--require-full-coverage` and a structured
-  manifest whose source SHA/rows match exactly. Plain count objects are synthetic
-  controls only, and empty counts fail closed. Reports expose
-  `source_provenance_verified` and leave unverified source fields null rather
-  than substituting the items hash.
+  `--require-structured-manifest`) and a structured manifest whose source SHA/rows
+  match exactly. The gate independently checks actual-count matching and zero OOV;
+  `--require-full-coverage` remains available for explicit control audits. Plain
+  count objects are synthetic controls only, and empty expand paths or counts fail
+  closed. Reports expose `source_provenance_verified` and leave unverified source
+  fields null rather than substituting the items hash.
 - Fresh full OD coverage is V=34,273. Preserve-and-append full coverage is
   V=34,280 from V162 and V=34,282 from V180. These are coverage measurements,
   not a Gate-B model-size decision.

@@ -870,7 +870,7 @@ def _main_new_mode(args: argparse.Namespace, items: list[dict]) -> int:
     if args.vocab:
         base_vocab_bytes = Path(args.vocab).read_bytes()
         base_vocab = load_vocab_json(args.vocab)
-    elif args.expand_counts:
+    elif args.expand_counts is not None:
         base_vocab = {token: index for index, token in enumerate(SPECIAL_TOKENS)}
         base_vocab_bytes = _vocab_json_bytes(base_vocab)
     else:
@@ -888,7 +888,7 @@ def _main_new_mode(args: argparse.Namespace, items: list[dict]) -> int:
     source_provenance_verified = False
     counts_sha256 = None
     content_expanded_vocab_size = None
-    if args.expand_counts:
+    if args.expand_counts is not None:
         counts, counts_provenance = load_token_counts_json(
             args.expand_counts, require_structured=require_structured)
         counts_sha256 = hashlib.sha256(
@@ -900,13 +900,6 @@ def _main_new_mode(args: argparse.Namespace, items: list[dict]) -> int:
         source_rows = counts_provenance.get("source_rows")
         if source_rows is not None and source_rows != len(items):
             raise ValueError("OD token-count source_rows does not match items")
-        source_provenance_verified = bool(
-            counts_provenance.get("structured", False)
-            and source_sha == items_sha256
-            and source_rows == len(items)
-        )
-        if require_structured and not source_provenance_verified:
-            raise ValueError("OD real-OD token-count source provenance is not verified")
         actual_counts = _counts_from_items(items)
         count_binding = _count_binding_report(counts, actual_counts)
         if args.require_full_coverage and not count_binding["actual_count_match"]:
@@ -935,6 +928,19 @@ def _main_new_mode(args: argparse.Namespace, items: list[dict]) -> int:
                 "OD expanded vocab full-coverage requirement failed for actual "
                 f"item text: {coverage['oov_unique_tokens']} unique tokens and "
                 f"{coverage['oov_occurrences']} occurrences remain OOV"
+            )
+        source_provenance_verified = bool(
+            counts_provenance.get("structured", False)
+            and source_sha == items_sha256
+            and source_rows == len(items)
+            and count_binding["actual_count_match"]
+            and coverage["oov_unique_tokens"] == 0
+            and coverage["oov_occurrences"] == 0
+        )
+        if require_structured and not source_provenance_verified:
+            raise ValueError(
+                "OD real-OD structured manifest, counts, or actual coverage "
+                "is not verified"
             )
 
     meta = build_split(
@@ -978,7 +984,7 @@ def _main_new_mode(args: argparse.Namespace, items: list[dict]) -> int:
         "count_binding": count_binding,
         "split": split_report,
     }
-    if args.expand_counts:
+    if args.expand_counts is not None:
         report["expanded_vocab_sha256"] = output_vocab_sha256
         report["expanded_vocab_size"] = len(vocab)
     with open(out / "format_report.json", "w", encoding="utf-8") as handle:
@@ -1009,21 +1015,23 @@ def main() -> int:
                         help="fail if any actual item token remains OOV after expansion")
     parser.add_argument("--require-structured-manifest", "--real-od",
                         dest="require_structured_manifest", action="store_true",
-                        help=("require verified source SHA/rows in a structured "
-                              "count manifest (real-OD gate)"))
+                        help=("require structured source, actual-count, and "
+                              "zero-OOV verification (real-OD gate)"))
     parser.add_argument("--p1-truncate", action="store_true",
                         help="keep state prefix; preserve instructions/options/specials")
     args = parser.parse_args()
-    new_mode = bool(args.expand_counts or args.p1_truncate)
-    if args.expand_counts and not args.emit_option_roles:
+    if args.expand_counts is not None and not args.expand_counts.strip():
+        parser.error("--expand-counts must not be empty")
+    new_mode = args.expand_counts is not None or args.p1_truncate
+    if args.expand_counts is not None and not args.emit_option_roles:
         parser.error("--expand-counts requires --emit-option-roles")
-    if args.expand_counts and args.vocab_target is None:
+    if args.expand_counts is not None and args.vocab_target is None:
         parser.error("--expand-counts requires --vocab-target")
-    if not args.expand_counts and args.vocab_target is not None:
+    if args.expand_counts is None and args.vocab_target is not None:
         parser.error("--vocab-target requires --expand-counts")
-    if args.require_full_coverage and not args.expand_counts:
+    if args.require_full_coverage and args.expand_counts is None:
         parser.error("--require-full-coverage requires --expand-counts")
-    if args.require_structured_manifest and not args.expand_counts:
+    if args.require_structured_manifest and args.expand_counts is None:
         parser.error("--require-structured-manifest/--real-od requires --expand-counts")
 
     items = []
