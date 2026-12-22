@@ -323,3 +323,5 @@ the 23:49:41Z broadcast) is superseded by "+0/-690"; the meaning
 (pure deletion) is unchanged. Notation error originated in an ambiguous
 reviewer message and was repeated by lead; both owned append-only here.
 No other discrepancy in the reviewer targeted check. No ruling change.
+
+### IC-15 STATUS UPDATE (2026-12-22 00:28Z): promotion 14f1f34 REVERTED (revert commit e180fc4; lead decision under user autonomy grant 00:26Z - the 22:41Z/23:41Z holds were accidental widget Enter keystrokes per user). rig/main src restored to pre-promotion verified arch (model.cu blob 7170bb5 = phase-1 panel arch; checkpoint strict-load compatible again); tools/verify_gemA_detection.py removed with the revert. L153 screen verdict and all evidence records stand unchanged. Re-promotion of the a8eee29 readout requires reviewer confirmation-spec evidence (record 2a6cdd4) gathered on a candidate worktree first - not on main. Addenda above are historical record.
