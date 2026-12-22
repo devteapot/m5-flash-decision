@@ -83,7 +83,9 @@ def make_tarball(dest):
 
 
 def ensure_session(auth, session, gpu):
-    """Return True if the session already exists, else create it.
+    """Return True if THIS call created the session, False if it already existed
+    (callers use the return value to decide cleanup ownership, L1: only the
+    creator stops the session).
 
     CPU sessions are refused: the build requires CUDA (CMake needs nvcc).
     The GPU check runs first, before any status/create call, so no caller

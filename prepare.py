@@ -84,6 +84,13 @@ import numpy as np
 # ---------------------------------------------------------------------------
 # Probe override: M5_MAX_SEQ_LEN env var; default 256 preserves the contract.
 MAX_SEQ_LEN = int(os.environ.get("M5_MAX_SEQ_LEN", "256"))
+# Probe override: M5_TARGET_LEN pads each example's valid length up to this
+# many tokens (filler inserted BEFORE [DECIDE], which stays the last valid
+# token per the decide_position contract) so long-seq probes actually
+# exercise T. Filler words outside the fixed vocab enumeration map to [UNK];
+# build_vocab() is enumeration-based, so the vocab is unchanged.
+TARGET_LEN = int(os.environ.get("M5_TARGET_LEN", "0"))
+FILLER_TEXT = "additional supporting context for the decision analysis"
 K_MIN, K_MAX = 2, 8
 A_MIN, A_MAX = 2, 4
 SIGMA_MIN_CENTS, SIGMA_MAX_CENTS = 5, 50     # sigma in [0.05, 0.50], 0.01 steps
@@ -338,6 +345,14 @@ def generate_split(name, n, seed, vocab):
             seq.extend(name_ids[kk])
             seq.append(SEP_ID)
         seq.append(DECIDE_ID)
+        if TARGET_LEN and len(seq) < TARGET_LEN:
+            # probe-only padding before [DECIDE] (stays last valid token)
+            fill = TARGET_LEN - len(seq)
+            ftoks = []
+            for t in tokenize(FILLER_TEXT):
+                tid = id_of(t)
+                ftoks.append(UNK_ID if tid is None else tid)
+            seq = seq[:-1] + (ftoks * (fill // len(ftoks) + 1))[:fill] + seq[-1:]
         if len(seq) > MAX_SEQ_LEN:
             raise RuntimeError(f"example {i} exceeds MAX_SEQ_LEN: {len(seq)}")
         lens[i] = len(seq)
