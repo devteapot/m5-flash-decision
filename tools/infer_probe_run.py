@@ -51,7 +51,13 @@ if os.path.isdir(WORKDIR):
     shutil.rmtree(WORKDIR)
 os.makedirs(WORKDIR, exist_ok=True)
 with tarfile.open(TARBALL) as t:
-    t.extractall(WORKDIR)  # self-packed trusted tarball; no filter kwarg (py-version safe)
+    for m in t.getmembers():
+        if m.name.startswith("/") or ".." in m.name.split("/"):
+            raise SystemExit(f"unsafe tar member rejected: {{m.name}}")
+    try:
+        t.extractall(WORKDIR, filter="data")  # py>=3.12 + backports
+    except TypeError:
+        t.extractall(WORKDIR)  # older python: members pre-validated above
 os.remove(TARBALL)
 os.chdir(WORKDIR)
 print("extracted repo to", WORKDIR, flush=True)
@@ -109,7 +115,11 @@ for line in proc.stdout:
     print(line, end="", flush=True)
 rc = proc.wait()
 
-# 5. Final synchronous sample so the last moment is not dropped, then stop
+# 5. Stop and join the sampler FIRST (no concurrent nvidia-smi calls or counter
+#    races), then take one final synchronous sample so the last moment is kept
+stop.set()
+t.join()
+# final sample (single-threaded, after join)
 try:
     vals = sample_once()
     if vals:
@@ -119,8 +129,6 @@ try:
         errors[0] += 1
 except Exception:
     errors[0] += 1
-stop.set()
-t.join()
 
 if samples[0] == 0:
     print(f"ERROR: no nvidia-smi samples collected (errors={{errors[0]}}); "

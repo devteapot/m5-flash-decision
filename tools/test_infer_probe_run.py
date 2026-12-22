@@ -98,7 +98,8 @@ class InferProbeRunTest(unittest.TestCase):
                 r = subprocess.run(base + extra, capture_output=True, text=True, timeout=60)
                 self.assertNotEqual(r.returncode, 0, extra)
 
-    def _run_template_local(self, run_cmd, remote_timeout=30, with_smi=False, timeout=90):
+    def _run_template_local(self, run_cmd, remote_timeout=30, with_smi=False, timeout=90,
+                            smi_fail=False):
         """Execute RUNNER_TEMPLATE on host with a fake toolchain (+ optional fake
         nvidia-smi) to functionally test sampler / timeout / exit-code paths."""
         with tempfile.TemporaryDirectory() as d:
@@ -111,7 +112,7 @@ class InferProbeRunTest(unittest.TestCase):
             if with_smi:
                 p = os.path.join(bindir, "nvidia-smi")
                 with open(p, "w") as f:
-                    f.write("#!/bin/sh\necho 743\n")
+                    f.write("#!/bin/sh\nexit 1\n" if smi_fail else "#!/bin/sh\necho 743\n")
                 os.chmod(p, 0o755)
             payload = os.path.join(d, "payload.txt")
             with open(payload, "w") as f:
@@ -128,12 +129,6 @@ class InferProbeRunTest(unittest.TestCase):
             env["PATH"] = bindir + ":/usr/bin:/bin"  # host has no real nvidia-smi
             return subprocess.run([sys.executable, runner], capture_output=True,
                                   text=True, timeout=timeout, env=env, cwd=d)
-
-    def test_template_no_smi_samples_exits_3(self):
-        # review fix: sampler failure must not print a misleading peak 0.0
-        r = self._run_template_local("true")
-        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
-        self.assertIn("no nvidia-smi samples", r.stderr)
 
     def test_template_fake_smi_peak_with_sample_counts(self):
         r = self._run_template_local("sleep 1", with_smi=True)
@@ -287,6 +282,52 @@ class InferProbeRunTest(unittest.TestCase):
             self.assertEqual(code, 124)
             self.assertIn("infer_nll: 0.5", out.getvalue())
             self.assertTrue(any(c[0] == "stop" for c in calls), calls)
+
+    def test_template_no_smi_samples_exits_3(self):
+        # deterministic failing-nvidia-smi stub (not host-PATH dependent)
+        r = self._run_template_local("true", with_smi=True, smi_fail=True)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("no nvidia-smi samples", r.stderr)
+
+    def test_template_stop_join_before_final_sample(self):
+        # lead fix: sampler must be stopped+joined BEFORE the final sample
+        # (no concurrent nvidia-smi calls / counter races), final sample kept
+        tpl = self.mod.RUNNER_TEMPLATE
+        i_wait = tpl.index("rc = proc.wait()")
+        i_stop = tpl.index("stop.set()")
+        i_join = tpl.index("t.join()")
+        i_final = tpl.index("# final sample (single-threaded, after join)")
+        self.assertLess(i_wait, i_stop)
+        self.assertLess(i_stop, i_join)
+        self.assertLess(i_join, i_final)
+
+    def test_template_rejects_unsafe_tar_member(self):
+        with tempfile.TemporaryDirectory() as d:
+            bindir = os.path.join(d, "bin"); os.makedirs(bindir)
+            for tool in ("cmake", "g++", "make"):
+                p = os.path.join(bindir, tool)
+                with open(p, "w") as f:
+                    f.write("#!/bin/sh\nexit 0\n")
+                os.chmod(p, 0o755)
+            src = os.path.join(d, "src.txt")
+            with open(src, "w") as f:
+                f.write("x")
+            tar = os.path.join(d, "evil.tar.gz")
+            with tarfile.open(tar, "w:gz") as t:
+                t.add(src, arcname="../pwned.txt")  # parent traversal member
+            runner = os.path.join(d, "runner.py")
+            with open(runner, "w") as f:
+                f.write(self.mod.RUNNER_TEMPLATE.format(
+                    workdir=os.path.join(d, "w"), tarball=tar, run_cmd="true",
+                    smi_interval=0.1, remote_timeout=30))
+            env = dict(os.environ)
+            env["PATH"] = bindir + ":/usr/bin:/bin"
+            r = subprocess.run([sys.executable, runner], capture_output=True,
+                               text=True, timeout=60, env=env, cwd=d)
+            self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertIn("unsafe tar member", r.stdout + r.stderr)
+            self.assertFalse(os.path.exists(os.path.join(d, "pwned.txt")),
+                             "traversal member must not be extracted")
 
 if __name__ == "__main__":
     unittest.main()
