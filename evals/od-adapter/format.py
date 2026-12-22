@@ -20,8 +20,9 @@ Tokenizer: verbatim prepare.py regex — TOKEN_RE = [a-z0-9]+|[^\\sa-z0-9],
 lowercase, punctuation split into single chars.
 
 Special IDs: [PAD]=0 [UNK]=1 [CLS]=2 [SEP]=3 [DECIDE]=4.
-OOV tokens map to [UNK]=1 (vocab expansion license-gated; measured full OD
-coverage needs V>=34,273 — see od-measure/results.json).
+OOV tokens map to [UNK]=1. Optional local-eval expansion consumes a separate
+fail-closed token-count artifact, preserves supplied IDs, and appends ranked
+contiguous uint16 tokens; measured fresh full OD coverage needs V>=34,273.
 
 Binary output format (matches prepare.py / docs/implementation-spec.md §1):
   {split}_tokens.bin   uint16 LE, flat [N * max_seq_len], PAD-right
@@ -30,27 +31,45 @@ Binary output format (matches prepare.py / docs/implementation-spec.md §1):
   meta.json            legacy fields by default; --emit-option-roles adds root
                        special IDs and generator-compatible option_roles
   vocab.json           newly built vocab only by default; always emitted with
-                       --emit-option-roles, including --vocab input
+                       --emit-option-roles and in new expansion/P1 mode
+  format_report.json   aggregate-only provenance in new expansion/P1 mode
 
 Opt-in mode appends missing role tokens without remapping existing IDs. A1 tokens
-are not rewritten: option lines remain after the first SEP and use <id>: <description>.
-The opt-in CLI rejects option-like pre-SEP state candidates before writing output.
-Accepted ordinary rows use the [DECIDE] fallback. Default mode and direct calls to
-format_a1_tokens() do not add this guard. No universal A1 activation or legacy-A1
-safety is claimed.
+are not rewritten: option lines remain after the first SEP and use exact pinned
+<option id>: <description> spans. Role-complete producers validate those spans and
+reject option-like pre-SEP state candidates before writing output. Accepted ordinary
+rows use the [DECIDE] fallback. Default mode and unguarded direct calls retain the
+legacy behavior. No universal A1 activation or legacy-A1 safety is claimed.
 
-Usage:
+New opt-in flags:
+  --expand-counts PATH --vocab-target V --emit-option-roles
+      Rank appended tokens by (-count, blake2b-128), then append missing roles.
+  --require-full-coverage
+      Fail before output if any counted token remains OOV.
+  --p1-truncate
+      Keep the state prefix/drop suffix only; preserve instructions, options,
+      specials, and final [DECIDE]. Non-state-only overflow remains fatal.
+
+Usage (command shapes are not an execution GO; branch tests are synthetic only).
+All real-OD inputs/outputs belong in ignored local-eval storage:
   python3 evals/od-adapter/format.py --items items.jsonl --out data/ \
       --vocab vocab.json --max-seq-len 1024
+  python3 evals/od-adapter/format.py --items "$IGNORED/items.jsonl" \
+      --out "$IGNORED/expanded" --vocab "$IGNORED/base-vocab.json" \
+      --expand-counts "$IGNORED/counts.json" --vocab-target 34282 \
+      --require-full-coverage --emit-option-roles --p1-truncate \
+      --max-seq-len 1024
 
-Oracle tests use SYNTHETIC items only and release no OD data. Opt-in role-token
-append is eval metadata only. The code is generic — it processes any item
-matching the OD schema.
+Oracle tests use SYNTHETIC items/counts only and release no OD data. Count files
+can contain token strings and must never be committed. The code is generic — it
+processes any item matching the OD schema. Actual-shape Gate-C and any training
+use remain separate gates.
 """
 
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import re
@@ -66,6 +85,9 @@ SEP_ID = 3
 DECIDE_ID = 4
 SPECIAL_TOKENS = ["[PAD]", "[UNK]", "[CLS]", "[SEP]", "[DECIDE]"]
 K_MAX = 8
+UINT16_VOCAB_MAX = 65536
+MAX_SEQ_LEN_LIMIT = 65535
+P1_TRUNCATION_SIDE = "prefix"
 OPTION_ROLE_TOKENS = ("option", ":", "-", ".",
                       *(str(k) for k in range(1, K_MAX + 1)))
 OPTION_NUMBER_TOKENS = frozenset(str(k) for k in range(1, K_MAX + 1))
@@ -123,39 +145,209 @@ def state_text(state) -> str:
     return str(state)
 
 
-def format_a1_tokens(item: dict, vocab: dict[str, int],
-                     max_seq_len: int) -> tuple[list[int], int]:
-    """Format one item into A1 layout token IDs.
+def _item_texts(item: dict):
+    """Yield A1 text parts in their serialized order."""
+    yield state_text(item["state"])
+    yield str(item["question"]["instructions"])
+    for opt in options(item["question"]):
+        yield opt["description"]
 
-    Returns (token_ids, valid_len) where token_ids is padded to max_seq_len
-    with PAD_ID and valid_len is the true length ([DECIDE] at valid_len-1).
 
-    Raises ValueError if the sequence exceeds max_seq_len.
-    """
-    st = state_text(item["state"])
-    instr = str(item["question"]["instructions"])
-    opts = options(item["question"])
+def _text_token_ids(text: str, vocab: dict[str, int]) -> list[int]:
+    return [vocab.get(token, UNK_ID) for token in tokenize(text)]
 
-    # Build token ID sequence: [CLS] st [SEP] instr [SEP] (opt [SEP])*K [DECIDE]
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _sha256_token_ids(ids: list[int]) -> str:
+    payload = struct.pack(f"<{len(ids)}H", *ids)
+    return hashlib.sha256(payload).hexdigest()
+
+
+def _format_a1_tokens(item: dict, vocab: dict[str, int], max_seq_len: int,
+                      truncate_state: bool) -> tuple[list[int], int, dict]:
+    state_ids = _text_token_ids(state_text(item["state"]), vocab)
+    instruction_ids = _text_token_ids(
+        str(item["question"]["instructions"]), vocab)
+    option_ids = [
+        _text_token_ids(opt["description"], vocab)
+        for opt in options(item["question"])
+    ]
+
+    original_len = (1 + len(state_ids) + 1 + len(instruction_ids) + 1
+                    + sum(len(ids) + 1 for ids in option_ids) + 1)
+    nonstate_len = original_len - len(state_ids)
+    if original_len > max_seq_len:
+        if not truncate_state:
+            raise ValueError(
+                f"item {item.get('id', '?')}: seq len {original_len} > "
+                f"max_seq_len {max_seq_len}"
+            )
+        if nonstate_len > max_seq_len:
+            raise ValueError(
+                f"item {item.get('id', '?')}: P1 infeasible: non-state seq len "
+                f"{nonstate_len} > max_seq_len {max_seq_len}; instructions, "
+                "options, and specials cannot be truncated"
+            )
+
+    state_keep = len(state_ids)
+    if truncate_state and original_len > max_seq_len:
+        state_keep = max_seq_len - nonstate_len
+    state_dropped = len(state_ids) - state_keep
+
+    # [CLS] state-prefix [SEP] instr [SEP] (opt [SEP])*K [DECIDE]
     ids: list[int] = [CLS_ID]
-    ids.extend(vocab.get(t, UNK_ID) for t in tokenize(st))
+    ids.extend(state_ids[:state_keep])
     ids.append(SEP_ID)
-    ids.extend(vocab.get(t, UNK_ID) for t in tokenize(instr))
+    ids.extend(instruction_ids)
     ids.append(SEP_ID)
-    for opt in opts:
-        ids.extend(vocab.get(t, UNK_ID) for t in tokenize(opt["description"]))
+    for opt_ids in option_ids:
+        ids.extend(opt_ids)
         ids.append(SEP_ID)
     ids.append(DECIDE_ID)
-
     valid_len = len(ids)
-    if valid_len > max_seq_len:
+    stats = {
+        "original_len": original_len,
+        "valid_len": valid_len,
+        "nonstate_len": nonstate_len,
+        "state_tokens_original": len(state_ids),
+        "state_tokens_kept": state_keep,
+        "state_tokens_dropped": state_dropped,
+        "truncated": state_dropped > 0,
+        "truncation_policy": "p1" if truncate_state else None,
+        "state_truncation_side": P1_TRUNCATION_SIDE if truncate_state else None,
+    }
+    ids.extend([PAD_ID] * (max_seq_len - valid_len))
+    return ids, valid_len, stats
+
+
+def format_a1_tokens(item: dict, vocab: dict[str, int], max_seq_len: int,
+                     *, truncate_state: bool = False) -> tuple[list[int], int]:
+    """Format one item into padded A1 token IDs and its valid length.
+
+    Default behavior is unchanged: overlong rows raise ValueError. Opt-in P1
+    (`truncate_state=True`) keeps the state prefix and drops only its suffix;
+    instructions, every option line, all specials, and final [DECIDE] remain
+    token-identical. A row whose non-state portion alone exceeds max_seq_len
+    is infeasible and raises even in P1 mode.
+    """
+    ids, valid_len, _ = _format_a1_tokens(
+        item, vocab, max_seq_len, truncate_state)
+    return ids, valid_len
+
+
+def format_a1_tokens_stats(item: dict, vocab: dict[str, int], max_seq_len: int,
+                           *, truncate_state: bool = False
+                           ) -> tuple[list[int], int, dict]:
+    """Return formatted IDs, valid length, and aggregate truncation statistics."""
+    return _format_a1_tokens(item, vocab, max_seq_len, truncate_state)
+
+
+def validate_verbatim_option_lines(item: dict, vocab: dict[str, int],
+                                   ids: list[int], valid_len: int, *,
+                                   truncate_state: bool = False) -> bool:
+    """Fail closed unless the emitted A1 suffix preserves every option line.
+
+    The check independently recomputes instructions and exact pinned options()
+    descriptions. State may only be a prefix (and only in explicit P1 mode);
+    no instruction, option, separator, or [DECIDE] token may be rewritten.
+    """
+    if not (1 <= valid_len <= len(ids)) or ids[0] != CLS_ID:
+        raise ValueError("verbatim A1 check: invalid CLS/valid length")
+    if ids[valid_len - 1] != DECIDE_ID:
+        raise ValueError("verbatim A1 check: [DECIDE] is not at valid_len-1")
+    if any(token != PAD_ID for token in ids[valid_len:]):
+        raise ValueError("verbatim A1 check: non-PAD token after valid_len")
+
+    state_ids = _text_token_ids(state_text(item["state"]), vocab)
+    instruction_ids = _text_token_ids(
+        str(item["question"]["instructions"]), vocab)
+    option_ids = [
+        _text_token_ids(opt["description"], vocab)
+        for opt in options(item["question"])
+    ]
+    suffix = [SEP_ID, *instruction_ids, SEP_ID]
+    for opt_ids in option_ids:
+        suffix.extend([*opt_ids, SEP_ID])
+    suffix.append(DECIDE_ID)
+    suffix_start = valid_len - len(suffix)
+    if suffix_start < 1 or ids[suffix_start:valid_len] != suffix:
         raise ValueError(
-            f"item {item.get('id', '?')}: seq len {valid_len} > max_seq_len {max_seq_len}"
+            "verbatim A1 check: instructions/options/specials differ from pinned text"
         )
 
-    # PAD-right to max_seq_len
-    ids.extend([PAD_ID] * (max_seq_len - valid_len))
-    return ids, valid_len
+    state_keep = suffix_start - 1
+    if state_keep > len(state_ids) or ids[1:suffix_start] != state_ids[:state_keep]:
+        raise ValueError("verbatim A1 check: state is not an exact token prefix")
+    if not truncate_state and state_keep != len(state_ids):
+        raise ValueError("verbatim A1 check: state changed without P1 opt-in")
+    if truncate_state and state_keep < len(state_ids) and valid_len != len(ids):
+        raise ValueError("verbatim A1 check: P1 truncation did not fill max_seq_len")
+    return True
+
+
+def a1_option_spans(item: dict, ids: list[int], valid_len: int,
+                    vocab: dict[str, int], roles: dict,
+                    *, truncate_state: bool = False) -> list[dict]:
+    """Return exact option ID/description spans using the existing role contract.
+
+    Span positions come from pinned options(), never a first-colon scan or a
+    normalized/disjointness key. Hashes cover exact UTF-8 text and emitted
+    uint16 IDs; callers must reduce them to aggregates before publication.
+    """
+    validate_option_roles(roles, vocab)
+    validate_verbatim_option_lines(
+        item, vocab, ids, valid_len, truncate_state=truncate_state)
+    instruction_ids = _text_token_ids(
+        str(item["question"]["instructions"]), vocab)
+    try:
+        first_sep = ids.index(SEP_ID, 1, valid_len)
+    except ValueError as exc:
+        raise ValueError("verbatim A1 spans: missing state [SEP]") from exc
+    second_sep = first_sep + 1 + len(instruction_ids)
+    if second_sep >= valid_len or ids[second_sep] != SEP_ID:
+        raise ValueError("verbatim A1 spans: missing instruction [SEP]")
+
+    spans = []
+    cursor = second_sep + 1
+    for index, opt in enumerate(options(item["question"])):
+        prefix = f"{opt['id']}: "
+        if not opt["description"].startswith(prefix):
+            raise ValueError("verbatim A1 spans: option ID/description prefix mismatch")
+        description_text = opt["description"][len(prefix):]
+        line_tokens = tokenize(opt["description"])
+        id_tokens = tokenize(str(opt["id"]))
+        description_tokens = tokenize(description_text)
+        line_start = cursor
+        id_end = line_start + len(id_tokens)
+        colon = id_end
+        description_start = colon + 1
+        line_end = line_start + len(line_tokens)
+        if line_end >= valid_len or ids[line_end] != roles["sep_id"]:
+            raise ValueError("verbatim A1 spans: option line lacks its [SEP]")
+        if colon >= line_end or ids[colon] not in roles["colon_ids"]:
+            raise ValueError("verbatim A1 spans: option ID/colon boundary mismatch")
+        if ids[line_start:line_end] != _text_token_ids(opt["description"], vocab):
+            raise ValueError("verbatim A1 spans: option line token mismatch")
+        if ids[description_start:line_end] != _text_token_ids(description_text, vocab):
+            raise ValueError("verbatim A1 spans: description token boundary mismatch")
+        spans.append({
+            "option_index": index,
+            "line_span": [line_start, line_end],
+            "id_span": [line_start, id_end],
+            "description_span": [description_start, line_end],
+            "id_sha256": _sha256_text(str(opt["id"])),
+            "description_sha256": _sha256_text(description_text),
+            "line_sha256": _sha256_text(opt["description"]),
+            "line_tokens_sha256": _sha256_token_ids(
+                ids[line_start:line_end]),
+        })
+        cursor = line_end + 1
+    if cursor != valid_len - 1 or ids[cursor] != roles["decide_id"]:
+        raise ValueError("verbatim A1 spans: final [DECIDE] boundary mismatch")
+    return spans
 
 
 def validate_a1_state_for_option_roles(item: dict) -> None:
@@ -184,22 +376,21 @@ def build_split(items: list[dict], vocab: dict[str, int], max_seq_len: int,
                 split: str, out_dir: str | Path,
                 targets: list[list[float]] | None = None,
                 outcomes: list[int] | None = None,
-                validate_k_bounds: bool = False) -> dict:
+                validate_k_bounds: bool = False,
+                p1_truncation: bool = False,
+                validate_verbatim: bool | None = None,
+                emit_format_report: bool = False) -> dict:
     """Build binary format files for one split. Returns meta dict.
 
-    Args:
-        items: OD-schema items.
-        vocab: token -> id mapping.
-        max_seq_len: maximum sequence length (PAD-right).
-        split: split name (e.g., "val").
-        out_dir: output directory.
-        targets: optional per-item target distributions (list of K_MAX floats).
-                 If None, uniform targets are generated (1/K for valid positions).
-        outcomes: optional per-item outcome indices. If None, zeros are used.
-        validate_k_bounds: when True, also reject option-like pre-SEP state prose
-                 before formatting. Role-complete producers must keep this enabled;
-                 legacy default output leaves it False for byte compatibility.
+    Legacy defaults preserve the historical bytes and fail-closed overflow.
+    Role-complete producers (`validate_k_bounds=True`) also validate exact
+    verbatim option spans unless explicitly overridden. P1 and aggregate
+    reporting are separate opt-ins; no report contains raw text, row IDs, or
+    token strings.
     """
+    if validate_verbatim is None:
+        validate_verbatim = validate_k_bounds
+    roles = build_option_roles(vocab) if validate_verbatim else None
     out = Path(out_dir)
     out.mkdir(parents=True, exist_ok=True)
 
@@ -210,11 +401,42 @@ def build_split(items: list[dict], vocab: dict[str, int], max_seq_len: int,
     ks = []
     all_targets = []
     all_outcomes = []
+    report = {
+        "split": split,
+        "rows": n,
+        "truncation_policy": "p1" if p1_truncation else None,
+        "state_truncation_side": P1_TRUNCATION_SIDE if p1_truncation else None,
+        "rows_truncated": 0,
+        "state_tokens_dropped": 0,
+        "max_original_len": 0,
+        "infeasible_rows": 0,
+        "verbatim_rows_validated": 0,
+        "verbatim_option_spans": 0,
+    }
+    span_digest = hashlib.sha256()
 
     for idx, item in enumerate(items):
         if validate_k_bounds:
             validate_a1_state_for_option_roles(item)
-        ids, valid_len = format_a1_tokens(item, vocab, max_seq_len)
+        if p1_truncation or validate_verbatim or emit_format_report:
+            ids, valid_len, stats = format_a1_tokens_stats(
+                item, vocab, max_seq_len, truncate_state=p1_truncation)
+            report["rows_truncated"] += int(stats["truncated"])
+            report["state_tokens_dropped"] += stats["state_tokens_dropped"]
+            report["max_original_len"] = max(
+                report["max_original_len"], stats["original_len"])
+        else:
+            ids, valid_len = format_a1_tokens(item, vocab, max_seq_len)
+        if validate_verbatim:
+            spans = a1_option_spans(
+                item, ids, valid_len, vocab, roles,
+                truncate_state=p1_truncation)
+            report["verbatim_rows_validated"] += 1
+            report["verbatim_option_spans"] += len(spans)
+            for span in spans:
+                span_digest.update(json.dumps(
+                    span, sort_keys=True, separators=(",", ":")
+                ).encode("utf-8"))
         tokens.extend(ids)
         lens.append(valid_len)
         k = len(options(item["question"]))
@@ -238,7 +460,7 @@ def build_split(items: list[dict], vocab: dict[str, int], max_seq_len: int,
         else:
             all_outcomes.append(0)
 
-    # Write binary files
+    # Write binary files only after every row has passed all enabled guards.
     with open(out / f"{split}_tokens.bin", "wb") as f:
         f.write(struct.pack(f"<{len(tokens)}H", *tokens))
     with open(out / f"{split}_len.bin", "wb") as f:
@@ -250,7 +472,7 @@ def build_split(items: list[dict], vocab: dict[str, int], max_seq_len: int,
     with open(out / f"{split}_outcome.bin", "wb") as f:
         f.write(struct.pack(f"<{n}i", *all_outcomes))
 
-    return {
+    meta = {
         "split": split,
         "num_examples": n,
         "max_seq_len": max_seq_len,
@@ -258,6 +480,16 @@ def build_split(items: list[dict], vocab: dict[str, int], max_seq_len: int,
         "min_observed_len": min(lens) if lens else 0,
         "k_values": sorted(set(ks)),
     }
+    if emit_format_report:
+        dropped_rows = report["rows_truncated"]
+        report["mean_state_tokens_dropped"] = (
+            report["state_tokens_dropped"] / dropped_rows if dropped_rows else 0.0
+        )
+        report["verbatim_spans_sha256"] = (
+            span_digest.hexdigest() if validate_verbatim else None
+        )
+        meta["format_report"] = report
+    return meta
 
 
 def build_vocab(items: list[dict], extra_specials: list[str] | None = None,
@@ -338,7 +570,7 @@ def _validate_od_vocab(vocab: dict[str, int]) -> None:
         raise ValueError("OD vocab token IDs must be unique")
     if sorted(ids) != list(range(len(vocab))):
         raise ValueError("OD vocab token IDs must be contiguous from zero")
-    if len(vocab) > 65536:
+    if len(vocab) > UINT16_VOCAB_MAX:
         raise ValueError("OD vocab exceeds the uint16 token interface")
 
 
@@ -349,11 +581,133 @@ def complete_option_roles_vocab(vocab: dict[str, int]) -> dict[str, int]:
     for token in OPTION_ROLE_TOKENS:
         if token in completed:
             continue
-        if len(completed) >= 65536:
+        if len(completed) >= UINT16_VOCAB_MAX:
             raise ValueError("OD vocab has no uint16 ID available for role tokens")
         completed[token] = len(completed)
     _validate_od_vocab(completed)
     return completed
+
+
+def _token_rank_hash(token: str) -> str:
+    """Pre-registered BLAKE2b-128 tie-break from evals/od-measure."""
+    return hashlib.blake2b(token.encode("utf-8"), digest_size=16).hexdigest()
+
+
+def _validate_token_counts(counts: dict[str, int]) -> None:
+    if not isinstance(counts, dict):
+        raise ValueError("OD token counts must be an object")
+    for token, count in counts.items():
+        if not isinstance(token, str):
+            raise ValueError(f"OD token count key is not a string: {token!r}")
+        # Special spellings are accepted only so a producer can include them;
+        # expansion skips them because every supplied vocab already contains them.
+        if token not in SPECIAL_TOKENS and tokenize(token) != [token]:
+            raise ValueError(
+                f"OD token count key is not one tokenizer token: {token!r}"
+            )
+        if isinstance(count, bool) or not isinstance(count, int) or count <= 0:
+            raise ValueError(
+                f"OD token count for {token!r} must be a positive integer"
+            )
+
+
+def load_token_counts_json(path: str | Path) -> tuple[dict[str, int], dict]:
+    """Load synthetic/local-eval token counts with duplicate-key rejection.
+
+    A plain {token: count} object is accepted for synthetic fixtures. Local
+    producers may wrap counts as {schema, source_data_sha256, source_rows,
+    counts}; provenance is hash/count-only. Count files can contain token
+    strings and must remain in the ignored local-eval cache, never in git.
+    """
+    with open(path, encoding="utf-8") as handle:
+        payload = json.load(handle, object_pairs_hook=_json_object_without_duplicate_keys)
+    provenance = {}
+    if isinstance(payload, dict) and isinstance(payload.get("counts"), dict):
+        allowed = {"schema", "source_data_sha256", "source_rows", "counts"}
+        unknown = sorted(set(payload) - allowed)
+        if unknown:
+            raise ValueError(f"OD token-count manifest unknown fields: {unknown}")
+        if payload.get("schema") != "od-token-counts-v1":
+            raise ValueError("OD token-count manifest requires schema od-token-counts-v1")
+        counts = payload["counts"]
+        source_sha = payload.get("source_data_sha256")
+        if source_sha is not None and (
+                not isinstance(source_sha, str)
+                or re.fullmatch(r"[0-9a-f]{64}", source_sha) is None):
+            raise ValueError("OD token-count source_data_sha256 is malformed")
+        source_rows = payload.get("source_rows")
+        if source_rows is not None and (
+                isinstance(source_rows, bool) or not isinstance(source_rows, int)
+                or source_rows < 0):
+            raise ValueError("OD token-count source_rows must be a non-negative integer")
+        provenance = {
+            "source_data_sha256": source_sha,
+            "source_rows": source_rows,
+        }
+    else:
+        counts = payload
+    _validate_token_counts(counts)
+    return dict(counts), provenance
+
+
+def expand_vocab(supplied: dict[str, int], counts: dict[str, int],
+                 target_size: int) -> dict[str, int]:
+    """Append ranked tokens without remapping any supplied token ID.
+
+    Ordering is item-order-independent: descending occurrence count, then
+    ascending BLAKE2b-128 token hash (token spelling breaks a hash collision).
+    Existing IDs and specials 0..4 are untouched. Candidate exhaustion may
+    produce a vocab smaller than target_size; uint16 overflow never does.
+    """
+    _validate_od_vocab(supplied)
+    _validate_token_counts(counts)
+    if (isinstance(target_size, bool) or not isinstance(target_size, int)
+            or not (len(supplied) <= target_size <= UINT16_VOCAB_MAX)):
+        raise ValueError(
+            f"OD vocab target must be in [{len(supplied)}, {UINT16_VOCAB_MAX}], "
+            f"got {target_size!r}"
+        )
+    ranked = sorted(
+        ((token, count) for token, count in counts.items() if token not in supplied),
+        key=lambda item: (-item[1], _token_rank_hash(item[0]), item[0]),
+    )
+    expanded = dict(supplied)
+    for token, _ in ranked[:target_size - len(expanded)]:
+        expanded[token] = len(expanded)
+    _validate_od_vocab(expanded)
+    return expanded
+
+
+def vocab_coverage_report(counts: dict[str, int], vocab: dict[str, int]) -> dict:
+    """Return aggregate-only occurrence/unique coverage; emit no token strings."""
+    _validate_token_counts(counts)
+    _validate_od_vocab(vocab)
+    total_occurrences = sum(counts.values())
+    total_unique = len(counts)
+    covered_occurrences = sum(
+        count for token, count in counts.items() if token in vocab)
+    covered_unique = sum(1 for token in counts if token in vocab)
+    oov_occurrences = total_occurrences - covered_occurrences
+    oov_unique = total_unique - covered_unique
+    return {
+        "token_occurrences": total_occurrences,
+        "unique_tokens": total_unique,
+        "covered_occurrences": covered_occurrences,
+        "covered_unique_tokens": covered_unique,
+        "oov_occurrences": oov_occurrences,
+        "oov_unique_tokens": oov_unique,
+        "occurrence_coverage": (
+            covered_occurrences / total_occurrences if total_occurrences else 0.0
+        ),
+        "unique_coverage": covered_unique / total_unique if total_unique else 0.0,
+        "occurrence_oov": oov_occurrences / total_occurrences if total_occurrences else 0.0,
+        "unique_oov": oov_unique / total_unique if total_unique else 0.0,
+    }
+
+
+def _vocab_json_bytes(vocab: dict[str, int]) -> bytes:
+    """Canonical bytes for new-mode vocab output and its provenance hash."""
+    return json.dumps(vocab, ensure_ascii=False).encode("utf-8")
 
 
 def _validate_ascii_numeric_ids(roles: dict, vocab: dict[str, int]) -> None:
@@ -416,7 +770,7 @@ def validate_metadata(meta: dict, vocab: dict[str, int],
             )
     max_seq_len = meta.get("max_seq_len")
     if (isinstance(max_seq_len, bool) or not isinstance(max_seq_len, int)
-            or not (1 <= max_seq_len <= 65535)):
+            or not (1 <= max_seq_len <= MAX_SEQ_LEN_LIMIT)):
         raise ValueError(f"OD meta max_seq_len is invalid: {max_seq_len!r}")
     if "option_roles" not in meta:
         raise ValueError("OD meta missing required option_roles")
@@ -453,6 +807,103 @@ def build_metadata(split_meta: dict, vocab: dict[str, int],
     return meta
 
 
+def _main_new_mode(args: argparse.Namespace, items: list[dict]) -> int:
+    """Safe opt-in expansion/P1 path; legacy main remains byte-compatible."""
+    if not (1 <= args.max_seq_len <= MAX_SEQ_LEN_LIMIT):
+        raise ValueError(f"invalid --max-seq-len {args.max_seq_len}")
+    items_sha256 = hashlib.sha256(Path(args.items).read_bytes()).hexdigest()
+    if args.vocab:
+        base_vocab_bytes = Path(args.vocab).read_bytes()
+        base_vocab = load_vocab_json(args.vocab)
+    elif args.expand_counts:
+        base_vocab = {token: index for index, token in enumerate(SPECIAL_TOKENS)}
+        base_vocab_bytes = _vocab_json_bytes(base_vocab)
+    else:
+        base_vocab = build_vocab(
+            items, include_option_roles=args.emit_option_roles)
+        base_vocab_bytes = _vocab_json_bytes(base_vocab)
+
+    vocab = dict(base_vocab)
+    counts = None
+    counts_provenance = {}
+    counts_sha256 = None
+    content_expanded_vocab_size = None
+    if args.expand_counts:
+        counts, counts_provenance = load_token_counts_json(args.expand_counts)
+        counts_sha256 = hashlib.sha256(
+            Path(args.expand_counts).read_bytes()).hexdigest()
+        vocab = expand_vocab(vocab, counts, args.vocab_target)
+        content_expanded_vocab_size = len(vocab)
+
+    roles = None
+    if args.emit_option_roles:
+        # Contract order: supplied vocab -> ranked expansion -> missing roles.
+        vocab = complete_option_roles_vocab(vocab)
+        roles = build_option_roles(vocab)
+    coverage = None
+    if counts is not None:
+        coverage = vocab_coverage_report(counts, vocab)
+        if args.require_full_coverage and coverage["oov_unique_tokens"]:
+            raise ValueError(
+                "OD expanded vocab full-coverage requirement failed: "
+                f"{coverage['oov_unique_tokens']} unique tokens and "
+                f"{coverage['oov_occurrences']} occurrences remain OOV"
+            )
+
+    meta = build_split(
+        items, vocab, args.max_seq_len, args.split, args.out,
+        validate_k_bounds=args.emit_option_roles,
+        p1_truncation=args.p1_truncate,
+        validate_verbatim=args.emit_option_roles,
+        emit_format_report=True,
+    )
+    split_report = meta.pop("format_report")
+    if roles is not None:
+        meta = build_metadata(meta, vocab, roles=roles)
+    else:
+        meta["vocab_size"] = len(vocab)
+        meta["k_max"] = K_MAX
+        meta["pad_id"] = PAD_ID
+        meta["decide_id"] = DECIDE_ID
+
+    out = Path(args.out)
+    vocab_bytes = _vocab_json_bytes(vocab)
+    (out / "vocab.json").write_bytes(vocab_bytes)
+    output_vocab_sha256 = hashlib.sha256(vocab_bytes).hexdigest()
+    report = {
+        "schema": "od-format-report-v1",
+        "aggregate_only": True,
+        "raw_text_or_ids_emitted": False,
+        "items_sha256": items_sha256,
+        "source_data_sha256": (
+            counts_provenance.get("source_data_sha256") or items_sha256
+        ),
+        "source_rows": counts_provenance.get("source_rows"),
+        "base_vocab_sha256": hashlib.sha256(base_vocab_bytes).hexdigest(),
+        "base_vocab_size": len(base_vocab),
+        "output_vocab_sha256": output_vocab_sha256,
+        "output_vocab_size": len(vocab),
+        "append_count": len(vocab) - len(base_vocab),
+        "counts_sha256": counts_sha256,
+        "vocab_target": args.vocab_target,
+        "content_expanded_vocab_size": content_expanded_vocab_size,
+        "coverage": coverage,
+        "split": split_report,
+    }
+    if args.expand_counts:
+        report["expanded_vocab_sha256"] = output_vocab_sha256
+        report["expanded_vocab_size"] = len(vocab)
+    with open(out / "format_report.json", "w", encoding="utf-8") as handle:
+        json.dump(report, handle, indent=2, sort_keys=True, ensure_ascii=False)
+        handle.write("\n")
+    with open(out / "meta.json", "w") as handle:
+        json.dump(meta, handle, indent=2)
+    print(f"built {meta['num_examples']} examples, vocab={len(vocab)}, "
+          f"len=[{meta['min_observed_len']},{meta['max_observed_len']}]",
+          file=sys.stderr)
+    return 0
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--items", required=True, help="items JSONL path")
@@ -462,7 +913,24 @@ def main() -> int:
     parser.add_argument("--split", default="val")
     parser.add_argument("--emit-option-roles", action="store_true",
                         help="emit role-complete vocab and option_roles metadata")
+    parser.add_argument("--expand-counts",
+                        help="local/synthetic token-count JSON; ranked vocab expansion")
+    parser.add_argument("--vocab-target", type=int,
+                        help="target size before missing role-token append")
+    parser.add_argument("--require-full-coverage", action="store_true",
+                        help="fail if any counted token remains OOV after expansion")
+    parser.add_argument("--p1-truncate", action="store_true",
+                        help="keep state prefix; preserve instructions/options/specials")
     args = parser.parse_args()
+    new_mode = bool(args.expand_counts or args.p1_truncate)
+    if args.expand_counts and not args.emit_option_roles:
+        parser.error("--expand-counts requires --emit-option-roles")
+    if args.expand_counts and args.vocab_target is None:
+        parser.error("--expand-counts requires --vocab-target")
+    if not args.expand_counts and args.vocab_target is not None:
+        parser.error("--vocab-target requires --expand-counts")
+    if args.require_full_coverage and not args.expand_counts:
+        parser.error("--require-full-coverage requires --expand-counts")
 
     items = []
     with open(args.items) as f:
@@ -470,6 +938,9 @@ def main() -> int:
             line = line.strip()
             if line:
                 items.append(json.loads(line))
+
+    if new_mode:
+        return _main_new_mode(args, items)
 
     if args.vocab:
         if args.emit_option_roles:
@@ -486,7 +957,7 @@ def main() -> int:
                 json.dump(vocab, f)
 
     if args.emit_option_roles:
-        if not (1 <= args.max_seq_len <= 65535):
+        if not (1 <= args.max_seq_len <= MAX_SEQ_LEN_LIMIT):
             raise ValueError(f"invalid --max-seq-len {args.max_seq_len}")
         vocab = complete_option_roles_vocab(vocab)
         roles = build_option_roles(vocab)

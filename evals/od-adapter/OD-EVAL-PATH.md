@@ -1,5 +1,15 @@
 # OD Eval-Only Path — Preparation Document (Wave 2 Task 2)
 
+> **Current addendum (2026-12-22, lead 13:18:34Z):** canonical prep input is
+> pod-data `4dfd288afce9f7a85c4e9616b9bfb20d15401894`; manifest SHA256 is
+> `69d40f5f6f239e09c429441d6ba6019d5aabfe01b49c430d97b9246fa4d8699d`.
+> Scope is local-eval preparation and code/tests only. Expanded execution needs
+> the direct session scope; OD training and raw/generated-data commits or
+> publication remain prohibited. P1 keeps the state prefix; verbatim roles use
+> exact option spans and existing per-vocab IDs. See `README.md` and
+> `REAL-NL-TRAINING-PLAN.md`. Gate-B/Gate-C and any training GO remain separate.
+> Historical preparation notes follow.
+
 **Status**: PREPARED — no OD processing performed. License table from metadata
 and vocab design from aggregate measurements only. Actual OD dataset use and
 vocab expansion remain license-gated to user (lead directive 01:30Z, 03:45Z).

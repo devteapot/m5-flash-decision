@@ -49,6 +49,7 @@ struct TrainArgs {
     bool time_budget_set = false;   // tracks whether --time-budget was supplied
     int batch_size = 16;
     int seq_len = 0;  // 0 = use MAX_SEQ_LEN from meta.json
+    bool strict_seq_len = false;  // opt-in: reject any runtime row truncation
     float lr = 3e-4f;
     int eval_every_steps = 50;
     int eval_batches = 0;  // 0 = full val split (deterministic order)
@@ -81,6 +82,7 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         }
         else if (a == "--batch-size") args.batch_size = std::stoi(next());
         else if (a == "--seq-len") args.seq_len = std::stoi(next());
+        else if (a == "--strict-seq-len") args.strict_seq_len = true;
         else if (a == "--lr") args.lr = std::stof(next());
         else if (a == "--eval-every") args.eval_every_steps = std::stoi(next());
         else if (a == "--eval-batches") args.eval_batches = std::stoi(next());
@@ -377,10 +379,20 @@ int main(int argc, char** argv) {
                 meta.num_train, meta.num_val);
 
     // --- Load data (Jev-style format, spec section 1) ---
-    Dataset train_data, val_data;
+    Dataset train_data, val_data, cal_data;
+    bool cal_data_preloaded = false;
     try {
         train_data.load(args.data_dir, "train", meta.k_max);
         val_data.load(args.data_dir, "val", meta.k_max);
+        validate_dataset_meta_seq_len(train_data, meta);
+        validate_dataset_meta_seq_len(val_data, meta);
+        if (args.strict_seq_len && args.fit_temperature) {
+            // Strict mode must preflight every split before model init. Legacy
+            // non-strict runs retain the later calibration load below.
+            cal_data.load(args.data_dir, "cal", meta.k_max);
+            validate_dataset_meta_seq_len(cal_data, meta);
+            cal_data_preloaded = true;
+        }
     } catch (const std::exception& e) {
         std::fprintf(stderr, "data load error: %s\n", e.what());
         std::fprintf(stderr, "run `python3 prepare.py` first\n");
@@ -394,6 +406,8 @@ int main(int argc, char** argv) {
     uint16_t max_token = 0;
     for (uint16_t t : train_data.tokens) max_token = std::max(max_token, t);
     for (uint16_t t : val_data.tokens) max_token = std::max(max_token, t);
+    if (cal_data_preloaded)
+        for (uint16_t t : cal_data.tokens) max_token = std::max(max_token, t);
     if ((int)max_token >= meta.vocab_size) {
         std::fprintf(stderr, "data error: max token id %d >= vocab_size %d\n",
                      (int)max_token, meta.vocab_size);
@@ -407,6 +421,38 @@ int main(int argc, char** argv) {
         std::printf("warning: --seq-len %d < MAX_SEQ_LEN %d; sequences are "
                     "truncated and the [DECIDE] readout position may be cut off\n",
                     args.seq_len, meta.max_seq_len);
+    if (args.strict_seq_len) {
+        if (args.seq_len > meta.max_seq_len) {
+            std::fprintf(stderr,
+                         "data error: --strict-seq-len requested T=%d exceeds "
+                         "meta.max_seq_len=%d; format a separate dataset at the "
+                         "requested T\n", args.seq_len, meta.max_seq_len);
+            return 1;
+        }
+        long long overlong =
+            (long long)count_overlong_examples(train_data, T) +
+            (long long)count_overlong_examples(val_data, T);
+        long long missing_decide =
+            (long long)count_missing_decide(train_data, meta.decide_id) +
+            (long long)count_missing_decide(val_data, meta.decide_id);
+        if (cal_data_preloaded) {
+            overlong += count_overlong_examples(cal_data, T);
+            missing_decide += count_missing_decide(cal_data, meta.decide_id);
+        }
+        if (overlong > 0) {
+            std::fprintf(stderr,
+                         "data error: --strict-seq-len T=%d would truncate %lld "
+                         "examples; format a separate P1 dataset at this T\n",
+                         T, overlong);
+            return 1;
+        }
+        if (missing_decide > 0) {
+            std::fprintf(stderr,
+                         "data error: --strict-seq-len found %lld examples without "
+                         "[DECIDE] at valid_len-1\n", missing_decide);
+            return 1;
+        }
+    }
 
     // --- Create model ---
     ModelConfig cfg = model_config_from_meta(meta);
@@ -484,12 +530,14 @@ int main(int argc, char** argv) {
         // loop2/E4: fit a single T >= 1 on the cal split, apply to val.
         // The val_* lines below are the temperature-scaled metrics; the
         // unscaled values are printed as val_*_notemp for reference.
-        Dataset cal_data;
-        try {
-            cal_data.load(args.data_dir, "cal", meta.k_max);
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "cal data load error: %s\n", e.what());
-            return 1;
+        if (!cal_data_preloaded) {
+            try {
+                cal_data.load(args.data_dir, "cal", meta.k_max);
+                validate_dataset_meta_seq_len(cal_data, meta);
+            } catch (const std::exception& e) {
+                std::fprintf(stderr, "cal data load error: %s\n", e.what());
+                return 1;
+            }
         }
         std::printf("fitting temperature on %d cal examples...\n",
                     cal_data.num_examples);

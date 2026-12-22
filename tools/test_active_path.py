@@ -150,6 +150,10 @@ int main() {
                  {"train", "--time-budget", "7200", "--bogus"});
     expect_ok("canonical", {"train", "--time-budget", "7200",
                             "--max-steps", "38400", "--seed", "42"});
+    expect_ok("strict seq-len", {"train", "--time-budget", "7200",
+                                 "--strict-seq-len"});
+    expect_throw("strict seq-len value rejected",
+                 {"train", "--time-budget", "7200", "--strict-seq-len", "true"});
     {
         std::vector<std::string> args = {"train", "--time-budget", "7200",
                                          "--max-steps", "200", "--seed", "42"};
@@ -158,13 +162,27 @@ int main() {
         TrainArgs a;
         parse_args((int)argv.size(), argv.data(), a);
         if (a.time_budget_sec != 7200.0 || !a.time_budget_set ||
-            a.max_steps != 200 || a.seed != 42) {
+            a.max_steps != 200 || a.seed != 42 || a.strict_seq_len) {
             std::printf("FAIL: canonical values not stored correctly\n");
             failures++;
         } else {
             std::printf("ok: canonical values stored (budget=%.1f set=%d steps=%d seed=%llu)\n",
                         a.time_budget_sec, (int)a.time_budget_set, a.max_steps,
                         (unsigned long long)a.seed);
+        }
+    }
+    {
+        std::vector<std::string> args = {"train", "--time-budget", "7200",
+                                         "--strict-seq-len"};
+        std::vector<char*> argv;
+        for (auto& s : args) argv.push_back(const_cast<char*>(s.c_str()));
+        TrainArgs a;
+        parse_args((int)argv.size(), argv.data(), a);
+        if (!a.strict_seq_len) {
+            std::printf("FAIL: --strict-seq-len was not stored\n");
+            failures++;
+        } else {
+            std::printf("ok: --strict-seq-len stored true\n");
         }
     }
     {
