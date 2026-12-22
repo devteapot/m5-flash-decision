@@ -119,6 +119,26 @@ Code commit (full hash): `c92fc43015f612792296c882f449f8b34d490494`
 Train job: `c8a101c1` (Modal, 2000 steps, phase-1 V=180 data, seed 42)
 Train worktree: `/home/carlid/dev/m5-real-e2e-train` @ c92fc43015f (clean, verified by lead)
 Infer worktree: `/home/carlid/dev/m5-real-e2e-infer` @ c92fc43015f
+Infer job: `f8a5db3c` (Modal, 60 examples, checkpoint shipped locally)
+Checkpoint: 4,295,168 bytes (V=180 formula exact), sha256=a8a051f702fc9d83...
 Synthetic items: 60 OD-schema items, 98.08% V=180 token coverage
   (OOV: 'true'/'false' noul prefixes → [UNK])
 Lead GO: 01:56Z. Provider: Modal (Colab lacks checkpoint persistence).
+
+### Real-model results (2000-step briefly-trained checkpoint)
+
+Full pipeline: synthetic items → format.py → binary → infer.cpp (real CUDA
+model) → parse_infer.py → adapter.py → score.py → metrics.
+
+| Metric | Value |
+|---|---|
+| capability | 31.41 |
+| intelligence | 18.18 |
+| calibration | 44.64 |
+| infer_nll | 1.2057 |
+| infer_acc | 0.8667 |
+| items | 60 |
+
+Metrics are modest (2000-step model vs 38400-step panel) — the deliverable
+is the verified end-to-end pipeline, not model quality. Results in
+`results/` (items, position probs, predictions, metrics JSON).
