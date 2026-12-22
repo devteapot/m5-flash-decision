@@ -68,6 +68,15 @@ struct TrainArgs {
     // O-arm (od-readout): opt-in A1 post-SEP option-line pooling readout mode.
     // Runtime flag only (not checkpoint-bound); default false is bit-identical.
     bool a1_pool = false;
+    // pod-oov arm 1: opt-in warm start. Empty = random init (bit-identical
+    // default). When set, parameters are loaded after init through the exact
+    // production identity-checked load path (CudaModel::load ->
+    // decode_checkpoint against THIS model's role+vocab identity and
+    // num_params), so a mismatched-vocab checkpoint fails closed. The arm-1
+    // expanded checkpoint is produced host-side by evals/od-repr/
+    // arm1_warmstart (src/warm_start.h). Optimizer state (AdamW m/v) stays
+    // zeroed from init: a fresh optimizer over warm-started parameters.
+    std::string init_from;
 };
 
 void parse_args(int argc, char** argv, TrainArgs& args) {
@@ -106,6 +115,7 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
                 "--role-row-fallback is infer-only; train hard-rejects this flag");
         }
         else if (a == "--a1-pool") args.a1_pool = true;
+        else if (a == "--init-from") args.init_from = next();
         else throw std::runtime_error("unknown arg: " + a);
     }
     if (!args.time_budget_set)
@@ -484,6 +494,22 @@ int main(int argc, char** argv) {
                 cfg.d_model, cfg.n_heads, cfg.n_layers, cfg.d_ff, cfg.k_max,
                 model->num_params, model->num_params / 1e6,
                 model->device_name().c_str(), args.brier_aux, cfg.a1_pool);
+
+    // --- Opt-in warm start (pod-oov arm 1; default off = bit-identical) ---
+    if (!args.init_from.empty()) {
+        try {
+            model->load(args.init_from);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "init-from load error: %s\n", e.what());
+            delete model;
+            return 1;
+        }
+        std::printf("init_from: %s\n", args.init_from.c_str());
+        std::printf("init_from_identity: %s\n",
+                    option_roles_detail::checkpoint_identity_sha256(
+                        checkpoint_context_from_config(cfg, model->num_params))
+                        .c_str());
+    }
 
     // --- Training loop ---
     int B = args.batch_size;

@@ -32,6 +32,27 @@ OD_JSONL_PATH = Path(
 TRAIN_VOCAB_SHA256 = "7622e1e37e30d1866d3b4536a9e6c6d796791856522789dac5a9407e5799bdac"
 TRAIN_VOCAB_PATH = Path(
     "/home/carlid/dev/m5-rig/wt/od-data-3-d1/data/vocab.json")
+# Surviving local copies of the same pinned vocab (the 2026-12-22 prune
+# removed wt/od-data-3-d1 and later wt/od-data-3-d2; every candidate is
+# SHA-verified fail-closed before use, so a stale path can never silently
+# substitute different bytes). OD_REPR_TRAIN_VOCAB_PATH overrides the list.
+TRAIN_VOCAB_CANDIDATE_PATHS = [
+    TRAIN_VOCAB_PATH,
+    Path("/home/carlid/dev/m5-rig/wt/od-data-3-d2/data/vocab.json"),
+    Path("/home/carlid/dev/m5-rig/wt/od-perf/data/vocab.json"),
+]
+
+
+def resolve_train_vocab_path() -> Path:
+    """First existing candidate (or the env override); SHA-verified by callers."""
+    import os
+    override = os.environ.get("OD_REPR_TRAIN_VOCAB_PATH")
+    if override:
+        return Path(override)
+    for candidate in TRAIN_VOCAB_CANDIDATE_PATHS:
+        if candidate.exists():
+            return candidate
+    return TRAIN_VOCAB_PATH  # primary; load_pinned_train_vocab fails closed
 TRAIN_ROLE_IMAGE_SHA256 = "05480afe1612f4204386d5dae0e01135c4e5668c51a2c078413bc782725ec10a"
 TRAIN_VOCAB_SIZE = 16384
 # Published real-NL v2 producer manifest (external DecisionBank train split).
@@ -239,8 +260,9 @@ def load_pinned_od_rows():
 
 def load_pinned_train_vocab(fmt):
     """Verified pinned V=16384 external-train word vocab."""
-    verified_bytes(TRAIN_VOCAB_PATH, TRAIN_VOCAB_SHA256, "train vocab")
-    vocab = fmt.load_vocab_json(TRAIN_VOCAB_PATH)
+    path = resolve_train_vocab_path()
+    verified_bytes(path, TRAIN_VOCAB_SHA256, "train vocab")
+    vocab = fmt.load_vocab_json(path)
     if len(vocab) != TRAIN_VOCAB_SIZE:
         raise ValueError(f"train vocab size {len(vocab)} != pinned {TRAIN_VOCAB_SIZE}")
     return vocab
