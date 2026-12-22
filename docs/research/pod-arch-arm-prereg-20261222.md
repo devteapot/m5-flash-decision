@@ -137,11 +137,18 @@ retained in this branch):
   Pre-landing evidence (exact-SHA worktree `wt/pod-arch-format-kmax16` on
   `4e1a49b` + patch): `test_kmax16.py` **16/16 OK**; od-adapter discover
   **158 OK (8 skipped)** = 142 canonical + 16 new; od-measure discover **187 OK**.
-  **Remaining blocker (lead, ~22:15Z): SIQA/vocab/role pins** — pod-oov vocab role pins
-  (tokens "9".."16", role images at k_max=16) and the SIQA-sourced K9..16 data pins
-  landing on rig/main; GPU held until corpora/vocab/role pins are ready (lead). Once
-  pins land, pod-corpora cuts the k_max16 packs (8,137 rows census'd) and lead routes
-  Arm B.
+  **Remaining blocker (updated ~22:25Z): SIQA data pins + lead merge/routing only.**
+  **OOV vocab/role pins are READY**: branch `rig/pod-oov-kmax16-pins` @
+  `212c1c997b5c44d4cec7f4c7f3f66af4e895f2e1` (parent exactly `70b7eb6`,
+  fast-forward; 4 new files in `evals/od-repr/`, **zero collisions with this
+  branch's files** — verified). Record `logs/od-repr-kmax16-role-pins-212c1c9.json`
+  (aggregate-only, code_dirty=false, pins_match_all=true, identity_cpp_check=PASS):
+  tokens "1".."16" all present (**0 appends; vocab SHA unchanged =
+  `7622e1e3…`, the pinned O1 training vocab**); role_image@16 `8235788f…`
+  (differs from k_max=8 as expected); checkpoint identity@16 `56ba5da6…`
+  (old checkpoints **fail closed**, ASan PASS); **num_params@16 = 3,018,880 —
+  independently cross-confirms this seat's host proof** (§3.1); 22 tests OK.
+  GPU held until SIQA data pins land and lead merges/routes (lead).
   Pack spec: meta `k_max=16`, target row width 16, vocab single tokens `"9"`..`"16"`
   (roles fail-closed without them), role images recomputed at k_max=16, checkpoint
   identity (role+vocab+num_params) recomputed, fail closed on old-checkpoint mismatch.
