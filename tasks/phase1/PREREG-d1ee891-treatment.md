@@ -28,8 +28,10 @@ The reference pre-reg (PREREG-ref-runs.md) states: "Any future treatment
 screen must pre-register separately against this reference with fresh
 disjoint seeds."
 
-**Deviation: this treatment uses PAIRED seeds 22 and 33** (same training
-seeds as reference runs L139 and L154), not fresh disjoint seeds.
+**Deviation: this treatment uses PAIRED seeds 11, 22, and 33** (same
+training seeds as reference runs L156, L139, and L154), not fresh disjoint
+seeds. Seed 11 added at 05:31Z to complete the full 3-seed panel
+(amendment committed before seed-11 results land).
 
 **Justification:** The scientific goal is to isolate the *architecture*
 variable (old arch 7170bb5 vs new arch d1ee891) on identical data and
@@ -57,18 +59,21 @@ is lead's count-time call — this document does not presume acceptance.
 
 ## Runs (parameters fixed at submission per board:79; analysis pre-registered here)
 
-Two runs, equal steps (38400), paired training seeds **22, 33**:
+Three runs, equal steps (38400), paired training seeds **11, 22, 33**
+(completing the full 3-seed reference panel L139/L154/L156):
 
 ```
 python3 /home/carlid/dev/m5-flash-decision/pool/pool.py submit \
   --worktree /home/carlid/dev/m5-p1-d1ee891 \
-  --desc "pod-data: phase-1 seed<S> vs d1ee891 (loop14 winner arch, lead directive board:79 05:08:18Z, panel comparison vs L139/L154, synthetic-only, 12000 train)" \
+  --desc "pod-data: phase-1 seed<S> vs d1ee891 (loop14 winner arch, lead directive board:79 05:08:18Z, panel comparison vs L139/L154/L156, synthetic-only, 12000 train)" \
   --provider modal --gpu T4 --time-budget 7200 \
   --extra "--max-steps 38400 --seed <S>"
 ```
 
 Job IDs (assigned at submission, post-hoc labels): seed22 = `e9d36ebc`
-(run_tag 05:08:29Z), seed33 = `f7aff0ba` (run_tag 05:08:31Z).
+(run_tag 05:08:29Z, Modal), seed33 = `f7aff0ba` (run_tag 05:08:31Z, Modal),
+seed11 = `ac9e49b5` (submitted 05:31Z, Colab — queued for colab-1 after
+6a41cfd8 lands).
 
 Runner defaults: batch-size 16, d-model 128, n-heads 4, n-layers 4,
 d-ff 512, lr 3e-4, eval-every 50, seq-len from meta (256).
@@ -79,6 +84,7 @@ Primary comparison — paired arch delta on identical seeds:
 
 | Metric | Reference (old arch) | Treatment (d1ee891) | Delta |
 |--------|---------------------|---------------------|-------|
+| val NLL seed11 | L156: 0.425720 | ac9e49b5 | treat - ref |
 | val NLL seed22 | L139: 0.381043 | e9d36ebc | treat - ref |
 | val NLL seed33 | L154: 0.402165 | f7aff0ba | treat - ref |
 
