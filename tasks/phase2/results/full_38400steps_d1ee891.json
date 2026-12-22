@@ -1,0 +1,65 @@
+{
+  "job_id": "2c6e60a9",
+  "description": "phase-2 FULL-LENGTH 38400 on d1ee891 @ V=180 — inert-treatment artifact (descriptive row)",
+  "worktree": "/home/carlid/dev/m5-p2-d1ee891",
+  "commit": "d1ee891",
+  "provider": "modal",
+  "worker": "modal-4",
+  "gpu": "T4",
+  "time_budget": 7200.0,
+  "seed": 7042,
+  "max_steps": 38400,
+  "elapsed_sec": 4249.1,
+  "local_exit": 0,
+  "metrics": {
+    "val_nll": 0.749789,
+    "val_brier": 0.105972,
+    "val_kl": 0.205937,
+    "val_ece": 0.053251,
+    "val_acc": 0.784,
+    "latency_ms": 1.483,
+    "num_steps": 38400,
+    "peak_vram_mb": 747.1,
+    "exit_code": 0
+  },
+  "analysis": {
+    "status": "descriptive_row_inert_treatment_artifact",
+    "floor": 0.543852,
+    "uniform": 1.317220,
+    "bayes_identity": {
+      "nll_minus_kl": 0.543852,
+      "floor": 0.543852,
+      "diff": 0.0,
+      "status": "EXACT"
+    },
+    "gap_closure_pct": 73.37,
+    "framing": {
+      "correct": "inert-treatment artifact — gem readout never fires on V=180 data (detector hardcodes V=162 token IDs)",
+      "incorrect": "numerics-preserving (claimed in earlier version, retracted)",
+      "model_lane_ruling": "c5a47d8098 — pool_ok=0/22000, fallback only"
+    },
+    "bit_identity_vs_old_arch": {
+      "old_arch_job": "6a41cfd8",
+      "all_5_val_metrics_identical": true,
+      "explanation": "gem readout code path never executes on V=180 data — fallback to default readout produces identical results",
+      "not_evidence_of": "numerics-preservation or architecture equivalence"
+    },
+    "performance_claims": {
+      "status": "WITHDRAWN",
+      "reason": "cross-provider confound (old arch on Colab/CUDA13.0, d1ee891 on Modal/CUDA12.4) — no causal attribution possible",
+      "requirement": "same-provider controlled A/B required for any performance claim"
+    },
+    "adoption_claim": {
+      "status": "NONE",
+      "reason": "out of scope for this descriptive row"
+    }
+  },
+  "log": "/home/carlid/dev/m5-flash-decision/pool/logs/2c6e60a9.log",
+  "done_json": "/home/carlid/dev/m5-flash-decision/pool/done/2c6e60a9.json",
+  "hashes": {
+    "done_json_sha256": "b908d4ded86891473881d7b27bae1304c4c3a74ad8ef23b64a33ffd11fec49da",
+    "log_sha256": "ddceb34c7e8ffb407ed16cc01dd748461a1f8f55e87cf94e44e178a6381810c9",
+    "model_cu_blob": "8b8b3e689bc6a3620335a45ba31567c8abc2164d",
+    "commit_full": "d1ee891155331e66d2287731985a46c99638c787"
+  }
+}
