@@ -1,82 +1,80 @@
-# rig/pod-data rebase mapping note (pod-data, 2026-12-21)
+# rig/pod-data rebase mapping note (pod-data, 2026-12-21/22)
 
 Durable record of commit-hash mappings across base rebases of branch
-`rig/pod-data`, per lead's guidance (archive refs + mapping notes keep
-in-flight evidence chains resolvable). All mappings are patch-id identical
-(verified with `git patch-id --stable`). G0→G4 rebases were docs-only base
-changes (no src/pool changes). **G5 is the first rebase with a src change**:
-the code promotion (merge 14f1f34) brought lean13a/treat readout architecture
-into rig/main (src/model.cu 7170bb5 → fc8d49e). All pod-data commits are
-additive (tasks/ + evals/ only, never src/), so patch-ids remain identical.
-`measure.py`/`results.json` content never changed.
+`rig/pod-data`. All mappings patch-id identical (verified `git patch-id
+--stable`). All pod-data commits are additive (tasks/ + evals/ only, never
+src/), so patch-ids survive src-changing rebases. `measure.py`/`results.json`
+content never changed. Per updated AGENTS.md (00:26Z): ceremony cut — this
+file is updated at merge boundaries only, not per base tip.
 
 ## Base generations
 
 - G0: `e5603fd` (original base)
-- G1: `0bbcd76` (retired-role cleanup + lean bar, docs-only)
+- G1: `0bbcd76` (retired-role cleanup, docs-only)
 - G2: `a4e3db4` (ECE wording fix, docs-only)
-- G3: `4f14423` (fresh-seed rule clarification, docs-only)
-- G4: `02ec17f` (roster update recording reviewer-2, docs-only)
-- G5: `c6150e6` (code promotion 14f1f34 + IC-15/L155 + seed11 L156) — **current base**
+- G3: `4f14423` (fresh-seed rule, docs-only)
+- G4: `02ec17f` (roster update, docs-only)
+- G5: `c6150e6` (code promotion 14f1f34 — src/model.cu 7170bb5→fc8d49e)
+- G6: `4de8fea` (promotion REVERTED e180fc4 — src/model.cu back to 7170bb5,
+  panel-matched arch) — **current base**
 
-## Commit mapping (oldest first)
+## Current (G6) commit hashes
 
-| # | Commit | G0 hash | G1 hash | G2 hash | G3 hash | G4 hash | G5 hash (current) |
-|---|---|---|---|---|---|---|---|
-| 1 | phase-1 generator | f8e3fbf | 3e15af2 | c4536e0 | f4fd375 | 3776426 | **6de97e7** |
-| 2 | od-measure package | 78a2f5a | 1086033 | c050cc4 | ff7ade5 | 7fb5f27 | **a5eb88f** |
-| 3 | p1-ref pre-reg | 0a7cd54 | 858805d | 72bf59a | fe8004e | 275c476 | **868d48d** |
-| 4 | Gate-B gap evidence | — | — | 4923417 | 17847b5 | 4142910 | **7b2dd02** |
-| 5 | reviewer-2 fix (n=0 + small-cell doc) | — | — | d44d5a6 | 6c64de8 | 72808ea | **e91d068** |
-| 6 | append-only correction (sec4) | — | — | 6284c1e | 0515264 | 5f751ee | **c29b4ed** |
-| 7 | adapter spec (omitted label '3') | — | — | 77711e5 | 23c8988 | e105c81 | **45737ce** |
-| 8 | user license ruling record | — | — | f431895 | 742c812 | 0f59e65 | **60fe808** |
-| 9 | pod-model T² budget facts | — | — | b8e4538 | f3a8545 | d75ee38 | **a5357d1** |
-| 10 | sec4→sec5 authority citation | — | — | e789494 | 2c8a427 | ce1f47b | **dfb16d1** |
-| 11 | rebase mapping note (this file, G4) | — | — | — | — | 4c1067b | **32a95c1** |
-| 12 | per-item license review package | — | — | — | — | 506309c | **2c5dc75** |
-| 13 | per-item review correction (Tier 1) | — | — | — | — | 2551545 | **6837582** (HEAD) |
+| # | Commit | G6 hash |
+|---|---|---|
+| 1 | phase-1 generator | `91a4bbd` |
+| 2 | od-measure package | `b7562c4` |
+| 3 | p1-ref pre-reg | `4711d89` |
+| 4 | Gate-B gap evidence | `ee71969` |
+| 5 | reviewer-2 fix (n=0 + small-cell) | `0e2882a` |
+| 6 | append-only correction (sec4) | `ccc3ce1` |
+| 7 | adapter spec (omitted label '3') | `36409bf` |
+| 8 | user license ruling record | `8db09ea` |
+| 9 | pod-model T² budget facts | `e3a66c6` |
+| 10 | sec4→sec5 authority citation | `386546c` |
+| 11 | rebase mapping note | `cb3f411` |
+| 12 | per-item license review package | `7a24f37` |
+| 13 | per-item review correction (Tier 1) | `6111807` |
+| 14 | mapping update (this file) | `dc85304` (HEAD) |
 
-## Archive refs (created 2026-12-21, keep all old hashes resolvable)
+## Historical mappings (G0→G5)
 
-- `archive/pod-data-pre-rebase-0a7cd54` — G0 chain tip (covers f8e3fbf,
-  78a2f5a, 0a7cd54; also still live via worktree branch `rig/p1-ref`,
-  which the in-flight p1-ref job descriptions reference)
-- `archive/pod-data-rebase1-858805d` — G1 chain tip (covers 3e15af2,
-  1086033, 858805d)
-- `archive/pod-data-go-chain-e789494` — G2 chain tip (covers the entire
-  GO'd chain c4536e0 … e789494, incl. all reviewer/reviewer-2 GO'd hashes)
-- `archive/pod-data-rebase2-2c8a427` — G3 chain tip (covers f4fd375 …
-  2c8a427)
-- `archive/pod-data-pre-rebase-2551545` — G4 chain tip (covers 3776426 …
-  2551545, incl. per-item license review package + correction, fully GO'd
-  by lead + reviewer-2)
+Full G0–G5 hash tables preserved in archive ref commits. Key GO'd chains:
+
+- **G4 chain** (fully GO'd by lead + reviewer-2): generator `3776426`,
+  od-measure `7fb5f27`, pre-reg `275c476`, gap evidence `4142910`,
+  fix `72808ea`, correction `5f751ee`, adapter `e105c81`, ruling `0f59e65`,
+  T² `d75ee38`, authority `ce1f47b`, mapping `4c1067b`, per-item `506309c`,
+  correction `2551545`.
+- **G5 chain** (GO'd by reviewer-2 @23:32:37Z): generator `6de97e7`,
+  od-measure `a5eb88f`, pre-reg `868d48d`, gap `7b2dd02`, fix `e91d068`,
+  correction `c29b4ed`, adapter `45737ce`, ruling `60fe808`, T² `a5357d1`,
+  authority `dfb16d1`, mapping `32a95c1`, per-item `2c5dc75`,
+  correction `6837582`, mapping-update `6a36a77`.
+- **G0–G3 chains**: see archive refs below; all patch-id identical.
+
+## Archive refs (keep all old hashes resolvable)
+
+- `archive/pod-data-pre-rebase-0a7cd54` — G0 tip
+- `archive/pod-data-rebase1-858805d` — G1 tip
+- `archive/pod-data-go-chain-e789494` — G2 tip (entire GO'd chain)
+- `archive/pod-data-rebase2-2c8a427` — G3 tip
+- `archive/pod-data-pre-rebase-2551545` — G4 tip (per-item review GO'd)
+- `archive/pod-data-pre-rebase-6a36a77` — G5 tip (promotion-era, GO'd)
 
 ## In-flight evidence
 
-- p1-ref reference runs (jobs 8d7c7ccf / 07d9e8c7 / 99974b21) executed from
-  worktree `/home/carlid/dev/m5-p1-ref` @ `0a7cd54` (branch `rig/p1-ref`,
-  **FROZEN — never rebase**, per reviewer-2 architecture-specific baselines
-  note 23:28:50Z). All 3 seeds DONE + ledgered (L139/L154/L156) on
-  pre-promotion architecture model.cu 7170bb5. Hash stays resolvable via
-  that branch and the archive ref above.
-- **Architecture-specific baselines**: future phase-1 runs on the promoted
-  architecture (model.cu fc8d49e) need architecture-matched reference
-  baselines or a NEW pre-reg routed through lead. Do NOT compare
-  new-architecture runs against the 7170bb5 baselines (L139/L154/L156).
-- DecisionBank package commit `8956375` lives on branch
-  `external/decisionbank` (worktree `/home/carlid/dev/m5-external-data`,
-  base c2a5b1f preserved verbatim as audited) — not part of this branch's
-  rebase chain.
+- **p1-ref panel** (jobs 07d9e8c7 / 99974b21 / 8d7c7ccf): all 3 seeds DONE
+  + ledgered (L139/L154/L156), executed from `/home/carlid/dev/m5-p1-ref` @
+  `0a7cd54` (branch `rig/p1-ref`, **FROZEN — never rebase**). Panel arch =
+  model.cu 7170bb5. **G6 revert restores main to 7170bb5** — panel baselines
+  are architecture-matched to current main again (lead 00:29Z: "future
+  phase-1 pre-regs can use panel baselines again").
+- **DecisionBank** package `8956375` on `external/decisionbank`
+  (`/home/carlid/dev/m5-external-data`, base c2a5b1f) — not in this chain.
 
 ## Verification
 
-- G0→G4 rebases: 46/46 unit tests pass (18 phase-1 + 28 od-measure);
-  `git diff e5603fd -- src/ prepare.py CMakeLists.txt` empty; patch-ids
-  identical for all mapped commits.
-- **G5 rebase** (onto c6150e6): 46/46 tests pass; all 13 patch-ids identical
-  (verified `git patch-id --stable`); src/model.cu now at fc8d49e (promoted
-  architecture, expected — all pod-data commits are additive tasks/+evals/
-  only, zero src/ touches); reviewer NO-GO on promotion closure (IC-15
-  corrections, checkpoint migration) is model/perf domain and does not
-  affect pod-data data/eval artifacts (reviewer-2 confirmed untouched).
+- G6 rebase (onto 4de8fea): 46/46 tests pass (18 phase-1 + 28 od-measure);
+  all 14 patch-ids identical; src/model.cu at 7170bb5 (reverted, panel-matched);
+  tasks/+evals/ content byte-identical to G5.
