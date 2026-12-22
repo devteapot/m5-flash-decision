@@ -300,10 +300,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-steps", type=int, default=0)
     parser.add_argument("--strict-seq-len", action="store_true",
-                        help="Forward --strict-seq-len to ./build/train: reject any "
-                             "runtime row truncation or missing final [DECIDE] "
-                             "before model init (required for the T=1024 no-P1 "
-                             "real-NL launch shape)")
+                        help="Forward --strict-seq-len to ./build/train and "
+                             "./build/infer: reject any runtime row truncation, "
+                             "T above meta, or missing final [DECIDE] before "
+                             "model init (required for the T=1024 no-P1 "
+                             "real-NL launch shape and strict eval probes)")
     parser.add_argument("--train-args", default="")
     parser.add_argument("--session", default="m5-train", help="Colab session name")
     parser.add_argument("--keep-session", action="store_true",
@@ -361,7 +362,8 @@ def build_run_command(args) -> str:
             f"./build/infer --data data --checkpoint checkpoint.bin "
             f"--split {args.split} --num-examples {args.num_examples} "
             f"--seq-len {args.seq_len} "
-            f"--d-model {args.d_model} --n-heads {args.n_heads} "
+            + ("--strict-seq-len " if args.strict_seq_len else "")
+            + f"--d-model {args.d_model} --n-heads {args.n_heads} "
             f"--n-layers {args.n_layers} --d-ff {args.d_ff} "
             f"--seed {args.seed}"
         )

@@ -2,32 +2,37 @@
 """od-perf seat: strict per-phase collector for OD eval inference jobs.
 
 Mirrors the lead collect_eval.py verification chain, scoped to the od-perf
-worktree/private storage, with phase-specific cross-checks:
+clean packages/private storage, with phase-specific cross-checks:
 
   baseline  - full 2311-row T=1024 reproduction; scores with the unmodified
               pinned score.py against the full 2352-row source and the exact
               ordered 2311-row subset; compares against the pinned be0243ef
               aggregates and prediction-stream SHA.
-  rec2213   - 44-row T=2213 recovery run; requires the first-batch
-              "model diagnostic: eval_pool_ok=0/1" marker (role-guard row A
-              at index 0) and cross-checks the 3 control rows' probabilities
-              against the baseline phase (PAD-right extension invariance).
-  rec1024   - 2-row T=1024 role-guard run; requires the eval_pool_ok=0/1
-              marker (role-guard row B at index 0) and cross-checks both rows'
-              probabilities against the rec2213 phase.
+  overt     - 42-row T_PROBE recovery run (3 controls + 39 over-T) under the
+              full guard chain and --strict-seq-len; requires the first-batch
+              "model diagnostic: eval_pool_ok=0/1" marker and cross-checks the
+              3 control rows' probabilities against the baseline phase
+              (control-probability identity across T, preflight item 3).
+  rga/rgb   - one-row T=1024 role-guard runs (documented guard bypass); each
+              row is example 0 of its own run so the eval_pool_ok=0/1 marker
+              confirms pool_ok=0 per row on GPU (preflight items 2-3).
 
+All recovery phases must show --strict-seq-len in the remote infer command.
 All derived artifacts stay in the private directory; the aggregate report
 contains no row IDs, raw text, or token strings. score.py is never modified.
 
 Usage:
-  python3 evals/od-perf/odperf_collect.py --phase baseline --job <id> \
-      --worktree ... --private ... --prep-report ... --items ... \
-      --aggregate-out ... [--baseline-probs ...] [--rec2213-probs ...]
+  python3 evals/od-perf/odperf_collect.py --phase <baseline|overt|rga|rgb> \
+      --job <id> --worktree <clean package> --private <priv> \
+      --prep-report <phase build/prep aggregate JSON> --items <phase items> \
+      --aggregate-out <path> --expected-head <sha> --expected-checkpoint <sha> \
+      --expected-split <name> --expected-seq-len <T> [--baseline-probs ...] [--plan ...]
 """
 from __future__ import annotations
 
 import argparse
 import hashlib
+import importlib.util
 import json
 import math
 import os
@@ -122,7 +127,7 @@ def strict_examples(log_text: str, items: list[dict]) -> dict[int, list[float]]:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument('--phase', required=True,
-                        choices=['baseline', 'rec2213', 'rec1024'])
+                        choices=['baseline', 'overt', 'rga', 'rgb'])
     parser.add_argument('--job', required=True)
     parser.add_argument('--worktree', required=True)
     parser.add_argument('--private', required=True)
@@ -136,9 +141,7 @@ def main() -> int:
     parser.add_argument('--expected-split', required=True)
     parser.add_argument('--expected-seq-len', type=int, required=True)
     parser.add_argument('--baseline-probs', default=None,
-                        help='baseline phase position_probs.jsonl (rec2213 controls)')
-    parser.add_argument('--rec2213-probs', default=None,
-                        help='rec2213 phase position_probs.jsonl (rec1024 cross-check)')
+                        help='baseline phase position_probs.jsonl (overt controls)')
     parser.add_argument('--plan', default=None, help='recovery-plan.json (private)')
     args = parser.parse_args()
     os.umask(0o077)
@@ -166,8 +169,10 @@ def main() -> int:
             or '--num-examples 0' not in extra \
             or f'--seq-len {args.expected_seq_len}' not in extra:
         raise ValueError('job was not the expected full-split inference')
+    if args.phase != 'baseline' and '--strict-seq-len' not in extra:
+        raise ValueError('recovery job missing --strict-seq-len')
 
-    # --- input SHAs (worktree state at collect time) ---
+    # --- input SHAs (clean package state at collect time) ---
     expected_files = {wt / 'checkpoint.bin': args.expected_checkpoint}
     if args.phase == 'baseline':
         expected_files[wt / 'data/vocab.json'] = prep['vocab_sha256']
@@ -175,13 +180,15 @@ def main() -> int:
         for name, digest in prep['binary_sha256'].items():
             expected_files[wt / 'data' / name] = digest
         expected_files[Path(args.items)] = prep['filtered_items_sha256']
+        vocab_sha = prep['vocab_sha256']
     else:
-        phase_key = args.phase  # rec2213 | rec1024
+        phase_key = args.phase
         expected_files[wt / 'data/vocab.json'] = prep[phase_key]['vocab_sha256']
         expected_files[wt / 'data/meta.json'] = prep[phase_key]['meta_sha256']
         for name, digest in prep[phase_key]['binary_sha256'].items():
             expected_files[wt / 'data' / name] = digest
         expected_files[Path(args.items)] = prep[phase_key]['items_sha256']
+        vocab_sha = prep[phase_key]['vocab_sha256']
     for path, expected in expected_files.items():
         if sha(path) != expected:
             raise ValueError(f'input hash mismatch: {path.name}')
@@ -207,14 +214,14 @@ def main() -> int:
     log_text = log.read_text()
     command_lines = [line for line in log_text.splitlines()
                      if '[modal] command:' in line or line.startswith('running: ')]
-    if not any('./build/infer ' in line and './build/train ' not in line
-               for line in command_lines):
+    infer_commands = [line for line in command_lines
+                      if './build/infer ' in line and './build/train ' not in line]
+    if not infer_commands:
         raise ValueError('remote command is not inference-only')
+    if args.phase != 'baseline' and not all('--strict-seq-len' in line
+                                            for line in infer_commands):
+        raise ValueError('recovery infer command missing --strict-seq-len')
     n = len(items)
-    if args.phase == 'baseline':
-        vocab_sha = prep['vocab_sha256']
-    else:
-        vocab_sha = prep[args.phase]['vocab_sha256']
     required_log_lines = [
         f'vocab_sha256: {vocab_sha}',
         f'role_image_sha256: {ROLE_IMAGE_SHA256}',
@@ -231,7 +238,6 @@ def main() -> int:
         raise ValueError('remote success marker absent')
 
     # --- strict no-truncation evidence: logged len == recomputed valid_len ---
-    import importlib.util
     spec = importlib.util.spec_from_file_location(
         'od_format_odperf_collect', wt / 'evals/od-adapter/format.py')
     fmt = importlib.util.module_from_spec(spec)
@@ -297,16 +303,16 @@ def main() -> int:
     }
 
     # --- phase-specific cross-checks ---
-    if args.phase == 'rec2213':
+    if args.phase == 'overt':
         if not args.baseline_probs or not args.plan:
-            raise ValueError('rec2213 requires --baseline-probs and --plan')
+            raise ValueError('overt requires --baseline-probs and --plan')
         plan = json.loads(Path(args.plan).read_text())
         baseline_rows = {row['id']: row['position_probs']
                          for row in load_jsonl(Path(args.baseline_probs))}
-        controls = plan['rec2213']['controls']
+        controls = plan['overt']['controls']
         control_checks = {}
         for c in controls:
-            split_idx = plan['rec2213']['index_role'].index(f"control_{c['qtype']}")
+            split_idx = plan['overt']['index_role'].index(f"control_{c['qtype']}")
             rid = item_ids[split_idx]
             if rid != c['id']:
                 raise ValueError('control index mapping mismatch')
@@ -314,21 +320,14 @@ def main() -> int:
             control_checks[c['qtype']] = same
             if not same:
                 raise ValueError(f'control row {c["qtype"]} probs differ across T')
-        report['control_padding_invariance'] = control_checks
-        report['eval_pool_ok_observed_index0'] = 'role_guard_A'
-    elif args.phase == 'rec1024':
-        if not args.rec2213_probs:
-            raise ValueError('rec1024 requires --rec2213-probs')
-        rec_rows = {row['id']: row['position_probs']
-                    for row in load_jsonl(Path(args.rec2213_probs))}
-        cross = {}
-        for idx, rid in enumerate(item_ids):
-            same = position_rows[idx]['position_probs'] == rec_rows[rid]
-            cross[f'index{idx}'] = same
-            if not same:
-                raise ValueError(f'role-guard row {idx} probs differ across T')
-        report['cross_T_probs_identical'] = cross
-        report['eval_pool_ok_observed_index0'] = 'role_guard_B'
+        report['control_probability_identity_across_T'] = control_checks
+        report['eval_pool_ok_observed_index0'] = 'control_row (full-guard split)'
+    elif args.phase in ('rga', 'rgb'):
+        # The single row is example 0; the eval_pool_ok=0/1 marker (required
+        # above) is this row's per-row GPU confirmation (preflight items 2-3).
+        report['eval_pool_ok_observed_index0'] = (
+            'role_guard_A' if args.phase == 'rga' else 'role_guard_B')
+        report['role_guard_bypass_confirmed_on_gpu'] = True
     elif args.phase == 'baseline':
         full_score = run_json([sys.executable, str(SCORE), str(prediction_path),
                                '--data', str(SOURCE), '--json'])

@@ -3,10 +3,12 @@
 
 Merged prediction set (all eval-only, unmodified pinned score.py):
   - 2311 baseline rows from the baseline phase (T=1024, byte-identical inputs)
-  - 39 over-T rows from the rec2213 phase (T=2213, verbatim, no truncation)
-  - 2 role-guard rows from the rec1024 phase (T=1024, natural length)
-  = 2352 predictions in pinned source order (3 control rows excluded; they
-    duplicate baseline rows and served only as padding-invariance controls).
+  - 39 over-T rows from the overt phase (T_PROBE=2304, verbatim, full guard,
+    --strict-seq-len; 3 control rows excluded — they duplicate baseline rows
+    and served only as control-probability-identity-across-T checks)
+  - 2 role-guard rows from the rga/rgb phases (T=1024, own one-row runs with
+    per-row GPU eval_pool_ok=0 confirmation)
+  = 2352 predictions in pinned source order.
 
 Outputs (aggregate only; no row IDs, raw text, or token strings):
   - full-2352 aggregate (score.py vs the pinned 2352-row source)
@@ -94,38 +96,44 @@ def main() -> int:
     subset_ids = {item['id'] for item in load_jsonl(SUBSET_ITEMS)}
 
     plan = json.loads((private / 'recovery-plan.json').read_text())
-    rec2213_items = load_jsonl(private / 'rec2213_items.jsonl')
-    rec1024_items = load_jsonl(private / 'rec1024_items.jsonl')
-    rec2213_roles = plan['rec2213']['index_role']
-    rec1024_roles = plan['rec1024']['index_role']
+    overt_items = load_jsonl(private / 'overt_items.jsonl')
+    rga_items = load_jsonl(private / 'rga_items.jsonl')
+    rgb_items = load_jsonl(private / 'rgb_items.jsonl')
+    overt_roles = plan['overt']['index_role']
 
     base_pred = {p['id']: p['probs'] for p in load_jsonl(
         private / 'phase-baseline/predictions.jsonl')}
     base_probs = {p['id']: p['position_probs'] for p in load_jsonl(
         private / 'phase-baseline/position_probs.jsonl')}
-    rec2213_pred_rows = load_jsonl(private / 'phase-rec2213/predictions.jsonl')
-    rec2213_probs_rows = load_jsonl(private / 'phase-rec2213/position_probs.jsonl')
-    rec1024_pred_rows = load_jsonl(private / 'phase-rec1024/predictions.jsonl')
-    rec1024_probs_rows = load_jsonl(private / 'phase-rec1024/position_probs.jsonl')
+    overt_pred_rows = load_jsonl(private / 'phase-overt/predictions.jsonl')
+    overt_probs_rows = load_jsonl(private / 'phase-overt/position_probs.jsonl')
+    rga_pred_rows = load_jsonl(private / 'phase-rga/predictions.jsonl')
+    rga_probs_rows = load_jsonl(private / 'phase-rga/position_probs.jsonl')
+    rgb_pred_rows = load_jsonl(private / 'phase-rgb/predictions.jsonl')
+    rgb_probs_rows = load_jsonl(private / 'phase-rgb/position_probs.jsonl')
 
-    # Merge: baseline 2311 + over-T 39 (rec2213) + role-guard 2 (rec1024).
+    if (len(overt_pred_rows) != len(overt_items)
+            or len(rga_pred_rows) != 1 or len(rgb_pred_rows) != 1):
+        raise ValueError('phase cardinality mismatch')
+
+    # Merge: baseline 2311 + over-T 39 (overt) + role-guard 2 (rga/rgb).
     merged = dict(base_pred)
     position_probs = dict(base_probs)
     recovered_ids = []
-    for row, probs_row, role in zip(rec2213_pred_rows, rec2213_probs_rows, rec2213_roles):
+    for row, probs_row, role in zip(overt_pred_rows, overt_probs_rows, overt_roles):
         if role == 'over_t':
             merged[row['id']] = row['probs']
             position_probs[row['id']] = probs_row['position_probs']
             recovered_ids.append(row['id'])
-        elif role.startswith('role_guard'):
-            pass  # taken from rec1024 (natural T) below
         elif role.startswith('control'):
             pass  # padding-invariance controls; already in baseline
         else:
-            raise ValueError(f'unexpected rec2213 role {role}')
-    for row, probs_row, role in zip(rec1024_pred_rows, rec1024_probs_rows, rec1024_roles):
-        if not role.startswith('role_guard'):
-            raise ValueError('unexpected rec1024 role')
+            raise ValueError(f'unexpected overt role {role}')
+    for pred_rows, probs_rows, items in ((rga_pred_rows, rga_probs_rows, rga_items),
+                                         (rgb_pred_rows, rgb_probs_rows, rgb_items)):
+        row, probs_row = pred_rows[0], probs_rows[0]
+        if row['id'] != items[0]['id']:
+            raise ValueError('role-guard item mapping mismatch')
         merged[row['id']] = row['probs']
         position_probs[row['id']] = probs_row['position_probs']
         recovered_ids.append(row['id'])

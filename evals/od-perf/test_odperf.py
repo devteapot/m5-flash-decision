@@ -36,6 +36,7 @@ def load_module(name, path):
 fmt = load_module('od_format_odperf_test', ROOT / 'evals/od-adapter/format.py')
 diag = load_module('odperf_diagnose_test', ROOT / 'evals/od-perf/odperf_diagnose.py')
 colab_run = load_module('colab_run_odperf_test', ROOT / 'colab_run.py')
+modal_run = load_module('modal_run_odperf_test', ROOT / 'modal_run.py')
 
 
 def synthetic_item(state_text, criteria, qtype='choice', expected=None):
@@ -204,6 +205,86 @@ class ColabInferLaunchTest(unittest.TestCase):
         finally:
             if created:
                 ckpt.unlink()
+
+    def test_infer_strict_flag_present(self):
+        args = self.make_args(strict_seq_len=True)
+        cmd = colab_run.build_run_command(args)
+        self.assertIn('--strict-seq-len', cmd)
+        self.assertIn('./build/infer', cmd)
+        self.assertNotIn('./build/train', cmd)
+
+    def test_infer_strict_flag_absent_by_default(self):
+        args = self.make_args()
+        cmd = colab_run.build_run_command(args)
+        self.assertNotIn('--strict-seq-len', cmd)
+
+    def test_infer_canonical_architecture(self):
+        args = self.make_args(strict_seq_len=True)
+        cmd = colab_run.build_run_command(args)
+        for flag in ('--d-model 128', '--n-heads 4', '--n-layers 4',
+                     '--d-ff 512', '--seed 42'):
+            self.assertIn(flag, cmd)
+
+
+class ModalInferLaunchTest(unittest.TestCase):
+    """modal_run.py infer command: strict flag present/absent (preflight #1)."""
+
+    def setUp(self):
+        # infer_checkpoint() picks the shipped name only when the local file
+        # exists; create a synthetic one when absent so tests are hermetic.
+        self.ckpt = ROOT / 'checkpoint.bin'
+        self.created = False
+        if not self.ckpt.exists():
+            self.ckpt.write_bytes(b'synthetic-checkpoint')
+            self.created = True
+
+    def tearDown(self):
+        if self.created:
+            self.ckpt.unlink()
+
+    def make_args(self, **overrides):
+        parser = modal_run.build_parser()
+        argv = ['--gpu', 'T4', '--time-budget', '600', '--infer',
+                '--split', 'odrec', '--num-examples', '0', '--seq-len', '2304']
+        args = parser.parse_args(argv)
+        for key, value in overrides.items():
+            setattr(args, key, value)
+        return args
+
+    def test_infer_command_exact_no_strict(self):
+        args = self.make_args()
+        cmd = modal_run.build_command(args)
+        self.assertIn('./build/infer --data data --checkpoint checkpoint.bin '
+                      '--split odrec --num-examples 0 --seq-len 2304 '
+                      '--d-model 128 --n-heads 4 --n-layers 4 --d-ff 512 '
+                      '--seed 42', cmd)
+        self.assertNotIn('--strict-seq-len', cmd)
+        self.assertNotIn('./build/train', cmd)
+
+    def test_infer_strict_flag_present(self):
+        args = self.make_args(strict_seq_len=True)
+        cmd = modal_run.build_command(args)
+        self.assertIn('--strict-seq-len', cmd)
+        self.assertIn('./build/infer', cmd)
+        self.assertNotIn('./build/train', cmd)
+        # strict flag sits between --seq-len and the architecture flags
+        self.assertIn('--seq-len 2304 --strict-seq-len --d-model 128', cmd)
+
+    def test_infer_canonical_architecture(self):
+        args = self.make_args(strict_seq_len=True)
+        cmd = modal_run.build_command(args)
+        for flag in ('--d-model 128', '--n-heads 4', '--n-layers 4',
+                     '--d-ff 512', '--seed 42'):
+            self.assertIn(flag, cmd)
+
+    def test_train_strict_unchanged(self):
+        parser = modal_run.build_parser()
+        args = parser.parse_args(['--gpu', 'T4', '--time-budget', '600',
+                                  '--max-steps', '50', '--strict-seq-len'])
+        cmd = modal_run.build_command(args)
+        self.assertIn('./build/train', cmd)
+        self.assertIn('--strict-seq-len', cmd)
+        self.assertNotIn('./build/infer', cmd)
 
 
 if __name__ == '__main__':
