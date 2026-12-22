@@ -217,12 +217,19 @@ establish eval-only runtime compatibility or model quality.
 Fresh full OpenDecisions natural-language coverage needs V >= 34,273. The
 current pod-data manifest records preserve-and-append sizes 34,280 from V162 and
 34,282 from V180; all fit uint16. Current synthetic checkpoints use V=162 or
-V=180. The canonical prep input is pod-data
+V=180. The contract manifest base is pod-data
+`6e1518cd8b55bfd8ba03e7a25c9aabdc28837aac`. The earlier prep input is
 `4dfd288afce9f7a85c4e9616b9bfb20d15401894` with manifest SHA256
 `69d40f5f6f239e09c429441d6ba6019d5aabfe01b49c430d97b9246fa4d8699d`.
-Expanded execution needs the direct session scope. Training on OD rows remains
-prohibited; any real-NL training requires the separate licensed, OD-disjoint
-gates in `REAL-NL-TRAINING-PLAN.md`.
+The current `fafdbaa` descendant has review ISSUES and needs a new SHA before
+external, GPU, or merge use. Expanded execution needs the direct session scope.
+Training on OD rows remains prohibited; any real-NL training requires the
+separate licensed, OD-disjoint gates in `REAL-NL-TRAINING-PLAN.md`.
+
+Pod-model owns the synthetic T512 suffix fixture and quality-eval design in
+`SUFFIX-QUALITY-EVAL-DESIGN.md`. Pod-data owns the later real-OD implementation
+and evidence after its fix and re-review. T1024 is the first full-coverage P1
+candidate, not an execution or training GO.
 
 V changes only the token embedding (`128 * V` parameters at the canonical width);
 T changes activation/attention cost, not parameter count. Large-V backward and
@@ -237,10 +244,10 @@ Run all adapter tests:
 	python3 -m unittest discover -s evals/od-adapter -p 'test_*.py' -v
 ```
 
-The suite discovers 107 tests. In the synthetic/no-cache verification run, 99
+The suite discovers 112 tests. In the synthetic/no-cache verification run, 104
 tests pass and the 8 pre-existing licensed-cache tests skip. The 35 expanded-
-infrastructure tests are synthetic and need no cache; a cached run must
-separately pass those 8.
+infrastructure tests and 5 suffix-quality tests are synthetic and need no cache;
+a cached run must separately pass those 8.
 
 - `test_format.py` has 42 tests for tokenization, A1 layout, binary output,
   vocabulary handling, legacy byte preservation, role metadata, fail-closed
@@ -258,6 +265,9 @@ separately pass those 8.
   count rejection (including plain input without full-coverage mode), source
   SHA/row provenance binding, the real-OD structured-manifest gate, explicit
   verified/unverified report fields, and superset reporting.
+- `test_suffix_quality.py` has 5 synthetic T512 tests for retained, dropped,
+  and neutral suffix controls, verbatim non-state spans, and aggregate-only
+  mock reports. The mock scorer is a sensitivity control, not a model result.
 - `option_roles_cpu_test.cpp`, `seq_len_cpu_test.cpp`, and
   `checkpoint_cpu_test.cpp` check the C++ metadata, sequence pre-flight,
   expanded role/mask, and checkpoint boundary contracts with
@@ -280,9 +290,11 @@ sanity, not model quality.
   `checkpoint_cpu_test.cpp` test C++ consumers, sequence guards, expanded role
   images, and checkpoint guards without CUDA.
 - `test_format.py`, `test_adapter.py`, `test_e2e.py`,
-  `test_expanded_infrastructure.py`, and `test_prep_additional.py` contain the
-  test suites.
+  `test_expanded_infrastructure.py`, `test_prep_additional.py`, and
+  `test_suffix_quality.py` contain the test suites.
 - `REAL-NL-TRAINING-PLAN.md` is a plan only; it is not a training GO.
+- `SUFFIX-QUALITY-EVAL-DESIGN.md` defines the synthetic suffix fixture and the
+  gated later real-OD quality evaluation. It is not an execution GO.
 
 ## Historical real-model evidence
 
