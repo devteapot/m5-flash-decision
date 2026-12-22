@@ -203,6 +203,59 @@ int main() {
                            "src/model.h"):
                 self.assertIn(needed, files)
 
+    def test_send_lists_cover_local_includes(self):
+        """Packaging regression test (gem4-port wave blocker 932c5492/4d261181):
+        every local #include reached from a shipped source must itself be in
+        BOTH runner send lists, or the remote build fails with a missing
+        header. Catches new-header omissions like src/param_init.h."""
+        import re
+        include_re = re.compile(r'^\s*#\s*include\s*"([^"]+)"', re.M)
+        for mod, attr in ((self.modal, "SEND_FILES"), (self.colab, "FILE_PATHS")):
+            files = set(getattr(mod, attr))
+            shipped_srcs = [f for f in files if f.endswith((".h", ".cu", ".cpp"))]
+            self.assertTrue(shipped_srcs, f"{attr}: no shipped sources")
+            seen = set()
+            stack = list(shipped_srcs)
+            while stack:
+                rel = stack.pop()
+                if rel in seen:
+                    continue
+                seen.add(rel)
+                text = (REPO / rel).read_text()
+                for inc in include_re.findall(text):
+                    # Resolve relative to the including file's directory,
+                    # then to the repo root (both patterns exist in src/).
+                    cands = [str((Path(rel).parent / inc)), inc]
+                    resolved = next((c for c in cands if (REPO / c).exists()), None)
+                    if resolved is None:
+                        continue  # system/SDK header, not shipped
+                    self.assertIn(resolved, files,
+                                 f"{attr}: {rel} includes {inc} -> {resolved} "
+                                 f"which is NOT in the send list (remote build "
+                                 f"would fail)")
+                    stack.append(resolved)
+
+    def test_colab_tarball_contains_file_paths(self):
+        """Tarball-contents proof: colab make_tarball must pack every
+        FILE_PATHS entry (and data/ when present) — the exact artifact the
+        remote VM builds from."""
+        import tarfile
+        real_colab = load_module("colab_real_repo", REPO / "colab_run.py")
+        with tempfile.TemporaryDirectory() as tmp:
+            dest = Path(tmp) / "repo.tar.gz"
+            real_colab.make_tarball(str(dest))
+            with tarfile.open(dest) as tar:
+                names = set(tar.getnames())
+            for rel in real_colab.FILE_PATHS:
+                self.assertIn(rel, names,
+                             f"colab tarball missing {rel} (remote build "
+                             f"would fail)")
+            data_dir = REPO / "data"
+            if data_dir.is_dir():
+                for f in sorted(data_dir.iterdir()):
+                    if f.is_file():
+                        self.assertIn(f"data/{f.name}", names)
+
     # --- modal CLI budget behavior ------------------------------------------
     def test_modal_bare_training_rejected(self):
         p = self.modal.build_parser()
