@@ -37,6 +37,7 @@ Notes:
 
 import argparse
 import os
+import re
 import subprocess
 import sys
 import tarfile
@@ -45,6 +46,11 @@ import tempfile
 REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
 REMOTE_WORKDIR = "/content/m5-flash-decision"
 REMOTE_TARBALL = "/content/m5-flash-decision.tar.gz"
+
+# --split is interpolated into the remote `bash -c` run command; restrict it
+# to a safe charset so no shell metacharacters can reach the remote shell
+# (pod-perf review finding on 1cd8fed).
+SPLIT_RE = re.compile(r"[A-Za-z0-9_.-]+")
 
 # Repo files needed for the remote build (data/ is added separately).
 FILE_PATHS = [
@@ -244,6 +250,9 @@ def validate_args(parser, args) -> None:
         parser.error("CUDA is required: --gpu cpu is not supported (CMake "
                      "requires nvcc and fails clearly without it). Choose a "
                      "GPU, e.g. --gpu T4")
+    if args.build_only and args.infer:
+        parser.error("--build-only and --infer are mutually exclusive "
+                     "(build-only returns before any infer command)")
     if not args.build_only and not args.infer and args.time_budget is None:
         parser.error("--time-budget is required for training runs "
                      "(canonical: --time-budget 7200 --max-steps 38400); "
@@ -252,6 +261,10 @@ def validate_args(parser, args) -> None:
         parser.error("--time-budget must be > 0")
     if args.infer and args.num_examples < 0:
         parser.error("--num-examples must be >= 0 (0 = whole split)")
+    if args.infer and not SPLIT_RE.fullmatch(args.split or ""):
+        parser.error(f"--split {args.split!r} contains characters outside "
+                     f"[A-Za-z0-9_.-]; it is interpolated into the remote "
+                     f"bash -c command and must be a plain split name")
 
 
 def build_run_command(args) -> str:

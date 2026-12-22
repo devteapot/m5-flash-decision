@@ -116,6 +116,28 @@ class TestValidateArgs(unittest.TestCase):
                 self.parser, make_args(infer=True, num_examples=-1,
                                        time_budget=None))
 
+    def test_build_only_and_infer_mutually_exclusive(self):
+        with self.assertRaises(SystemExit):
+            colab_run.validate_args(
+                self.parser, make_args(build_only=True, infer=True,
+                                       time_budget=None))
+
+    def test_split_shell_metacharacters_rejected(self):
+        for bad in ("odreal; rm -rf /", "val && evil", "a$(id)", "x|y",
+                    "split name", "", "odreal\nid"):
+            with self.subTest(split=bad):
+                with self.assertRaises(SystemExit):
+                    colab_run.validate_args(
+                        self.parser, make_args(infer=True, split=bad,
+                                               time_budget=None))
+
+    def test_split_safe_names_accepted(self):
+        for good in ("odreal", "val", "train", "my-split_2", "v1.2"):
+            with self.subTest(split=good):
+                colab_run.validate_args(
+                    self.parser, make_args(infer=True, split=good,
+                                           time_budget=None))  # no raise
+
 
 class TestMakeTarball(unittest.TestCase):
     def setUp(self):
