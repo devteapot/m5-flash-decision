@@ -83,11 +83,14 @@ def main() -> int:
     parser.add_argument('--worktree', required=True)
     parser.add_argument('--private', required=True)
     parser.add_argument('--report', required=True)
+    parser.add_argument('--checkpoint-sha256', default=PINNED['checkpoint_sha256'],
+                        help='expected SHA-256 of WORKTREE/checkpoint.bin (default: pinned baseline)')
     args = parser.parse_args()
     os.umask(0o077)
     wt = Path(args.worktree)
     private = Path(args.private)
     private.mkdir(mode=0o700, parents=True, exist_ok=True)
+    expected_checkpoint = args.checkpoint_sha256
 
     fmt = load_module('od_format_odperf_build', wt / 'evals/od-adapter/format.py')
     diag = load_module('odperf_diagnose_build', wt / 'evals/od-perf/odperf_diagnose.py')
@@ -96,8 +99,8 @@ def main() -> int:
         raise ValueError('pinned source hash mismatch')
     if sha(wt / 'data/vocab.json') != PINNED['vocab_sha256']:
         raise ValueError('pinned vocab hash mismatch')
-    if sha(wt / 'checkpoint.bin') != PINNED['checkpoint_sha256']:
-        raise ValueError('pinned checkpoint hash mismatch')
+    if sha(wt / 'checkpoint.bin') != expected_checkpoint:
+        raise ValueError(f'pinned checkpoint hash mismatch: expected {expected_checkpoint}')
     vocab = fmt.load_vocab_json(wt / 'data/vocab.json')
     roles = fmt.build_option_roles(vocab)
     if roles['role_image_sha256'] != PINNED['role_image_sha256']:
@@ -285,7 +288,8 @@ def main() -> int:
         'rgb_format_report': rg['B']['format_report'],
         'measured_max_original_len': measured_max,
         't_probe': T_PROBE,
-        'pinned': PINNED,
+        'checkpoint_sha256': expected_checkpoint,
+        'pinned': {**PINNED, 'checkpoint_sha256': expected_checkpoint},
     }
     Path(args.report).write_text(json.dumps(report, indent=2, sort_keys=True) + '\n')
     print(json.dumps({'status': 'PASS',
