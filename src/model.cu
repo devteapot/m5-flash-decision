@@ -421,7 +421,7 @@ __global__ void ssm_scan_backward_kernel(const float* x, const float* Dpre,
                                          const int32_t* lens,
                                          float* d_x, float* d_dpre,
                                          float* d_b, float* d_c,
-                                         float* d_A, float* d_D,
+                                         float* d_Ap, float* d_Dp,
                                          int B, int T, int d) {
     int ex = blockIdx.x;   // example index (avoids colliding with coeff b)
     if (ex >= B) return;
@@ -454,8 +454,22 @@ __global__ void ssm_scan_backward_kernel(const float* x, const float* Dpre,
             d_x[idx] = 0.0f; d_dpre[idx] = 0.0f;
             d_b[idx] = 0.0f; d_c[idx] = 0.0f;
         }
-        d_A[i] += accA;
-        d_D[i] += accD;
+        d_Ap[ex * d + i] = accA;  // per-example partial; unique writer per slot (race-free)
+        d_Dp[ex * d + i] = accD;
+    }
+}
+
+// Deterministic fixed-order reduce of per-example SSM A/D grad partials into
+// d_grads_. Mirrors rmsnorm_dw_reduce_kernel: single block, fixed ex order,
+// single writer per output slot. Replaces the former cross-block
+// "d_A[i] += accA" in ssm_scan_backward_kernel, which raced across the B
+// blocks (lost updates + run-order-dependent results).
+__global__ void ssm_ad_reduce_kernel(const float* partials, float* dw,
+                                     int B, int d) {
+    for (int i = threadIdx.x; i < d; i += blockDim.x) {
+        float acc = 0.0f;
+        for (int e = 0; e < B; e++) acc += partials[e * d + i];
+        dw[i] += acc;
     }
 }
 
@@ -1651,6 +1665,8 @@ public:
     std::vector<float*> d_ssm_h_;  // per-layer saved scan state h [bt,d]
     // RMSNorm dw two-stage reduction scratch
     float* d_dw_partials_ = nullptr;
+    // SSM A/D grad two-stage reduction scratch (per-example partials [max_B_, d])
+    float* d_ssm_apart_ = nullptr, *d_ssm_dpart_ = nullptr;
     // Head outputs / per-example values
     float *d_logits_ = nullptr, *d_probs_head_ = nullptr, *d_dlogits_ = nullptr,
           *d_ex_nll_ = nullptr, *d_ex_brier_ = nullptr,
@@ -1695,6 +1711,7 @@ public:
         free_buf(d_g_scores_); free_buf(d_g_q_); free_buf(d_g_k_); free_buf(d_g_v_);
         free_buf(d_g_ln1_); free_buf(d_g_ln1_b_); free_buf(d_g_xin_ln_);
         free_buf(d_x_final_); free_buf(d_dw_partials_);
+        free_buf(d_ssm_apart_); free_buf(d_ssm_dpart_);
         free_buf(d_ssm_z_); free_buf(d_ssm_dpre_); free_buf(d_ssm_b_);
         free_buf(d_ssm_c_); free_buf(d_ssm_ddpre_); free_buf(d_ssm_db_);
         free_buf(d_ssm_dc_); free_buf(d_ssm_dz_); free_buf(d_ssm_dzb_);
@@ -1946,6 +1963,8 @@ public:
 
         int chunks = (bt + DW_ROWS_PER_BLOCK - 1) / DW_ROWS_PER_BLOCK;
         allocate_buffer(d_dw_partials_, (size_t)chunks * d);
+        allocate_buffer(d_ssm_apart_, (size_t)max_B_ * d);
+        allocate_buffer(d_ssm_dpart_, (size_t)max_B_ * d);
 
         allocate_buffer(d_logits_, (size_t)B * k_max);
         allocate_buffer(d_probs_head_, (size_t)B * k_max);
@@ -2438,8 +2457,12 @@ public:
                     d_params_ + off_ssm_A_[l], d_params_ + off_ssm_D_[l],
                     d_g_attn_out_, d_ssm_h_[l], d_lens_,
                     d_g_ln1_, d_ssm_ddpre_, d_ssm_db_, d_ssm_dc_,
-                    d_grads_ + off_ssm_A_[l], d_grads_ + off_ssm_D_[l],
+                    d_ssm_apart_, d_ssm_dpart_,
                     B, T, d);
+                ssm_ad_reduce_kernel<<<1, block256>>>(d_ssm_apart_,
+                                                      d_grads_ + off_ssm_A_[l], B, d);
+                ssm_ad_reduce_kernel<<<1, block256>>>(d_ssm_dpart_,
+                                                      d_grads_ + off_ssm_D_[l], B, d);
                 // d_z = d_Dpre @ U_D^T + d_b @ U_B^T + d_c @ U_C^T   [bt, r]
                 dim3 grid_mba_r((SSM_R + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
                 matmul_backward_a_kernel<<<grid_mba_r, block_matmul>>>(
