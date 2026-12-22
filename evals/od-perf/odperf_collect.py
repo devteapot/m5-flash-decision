@@ -15,7 +15,10 @@ clean packages/private storage, with phase-specific cross-checks:
               (control-probability identity across T, preflight item 3).
   rga/rgb   - one-row T=1024 role-guard runs (documented guard bypass); each
               row is example 0 of its own run so the eval_pool_ok=0/1 marker
-              confirms pool_ok=0 per row on GPU (preflight items 2-3).
+              confirms pool_ok=0 per row on GPU (preflight items 2-3). These
+              phases MUST carry the infer-only --role-row-fallback opt-in
+              (job extra + remote infer command + logged opt-in state);
+              baseline/overt MUST show it absent (od-review-2 ruling).
 
 All recovery phases must show --strict-seq-len in the remote infer command.
 All derived artifacts stay in the private directory; the aggregate report
@@ -124,6 +127,38 @@ def strict_examples(log_text: str, items: list[dict]) -> dict[int, list[float]]:
     return parsed
 
 
+def check_role_row_fallback_flag(phase: str, extra: str,
+                                 infer_commands: list[str], log_text: str,
+                                 expected_split: str) -> None:
+    """Fail-closed opt-in state checks (od-review-2 ruling conditions 2/7).
+
+    rga/rgb (the pinned one-row role-row splits) MUST show the infer-only
+    --role-row-fallback opt-in in the job extra AND in every remote infer
+    command, plus the always-logged "role_row_fallback: on split=<name>"
+    state line. baseline/overt MUST show the flag absent everywhere plus the
+    "role_row_fallback: off split=<name>" line (default-off evidence; the
+    flag combined with any other split hard-exits in the infer binary, so a
+    flag-ON baseline/overt log is impossible without an explicit bypass).
+    """
+    flag = '--role-row-fallback'
+    if phase in ('rga', 'rgb'):
+        if flag not in extra:
+            raise ValueError('role-row phase job extra missing --role-row-fallback')
+        if not infer_commands or not all(flag in line for line in infer_commands):
+            raise ValueError('role-row infer command missing --role-row-fallback')
+        expected_state = f'role_row_fallback: on split={expected_split}'
+    else:
+        if flag in extra:
+            raise ValueError('non-role-row phase job extra must not carry '
+                             '--role-row-fallback')
+        if any(flag in line for line in infer_commands):
+            raise ValueError('non-role-row infer command must not carry '
+                             '--role-row-fallback')
+        expected_state = f'role_row_fallback: off split={expected_split}'
+    if expected_state not in log_text:
+        raise ValueError(f'opt-in state log line missing: {expected_state!r}')
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument('--phase', required=True,
@@ -221,6 +256,8 @@ def main() -> int:
     if args.phase != 'baseline' and not all('--strict-seq-len' in line
                                             for line in infer_commands):
         raise ValueError('recovery infer command missing --strict-seq-len')
+    check_role_row_fallback_flag(args.phase, extra, infer_commands, log_text,
+                                 args.expected_split)
     n = len(items)
     required_log_lines = [
         f'vocab_sha256: {vocab_sha}',
@@ -297,6 +334,8 @@ def main() -> int:
         'log_sha256': sha(log),
         'checkpoint_sha256': args.expected_checkpoint,
         'strict_examples': len(strict),
+        'role_row_fallback_opt_in':
+            'on' if args.phase in ('rga', 'rgb') else 'off',
         'prediction_stream_sha256': sha(prediction_path),
         'position_probs_sha256': sha(position_path),
         'derived_artifacts_local_only': str(phase_dir),

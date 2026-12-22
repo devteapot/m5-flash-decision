@@ -94,6 +94,14 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         else if (a == "--max-steps") args.max_steps = std::stoi(next());
         else if (a == "--seed") args.seed = std::stoull(next());
         else if (a == "--fit-temperature") args.fit_temperature = true;
+        else if (a == kRoleRowFallbackFlag) {
+            // od-review-2 ruling condition 1: the role-row fallback opt-in is
+            // infer-only. Hard exit (main returns 1 on parse errors), never a
+            // warning; CudaModel::train_batch also exits if it is ever set
+            // programmatically.
+            throw std::runtime_error(
+                "--role-row-fallback is infer-only; train hard-rejects this flag");
+        }
         else throw std::runtime_error("unknown arg: " + a);
     }
     if (!args.time_budget_set)

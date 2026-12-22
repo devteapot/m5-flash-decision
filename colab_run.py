@@ -305,6 +305,14 @@ def build_parser() -> argparse.ArgumentParser:
                              "T above meta, or missing final [DECIDE] before "
                              "model init (required for the T=1024 no-P1 "
                              "real-NL launch shape and strict eval probes)")
+    parser.add_argument("--role-row-fallback", action="store_true",
+                        help="Forward --role-row-fallback to ./build/infer ONLY: "
+                             "infer-only opt-in (od-review-2 ruling 2026-12-22) for "
+                             "the pinned one-row recovery splits odrec_rg_a/"
+                             "odrec_rg_b; skips just the host span-guard header "
+                             "exit and hard-requires device pool_ok=0 per row. "
+                             "Rejected for training runs; any other split exits 1 "
+                             "in the infer binary")
     parser.add_argument("--train-args", default="")
     parser.add_argument("--session", default="m5-train", help="Colab session name")
     parser.add_argument("--keep-session", action="store_true",
@@ -346,6 +354,9 @@ def validate_args(parser, args) -> None:
     if args.infer and not os.path.isfile(os.path.join(REPO_ROOT, args.checkpoint)):
         parser.error(f"--infer requires the local checkpoint file "
                      f"{args.checkpoint!r} (no volume fallback on Colab)")
+    if args.role_row_fallback and not args.infer:
+        parser.error("--role-row-fallback is infer-only (od-review-2 ruling); "
+                     "training runs hard-reject it")
 
 
 def build_run_command(args) -> str:
@@ -363,6 +374,7 @@ def build_run_command(args) -> str:
             f"--split {args.split} --num-examples {args.num_examples} "
             f"--seq-len {args.seq_len} "
             + ("--strict-seq-len " if args.strict_seq_len else "")
+            + ("--role-row-fallback " if args.role_row_fallback else "")
             + f"--d-model {args.d_model} --n-heads {args.n_heads} "
             f"--n-layers {args.n_layers} --d-ff {args.d_ff} "
             f"--seed {args.seed}"

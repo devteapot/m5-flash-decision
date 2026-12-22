@@ -696,6 +696,31 @@ inline bool validate_sequence_spans(const OptionRoleView& roles,
     return true;
 }
 
+// Host-side span-guard decision shared by CudaModel::validate_inputs
+// (src/model.cu) and the CPU no-UB gate harness (tools/role_row_fallback_cpu_test.cpp)
+// so the gate exercises the exact production guard code path rather than a
+// re-implementation. Implements the od-review-2 (2026-12-22) design ruling:
+// the infer-only role-row opt-in may bypass ONLY this malformed-header exit,
+// and only when the caller has already verified the split allowlist.
+//
+// Returns true when the row may proceed to launch. On a malformed header:
+//   - opt-in off (incumbent): returns false, sets *error, *bypassed=false.
+//   - opt-in on: returns true, sets *error (for diagnostics), *bypassed=true.
+// A row that passes validate_sequence_spans is never marked bypassed, so the
+// opt-in is a no-op for well-formed rows (default-off bit-identity).
+inline bool span_guard_row_allowed(const OptionRoleView& roles,
+                                   const uint16_t* tokens, int len, int k,
+                                   bool role_row_opt_in, std::string* error,
+                                   bool* bypassed) {
+    *bypassed = false;
+    if (validate_sequence_spans(roles, tokens, len, k, error)) return true;
+    if (role_row_opt_in) {
+        *bypassed = true;
+        return true;
+    }
+    return false;
+}
+
 // ---------------------------------------------------------------------------
 // Checkpoint provenance. New checkpoints bind the exact role image AND the
 // exact vocab.json bytes. Role-only headers remain readable only for the

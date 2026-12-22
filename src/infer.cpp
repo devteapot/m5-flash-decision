@@ -37,6 +37,11 @@ struct InferArgs {
     int seq_len = 0;        // 0 = use max_seq_len from meta.json
     bool strict_seq_len = false;  // opt-in: reject any runtime row truncation
     bool eval_only = false;       // opt-in: predictions only; target/outcome absent
+    // Infer-only opt-in (od-review-2 ruling 2026-12-22): allow the device
+    // pool_ok=0 fallback to handle rows whose pre-SEP prose trips the host
+    // span guard, ONLY for the pinned one-row recovery splits
+    // (odrec_rg_a/odrec_rg_b). Default off; any other split hard-exits.
+    bool role_row_fallback = false;
     int d_model = 128;      // canonical architecture defaults
     int n_heads = 4;
     int n_layers = 4;
@@ -58,6 +63,7 @@ void parse_args(int argc, char** argv, InferArgs& args) {
         else if (a == "--seq-len") args.seq_len = std::stoi(next());
         else if (a == "--strict-seq-len") args.strict_seq_len = true;
         else if (a == "--eval-only") args.eval_only = true;
+        else if (a == kRoleRowFallbackFlag) args.role_row_fallback = true;
         else if (a == "--d-model") args.d_model = std::stoi(next());
         else if (a == "--n-heads") args.n_heads = std::stoi(next());
         else if (a == "--n-layers") args.n_layers = std::stoi(next());
@@ -67,12 +73,17 @@ void parse_args(int argc, char** argv, InferArgs& args) {
             std::printf(
                 "usage: infer [--data DIR] [--checkpoint PATH] [--split NAME]\n"
                 "             [--num-examples N] [--seq-len T] [--strict-seq-len] [--eval-only] [--seed S]\n"
+                "             [--role-row-fallback]\n"
                 "             [--d-model D] [--n-heads H] [--n-layers L] [--d-ff F]\n"
                 "defaults: --data data --checkpoint checkpoint.bin --split val\n"
                 "          --num-examples 16 (0 = whole split) --seq-len 0 (meta)\n"
                 "          --strict-seq-len rejects T above meta, row truncation,\n"
                 "          and missing final [DECIDE] before model init\n"
                 "          --eval-only requires target/outcome absent; predictions only\n"
+                "          --role-row-fallback infer-only opt-in for the pinned one-row\n"
+                "          recovery splits odrec_rg_a/odrec_rg_b only; skips just the host\n"
+                "          span-guard header exit and hard-requires device pool_ok=0 per\n"
+                "          row; any other split or a multi-row split exits 1\n"
                 "          canonical arch --d-model 128 --n-heads 4 --n-layers 4 --d-ff 512\n");
             std::exit(0);
         }
@@ -136,6 +147,33 @@ int main(int argc, char** argv) {
                 data.k_max);
     if (data.eval_only) std::printf("eval_only_mode: predictions_only\n");
 
+    // --- Role-row fallback opt-in enforcement (od-review-2 ruling) ---
+    // Condition 2: honored ONLY for the two pinned one-row recovery splits;
+    // flag + any other split exits 1. The one-row requirement preserves the
+    // one-row-run isolation so the first-batch eval_pool_ok marker IS the
+    // row (condition 4). CudaModel::validate_inputs re-checks the allowlist
+    // defense-in-depth before any launch.
+    if (args.role_row_fallback) {
+        if (!role_row_fallback_split_allowed(args.split)) {
+            std::fprintf(stderr,
+                         "data error: %s is honored only for the pinned one-row "
+                         "recovery splits odrec_rg_a/odrec_rg_b; got split '%s'\n",
+                         kRoleRowFallbackFlag, args.split.c_str());
+            return 1;
+        }
+        if (data.num_examples != 1) {
+            std::fprintf(stderr,
+                         "data error: %s requires the pinned one-row split; "
+                         "split '%s' has %d examples\n",
+                         kRoleRowFallbackFlag, args.split.c_str(), data.num_examples);
+            return 1;
+        }
+    }
+    // Opt-in state is always logged (on AND off) for post-hoc verification
+    // (ruling condition 7); collectors assert the expected value per phase.
+    std::printf("role_row_fallback: %s split=%s\n",
+                args.role_row_fallback ? "on" : "off", args.split.c_str());
+
     // --- Sequence length ---
     int T = args.seq_len > 0 ? std::min(args.seq_len, meta.max_seq_len)
                              : meta.max_seq_len;
@@ -175,6 +213,8 @@ int main(int argc, char** argv) {
     cfg.n_layers = args.n_layers;
     cfg.d_ff = args.d_ff;
     cfg.brier_aux = 0.0f;
+    cfg.role_row_fallback = args.role_row_fallback ? 1 : 0;
+    cfg.role_row_split = args.split;
 
     Model* model = create_model();  // exits cleanly if no CUDA device is present
     model->init(cfg, args.seed);

@@ -2041,6 +2041,18 @@ public:
     // Host-side input validation (cheap: O(B*T) for the token scan).
     void validate_inputs(const uint16_t* tokens, const int32_t* lens,
                          const int32_t* ks, int B, int T) {
+        // od-review-2 ruling condition 2: the opt-in is honored only for the
+        // pinned one-row recovery splits; flag + any other split exits here,
+        // before any launch, even if every row would pass the span guard.
+        const bool role_row_opt_in = config.role_row_fallback != 0;
+        if (role_row_opt_in &&
+            !role_row_fallback_split_allowed(config.role_row_split)) {
+            std::fprintf(stderr,
+                         "model error: %s opt-in requires an allowlisted one-row "
+                         "recovery split (odrec_rg_a/odrec_rg_b); got split '%s'\n",
+                         kRoleRowFallbackFlag, config.role_row_split.c_str());
+            std::exit(1);
+        }
         int V = config.vocab_size, k_max = config.k_max;
         for (int b = 0; b < B; b++) {
             if (lens[b] < 1 || lens[b] > T) {
@@ -2068,11 +2080,29 @@ public:
         }
         for (int b = 0; b < B; b++) {
             std::string error;
-            if (!option_roles_detail::validate_sequence_spans(
-                    role_image_->view, tokens + (size_t)b * T, lens[b], ks[b], &error)) {
+            bool bypassed = false;
+            // Shared with the CPU no-UB gate harness so the gate runs the
+            // exact production guard decision (option_roles.h).
+            if (!option_roles_detail::span_guard_row_allowed(
+                    role_image_->view, tokens + (size_t)b * T, lens[b], ks[b],
+                    role_row_opt_in, &error, &bypassed)) {
                 std::fprintf(stderr, "model error: example %d inconsistent option spans: %s\n",
                              b, error.c_str());
                 std::exit(1);
+            }
+            if (bypassed) {
+                // Narrow bypass (ruling condition 3): ONLY the
+                // validate_sequence_spans malformed-header exit is skipped,
+                // and only under the allowlisted opt-in. Every other check
+                // above (lens range, ks range, token id < vocab, role image
+                // present) remains active. The device detect+fallback path
+                // must observe pool_ok=0 for this row; eval_probs hard-exits
+                // otherwise (ruling condition 4).
+                std::fprintf(stderr,
+                             "model diagnostic: %s bypasses the host span guard for "
+                             "example %d (%s); device fallback must report pool_ok=0 "
+                             "or the run exits\n",
+                             kRoleRowFallbackFlag, b, error.c_str());
             }
         }
     }
@@ -2537,6 +2567,15 @@ public:
                             const int32_t* ks, const float* targets,
                             int batch, int seq_len) override {
         int B = batch, T = seq_len;
+        // Ruling condition 1: the opt-in is infer-only. train.cpp hard-rejects
+        // the flag at parse time; this exit is defense in depth so the flag
+        // can never reach a training launch even if set programmatically.
+        if (config.role_row_fallback != 0) {
+            std::fprintf(stderr,
+                         "model error: %s is infer-only; train hard-rejects it\n",
+                         kRoleRowFallbackFlag);
+            std::exit(1);
+        }
         validate_inputs(tokens, lens, ks, B, T);
         forward(tokens, lens, ks, targets, B, T, true);
         backward(B, T);
@@ -2581,18 +2620,35 @@ public:
         validate_inputs(tokens, lens, ks, B, T);
         forward(tokens, lens, ks, nullptr, B, T, false);
         int k_max = config.k_max;
+        // Ruling condition 4: under the opt-in, pool_ok is copied and checked
+        // for EVERY row of EVERY batch (not just the first report): a
+        // bypassed row that the device nevertheless pools (pool_ok=1) yields
+        // an ill-defined pooled readout and hard-exits the run.
+        const bool enforce_pool_ok_zero = config.role_row_fallback != 0;
         std::vector<int32_t> h_found(B), h_pool_ok;
         CUDA_CHECK(cudaMemcpyAsync(out_probs, d_probs_head_,
                                    (size_t)B * k_max * sizeof(float),
                                    cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpyAsync(h_found.data(), d_found_, B * sizeof(int32_t),
                                    cudaMemcpyDeviceToHost));
-        if (!eval_pool_reported_) {
+        if (!eval_pool_reported_ || enforce_pool_ok_zero) {
             h_pool_ok.resize(B);
             CUDA_CHECK(cudaMemcpyAsync(h_pool_ok.data(), d_pool_ok_, B * sizeof(int32_t),
                                        cudaMemcpyDeviceToHost));
         }
         CUDA_CHECK(cudaDeviceSynchronize());  // contract: sync before returning
+        if (enforce_pool_ok_zero) {
+            for (int b = 0; b < B; b++) {
+                if (h_pool_ok[b] != 0) {
+                    std::fprintf(stderr,
+                                 "model error: %s requires pool_ok=0 for every row; "
+                                 "example %d reported pool_ok=%d (ill-defined pooled "
+                                 "readout on a bypassed row)\n",
+                                 kRoleRowFallbackFlag, b, (int)h_pool_ok[b]);
+                    std::exit(1);
+                }
+            }
+        }
         if (!eval_pool_reported_) {
             report_pool_ok(h_pool_ok.data(), B, false);
             eval_pool_reported_ = true;
