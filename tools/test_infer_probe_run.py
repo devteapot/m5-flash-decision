@@ -158,7 +158,7 @@ class InferProbeRunTest(unittest.TestCase):
 
     def test_template_has_remote_timeout_wrapper(self):
         tpl = self.mod.RUNNER_TEMPLATE
-        self.assertIn('["timeout", str(REMOTE_TIMEOUT), "bash", "-c", RUN_CMD]', tpl)
+        self.assertIn('["timeout", "-k", "30", str(REMOTE_TIMEOUT), "bash", "-c", RUN_CMD]', tpl)
         self.assertIn("{remote_timeout!r}", tpl)
 
     def test_main_finally_stops_session_on_local_timeout(self):
@@ -212,6 +212,29 @@ class InferProbeRunTest(unittest.TestCase):
             with mock.patch.object(sys, "argv", argv):
                 with self.assertRaises(SystemExit):
                     self.mod.main()
+
+    def test_main_upload_failure_still_stops_session(self):
+        # residual fix (reviewer ce279e00): upload_tarball now runs INSIDE the
+        # try, so a failure after session creation must still reach the finally
+        # stop; the error must surface (no exec attempted)
+        calls = []
+        def fake_run_colab(auth, argv, timeout=120):
+            calls.append(list(argv))
+            return mock.Mock(returncode=0, stdout="", stderr="")
+        with tempfile.TemporaryDirectory() as d:
+            data, ckpt = self._mk(d)
+            argv = ["infer_probe_run.py", "--data-dir", data, "--checkpoint", ckpt,
+                    "--split", "val", "--seq-len", "256", "--session", "s"]
+            with mock.patch.object(sys, "argv", argv), \
+                 mock.patch.object(self.mod.colab_run, "ensure_session"), \
+                 mock.patch.object(self.mod.colab_run, "upload_tarball",
+                                   side_effect=RuntimeError("net down")), \
+                 mock.patch.object(self.mod.colab_run, "run_colab", side_effect=fake_run_colab), \
+                 mock.patch("sys.stderr", new_callable=io.StringIO):
+                with self.assertRaises(RuntimeError):
+                    self.mod.main()
+            self.assertTrue(any(c[0] == "stop" for c in calls), calls)
+            self.assertFalse(any(c[0] == "exec" for c in calls), calls)
 
 if __name__ == "__main__":
     unittest.main()

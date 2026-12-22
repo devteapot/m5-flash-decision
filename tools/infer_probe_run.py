@@ -102,7 +102,7 @@ t.start()
 # 4. Build + inference ONLY (never train), wrapped in remote `timeout` so the
 #    VM job self-terminates even if the local process dies (no orphan billing)
 print("running:", RUN_CMD, flush=True)
-proc = subprocess.Popen(["timeout", str(REMOTE_TIMEOUT), "bash", "-c", RUN_CMD],
+proc = subprocess.Popen(["timeout", "-k", "30", str(REMOTE_TIMEOUT), "bash", "-c", RUN_CMD],
                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                         text=True, errors="replace")
 for line in proc.stdout:
@@ -233,18 +233,21 @@ def main():
         shutil.rmtree(tmpdir, ignore_errors=True)
         return 0
 
-    colab_run.ensure_session(args.auth, args.session, args.gpu)
-    print("uploading repo tarball...")
-    colab_run.upload_tarball(args.auth, args.session, tarball_path)
-    runner_path = os.path.join(tmpdir, "runner.py")
-    with open(runner_path, "w") as f:
-        f.write(RUNNER_TEMPLATE.format(
-            workdir=colab_run.REMOTE_WORKDIR, tarball=colab_run.REMOTE_TARBALL,
-            run_cmd=run_cmd, smi_interval=SMI_INTERVAL,
-            remote_timeout=args.remote_timeout))
-    print(f"running on Colab session '{args.session}' (inference only, sampled nvidia-smi peak)...")
     rc = 1
     try:
+        # session creation + upload INSIDE the try: the finally below must cover
+        # post-creation failures (upload error after ensure_session) so no
+        # orphaned session is left billing (reviewer residual on ce279e00)
+        colab_run.ensure_session(args.auth, args.session, args.gpu)
+        print("uploading repo tarball...")
+        colab_run.upload_tarball(args.auth, args.session, tarball_path)
+        runner_path = os.path.join(tmpdir, "runner.py")
+        with open(runner_path, "w") as f:
+            f.write(RUNNER_TEMPLATE.format(
+                workdir=colab_run.REMOTE_WORKDIR, tarball=colab_run.REMOTE_TARBALL,
+                run_cmd=run_cmd, smi_interval=SMI_INTERVAL,
+                remote_timeout=args.remote_timeout))
+        print(f"running on Colab session '{args.session}' (inference only, sampled nvidia-smi peak)...")
         result = colab_run.run_colab(
             args.auth,
             ["exec", "-s", args.session, "-f", runner_path, "--timeout", "0"],
