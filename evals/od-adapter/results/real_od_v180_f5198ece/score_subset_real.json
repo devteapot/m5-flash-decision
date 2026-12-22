@@ -1,0 +1,24 @@
+{
+ "capability": 32.266763705863276,
+ "intelligence": 2.0232268750368663,
+ "calibration": 62.51030053668969,
+ "competence_per_type": {
+  "choice": 5.031762388513221,
+  "noul": 1.0379182365973783,
+  "score": 0.0
+ },
+ "calibration_per_type": {
+  "choice": 44.83212116808921,
+  "noul": 83.32088578088573,
+  "score": 59.377894661094146
+ },
+ "accuracy_per_type": {
+  "choice": 28.804347826086957,
+  "noul": 49.883449883449885,
+  "score": 17.391304347826086
+ },
+ "items": 1303,
+ "predicted": 1303,
+ "calibration_items_tvd": 0.351473328134138,
+ "calibration_items": 82
+}
