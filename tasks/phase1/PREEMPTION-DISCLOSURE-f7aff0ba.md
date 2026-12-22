@@ -1,6 +1,6 @@
 # Preemption Disclosure: f7aff0ba (phase-1 seed33 @ d1ee891)
 
-**Filed**: 2026-12-22 ~06:05Z | **Filed by**: pod-data | **Status**: marker-only, no metric values relayed
+**Filed**: 2026-12-22 06:03Z (commit 80156b4) | **Filed by**: pod-data | **Status**: marker-only, no metric values relayed
 
 ## Summary
 
@@ -39,13 +39,17 @@ If all 5 conditions hold → restart-fingerprint equality confirmed → run
 is VALID. If any condition fails → run is INCONCLUSIVE → re-run under new
 pre-reg amendment.
 
-## Time budget
+## Time budget (confirmed per-lifecycle at 06:02:54Z)
 
-Pool submit: `--time-budget 7200`. Modal preemption restarts provision a
-fresh container — budget semantics per-lifecycle vs total to be confirmed
-at landing. L1 ~1880s + L2 ~1024s + L3 projected ~4200s = ~7100s
-cumulative. If budget is total-cumulative, L3 may be killed before
-reaching 38400 → inconclusive → re-run.
+Pool submit: `--time-budget 7200`. Verified from modal_run.py source:
+- Line 90: `@app.function(..., timeout=9000, ...)` — Modal infrastructure
+  timeout, per-container (resets on each preemption restart)
+- Line 220: `train --time-budget {args.time_budget}` — passed to train
+  binary, per-process (resets on each restart)
+
+Both layers are **per-lifecycle**. L3 gets a fresh 7200s budget. L3 at
+~step 2400 needs ~4000s more to reach 38400 — well within budget. No
+budget risk.
 
 ## No metric values relayed
 
