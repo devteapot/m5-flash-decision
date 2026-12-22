@@ -259,6 +259,14 @@ def test_b1_fail_closed():
              log_mut=lambda log, fx: log.replace(
                  'https://modal.com/apps/carlid-dev/main/',
                  'https://modal.com/apps/main/'))
+    # fail-closed on trailing suffixes after the captured app id (od-review-4
+    # ISSUES fix: whitespace/end required immediately after ap-<id>)
+    run_case('app URL trailing /extra suffix', 'app_id_count_not_one',
+             log_mut=lambda log, fx: log.replace(
+                 f'/main/{base.APP_ID}\n', f'/main/{base.APP_ID}/extra\n'))
+    run_case('app URL query suffix', 'app_id_count_not_one',
+             log_mut=lambda log, fx: log.replace(
+                 f'/main/{base.APP_ID}\n', f'/main/{base.APP_ID}?foo=bar\n'))
     run_case('commit prefix mismatch', 'commit_prefix_mismatch',
              done_mut=lambda d, fx: d.update(commit='aaaaaaa'))
     # exact-prefix regression for the HEAD pin correction (lead-b1-runstart-identity.json):
@@ -328,8 +336,32 @@ def test_b1_fail_closed():
         fx.cleanup()
 
 
+def test_b1_exact_real_url():
+    """Exact real-URL positive control (od-review-4 anchor fix): the fixture log
+    carries the byte-exact production URL form
+    https://modal.com/apps/carlid-dev/main/ap-E6b1AmsGmjvQNBe6RJOBx0 (two path
+    segments, real app id, whitespace right after the id) and the collector
+    must extract that id and PASS end-to-end."""
+    fx = B1Fixture('b1-realurl')
+    try:
+        fx.write_b1(log_kwargs={'app_id': base.REAL_APP_ID})
+        log_text = (fx.pool / 'logs' / f'{JOB_B1}.log').read_text()
+        assert f'https://modal.com/apps/carlid-dev/main/{base.REAL_APP_ID}' in log_text
+        p = run_b1(fx, fx.pins_json_b1())
+        res_path = fx.root / RESULT_REL
+        res = json.loads(res_path.read_text()) if res_path.is_file() else {}
+        ok = (p.returncode == 0 and res.get('verdict') == 'PASS'
+              and res.get('modal_app_id') == base.REAL_APP_ID
+              and res.get('modal_image_ids') == [base.IMAGE_ID])
+        base.check('b1: exact real-URL case (carlid-dev/main/ap-...) PASS', ok,
+                   (p.stdout.strip() + p.stderr.strip())[:300])
+    finally:
+        fx.cleanup()
+
+
 def main():
     test_b1_pass_and_idempotent()
+    test_b1_exact_real_url()
     test_b1_fail_closed()
     failed = [r for r in base.RESULTS if not r[1]]
     print(f'\n{len(base.RESULTS) - len(failed)}/{len(base.RESULTS)} tests passed')

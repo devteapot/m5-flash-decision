@@ -30,7 +30,10 @@ Modal app URL pin: the app ID is extracted only from URLs of the exact real
 two-segment form `https://modal.com/apps/<workspace>/<env>/ap-<id>` (as in the
 reference bfd3fc6a production log: .../apps/carlid-dev/main/ap-...). URLs with
 one segment, three or more segments, or a non-`ap-` identifier yield zero or
-multiple matches and fail closed with `app_id_count_not_one`.
+multiple matches and fail closed with `app_id_count_not_one`. The captured id
+must be followed immediately by whitespace or end-of-log; trailing `/extra`
+path or `?query` suffixes yield zero matches and fail closed with
+`app_id_count_not_one`.
 
 Test hooks (used only by the synthetic test suite, recorded in the result):
   --root/--pool   redirect the rig root and pool directories
@@ -247,7 +250,10 @@ def main(argv):
         # ---- 4. Modal app identity from log + read-only modal info ----
         # Exact real-URL form only: .../apps/<workspace>/<env>/ap-<id> (two
         # path segments before the app id, as in the reference production log).
-        app_ids = set(re.findall(r'https://modal\.com/apps/[^/\s]+/[^/\s]+/(ap-[A-Za-z0-9]+)', log))
+        # Whitespace/end required immediately after the captured id (od-review-4
+        # fix): trailing /extra or ?query suffixes yield zero matches and fail
+        # closed with app_id_count_not_one.
+        app_ids = set(re.findall(r'https://modal\.com/apps/[^/\s]+/[^/\s]+/(ap-[A-Za-z0-9]+)(?=\s|$)', log))
         require(len(app_ids) == 1, 'app_id_count_not_one')
         app_id = app_ids.pop()
         collected['app_id'] = app_id

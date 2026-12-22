@@ -447,6 +447,15 @@ def test_modal_fail_closed():
     run_case('app URL wrong id prefix', 'app_id_count_not_one',
              write_kwargs={'log_mut': lambda log, fx: log.replace(
                  '/main/ap-', '/main/xx-')})
+    # fail-closed on trailing suffixes after the captured app id (od-review-4
+    # ISSUES fix: whitespace/end required immediately after ap-<id>, so
+    # .../ap-<id>/extra and .../ap-<id>?query yield zero matches)
+    run_case('app URL trailing /extra suffix', 'app_id_count_not_one',
+             write_kwargs={'log_mut': lambda log, fx: log.replace(
+                 f'/main/{APP_ID}\n', f'/main/{APP_ID}/extra\n')})
+    run_case('app URL query suffix', 'app_id_count_not_one',
+             write_kwargs={'log_mut': lambda log, fx: log.replace(
+                 f'/main/{APP_ID}\n', f'/main/{APP_ID}?foo=bar\n')})
     run_case('inconsistent local marker', 'local_marker_mismatch',
              write_kwargs={'log_mut': lambda log, fx: log.replace(
                  f'local  size={CKPT_SIZE} sha256={fx.ckpt_sha}',
