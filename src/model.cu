@@ -53,6 +53,10 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <memory>
+
+static_assert(sizeof(int32_t) == sizeof(int),
+              "OptionRoleView requires 32-bit int-compatible role IDs");
 
 #define CUDA_CHECK(call) do { \
     cudaError_t err = (call); \
@@ -98,25 +102,11 @@ static int layer_window(int l) {
 // tools/verify_gemA_detection.py confirms the detector matches K on all 60,000
 // train/val/cal examples).
 //
-// Token ids verified against data/vocab.json (build-deterministic vocab,
-// vocab_size 162): SEP=3, ':'=117, 'option'=145. Numeric tokens ('-', '.',
-// '0'-'9', '00'-'99'; 112 tokens, ids 5..116) are tested with a 162-bit mask
-// generated from vocab.json (roundtrip-verified by the same script).
-static constexpr int TOK_SEP_ID = 3;
-static constexpr int TOK_OPTION_ID = 145;
-static constexpr int TOK_COLON_ID = 117;
-__constant__ unsigned long long kNumericMask[3] = {
-    0xffffffffffffffe0ULL, 0x001fffffffffffffULL, 0x0000000000000000ULL
-};
-__device__ __forceinline__ bool is_numeric_token(int tok) {
-    return ((kNumericMask[tok >> 6] >> (tok & 63)) & 1ULL) != 0ULL;
-}
-// Single-char digit ids '0'..'9' (verified from data/vocab.json); option-line
-// headers are 'option' <digit> ':' with the digit in '1'..'8'.
-__device__ __forceinline__ bool is_digit_token(int tok) {
-    return tok == 7 || tok == 18 || tok == 29 || tok == 40 || tok == 51 ||
-           tok == 62 || tok == 73 || tok == 84 || tok == 95 || tok == 106;
-}
+// Gem4 roles come from the validated MetaInfo -> ModelConfig option_roles
+// contract. OptionRoleView keeps the numeric value mask and every header role
+// table separate. Numeric masking is evaluated only inside value spans;
+// option keyword -> canonical option number -> colon is evaluated only at
+// header positions. Cross-table ID overlap is valid (notably V=162/V=180).
 
 // ---------------------------------------------------------------------------
 // CUDA kernels — forward pass
@@ -681,44 +671,36 @@ __global__ void head_forward_kernel(const float* lnfinal, const uint16_t* tokens
     }
 }
 
-// Option-line detection + mean-pooling of value-token hidden states
-// (experiment A, gem-choice #2). One block per example b. Thread 0 scans the
-// state span [1, first SEP) for option-line headers (TOK_OPTION, digit,
-// TOK_COLON); each line runs from after its colon to the next header or the
-// state-end SEP. Attribute names are alphabetic, so every numeric-set token
-// inside a line belongs to a value. Mean-pools lnfinal over each line's value
-// tokens (fixed-order sum over t ascending, divide by count) into
-// option_pool[b,k,:]; writes per-line (start,end,count) to pool_info and a
-// per-example ok flag (detected lines == ks[b], every line non-empty, no
-// overflow). Deterministic: single writer per output element, fixed-order
-// loops, no atomicAdd.
+// Option-line detection + mean-pooling of value-token hidden states.
+// Thread 0 scans [1, first SEP) for option -> canonical number -> colon.
+// Each value span runs from after its colon to the next header or SEP. Only
+// those spans consult the numeric mask; header roles are never ORed into it.
+// Count/forward-pool/fallback semantics match the pinned V=162 control for
+// canonical generator sequences. Fixed-order loops; no atomicAdd.
 __global__ void option_pool_kernel(const uint16_t* tokens, const int32_t* lens,
                                    const int32_t* ks, const float* lnfinal,
                                    float* option_pool, int32_t* pool_info,
-                                   int32_t* pool_ok,
+                                   int32_t* pool_ok, OptionRoleView roles,
                                    int B, int T, int d, int k_max) {
     int b = blockIdx.x;
     if (b >= B) return;
-    __shared__ int s_start[8];
-    __shared__ int s_end[8];
-    __shared__ int s_count[8];
+    __shared__ int s_start[kOptionPoolMaxK];
+    __shared__ int s_end[kOptionPoolMaxK];
+    __shared__ int s_count[kOptionPoolMaxK];
     __shared__ int s_nlines;
     const uint16_t* tok = &tokens[b * T];
     int len = lens[b];
     if (threadIdx.x == 0) {
-        int sep = -1;
-        for (int t = 1; t < len; t++) {
-            if ((int)tok[t] == TOK_SEP_ID) { sep = t; break; }
-        }
+        int sep = option_role_find_sep(roles, tok, len);
         int n = 0;
         int ok = (sep >= 0) ? 1 : 0;
         if (sep >= 0) {
             int prev = -1;
             for (int t = 1; t + 2 < sep; t++) {
-                if ((int)tok[t] == TOK_OPTION_ID &&
-                    is_digit_token((int)tok[t + 1]) &&
-                    (int)tok[t + 2] == TOK_COLON_ID) {
-                    if (n >= k_max || n >= 8) { ok = 0; continue; }
+                int number = option_role_header_number(roles, tok, t, sep);
+                if (number > 0) {
+                    if (number != n + 1) { ok = 0; continue; }
+                    if (n >= k_max || n >= kOptionPoolMaxK) { ok = 0; continue; }
                     s_start[n] = t + 3;
                     if (prev >= 0) s_end[prev] = t;
                     prev = n;
@@ -729,7 +711,9 @@ __global__ void option_pool_kernel(const uint16_t* tokens, const int32_t* lens,
             for (int j = 0; j < n; j++) {
                 int c = 0;
                 for (int t = s_start[j]; t < s_end[j]; t++) {
-                    if (is_numeric_token((int)tok[t])) c++;
+                    bool valid = true;
+                    if (option_role_numeric_token(roles, (int)tok[t], &valid)) c++;
+                    if (!valid) ok = 0;
                 }
                 s_count[j] = c;
                 if (c == 0) ok = 0;
@@ -755,7 +739,7 @@ __global__ void option_pool_kernel(const uint16_t* tokens, const int32_t* lens,
             if (j < n && s_count[j] > 0) {
                 float acc = 0.0f;
                 for (int t = s_start[j]; t < s_end[j]; t++) {
-                    if (is_numeric_token((int)tok[t]))
+                    if (option_role_numeric_token(roles, (int)tok[t]))
                         acc += lnfinal[(b * T + t) * d + i];
                 }
                 *out = acc / (float)s_count[j];
@@ -1012,6 +996,7 @@ __global__ void option_pool_backward_dh_kernel(const uint16_t* tokens,
                                                const float* w_mu,
                                                const float* w_tau,
                                                float* d_lnfinal,
+                                               OptionRoleView roles,
                                                int B, int T, int d, int k_max) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;  // over B * k_max * d
     if (idx >= B * k_max * d) return;
@@ -1027,7 +1012,7 @@ __global__ void option_pool_backward_dh_kernel(const uint16_t* tokens,
               / (float)count;
     const uint16_t* tok = &tokens[b * T];
     for (int t = start; t < end; t++) {
-        if (is_numeric_token((int)tok[t]))
+        if (option_role_numeric_token(roles, (int)tok[t]))
             d_lnfinal[(b * T + t) * d + i] += g;
     }
 }
@@ -1527,7 +1512,19 @@ public:
     int32_t *d_lens_ = nullptr, *d_ks_ = nullptr;
     float* d_targets_ = nullptr;
 
+    // Immutable span-scoped role image, built once at init. Host and device
+    // views have identical counts/bounds but point to their own separate tables.
+    std::unique_ptr<OptionRoleImage> role_image_;
+    OptionRoleView device_roles_;
+    uint64_t* d_numeric_value_mask_ = nullptr;
+    int32_t* d_option_keyword_ids_ = nullptr;
+    int32_t* d_colon_ids_ = nullptr;
+    int32_t* d_option_number_ids_ = nullptr;
+    int32_t* d_option_number_values_ = nullptr;
+
     bool warned_missing_decide_ = false;
+    bool train_pool_reported_ = false;
+    bool eval_pool_reported_ = false;
 
     std::string device_name() const override { return "cuda:0"; }
 
@@ -1573,11 +1570,23 @@ public:
         if (d_tokens_) { cudaFree(d_tokens_); d_tokens_ = nullptr; }
         if (d_lens_) { cudaFree(d_lens_); d_lens_ = nullptr; }
         if (d_ks_) { cudaFree(d_ks_); d_ks_ = nullptr; }
+        if (d_numeric_value_mask_) { cudaFree(d_numeric_value_mask_); d_numeric_value_mask_ = nullptr; }
+        if (d_option_keyword_ids_) { cudaFree(d_option_keyword_ids_); d_option_keyword_ids_ = nullptr; }
+        if (d_colon_ids_) { cudaFree(d_colon_ids_); d_colon_ids_ = nullptr; }
+        if (d_option_number_ids_) { cudaFree(d_option_number_ids_); d_option_number_ids_ = nullptr; }
+        if (d_option_number_values_) { cudaFree(d_option_number_values_); d_option_number_values_ = nullptr; }
+        role_image_.reset();
+    }
+
+    template <typename T>
+    void allocate_typed(T*& buf, size_t n, const char* what) {
+        if (buf) { cudaFree(buf); buf = nullptr; }
+        const size_t bytes = option_roles_detail::checked_array_bytes(n, sizeof(T), what);
+        CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&buf), bytes));
     }
 
     void allocate_buffer(float*& buf, size_t n) {
-        if (buf) cudaFree(buf);
-        CUDA_CHECK(cudaMalloc(&buf, n * sizeof(float)));
+        allocate_typed(buf, n, "float device buffer");
     }
 
     [[noreturn]] void fail(const std::string& msg) {
@@ -1585,12 +1594,49 @@ public:
         std::exit(1);
     }
 
+    void init_role_image(const ModelConfig& cfg) {
+        role_image_.reset(new OptionRoleImage(cfg.option_roles, cfg.vocab_size,
+                                              cfg.k_max, cfg.sep_id, cfg.decide_id));
+        const auto& host = role_image_;
+        allocate_typed(d_numeric_value_mask_, host->numeric_value_mask.size(),
+                       "numeric value mask");
+        allocate_typed(d_option_keyword_ids_, host->option_keyword_ids.size(),
+                       "option keyword role table");
+        allocate_typed(d_colon_ids_, host->colon_ids.size(), "colon role table");
+        allocate_typed(d_option_number_ids_, host->option_number_ids.size(),
+                       "option number ID role table");
+        allocate_typed(d_option_number_values_, host->option_number_values.size(),
+                       "option number value role table");
+        CUDA_CHECK(cudaMemcpy(d_numeric_value_mask_, host->numeric_value_mask.data(),
+            option_roles_detail::checked_array_bytes(host->numeric_value_mask.size(),
+                sizeof(uint64_t), "numeric mask upload"), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_option_keyword_ids_, host->option_keyword_ids.data(),
+            option_roles_detail::checked_array_bytes(host->option_keyword_ids.size(),
+                sizeof(int32_t), "option keyword upload"), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_colon_ids_, host->colon_ids.data(),
+            option_roles_detail::checked_array_bytes(host->colon_ids.size(),
+                sizeof(int32_t), "colon upload"), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_option_number_ids_, host->option_number_ids.data(),
+            option_roles_detail::checked_array_bytes(host->option_number_ids.size(),
+                sizeof(int32_t), "option number ID upload"), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_option_number_values_, host->option_number_values.data(),
+            option_roles_detail::checked_array_bytes(host->option_number_values.size(),
+                sizeof(int32_t), "option number value upload"), cudaMemcpyHostToDevice));
+
+        device_roles_ = host->view;
+        device_roles_.numeric_value_mask = d_numeric_value_mask_;
+        device_roles_.option_keyword_ids = d_option_keyword_ids_;
+        device_roles_.colon_ids = d_colon_ids_;
+        device_roles_.option_number_ids = d_option_number_ids_;
+        device_roles_.option_number_values = d_option_number_values_;
+    }
+
     void init(const ModelConfig& cfg, uint64_t seed) override {
         config = cfg;
         int d = cfg.d_model, ff = cfg.d_ff, V = cfg.vocab_size;
         int T = cfg.max_seq_len, L = cfg.n_layers, H = cfg.n_heads;
         int k_max = cfg.k_max;
-        if (V < 1) fail("vocab_size must be >= 1");
+        if (V < 1 || V > 65536) fail("vocab_size outside uint16 interface [1, 65536]");
         if (d < 1 || ff < 1 || L < 1 || H < 1 || T < 1) fail("dims must be >= 1");
         if (d % H != 0) fail("d_model must be divisible by n_heads");
         int dh = d / H;
@@ -1598,9 +1644,13 @@ public:
         if (d > 4096) fail("d_model > 4096 exceeds shared-memory kernel limits");
         if (d / H > 380) fail("head dim > 380 exceeds attn_dprobs tile shared memory");
         if (k_max < 1) fail("k_max must be >= 1");
+        if (k_max > kOptionPoolMaxK) fail("k_max > 16 exceeds the option-pool shared-span capacity");
+        if (cfg.sep_id < 0 || cfg.sep_id >= V)
+            fail("sep_id out of range [0, vocab_size)");
         if (cfg.decide_id < 0 || cfg.decide_id >= V)
             fail("decide_id out of range [0, vocab_size)");
         if (T > 65535) fail("max_seq_len > 65535 exceeds grid limits");
+        init_role_image(cfg);  // recomputes/validates the fingerprint before any run
 
         // Parameter layout (num_params is computed here in init() and exposed as
         // the Model::num_params member; the old v1 config-side formula was
@@ -1611,26 +1661,37 @@ public:
         //   ln_final [d]
         //   head [d, k_max]
         //   util [d]          (experiment A: shared per-option utility map)
+        auto checked_int_mul = [this](int a, int b) {
+            const int64_t n = (int64_t)a * (int64_t)b;
+            if (n < 0 || n > std::numeric_limits<int>::max())
+                fail("integer overflow in parameter layout");
+            return (int)n;
+        };
         int off = 0;
-        off_tok_emb_ = off; off += V * d;
+        auto add_off = [this, &off](int n) {
+            if (n < 0 || off > std::numeric_limits<int>::max() - n)
+                fail("parameter count exceeds int interface");
+            off += n;
+        };
+        off_tok_emb_ = off; add_off(checked_int_mul(V, d));
         off_ln1_.resize(L); off_q_.resize(L); off_k_.resize(L); off_v_.resize(L);
         off_out_.resize(L); off_ln2_.resize(L); off_gate_.resize(L);
         off_up_.resize(L); off_down_.resize(L);
         for (int l = 0; l < L; l++) {
-            off_ln1_[l] = off; off += d;
-            off_q_[l] = off; off += d * d;
-            off_k_[l] = off; off += d * d;
-            off_v_[l] = off; off += d * d;
-            off_out_[l] = off; off += d * d;
-            off_ln2_[l] = off; off += d;
-            off_gate_[l] = off; off += d * ff;
-            off_up_[l] = off; off += d * ff;
-            off_down_[l] = off; off += ff * d;
+            off_ln1_[l] = off; add_off(d);
+            off_q_[l] = off; add_off(checked_int_mul(d, d));
+            off_k_[l] = off; add_off(checked_int_mul(d, d));
+            off_v_[l] = off; add_off(checked_int_mul(d, d));
+            off_out_[l] = off; add_off(checked_int_mul(d, d));
+            off_ln2_[l] = off; add_off(d);
+            off_gate_[l] = off; add_off(checked_int_mul(d, ff));
+            off_up_[l] = off; add_off(checked_int_mul(d, ff));
+            off_down_[l] = off; add_off(checked_int_mul(ff, d));
         }
-        off_ln_final_ = off; off += d;
-        off_head_ = off; off += d * k_max;
-        off_mu_ = off; off += d;    // loop14 combo: shared mu map [d] (loop13-A util slot)
-        off_tau_ = off; off += d;   // loop14 combo: shared tau map [d]
+        off_ln_final_ = off; add_off(d);
+        off_head_ = off; add_off(checked_int_mul(d, k_max));
+        off_mu_ = off; add_off(d);    // loop14 combo: shared mu map [d]
+        off_tau_ = off; add_off(d);   // loop14 combo: shared tau map [d]
         num_params = off;
 
         // Host-side initialization, fixed RNG draw order (deterministic).
@@ -1677,9 +1738,36 @@ public:
         // Initial capacity: batch 32 x max_seq_len (grows on demand).
         max_B_ = 32;
         max_T_ = T;
+        validate_capacity(max_B_, max_T_);
         max_bt_ = max_B_ * max_T_;
         if (max_B_ * H > 65535) fail("batch * n_heads exceeds gridDim.z limit");
         allocate_buffers();
+    }
+
+    void validate_capacity(int B, int T) {
+        if (B < 1 || T < 1) fail("batch/sequence capacity must be positive");
+        const size_t bt = option_roles_detail::checked_mul_size((size_t)B, (size_t)T,
+                                                                "B*T capacity");
+        const size_t elements = option_roles_detail::checked_mul_size(
+            bt, (size_t)config.d_model, "B*T*d capacity");
+        const size_t ff_elements = option_roles_detail::checked_mul_size(
+            bt, (size_t)config.d_ff, "B*T*ff capacity");
+        const size_t bh = option_roles_detail::checked_mul_size(
+            (size_t)B, (size_t)config.n_heads, "B*H capacity");
+        const size_t tt = option_roles_detail::checked_mul_size((size_t)T, (size_t)T,
+                                                                "T*T capacity");
+        const size_t scores = option_roles_detail::checked_mul_size(bh, tt,
+                                                                    "attention scores");
+        const size_t pool = option_roles_detail::checked_mul_size(
+            option_roles_detail::checked_mul_size((size_t)B, (size_t)config.k_max,
+                                                  "B*k_max capacity"),
+            (size_t)config.d_model, "B*k_max*d capacity");
+        // Leave room for every flat-index roundup (+255) as well as the
+        // DW_ROWS_PER_BLOCK roundup (+7) used by subsequent launch arithmetic.
+        const size_t index_limit = (size_t)std::numeric_limits<int>::max() - 255U;
+        if (bt > index_limit || elements > index_limit || ff_elements > index_limit ||
+            scores > index_limit || pool > index_limit)
+            fail("capacity exceeds signed-int kernel indexing or checked allocation bounds");
     }
 
     // (Re)allocate all activation/scratch buffers for the current capacity.
@@ -1741,20 +1829,20 @@ public:
         allocate_buffer(d_targets_, (size_t)B * k_max);
         if (d_decide_pos_) cudaFree(d_decide_pos_);
         if (d_found_) cudaFree(d_found_);
-        CUDA_CHECK(cudaMalloc(&d_decide_pos_, B * sizeof(int32_t)));
-        CUDA_CHECK(cudaMalloc(&d_found_, B * sizeof(int32_t)));
+        allocate_typed(d_decide_pos_, B, "decide positions");
+        allocate_typed(d_found_, B, "decide found flags");
         if (d_tokens_) cudaFree(d_tokens_);
         if (d_lens_) cudaFree(d_lens_);
         if (d_ks_) cudaFree(d_ks_);
-        CUDA_CHECK(cudaMalloc(&d_tokens_, (size_t)bt * sizeof(uint16_t)));
-        CUDA_CHECK(cudaMalloc(&d_lens_, B * sizeof(int32_t)));
-        CUDA_CHECK(cudaMalloc(&d_ks_, B * sizeof(int32_t)));
+        allocate_typed(d_tokens_, bt, "token inputs");
+        allocate_typed(d_lens_, B, "sequence lengths");
+        allocate_typed(d_ks_, B, "option counts");
         // Experiment A: option-pooling buffers
         allocate_buffer(d_option_pool_, (size_t)B * k_max * d);
         if (d_pool_info_) cudaFree(d_pool_info_);
         if (d_pool_ok_) cudaFree(d_pool_ok_);
-        CUDA_CHECK(cudaMalloc(&d_pool_info_, (size_t)B * k_max * 3 * sizeof(int32_t)));
-        CUDA_CHECK(cudaMalloc(&d_pool_ok_, B * sizeof(int32_t)));
+        allocate_typed(d_pool_info_, (size_t)B * k_max * 3, "option pool span info");
+        allocate_typed(d_pool_ok_, B, "option pool flags");
 
         // Per-layer saved activations (train mode)
         for (auto& v : {&d_saved_xin_, &d_saved_ln1_, &d_saved_q_, &d_saved_k_,
@@ -1764,16 +1852,16 @@ public:
             v->assign(L, nullptr);
         }
         for (int l = 0; l < L; l++) {
-            CUDA_CHECK(cudaMalloc(&d_saved_xin_[l], (size_t)bt * d * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_saved_ln1_[l], (size_t)bt * d * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_saved_q_[l], (size_t)bt * d * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_saved_k_[l], (size_t)bt * d * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_saved_v_[l], (size_t)bt * d * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_saved_attn_out_[l], (size_t)bt * d * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_saved_xmid_[l], (size_t)bt * d * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_saved_ln2_[l], (size_t)bt * d * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_saved_gate_pre_[l], (size_t)bt * ff * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_saved_up_out_[l], (size_t)bt * ff * sizeof(float)));
+            allocate_typed(d_saved_xin_[l], (size_t)bt * d, "saved xin");
+            allocate_typed(d_saved_ln1_[l], (size_t)bt * d, "saved ln1");
+            allocate_typed(d_saved_q_[l], (size_t)bt * d, "saved q");
+            allocate_typed(d_saved_k_[l], (size_t)bt * d, "saved k");
+            allocate_typed(d_saved_v_[l], (size_t)bt * d, "saved v");
+            allocate_typed(d_saved_attn_out_[l], (size_t)bt * d, "saved attention output");
+            allocate_typed(d_saved_xmid_[l], (size_t)bt * d, "saved xmid");
+            allocate_typed(d_saved_ln2_[l], (size_t)bt * d, "saved ln2");
+            allocate_typed(d_saved_gate_pre_[l], (size_t)bt * ff, "saved gate pre");
+            allocate_typed(d_saved_up_out_[l], (size_t)bt * ff, "saved up output");
         }
 
         // Muon / Newton-Schulz scratch, sized for the largest 2D matrix
@@ -1794,6 +1882,7 @@ public:
         if (B <= max_B_ && T <= max_T_) return;
         max_B_ = std::max(max_B_, B);
         max_T_ = std::max(max_T_, T);
+        validate_capacity(max_B_, max_T_);
         max_bt_ = max_B_ * max_T_;
         if (max_B_ * config.n_heads > 65535) {
             std::fprintf(stderr, "model error: batch * n_heads exceeds gridDim.z limit\n");
@@ -1834,6 +1923,19 @@ public:
                 std::exit(1);
             }
         }
+        if (!role_image_) {
+            std::fprintf(stderr, "model error: missing initialized option role image\n");
+            std::exit(1);
+        }
+        for (int b = 0; b < B; b++) {
+            std::string error;
+            if (!option_roles_detail::validate_sequence_spans(
+                    role_image_->view, tokens + (size_t)b * T, lens[b], ks[b], &error)) {
+                std::fprintf(stderr, "model error: example %d inconsistent option spans: %s\n",
+                             b, error.c_str());
+                std::exit(1);
+            }
+        }
     }
 
     void warn_missing_decide(const int32_t* h_found, int B) {
@@ -1847,6 +1949,15 @@ public:
                          "(sequences may be truncated)\n",
                          config.decide_id, missing, B);
         }
+    }
+
+    // Print the device-selected readout once for the first train and eval batches.
+    // Callers copy d_pool_ok_ only when the corresponding report is still pending.
+    void report_pool_ok(const int32_t* h_pool_ok, int B, bool training) {
+        int pooled = 0;
+        for (int b = 0; b < B; b++) if (h_pool_ok[b] != 0) pooled++;
+        std::fprintf(stderr, "model diagnostic: %s_pool_ok=%d/%d\n",
+                     training ? "train" : "eval", pooled, B);
     }
 
     // -------------------------------------------------------------------------
@@ -2000,7 +2111,7 @@ public:
         // Experiment A: detect option lines and mean-pool value-token states
         option_pool_kernel<<<B, 128>>>(d_tokens_, d_lens_, d_ks_, d_lnfinal_,
                                        d_option_pool_, d_pool_info_, d_pool_ok_,
-                                       B, T, d, k_max);
+                                       device_roles_, B, T, d, k_max);
 
         // Readout head: pooled probit quadrature aggregation (loop14 combo),
         // [DECIDE] -> W_head softmax fallback (unchanged). The logits buffer
@@ -2056,7 +2167,7 @@ public:
         option_pool_backward_dh_kernel<<<(B * k_max * d + 255) / 256, block256>>>(
             d_tokens_, d_pool_ok_, d_ks_, d_pool_info_, d_dmu_, d_draw_,
             d_params_ + off_mu_, d_params_ + off_tau_, d_g_lnfinal_,
-            B, T, d, k_max);
+            device_roles_, B, T, d, k_max);
         option_pool_backward_dw_kernel<<<(d + 255) / 256, block256>>>(
             d_option_pool_, d_pool_ok_, d_ks_, d_dmu_, d_draw_,
             d_grads_ + off_mu_, d_grads_ + off_tau_, B, d, k_max);
@@ -2205,14 +2316,23 @@ public:
 
         // Per-example values -> host, summed in fixed order (deterministic).
         std::vector<float> h_nll(B), h_brier(B);
-        std::vector<int32_t> h_found(B);
+        std::vector<int32_t> h_found(B), h_pool_ok;
         CUDA_CHECK(cudaMemcpyAsync(h_nll.data(), d_ex_nll_, B * sizeof(float),
                                    cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpyAsync(h_brier.data(), d_ex_brier_, B * sizeof(float),
                                    cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpyAsync(h_found.data(), d_found_, B * sizeof(int32_t),
                                    cudaMemcpyDeviceToHost));
+        if (!train_pool_reported_) {
+            h_pool_ok.resize(B);
+            CUDA_CHECK(cudaMemcpyAsync(h_pool_ok.data(), d_pool_ok_, B * sizeof(int32_t),
+                                       cudaMemcpyDeviceToHost));
+        }
         CUDA_CHECK(cudaDeviceSynchronize());
+        if (!train_pool_reported_) {
+            report_pool_ok(h_pool_ok.data(), B, true);
+            train_pool_reported_ = true;
+        }
         warn_missing_decide(h_found.data(), B);
 
         double sum_nll = 0.0, sum_brier = 0.0;
@@ -2234,13 +2354,22 @@ public:
         validate_inputs(tokens, lens, ks, B, T);
         forward(tokens, lens, ks, nullptr, B, T, false);
         int k_max = config.k_max;
-        std::vector<int32_t> h_found(B);
+        std::vector<int32_t> h_found(B), h_pool_ok;
         CUDA_CHECK(cudaMemcpyAsync(out_probs, d_probs_head_,
                                    (size_t)B * k_max * sizeof(float),
                                    cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpyAsync(h_found.data(), d_found_, B * sizeof(int32_t),
                                    cudaMemcpyDeviceToHost));
+        if (!eval_pool_reported_) {
+            h_pool_ok.resize(B);
+            CUDA_CHECK(cudaMemcpyAsync(h_pool_ok.data(), d_pool_ok_, B * sizeof(int32_t),
+                                       cudaMemcpyDeviceToHost));
+        }
         CUDA_CHECK(cudaDeviceSynchronize());  // contract: sync before returning
+        if (!eval_pool_reported_) {
+            report_pool_ok(h_pool_ok.data(), B, false);
+            eval_pool_reported_ = true;
+        }
         warn_missing_decide(h_found.data(), B);
     }
 
@@ -2334,17 +2463,24 @@ public:
 
     void save(const std::string& path) const override {
         std::vector<float> host_params(num_params);
-        CUDA_CHECK(cudaMemcpy(host_params.data(), d_params_,
-                              num_params * sizeof(float), cudaMemcpyDeviceToHost));
-        write_bytes(path, host_params.data(), num_params * sizeof(float));
+        const size_t payload_bytes = option_roles_detail::checked_array_bytes(
+            num_params, sizeof(float), "checkpoint save");
+        CUDA_CHECK(cudaMemcpy(host_params.data(), d_params_, payload_bytes,
+                              cudaMemcpyDeviceToHost));
+        const auto bytes = option_roles_detail::encode_checkpoint(
+            config.option_roles.role_image_sha256, num_params,
+            host_params.data(), payload_bytes);
+        write_bytes(path, bytes.data(), bytes.size());
     }
 
     void load(const std::string& path) override {
         auto data = read_bytes(path);
-        if (data.size() != (size_t)num_params * sizeof(float)) {
-            throw std::runtime_error("checkpoint size mismatch");
-        }
-        CUDA_CHECK(cudaMemcpy(d_params_, data.data(), data.size(),
+        const bool allow_pinned_raw = config.vocab_size == 162 &&
+            config.option_roles.role_image_sha256 ==
+                option_roles_detail::kLegacyV162RoleImageSha256;
+        const auto payload = option_roles_detail::decode_checkpoint(
+            data, config.option_roles.role_image_sha256, num_params, allow_pinned_raw);
+        CUDA_CHECK(cudaMemcpy(d_params_, payload.data, payload.size,
                               cudaMemcpyHostToDevice));
     }
 };

@@ -138,11 +138,14 @@ def main() -> int:
     phase1.generate_split("train", n_train, phase1.SEED_TRAIN, vocab, out_dir, flags)
     phase1.generate_split("val", n_val, phase1.SEED_VAL, vocab, out_dir, flags)
     phase1.generate_split("cal", n_cal, phase1.SEED_CAL, vocab, out_dir, flags)
+    # Write vocab.json (phase1 main() does this at :592; phase2 bypasses main)
+    import json
+    with open(out_dir / "vocab.json", "w") as fhl:
+        json.dump(vocab, fhl)
     phase1.write_meta(out_dir, vocab,
                       (n_train, n_val, n_cal),
                       (phase1.SEED_TRAIN, phase1.SEED_VAL, phase1.SEED_CAL), flags)
     # Patch meta.json generator field to identify phase-2
-    import json
     meta_path = out_dir / "meta.json"
     with open(meta_path) as f:
         meta = json.load(f)

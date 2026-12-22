@@ -8,6 +8,10 @@
 
 #define MODEL_INTERFACE_JEV_V2 1
 
+// Fixed shared-span capacity in option_pool_kernel.
+// CudaModel::init rejects larger k_max values.
+inline constexpr int kOptionPoolMaxK = 16;
+
 struct ModelConfig {
     int vocab_size = 256;
     int d_model = 128;
@@ -17,8 +21,10 @@ struct ModelConfig {
     int max_seq_len = 256;
     int k_max = 8;           // v2: max options; readout head emits k_max logits
     int pad_id = 0;          // v2: PAD token id
+    int sep_id = -1;         // Gem4: state-boundary token id; required at init
     int decide_id = 0;       // v2: DECIDE token id (readout position)
     float brier_aux = 0.0f;  // v2: auxiliary Brier loss weight (0 = off)
+    OptionRoles option_roles;  // validated MetaInfo role image; required at init
 
     int d_head() const { return d_model / n_heads; }
 
@@ -27,6 +33,18 @@ struct ModelConfig {
     // exposed as the Model::num_params member; train.cpp reads model->num_params.
     // The old v1 config-side formula lived here and was removed (IC-9).
 };
+
+inline ModelConfig model_config_from_meta(const MetaInfo& meta) {
+    ModelConfig cfg;
+    cfg.vocab_size = meta.vocab_size;
+    cfg.max_seq_len = meta.max_seq_len;
+    cfg.k_max = meta.k_max;
+    cfg.pad_id = meta.pad_id;
+    cfg.sep_id = meta.sep_id;
+    cfg.decide_id = meta.decide_id;
+    cfg.option_roles = meta.option_roles;
+    return cfg;
+}
 
 // Results from a training batch (v2 fields; the unused v1 compatibility fields
 // were removed in docs/interface-changes.md IC-9).

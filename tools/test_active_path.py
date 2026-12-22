@@ -199,7 +199,8 @@ int main() {
             files = getattr(mod, attr)
             self.assertNotIn("src/model_cpu.cpp", files)
             for needed in ("CMakeLists.txt", "src/model.cu", "src/train.cpp",
-                           "src/infer.cpp", "src/common.h", "src/model.h"):
+                           "src/infer.cpp", "src/common.h", "src/option_roles.h",
+                           "src/model.h"):
                 self.assertIn(needed, files)
 
     # --- modal CLI budget behavior ------------------------------------------

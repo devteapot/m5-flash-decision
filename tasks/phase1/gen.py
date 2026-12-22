@@ -138,6 +138,112 @@ def build_vocab():
     return vocab
 
 
+def _is_numeric_token(tok):
+    """Numeric value token: '-', '.', or a nonempty ASCII digit string.
+
+    V=180 IDs 5='+' and 6=',' are deliberately excluded; its numeric IDs are
+    exactly 7..118. V=162 has a different table (5..116), derived per vocab.
+    """
+    if not isinstance(tok, str):
+        return False
+    if tok in ("-", "."):
+        return True
+    return re.fullmatch(r"[0-9]+", tok) is not None
+
+
+def _validate_role_vocab(vocab, k_max):
+    if not isinstance(vocab, dict) or not vocab:
+        raise RuntimeError("option_roles: vocab must be a non-empty object")
+    if isinstance(k_max, bool) or not isinstance(k_max, int) or not (1 <= k_max <= 4096):
+        raise RuntimeError(f"option_roles: invalid k_max {k_max!r}")
+    ids = []
+    for tok, vid in vocab.items():
+        if not isinstance(tok, str):
+            raise RuntimeError(f"option_roles: non-string vocab token {tok!r}")
+        if isinstance(vid, bool) or not isinstance(vid, int) or vid < 0:
+            raise RuntimeError(f"option_roles: invalid ID {vid!r} for vocab token {tok!r}")
+        ids.append(vid)
+    if len(set(ids)) != len(ids):
+        raise RuntimeError("option_roles: duplicate token IDs in vocab")
+    if sorted(ids) != list(range(len(vocab))):
+        raise RuntimeError("option_roles: vocab token IDs must be contiguous from zero")
+    if len(vocab) > 65536:
+        raise RuntimeError("option_roles: vocab_size exceeds the uint16 token interface")
+
+
+def build_option_roles(vocab, k_max=K_MAX):
+    """Build the generator-owned, span-scoped option_roles v1 contract.
+
+    Numeric values and header roles are separate tables. Cross-table overlap
+    is expected: role is determined by header/value span position, never by a
+    combined role mask or a cross-table disjointness rule.
+    """
+    import hashlib
+
+    _validate_role_vocab(vocab, k_max)
+
+    def _require(tok, role):
+        if tok not in vocab:
+            raise RuntimeError(f"option_roles: required token {tok!r} for role {role} missing from vocab")
+        return vocab[tok]
+
+    option_number_ids = {}
+    option_number_values = {}
+    for k in range(1, k_max + 1):
+        tok = str(k)
+        vid = _require(tok, f"option_number[{k}]")
+        option_number_ids[tok] = vid
+        option_number_values[str(vid)] = k
+
+    roles = {
+        "version": 1,
+        "vocab_size": len(vocab),
+        "sep_id": _require("[SEP]", "sep"),
+        "decide_id": _require("[DECIDE]", "decide"),
+        "option_keyword_ids": [_require("option", "option_keyword")],
+        "colon_ids": [_require(":", "colon")],
+        "option_number_ids": option_number_ids,
+        "option_number_values": option_number_values,
+        "numeric_value_ids": sorted(
+            vid for tok, vid in vocab.items() if _is_numeric_token(tok)
+        ),
+    }
+    if not roles["numeric_value_ids"]:
+        raise RuntimeError("option_roles: numeric_value_ids is empty")
+    canonical = json.dumps(roles, sort_keys=True, separators=(",", ":"))
+    roles["role_image_sha256"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+    return roles
+
+
+def validate_option_roles(roles, vocab, k_max=K_MAX):
+    """Fail closed unless roles exactly match the vocab-derived v1 contract.
+
+    This covers missing/unknown/wrong-type fields, duplicate or out-of-range
+    IDs, noncanonical/missing option numbers and inverse values, numeric-table
+    mismatches (including '+' and ','), root count mismatches, and stale or
+    malformed fingerprints. Legitimate header/value ID overlap is present in
+    the expected table and is therefore accepted, not rejected.
+    """
+    expected = build_option_roles(vocab, k_max)
+    if not isinstance(roles, dict):
+        raise RuntimeError("option_roles validation failed (fail-closed): expected an object")
+    errors = []
+    for field in sorted(set(expected) | set(roles)):
+        if field not in roles:
+            errors.append(f"missing field {field}")
+        elif field not in expected:
+            errors.append(f"unknown field {field}")
+        elif roles[field] != expected[field]:
+            errors.append(
+                f"field {field} does not match the vocab-derived contract: "
+                f"got {roles[field]!r}, expected {expected[field]!r}"
+            )
+    if errors:
+        raise RuntimeError("option_roles validation failed (fail-closed):\n  " +
+                           "\n  ".join(errors))
+    return True
+
+
 # ---------------------------------------------------------------------------
 # Standard normal CDF: uniform table + linear interpolation (no scipy available)
 # ---------------------------------------------------------------------------
@@ -483,10 +589,13 @@ def generate_split(name, n, seed, vocab, out_dir, flags):
 # ---------------------------------------------------------------------------
 def write_meta(out_dir, vocab, sizes, seeds, flags):
     """Write meta.json (superset of the fields the trainer reads)."""
+    option_roles = build_option_roles(vocab)
+    validate_option_roles(option_roles, vocab)
     meta = {
         "generator": "tasks/phase1/gen.py — phase-1 harder exact-posterior "
                      "decision task (pod-data candidate stage)",
         "vocab_size": len(vocab),
+        "option_roles": option_roles,
         "max_seq_len": MAX_SEQ_LEN,
         "k_max": K_MAX,
         "k_gen_max": K_GEN_MAX,
