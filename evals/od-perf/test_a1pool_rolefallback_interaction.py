@@ -20,9 +20,12 @@ Interaction matrix (all CPU/hermetic, no GPU, no CUDA, no OD data):
   1       0        A1 pooling active; no role-row enforcement
   0       1        host bypass + pool_ok=0 enforcement; canonical grammar
   1       1        host bypass + A1 pooling + MODE-AWARE enforcement
-                   (od-role-a1): complete-A1-grammar pool_ok=1 allowed
-                   (pooled readout); pool_ok=0 keeps the fail-closed
-                   [DECIDE] fallback; every A1 fail class stays fail-closed
+                   (od-role-a1 v2): complete-A1-grammar pool_ok=1 allowed
+                   (pooled readout, position-independent); a pool_ok=0
+                   fallback row is allowed ONLY with an unambiguous final
+                   [DECIDE] (found=1 at valid_len-1) — early or missing
+                   [DECIDE] hard-exits fail-closed; per-row copy/check of
+                   pool_ok/found/decide_pos for EVERY row/batch
   *       1        non-allowlisted split: hard exit 1 regardless of a1_pool
   1       *        train: a1_pool accepted; rrf hard-rejected (exit 1)
 
@@ -390,10 +393,12 @@ class ModeAwareEnforcementTest(unittest.TestCase):
     """od-role-a1: the (a1_pool=1, rrf=1) cell is mode-aware, fail-closed."""
 
     def test_model_cu_enforcement_is_mode_aware(self):
-        """Canonical cell keeps pool_ok=0-only; a1 cell allows the A1 pool."""
+        """Canonical cell keeps pool_ok=0-only; a1 cell has the final-D guard."""
         model_cu = (REPO / 'src' / 'model.cu').read_text()
-        self.assertIn('config.role_row_fallback != 0 && config.a1_pool == 0',
+        self.assertIn('const bool enforce_pool_ok_zero = role_row_opt_in && !a1_mode;',
                       model_cu)
+        self.assertIn('unambiguous final [DECIDE] at valid_len-1', model_cu)
+        self.assertIn('if (!eval_pool_reported_ || role_row_opt_in)', model_cu)
 
     def test_allowlist_not_expanded(self):
         model_h = (REPO / 'src' / 'model.h').read_text()

@@ -299,17 +299,17 @@ class CpuHarnessTest(unittest.TestCase):
                 self.assertEqual(observed_a1[split][3], 'pass')
             m = re.search(
                 r'a1_grammar_suite: complete_pool_ok=(\d+) fail_class_rows=(\d+) '
-                r'all_fail_pool_ok_zero=(\d+) a1_mode1_enforcement=(\w+) '
-                r'fallback_readout_safe=(\d+) '
+                r'fallback_final_D_allowed=(\d+) fallback_hard_exit=(\d+) '
+                r'host_rejected_k=(\d+) '
                 r'canonical_enforcement_on_pooled=(\w+)', run.stdout)
             self.assertIsNotNone(m, 'a1_grammar_suite aggregate line missing')
             self.assertEqual(int(m.group(1)), 1, 'complete A1 grammar pools')
-            self.assertEqual(int(m.group(2)), 7, 'every A1 fail class covered')
-            self.assertEqual(int(m.group(3)), 1, 'all fail classes pool_ok=0')
-            self.assertEqual(m.group(4), 'allow_all',
-                             'a1_mode=1 enforcement allows all pool states')
-            self.assertEqual(int(m.group(5)), 6,
-                             'fail-closed fallback readout proven safe')
+            self.assertEqual(int(m.group(2)), 8, 'every A1 fail class covered')
+            self.assertEqual(int(m.group(3)), 5,
+                             'unambiguous final-D fallback rows allowed')
+            self.assertEqual(int(m.group(4)), 2,
+                             'early/missing-D fallback rows hard-exit fail-closed')
+            self.assertEqual(int(m.group(5)), 1, 'out-of-range K rejected at host')
             self.assertEqual(m.group(6), 'fires',
                              'canonical enforcement still fires on pooled')
 
@@ -340,6 +340,10 @@ class A1ModeAwareTest(unittest.TestCase):
              'trailing_tokens_before_decide'),
             ('k_mismatch', [P, S, P, S, P, S, D], 2, 0, 'k_mismatch'),
             ('no_spans', [P, S, P, S, D], 0, 0, 'no_spans'),
+            # Reviewer counterexample (od-review-4 ISSUE 1): early PLUS final
+            # [DECIDE]; A1 pool_ok=0 via k_mismatch, and the fallback would
+            # read the early [DECIDE] — the model guard hard-exits this shape.
+            ('early_plus_final_D', [P, S, D, S, P, S, D], 2, 0, 'k_mismatch'),
         ]
 
     def test_a1_sim_complete_and_every_fail_class(self):
@@ -355,11 +359,18 @@ class A1ModeAwareTest(unittest.TestCase):
                 self.assertEqual(sim['first_fail'], expect_fail, name)
 
     def test_mode_aware_enforcement_source(self):
-        """model.cu enforcement is mode-aware; canonical cell unchanged."""
+        """model.cu enforcement is mode-aware with the final-D guard (v2)."""
         model_cu = (REPO / 'src' / 'model.cu').read_text()
-        self.assertIn('config.role_row_fallback != 0 && config.a1_pool == 0',
+        self.assertIn('const bool role_row_opt_in = config.role_row_fallback != 0;',
                       model_cu)
-        # The opt-in remain allowlist-scoped and infer-only.
+        self.assertIn('const bool enforce_pool_ok_zero = role_row_opt_in && !a1_mode;',
+                      model_cu)
+        # A1 fallback guard: unambiguous final [DECIDE] at valid_len-1 or exit.
+        self.assertIn('unambiguous final [DECIDE] at valid_len-1', model_cu)
+        self.assertIn('h_decide_pos[b] != lens[b] - 1', model_cu)
+        # Per-row copy under any opt-in (every batch, not first-only).
+        self.assertIn('if (!eval_pool_reported_ || role_row_opt_in)', model_cu)
+        # The opt-in remains allowlist-scoped and infer-only.
         self.assertIn('role_row_fallback_split_allowed', model_cu)
         self.assertIn('is infer-only; train hard-rejects it', model_cu)
 
@@ -393,6 +404,89 @@ class A1ModeAwareTest(unittest.TestCase):
             collect.check_eval_pool_ok_marker('rga', 1, log0)
         with self.assertRaises(ValueError):
             collect.check_eval_pool_ok_marker('overt', 1, 'no marker\n')
+
+
+PARENT_SHA = 'a62bcd5dc3772a1e8ac56f46cc122336a72aac39'
+
+
+def build_parent_harness(parent_dir: Path, out: Path) -> str:
+    """Build the PARENT (a62bcd5) CPU harness from a git archive export.
+
+    Uses -I pointing ONLY at the parent export so the parent headers are
+    compiled, never the working tree's. Sanitizers preferred, plain fallback.
+    Returns the compiler used.
+    """
+    src = parent_dir / 'tools' / 'role_row_fallback_cpu_test.cpp'
+    for cxx in ['clang++', 'g++']:
+        if not shutil.which(cxx):
+            continue
+        base = [cxx, '-std=c++17', '-O1', '-g', '-Wall', '-Wextra', '-Werror',
+                '-I', str(parent_dir), str(src)]
+        for san in (['-fsanitize=address,undefined', '-fno-omit-frame-pointer',
+                     '-fno-sanitize-recover=all'], []):
+            r = subprocess.run(base[:1] + san + base[1:] + ['-o', str(out)],
+                               capture_output=True, text=True, timeout=300)
+            if r.returncode == 0:
+                return cxx
+    raise RuntimeError('parent harness build failed on all compilers')
+
+
+class ParentAbTest(unittest.TestCase):
+    """Real parent-vs-commit default-off A/B (od-review-4 ff6f156 ISSUE 3).
+
+    Builds the parent (a62bcd5) harness from a git archive and the current
+    harness from the working tree, runs BOTH on identical synthetic fixtures,
+    and proves default-off output identity on every shared aggregate line.
+    This replaces the tautological same-port-twice memcmp as default-off
+    evidence (that check only proves port flag-independence).
+    """
+
+    def test_parent_vs_commit_harness_output_identity(self):
+        with tempfile.TemporaryDirectory(prefix='rr-ab-') as tmp:
+            root = Path(tmp)
+            parent = root / 'parent'
+            parent.mkdir()
+            archive = subprocess.run(
+                ['git', '-C', str(REPO), 'archive', PARENT_SHA, 'src',
+                 'tools/role_row_fallback_cpu_test.cpp'],
+                capture_output=True, check=True).stdout
+            subprocess.run(['tar', '-x', '-C', str(parent)], input=archive,
+                           check=True)
+            fix = root / 'fixtures'
+            build_fixtures(fix)
+            parent_exe = root / 'parent_harness'
+            new_exe = root / 'new_harness'
+            cxx = build_parent_harness(parent, parent_exe)
+            _, new_cxx = compile_cpp(
+                [REPO / 'tools' / 'role_row_fallback_cpu_test.cpp'], new_exe)
+            print(f'parent A/B compilers: parent={cxx} new={new_cxx}', flush=True)
+            r_parent = run_binary([str(parent_exe), 'synthetic', str(fix)])
+            r_new = run_binary([str(new_exe), 'synthetic', str(fix)])
+            self.assertEqual(r_parent.returncode, 0,
+                             r_parent.stdout + r_parent.stderr)
+            self.assertEqual(r_new.returncode, 0, r_new.stdout + r_new.stderr)
+            parent_lines = r_parent.stdout.strip().splitlines()
+            new_lines = r_new.stdout.strip().splitlines()
+            # Every parent aggregate line except the checks-count line must
+            # appear BYTE-IDENTICALLY in the new output (default-off A/B).
+            for line in parent_lines:
+                if line.startswith('ROLE_ROW_CPU_TEST_OK'):
+                    continue
+                self.assertIn(line, new_lines,
+                              f'parent line missing or changed: {line!r}')
+            # OK marker: same prefix; the new build runs a superset of checks.
+            p_ok = next(l for l in parent_lines
+                        if l.startswith('ROLE_ROW_CPU_TEST_OK'))
+            n_ok = next(l for l in new_lines
+                        if l.startswith('ROLE_ROW_CPU_TEST_OK'))
+            self.assertGreaterEqual(int(n_ok.rsplit('=', 1)[1]),
+                                    int(p_ok.rsplit('=', 1)[1]))
+            # New-only aggregate lines (A1 mode) must be absent from the
+            # parent output — they are additions, not behavior changes.
+            for line in new_lines:
+                if line.startswith('row_a1 ') or \
+                        line.startswith('a1_grammar_suite:'):
+                    self.assertNotIn(line, parent_lines)
 
 
 class CliEnforcementTest(unittest.TestCase):

@@ -2,20 +2,24 @@
 """od-perf seat: pre-GPU CPU no-UB gate for the role-row runtime fallback.
 
 Implements od-review-2 (2026-12-22) design ruling condition 6 plus the
-od-role-a1 mode-aware extension: before ANY GPU submit for the role-row
-recovery arm, port the exact device detect+fallback path (ASan/UBSan harness
-pattern, tools/role_row_fallback_cpu_test.cpp) on BOTH pinned one-row
-splits' ACTUAL token sequences from the recovery private dir, proving no UB
-and — mode-aware — that
+od-role-a1 mode-aware extension (v2; addresses od-review-4 ff6f156 ISSUES
+1-3): before ANY GPU submit for the role-row recovery arm, port the exact
+device detect+fallback path (ASan/UBSan harness pattern,
+tools/role_row_fallback_cpu_test.cpp) on BOTH pinned one-row splits' ACTUAL
+token sequences from the recovery private dir, proving no UB and —
+mode-aware — that
   - canonical a1_mode=0 still observes pool_ok=0 on the actual rows with the
     pool_ok=0-only hard enforcement unchanged, and
-  - a1_mode=1 observes the complete A1 post-SEP grammar (pool_ok=1) on the
-    actual rows, which the mode-aware enforcement ALLOWS (pooled readout),
-    while every A1 fail class keeps pool_ok=0 with the fail-closed [DECIDE]
-    fallback (safe behavior proven on programmatic rows).
-Also proves condition 5's flag-OFF vs flag-ON identity on the same control
-rows (overt split) at the detect+fallback-path level (canonical and A1
-ports), and cross-checks the C++ ports against the independent Python ports
+  - a1_mode=1 copies/checks pool_ok, found, and the [DECIDE] position for
+    EVERY row/batch: the complete A1 post-SEP grammar (pool_ok=1) on the
+    actual rows is ALLOWED (pooled readout, position-independent), while
+    every A1 fail class keeps pool_ok=0 and a fallback row is allowed ONLY
+    with an unambiguous final [DECIDE] (found=1 at valid_len-1) — early or
+    missing [DECIDE] hard-exits fail-closed (programmatic suite incl. the
+    reviewer's early-plus-final-D counterexample).
+Also proves port flag-independence on the same control rows (overt split;
+parent-vs-commit default-off A/B lives in the Python ParentAbTest), and
+cross-checks the C++ ports against the independent Python ports
 (odperf_diagnose.simulate_pool_ok / simulate_a1_pool_ok).
 
 Fail-closed: any hash mismatch, sanitizer-unavailable build, harness
@@ -222,23 +226,28 @@ def main() -> int:
                            run.stdout)
         a1_suite = re.search(
             r'a1_grammar_suite: complete_pool_ok=(\d+) fail_class_rows=(\d+) '
-            r'all_fail_pool_ok_zero=(\d+) a1_mode1_enforcement=(\w+) '
-            r'fallback_readout_safe=(\d+) '
+            r'fallback_final_D_allowed=(\d+) fallback_hard_exit=(\d+) '
+            r'host_rejected_k=(\d+) '
             r'canonical_enforcement_on_pooled=(\w+)', run.stdout)
         controls_line = re.search(
             r'controls=(\d+) off_on_identity=(\S+) pool_ok_all_zero=(\d+)',
             run.stdout)
         if not pooled or not controls_line or not a1_suite:
             return blocked('harness aggregate lines missing')
-        # Mode-aware A1 suite gate (od-role-a1): the complete grammar pools,
-        # every fail class stays pool_ok=0, a1_mode=1 enforcement allows all
-        # pool states (pooled readout / fail-closed fallback), and canonical
-        # a1_mode=0 still fires on a pooled row.
-        if (int(a1_suite.group(1)) != 1 or int(a1_suite.group(3)) != 1
-                or a1_suite.group(4) != 'allow_all'
-                or a1_suite.group(6) != 'fires'
-                or int(a1_suite.group(2)) < 7
-                or int(a1_suite.group(5)) < 6):
+        # Mode-aware A1 suite gate (od-role-a1 v2; od-review-4 ff6f156
+        # ISSUES 1-2): the complete grammar pools; every fail class stays
+        # pool_ok=0; fallback rows are allowed ONLY with an unambiguous
+        # final [DECIDE] (>=5 allowed cases) while early/missing [DECIDE]
+        # rows hard-exit fail-closed (>=2 hard-exit cases, incl. the
+        # reviewer's early-plus-final-D counterexample) and out-of-range K is
+        # rejected at validate_inputs (>=1); canonical a1_mode=0 still fires
+        # on a pooled row.
+        if (int(a1_suite.group(1)) != 1
+                or int(a1_suite.group(2)) < 8
+                or int(a1_suite.group(3)) < 5
+                or int(a1_suite.group(4)) < 2
+                or int(a1_suite.group(5)) < 1
+                or a1_suite.group(6) != 'fires'):
             return blocked('A1 grammar suite aggregate mismatch')
 
         # --- 5. independent Python port cross-check on the same binaries ---
@@ -317,21 +326,32 @@ def main() -> int:
         report['mode_aware_enforcement'] = {
             'canonical_a1_mode_0': 'pool_ok=0-only hard exit unchanged '
                                    '(actual rows pool_ok=0, enforcement pass)',
-            'a1_mode_1': 'complete-A1-grammar pooled readout allowed '
-                         '(actual rows pool_ok=1, enforcement allow); '
-                         'pool_ok=0 keeps the fail-closed [DECIDE] fallback',
+            'a1_mode_1': 'per-row copy/check of pool_ok, found, and decide '
+                         'position for EVERY row/batch; complete-A1-grammar '
+                         'pooled readout allowed (actual rows pool_ok=1, '
+                         'enforcement allow, position-independent); a '
+                         'pool_ok=0 fallback row is allowed ONLY with an '
+                         'unambiguous final [DECIDE] (found=1 at '
+                         'valid_len-1) — early or missing [DECIDE] '
+                         'hard-exits fail-closed (od-review-4 ff6f156 '
+                         'ISSUES 1-2)',
             'a1_grammar_suite': {
                 'complete_pool_ok': int(a1_suite.group(1)),
                 'fail_class_rows': int(a1_suite.group(2)),
-                'all_fail_pool_ok_zero': bool(int(a1_suite.group(3))),
-                'a1_mode1_enforcement': a1_suite.group(4),
-                'fallback_readout_safe': int(a1_suite.group(5)),
+                'fallback_final_D_allowed': int(a1_suite.group(3)),
+                'fallback_hard_exit': int(a1_suite.group(4)),
+                'host_rejected_k': int(a1_suite.group(5)),
                 'canonical_enforcement_on_pooled': a1_suite.group(6),
             },
         }
         report['controls'] = {
             'count': control_count,
-            'off_vs_on_identity': 'bit-identical',
+            'off_on_identity': 'bit-identical',
+            'identity_scope': 'port flag-independence only (ports take no '
+                              'flag parameter); parent-vs-commit default-off '
+                              'A/B is proven by ParentAbTest in '
+                              'evals/od-perf/test_role_row_fallback.py '
+                              '(od-review-4 ff6f156 ISSUE 3)',
             'pool_ok_all_zero': True,
             'python_sim_pool_ok_all_zero': True,
         }
@@ -354,7 +374,7 @@ def main() -> int:
                           k: v['a1_pool_ok']
                           for k, v in report['role_rows'].items()},
                       'controls_off_on_identity':
-                          report['controls']['off_vs_on_identity']},
+                          report['controls']['off_on_identity']},
                      sort_keys=True))
     return 0
 

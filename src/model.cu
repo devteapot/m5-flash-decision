@@ -2687,32 +2687,42 @@ public:
         forward(tokens, lens, ks, nullptr, B, T, false);
         int k_max = config.k_max;
         // Mode-aware per-row pool_ok enforcement under the opt-in
-        // (od-role-a1, extends od-review-2 ruling condition 4):
-        // - canonical a1_pool=0 (incumbent): pool_ok is copied and checked
-        //   for EVERY row of EVERY batch; a bypassed row that the canonical
-        //   device grammar nevertheless pools (pool_ok=1) yields an
-        //   ill-defined pooled readout and hard-exits the run.
-        // - a1_pool=1: the device pool_ok is determined by the complete A1
-        //   post-SEP grammar (second SEP present, final [DECIDE], non-empty
-        //   verbatim spans, span count == K, no trailing tokens before
-        //   [DECIDE], count within k_max/kOptionPoolMaxK) together with the
-        //   host-side K/role-image guards in validate_inputs — and is
-        //   independent of the pre-SEP header the span guard bypasses.
-        //   pool_ok=1 therefore certifies a well-defined pooled readout and
-        //   is allowed; pool_ok=0 keeps the designed fail-closed per-row
-        //   [DECIDE] fallback (unchanged from the incumbent opt-in).
-        const bool enforce_pool_ok_zero =
-            config.role_row_fallback != 0 && config.a1_pool == 0;
-        std::vector<int32_t> h_found(B), h_pool_ok;
+        // (od-role-a1 v2; addresses od-review-4 ff6f156 ISSUES 1-2):
+        // - default-off (opt-in 0): unchanged — pool_ok is copied for the
+        //   first-batch marker only and no host check runs (bit-identical).
+        // - canonical a1_pool=0 (incumbent ruling condition 4): pool_ok is
+        //   copied and checked for EVERY row of EVERY batch; a bypassed row
+        //   that the canonical device grammar nevertheless pools (pool_ok=1)
+        //   hard-exits the run. Unchanged.
+        // - a1_pool=1 (new mode): pool_ok, found, and the [DECIDE] position
+        //   are copied and checked for EVERY row of EVERY batch (not just
+        //   the first report). pool_ok=1 (complete post-SEP A1 grammar plus
+        //   all host K/verbatim-span/role-image guards) takes the pooled
+        //   readout, which is independent of the [DECIDE] position. A
+        //   pool_ok=0 fallback row reads h at the FIRST [DECIDE], so it is
+        //   allowed ONLY when that position is unambiguous — found=1 at
+        //   valid_len-1 (the first [DECIDE] is the final valid token); an
+        //   early [DECIDE] or a missing [DECIDE] (last-position fallback)
+        //   hard-exits the run fail-closed.
+        const bool role_row_opt_in = config.role_row_fallback != 0;
+        const bool a1_mode = config.a1_pool != 0;
+        const bool enforce_pool_ok_zero = role_row_opt_in && !a1_mode;
+        std::vector<int32_t> h_found(B), h_pool_ok, h_decide_pos;
         CUDA_CHECK(cudaMemcpyAsync(out_probs, d_probs_head_,
                                    (size_t)B * k_max * sizeof(float),
                                    cudaMemcpyDeviceToHost));
         CUDA_CHECK(cudaMemcpyAsync(h_found.data(), d_found_, B * sizeof(int32_t),
                                    cudaMemcpyDeviceToHost));
-        if (!eval_pool_reported_ || enforce_pool_ok_zero) {
+        if (!eval_pool_reported_ || role_row_opt_in) {
             h_pool_ok.resize(B);
             CUDA_CHECK(cudaMemcpyAsync(h_pool_ok.data(), d_pool_ok_, B * sizeof(int32_t),
                                        cudaMemcpyDeviceToHost));
+            if (role_row_opt_in && a1_mode) {
+                h_decide_pos.resize(B);
+                CUDA_CHECK(cudaMemcpyAsync(h_decide_pos.data(), d_decide_pos_,
+                                           B * sizeof(int32_t),
+                                           cudaMemcpyDeviceToHost));
+            }
         }
         CUDA_CHECK(cudaDeviceSynchronize());  // contract: sync before returning
         if (enforce_pool_ok_zero) {
@@ -2723,6 +2733,23 @@ public:
                                  "example %d reported pool_ok=%d (ill-defined pooled "
                                  "readout on a bypassed row)\n",
                                  kRoleRowFallbackFlag, b, (int)h_pool_ok[b]);
+                    std::exit(1);
+                }
+            }
+        } else if (role_row_opt_in && a1_mode) {
+            for (int b = 0; b < B; b++) {
+                if (h_pool_ok[b] != 0) continue;  // pooled readout: complete A1 grammar
+                // Fallback row: the readout uses h at the FIRST [DECIDE]; allow
+                // it only when that position is the final valid token.
+                if (h_found[b] != 1 || h_decide_pos[b] != lens[b] - 1) {
+                    std::fprintf(stderr,
+                                 "model error: %s a1_pool=1 fallback row requires an "
+                                 "unambiguous final [DECIDE] at valid_len-1; example %d "
+                                 "reported pool_ok=0 found=%d decide_pos=%d valid_len=%d "
+                                 "(early or missing [DECIDE] would read the wrong "
+                                 "position)\n",
+                                 kRoleRowFallbackFlag, b, (int)h_found[b],
+                                 (int)h_decide_pos[b], (int)lens[b]);
                     std::exit(1);
                 }
             }

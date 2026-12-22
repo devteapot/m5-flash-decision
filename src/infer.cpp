@@ -91,9 +91,10 @@ void parse_args(int argc, char** argv, InferArgs& args) {
                 "          recovery splits odrec_rg_a/odrec_rg_b only; skips just the host\n"
                 "          span-guard header exit; canonical mode hard-requires device\n"
                 "          pool_ok=0 per row, --a1-pool mode allows the A1-grammar pooled\n"
-                "          readout (pool_ok=1) and keeps the fail-closed [DECIDE]\n"
-                "          fallback (pool_ok=0); any other split or a multi-row split\n"
-                "          exits 1\n"
+                "          readout (pool_ok=1) and allows a fallback row (pool_ok=0) only\n"
+                "          with an unambiguous final [DECIDE] at valid_len-1 (early or\n"
+                "          missing [DECIDE] exits 1); any other split or a multi-row\n"
+                "          split exits 1\n"
                 "          canonical arch --d-model 128 --n-heads 4 --n-layers 4 --d-ff 512\n");
             std::exit(0);
         }

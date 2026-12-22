@@ -48,11 +48,15 @@ struct ModelConfig {
     // CudaModel::validate_inputs skips ONLY the validate_sequence_spans
     // malformed-header exit for allowlisted one-row recovery splits
     // (role_row_split), letting the device detect+fallback path handle the
-    // row. eval_probs enforcement is mode-aware (od-role-a1): canonical
+    // row. eval_probs enforcement is mode-aware (od-role-a1 v2): canonical
     // a1_pool=0 hard-requires pool_ok=0 per row else exit(1) (incumbent
-    // ruling condition 4); a1_pool=1 allows the A1-grammar pooled readout
-    // (pool_ok=1, complete post-SEP grammar + all host guards) and keeps
-    // the fail-closed per-row [DECIDE] fallback (pool_ok=0).
+    // ruling condition 4); a1_pool=1 copies/checks pool_ok, found, and the
+    // [DECIDE] position for EVERY row/batch, allows the A1-grammar pooled
+    // readout (pool_ok=1, complete post-SEP grammar + all host guards,
+    // position-independent), and allows a pool_ok=0 fallback row ONLY when
+    // its [DECIDE] readout position is unambiguous (found=1 at valid_len-1);
+    // an early or missing [DECIDE] hard-exits fail-closed (od-review-4
+    // ff6f156 ISSUE 1).
     // Default 0 preserves bit-identical incumbent behavior. Runtime-only:
     // deliberately NOT part of checkpoint_context_from_config (same pattern
     // as the O1 a1_pool flag), so incumbent checkpoints load identically.
