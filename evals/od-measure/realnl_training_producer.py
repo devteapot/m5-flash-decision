@@ -522,8 +522,43 @@ def plan_training_set(rows, od_rows, *, source_sha256,
     if not members:
         raise ProducerBlocked("no_feasible_eligible_rows")
 
-    split = assign_splits(details, members, source_sha256,
-                         tol_pp=split_tol_pp, max_salts=max_salts)
+    # Feasible-component statistics over MEMBERS (the actual split units),
+    # computed and recorded BEFORE any binary is written so the salt
+    # feasibility proof is auditable on the real component distribution.
+    # Expected percentages assume independent per-root hashing
+    # (P(train)=0.8, P(val)=P(test)=0.1) with the largest root forced to
+    # train: E[train] = 0.8n + 0.2g, E[val] = E[test] = 0.1(n - g).
+    union_find = details["union_find"]
+    root_member_counts = Counter(union_find.find(i) for i in members)
+    member_sizes = sorted(root_member_counts.values(), reverse=True)
+    n_members = len(members)
+    largest_pct = member_sizes[0] / n_members * 100.0
+    component_stats = {
+        "members": n_members,
+        "component_count": len(member_sizes),
+        "largest_component_rows": member_sizes[0],
+        "largest_component_pct": round(largest_pct, 3),
+        "top_component_sizes": member_sizes[:5],
+        "component_size_sum_squares": sum(s * s for s in member_sizes),
+        "expected_train_pct_if_largest_to_train": round(80.0 + 0.2 * largest_pct, 3),
+        "expected_val_pct_if_largest_to_train": round(10.0 - 0.1 * largest_pct, 3),
+        "train_band_pct": [round(80.0 - split_tol_pp, 3), round(80.0 + split_tol_pp, 3)],
+        "val_test_band_pct": [round(10.0 - split_tol_pp, 3), round(10.0 + split_tol_pp, 3)],
+    }
+    try:
+        split = assign_splits(details, members, source_sha256,
+                              tol_pp=split_tol_pp, max_salts=max_salts)
+    except ProducerBlocked as blocked:
+        if blocked.reason == "no_split_salt_within_tolerance":
+            # The salt search over the ACTUAL member components is the
+            # feasibility proof; on failure, publish the component
+            # distribution that made it infeasible (aggregate counts only).
+            raise ProducerBlocked(
+                blocked.reason,
+                **{**blocked.details,
+                   "searched_salts": max_salts + 1,
+                   "component_stats": component_stats})
+        raise
     split_of = split["split_of"]
     deduped_rows = [entry["row"] for entry in deduped]
     leaks, informational = verify_split_leaks(details, members, split_of, deduped_rows)
@@ -543,6 +578,7 @@ def plan_training_set(rows, od_rows, *, source_sha256,
         "split": split,
         "leaks": leaks,
         "informational": informational,
+        "component_stats": component_stats,
         "invalid_reasons": dict(invalid_reasons),
         "duplicates_removed": duplicates_removed,
         "feasibility_reasons": dict(feasibility_reasons),
@@ -788,8 +824,18 @@ def produce_training_set(rows, od_rows, *, source_sha256, out_dir,
         "max_salts": plan["max_salts"],
         "members": n,
         "components": len(roots),
-        "largest_component_rows": max(
+        "largest_root_rows_including_excluded": max(
             len(details["components"][root]) for root in roots),
+        "component_stats": plan["component_stats"],
+        "salt_feasibility_proof": {
+            "stage": "plan (before any binary is written)",
+            "method": ("deterministic salt search 0..max_salts over the actual "
+                       "member component distribution; first salt within "
+                       "tolerance wins; none -> BLOCKED with component_stats"),
+            "searched_salts": plan["max_salts"] + 1,
+            "salt_used": split["salt"],
+            "ratios_within_tolerance": True,
+        },
         "split_rows": split["counts"],
         "split_components": dict(Counter(split["assignment"][root] for root in roots)),
         "split_row_ratios_pct": {

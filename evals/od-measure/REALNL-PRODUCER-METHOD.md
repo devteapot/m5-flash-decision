@@ -41,6 +41,15 @@ raw/converted data commits. `training_authorized` remains `false`.
    group IDs and every nongeneric exact/group/template/option-set/shingle/
    stream-shingle channel verified zero cross-split; generic option-set
    crossings are informational only; any leak → BLOCKED.
+   **Feasibility proof (pre-binaries)**: the plan stage computes member
+   component statistics (count, largest rows/pct, top-5 sizes, Σs², and
+   E[train]/E[val] if the largest root goes to train under independent
+   per-root hashing) and runs the deterministic salt search over the ACTUAL
+   member component distribution before any binary is written. The manifest
+   records `component_stats` + `salt_feasibility_proof`; a no-salt BLOCKED
+   carries the same aggregates in `blocking_details`. The eligible-mask path
+   (direct `_audit_details`) is used — `plan_external_split` is never called
+   (it refuses REVIEW_REQUIRED audits; proven by test).
 5. **Train-only vocab + strict binaries**: base = specials + option-role
    tokens; deterministic `format.expand_vocab` from TRAIN items only (default
    target 16,384; tests use smaller valid targets). No OD-derived vocab, no
@@ -66,7 +75,26 @@ raw/converted data commits. `training_authorized` remains `false`.
 
 ## Verified at commit time
 
-- `python3 -m unittest discover -s evals/od-measure -p 'test_*.py'`: 157 ran, OK
-  (85 base + 72 new producer tests).
+- `python3 -m unittest discover -s evals/od-measure -p 'test_*.py'`: 161 ran, OK
+  (85 base + 76 new producer tests).
 - `python3 -m unittest discover -s evals/od-adapter -p 'test_*.py'`: 109 ran,
   OK (8 cache skips) — matches base evidence, no regressions.
+
+## Baseline-shape finding (lead facts: biggest=27085, quarantined=2117,
+## insufficient=54, blocking=0)
+
+With biggest component 27,085 of ~71,481 deduped rows, if the giant is mostly
+feasible+eligible it is ~46% of the ~59k estimated members
+(eligible 69,364 ∩ feasible ~61,121). Under independent per-root hashing
+(P(train)=0.8), E[train] = 80% + 0.2×46% ≈ 89% > the 82% band edge and
+E[val] = E[test] ≈ 5.4% < the 8% band edge, so the brief's whole-root salt
+rule cannot satisfy 80/10/10 ±2pp unless the giant component is mostly
+infeasible/quarantined or the remaining components are few and large.
+Synthetic replication (giant = 46% of 100 members) deterministically BLOCKs
+`no_split_salt_within_tolerance` with the component stats attached; a 6%
+giant finds a salt (ratios 81/9/10). The producer therefore proves feasibility
+on the actual distribution pre-binaries and fails cleanly with proof
+artifacts; whether the real run passes depends on the giant's feasible
+fraction, which only the lead run can measure. Output is written only into
+the seat-private ignored `wt/realnl-producer/data/` (symlink-isolation
+guarded by test).

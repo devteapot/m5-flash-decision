@@ -138,6 +138,17 @@ def make_small_dataset(od_count=8):
     return make_pass_dataset(n_components=10, rows_per_component=2, od_count=od_count)
 
 
+def make_giant_dataset(n, g, od_count=8):
+    """n rows; the first g share one group_id (a single giant component), the
+    rest are singletons. Replicates the lead baseline split shape
+    (biggest component = 27085 of ~59k estimated members, i.e. ~46%)."""
+    rows = []
+    for i in range(n):
+        gid = "gqzxgiant" if i < g else None
+        rows.append(make_ext_row(i, gid=gid, state_words=20 + i))
+    return rows, [make_od_row(500 + k) for k in range(od_count)]
+
+
 def read_bins(out_dir, split, max_seq_len=1024):
     out = Path(out_dir)
     n = (out / ("%s_len.bin" % split)).stat().st_size // 4
@@ -779,6 +790,87 @@ class SplitTests(ProducerTestCase):
         self.assertEqual(h1, h2)
 
 
+class SplitFeasibilityProofTests(ProducerTestCase):
+    """Pre-binary salt feasibility proof on the actual component distribution
+    (lead baseline: biggest component 27085, quarantined 2117, insufficient 54,
+    blocking OD matches 0). Quarantined rows never enter the split math, so
+    the split-critical shape is the member component size distribution."""
+
+    def test_giant_component_baseline_shape_blocks_cleanly(self):
+        # Giant = 46% of members, replicating biggest=27085 of ~59k members.
+        # E[train] = 80 + 0.2*46 = 89.2% > 82% band edge, and E[val] = 5.4% <
+        # 8% band edge, so no whole-root salt can satisfy 80/10/10 +/-2pp.
+        rows, od_rows = make_giant_dataset(100, 46)
+        manifest = self.produce(rows, od_rows)
+        self.assertEqual(manifest["status"], "BLOCKED")
+        self.assertIn("no_split_salt_within_tolerance", manifest["blocking_reasons"])
+        details = manifest["blocking_details"]
+        self.assertEqual(details["searched_salts"], 101)
+        stats = details["component_stats"]
+        self.assertEqual(stats["members"], 100)
+        self.assertEqual(stats["largest_component_rows"], 46)
+        self.assertEqual(stats["largest_component_pct"], 46.0)
+        self.assertEqual(stats["component_count"], 55)
+        self.assertEqual(stats["expected_train_pct_if_largest_to_train"], 89.2)
+        self.assertGreater(stats["expected_train_pct_if_largest_to_train"],
+                           stats["train_band_pct"][1])
+        self.assertLess(stats["expected_val_pct_if_largest_to_train"],
+                        stats["val_test_band_pct"][0])
+        self.assertFalse(self.out_dir().exists())
+        leftovers = [p for p in self.tmp.iterdir() if p.name.startswith(".realnl-staging-")]
+        self.assertEqual(leftovers, [])
+
+    def test_moderate_giant_salt_proof_succeeds_before_binaries(self):
+        # Giant = 6% of members: E[train] = 81.2% inside the band, so the
+        # deterministic salt search finds a feasible salt in the plan stage.
+        rows, od_rows = make_giant_dataset(100, 6)
+        manifest = self.produce(rows, od_rows)
+        self.assertEqual(manifest["status"], "PASS")
+        split = manifest["split"]
+        proof = split["salt_feasibility_proof"]
+        self.assertIn("before any binary", proof["stage"])
+        self.assertEqual(proof["searched_salts"], 101)
+        self.assertTrue(proof["ratios_within_tolerance"])
+        self.assertEqual(proof["salt_used"], split["salt_used"])
+        self.assertGreaterEqual(proof["salt_used"], 0)
+        self.assertLessEqual(proof["salt_used"], 100)
+        stats = split["component_stats"]
+        self.assertEqual(stats["members"], 100)
+        self.assertEqual(stats["largest_component_rows"], 6)
+        self.assertEqual(stats["largest_component_pct"], 6.0)
+        self.assertLessEqual(stats["expected_train_pct_if_largest_to_train"],
+                             stats["train_band_pct"][1])
+        for s, target in (("train", 80.0), ("val", 10.0), ("test", 10.0)):
+            self.assertLessEqual(abs(split["split_row_ratios_pct"][s] - target), 2.0)
+        # Binaries exist only because the plan-stage proof succeeded.
+        self.assertTrue((self.out_dir() / "train_tokens.bin").exists())
+
+    def test_component_stats_reported_on_normal_run(self):
+        rows, od_rows = make_pass_dataset()
+        manifest = self.produce(rows, od_rows)
+        stats = manifest["split"]["component_stats"]
+        self.assertEqual(stats["members"], 60)
+        self.assertEqual(stats["component_count"], 10)
+        self.assertEqual(stats["largest_component_rows"], 6)
+        self.assertEqual(stats["largest_component_pct"], 10.0)
+        self.assertEqual(len(stats["top_component_sizes"]), 5)
+        self.assertEqual(stats["component_size_sum_squares"], 10 * 36)
+        self.assertIn("salt_feasibility_proof", manifest["split"])
+
+    def test_eligible_mask_path_never_calls_plan_external_split(self):
+        # plan_external_split refuses REVIEW_REQUIRED audits; the brief's
+        # eligible-mask path (direct _audit_details) must be used instead.
+        rows, od_rows = make_pass_dataset()
+        short = make_ext_row(950, state_words=1, instr_words=1, desc_words=1)
+        rows.append(short)  # insufficient evidence -> audit REVIEW_REQUIRED
+        with mock.patch.object(prod.external, "plan_external_split",
+                               side_effect=AssertionError("must not be called")):
+            manifest = self.produce(rows, od_rows)
+        self.assertEqual(manifest["status"], "ISSUES")
+        self.assertEqual(manifest["disjointness_audit"]["status"], "REVIEW_REQUIRED")
+        self.assertTrue(self.out_dir().exists())
+
+
 # ---------------------------------------------------------------------------
 # Train-only vocab (brief item 5)
 # ---------------------------------------------------------------------------
@@ -960,7 +1052,12 @@ class AtomicityTests(ProducerTestCase):
 
     def test_ignored_output_dir_accepted(self):
         rows, od_rows = make_small_dataset()
-        out = WT_ROOT / "data" / ("test-realnl-%d" % os.getpid())
+        data_dir = WT_ROOT / "data"
+        # Isolation guard: output goes only into the private data/ directory,
+        # never through a symlink into shared storage.
+        self.assertFalse(data_dir.is_symlink(),
+                         "data/ must be a private directory, not a symlink")
+        out = data_dir / ("test-realnl-%d" % os.getpid())
         self.addCleanup(shutil.rmtree, out, True)
         manifest = self.produce(rows, od_rows, out_dir=out, require_ignored=True)
         self.assertEqual(manifest["status"], "PASS")
