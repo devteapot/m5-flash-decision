@@ -409,20 +409,16 @@ int main(int argc, char** argv) {
                     args.seq_len, meta.max_seq_len);
 
     // --- Create model ---
-    ModelConfig cfg;
-    cfg.vocab_size = meta.vocab_size;
+    ModelConfig cfg = model_config_from_meta(meta);
     cfg.d_model = args.d_model;
     cfg.n_heads = args.n_heads;
     cfg.n_layers = args.n_layers;
     cfg.d_ff = args.d_ff;
-    cfg.max_seq_len = meta.max_seq_len;
-    cfg.k_max = meta.k_max;
-    cfg.pad_id = meta.pad_id;
-    cfg.decide_id = meta.decide_id;
     cfg.brier_aux = args.brier_aux;
 
     Model* model = create_model();
     model->init(cfg, args.seed);
+    std::printf("role_image_sha256: %s\n", cfg.option_roles.role_image_sha256.c_str());
     std::printf("model: d_model=%d n_heads=%d n_layers=%d d_ff=%d k_max=%d "
                 "params=%d (%.2fM) device=%s brier_aux=%.4f\n",
                 cfg.d_model, cfg.n_heads, cfg.n_layers, cfg.d_ff, cfg.k_max,

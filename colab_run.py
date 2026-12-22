@@ -44,6 +44,7 @@ FILE_PATHS = [
     "CMakeLists.txt",
     "prepare.py",
     "src/common.h",
+    "src/option_roles.h",
     "src/model.h",
     "src/model.cu",
     "src/train.cpp",

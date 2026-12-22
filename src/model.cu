@@ -9,9 +9,16 @@
 //   - alternating attention: layer l uses FULL attention iff l % 3 == 2 (the
 //     3rd, 6th, 9th, ... layer, 1-indexed); all other layers use sliding-window
 //     attention with |t1 - t2| <= SLIDING_WINDOW (128)
-//   - final RMSNorm, then readout head: hidden state at the [DECIDE] position
-//     -> linear [d, k_max] -> logits beyond the example's K masked out ->
-//     softmax over K. Loss = mean soft-target CE + brier_aux * mean Brier.
+//   - final RMSNorm, then readout (loop14 gem-choice combo = Gem1 link x Gem2
+//     pooled statistics): option lines are detected and their value-token
+//     hidden states mean-pooled per option (option_pool_kernel); pooled
+//     examples score each option o_k with TWO shared [d] maps -> mu_k / tau_k
+//     -> P(k best) by fixed-grid log-space Simpson quadrature (G=256) of the
+//     Thurstone Case-V integral with truncated-normal f/F on [0,1] (the same
+//     aggregation prepare.py uses for its stored targets); logP_k goes through
+//     the masked softmax over K. Examples whose detected line count != ks[b]
+//     fall back to the incumbent [DECIDE] -> linear [d, k_max] -> softmax
+//     readout. Loss = mean soft-target CE + brier_aux * mean Brier.
 //
 // DETERMINISM (spec section 2/4): every accumulation in every kernel is a
 // fixed-order reduction — NO atomicAdd anywhere. Parameter gradients are
@@ -46,6 +53,10 @@
 #include <vector>
 #include <string>
 #include <algorithm>
+#include <memory>
+
+static_assert(sizeof(int32_t) == sizeof(int),
+              "OptionRoleView requires 32-bit int-compatible role IDs");
 
 #define CUDA_CHECK(call) do { \
     cudaError_t err = (call); \
@@ -73,6 +84,29 @@ static constexpr int DW_ROWS_PER_BLOCK = 8;  // rmsnorm dw stage-1 rows/block
 static int layer_window(int l) {
     return (l % 3 == 2) ? -1 : SLIDING_WINDOW;
 }
+
+// ---------------------------------------------------------------------------
+// Gem-choice #2 (loop13 experiment A) + loop14 combo (Gem1 link x Gem2 pool):
+// attribute-wise sufficient-statistic readout with probit quadrature
+// aggregation. The generator's Bayes posterior depends on an option's
+// observations only through their MEAN (plus the printed sigma and A), yet the
+// monolithic [DECIDE] readout must learn to locate and average up to ~96
+// scattered value tokens. This code mean-pools each option line's value-token
+// hidden states (option_pool_kernel) into o_k and scores every option with
+// SHARED [d] maps (RUM "same utility function per alternative" bias):
+//   mu_k = w_mu . o_k,  tau_k = TAU_FLOOR + softplus(w_tau . o_k),
+// then aggregates P(k best) by probit quadrature of the Case-V integral —
+// mirroring the generator's own posterior form (z_k|x ~ TN(mu_k, tau^2; [0,1])).
+// Any example whose detected line count does not match ks[b] falls back to the
+// incumbent [DECIDE] -> W_head softmax readout (pure safety:
+// tools/verify_gemA_detection.py confirms the detector matches K on all 60,000
+// train/val/cal examples).
+//
+// Gem4 roles come from the validated MetaInfo -> ModelConfig option_roles
+// contract. OptionRoleView keeps the numeric value mask and every header role
+// table separate. Numeric masking is evaluated only inside value spans;
+// option keyword -> canonical option number -> colon is evaluated only at
+// header positions. Cross-table ID overlap is valid (notably V=162/V=180).
 
 // ---------------------------------------------------------------------------
 // CUDA kernels — forward pass
@@ -177,28 +211,61 @@ __global__ void rope_kernel(float* q, float* k, int B, int T, int H, int dh,
     k[base + 1] = k0 * s + k1 * c;
 }
 
-// Attention scores: scores[bh,t1,t2] = q·k * (1/sqrt(dh)) if the position pair
-// is valid, else -inf. BIDIRECTIONAL: valid = t1 < len && t2 < len &&
-// (window < 0 || |t1-t2| <= window). window = -1 for full-attention layers.
+// Attention scores: scores[bh,t1,t2] = scale * sum_i q[b,t1,h,i] * k[b,t2,h,i],
+// with -INFINITY at masked pairs. BIDIRECTIONAL: valid = t1 < len && t2 < len
+// && (window < 0 || |t1-t2| <= window). window = -1 for full-attention layers.
+//
+// P8: tiled shared-memory version, same treatment as P7 attn_dprobs. The
+// original thread-per-(t1,t2) layout varies t2 fastest across lanes, so the
+// k load strides d floats between adjacent lanes (32 separate 32-byte
+// sectors per warp instruction for 128 bytes of useful data). This version
+// computes 16x16 (t1,t2) tiles per block, loading the q/k tiles through
+// shared memory padded to dh+1 floats (bank-conflict free) with fully
+// coalesced global reads. Each thread keeps its own dot product over
+// i = 0..dh-1 in the original order plus the original mask and scale
+// expressions, so results are bit-identical.
+// block: (16, 16). grid: (ceil(T/16), ceil(T/16), B*H).
+// Dynamic shared memory: 2 * 16 * (dh+1) floats.
 __global__ void attn_scores_kernel(const float* q, const float* k, float* scores,
                                    const int32_t* lens, int B, int T, int H, int dh,
                                    int window) {
-    int t2 = blockIdx.x * blockDim.x + threadIdx.x;
-    int t1 = blockIdx.y * blockDim.y + threadIdx.y;
+    extern __shared__ float smem[];
+    const int stride = dh + 1;
+    float* q_s = smem;               // [16][stride] q tile, rows are t1
+    float* k_s = smem + 16 * stride; // [16][stride] k tile, rows are t2
+    int t1_base = blockIdx.y * 16;
+    int t2_base = blockIdx.x * 16;
     int bh = blockIdx.z;  // b * H + h
-    if (t1 >= T || t2 >= T) return;
     int b = bh / H;
     int h = bh % H;
     int d = H * dh;
-    int len = lens[b];
+    int r = threadIdx.y;  // t1 offset within tile
+    int c = threadIdx.x;  // t2 offset within tile
+
+    int tid = threadIdx.y * blockDim.x + threadIdx.x;
+    int tile_elems = 16 * dh;
+    for (int idx = tid; idx < tile_elems; idx += 256) {
+        int rr = idx / dh;
+        int ii = idx % dh;
+        q_s[rr * stride + ii] = (t1_base + rr < T)
+            ? q[(b * T + t1_base + rr) * d + h * dh + ii] : 0.0f;
+        k_s[rr * stride + ii] = (t2_base + rr < T)
+            ? k[(b * T + t2_base + rr) * d + h * dh + ii] : 0.0f;
+    }
+    __syncthreads();
+
+    int t1 = t1_base + r;
+    int t2 = t2_base + c;
+    if (t1 >= T || t2 >= T) return;
     float* s = &scores[bh * T * T];
+    int len = lens[b];
     if (t1 >= len || t2 >= len || (window >= 0 && abs(t1 - t2) > window)) {
         s[t1 * T + t2] = -INFINITY;
         return;
     }
     float sum = 0.0f;
     for (int i = 0; i < dh; i++) {
-        sum += q[(b * T + t1) * d + h * dh + i] * k[(b * T + t2) * d + h * dh + i];
+        sum += q_s[r * stride + i] * k_s[c * stride + i];
     }
     float scale = 1.0f / sqrtf((float)dh);
     s[t1 * T + t2] = sum * scale;
@@ -273,20 +340,205 @@ __global__ void add_kernel(const float* a, const float* b, float* y, int n) {
     y[i] = a[i] + b[i];
 }
 
+// ---------------------------------------------------------------------------
+// Probit (Thurstone Case-V) quadrature aggregation on pooled option vectors —
+// loop14 gem-choice combo (Gem 1 link x Gem 2 pooled sufficient statistics).
+//
+// For pooled examples (pool_ok[b]) the readout replaces loop13-A's softmax
+// link with the probit link matched to the generator's Gaussian noise family.
+// Each option's mean-pooled value-token vector o_k feeds TWO shared [d] maps
+// (RUM weight sharing across options):
+//   mu_k  = sum_i o_k[i] * w_mu[i]
+//   raw_k = sum_i o_k[i] * w_tau[i];  tau_k = TAU_FLOOR + softplus(raw_k)
+// and P(k best) is computed by fixed-grid log-space Simpson quadrature (G=256)
+// of the Case-V integral  P(k) = ∫ f_k(z) * prod_{j!=k} F_j(z) dz  on [0,1]
+// with truncated-normal f/F — the same aggregation prepare.py uses for its
+// stored targets (z_k|x ~ TN(mu_k, tau^2; [0,1])). logP_k is written into the
+// logits buffer and the existing masked-softmax/CE/Brier epilogue is
+// unchanged, so dlogits holds d(loss)/d(logP_k). Fallback examples (pool_ok=0)
+// keep the incumbent [DECIDE] -> W_head softmax readout untouched.
+//
+// The device math below is ported verbatim from the CPU-validated gem-choice#1
+// probit head (commit 5c181e4): G=256 float32 log-space quadrature fed the
+// TRUE mu/tau reproduces the stored G=4096 float64 targets to KL ~5e-10 nats,
+// and the analytic backward matches central finite differences to ~5e-8
+// relative. Everything is log-space; log F_j(z) = log(Phi(az)-Phi(a0)) - logZ_j
+// with tail-stable probit_logPhiDiff (upper tail mirrored to the lower tail;
+// 5-term asymptotic log-Phi below x = -12). DETERMINISM: no atomicAdd;
+// fixed-order loops, single writer per output element; every multiply-add pair
+// in the shared device functions uses explicit _rn intrinsics, which pin the
+// instruction sequence under the build's --use_fast_math (FMA contraction), so
+// the backward kernel's recomputation is bit-identical to the forward.
+// ---------------------------------------------------------------------------
+
+static constexpr int PROBIT_G = 256;               // Simpson intervals on [0,1]
+static constexpr float PROBIT_TAU_FLOOR = 0.02f;   // tau floor (prepare.py guard)
+static constexpr float PROBIT_LOG_SQRT_2PI = 0.91893853f;   // 0.5*log(2*pi)
+static constexpr float PROBIT_INV_SQRT2 = 0.70710678f;       // 1/sqrt(2)
+static constexpr float PROBIT_LOGW_BASE = -6.6437898f;       // log(1/(3*G))
+static constexpr float PROBIT_LOG2 = 0.69314718f;            // log(2)
+static constexpr float PROBIT_LOG4 = 1.3862944f;             // log(4)
+
+// Stable log Phi(x). Direct erfcf for x >= -12 (result stays in the float32
+// normal range); 5-term asymptotic expansion of log Phi below. All
+// multiply-add pairs use explicit _rn intrinsics (see block comment above).
+__device__ __forceinline__ float probit_logPhi(float x) {
+    if (x >= -12.0f) {
+        float t = -x * PROBIT_INV_SQRT2;
+        float v = 0.5f * erfcf(t);
+        return logf(v);
+    }
+    float x2 = __fmul_rn(x, x);
+    float inv2 = 1.0f / x2;
+    float i2 = __fmul_rn(inv2, inv2);
+    float i3 = __fmul_rn(i2, inv2);
+    float i4 = __fmul_rn(i2, i2);
+    float corr = __fsub_rn(1.0f, inv2);
+    corr = __fmaf_rn(3.0f, i2, corr);
+    corr = __fmaf_rn(-15.0f, i3, corr);
+    corr = __fmaf_rn(105.0f, i4, corr);
+    float r = __fmul_rn(-0.5f, x2);
+    r = __fsub_rn(r, logf(-x));
+    r = __fsub_rn(r, PROBIT_LOG_SQRT_2PI);
+    r = __fadd_rn(r, logf(corr));
+    return r;
+}
+
+// log(Phi(hi) - Phi(lo)) for hi > lo; -inf when hi <= lo (F = 0). Upper-tail
+// arguments are mirrored to the lower tail via Phi(h)-Phi(l) = Phi(-l)-Phi(-h)
+// so the asymptotic branch only ever sees negative arguments.
+__device__ __forceinline__ float probit_logPhiDiff(float hi, float lo) {
+    if (!(hi > lo)) return -INFINITY;
+    if (lo >= 0.0f) {
+        float t = hi;
+        hi = -lo;
+        lo = -t;
+    }
+    float lhi = probit_logPhi(hi);
+    float llo = probit_logPhi(lo);
+    float d = llo - lhi;
+    float e = expf(d);
+    float m = -e;
+    float l1 = log1pf(m);
+    return lhi + l1;
+}
+
+// log standard-normal pdf.
+__device__ __forceinline__ float probit_logphi(float x) {
+    float x2 = __fmul_rn(x, x);
+    float r = __fmul_rn(-0.5f, x2);
+    r = __fsub_rn(r, PROBIT_LOG_SQRT_2PI);
+    return r;
+}
+
+// softplus(x) = log(1+e^x), stable for all x; derivative is probit_sigmoid.
+__device__ __forceinline__ float probit_softplus(float x) {
+    float a = fabsf(x);
+    float e = expf(-a);
+    float l = log1pf(e);
+    float m = fmaxf(x, 0.0f);
+    return m + l;
+}
+
+__device__ __forceinline__ float probit_sigmoid(float x) {
+    float e = expf(-x);
+    float d = 1.0f + e;
+    return 1.0f / d;
+}
+
+// Per-option head parameters from a pooled option vector o (shared [d] maps):
+//   mu = o . w_mu;  raw = o . w_tau;  tau = TAU_FLOOR + softplus(raw);
+//   a0 = -mu/tau;  a1 = (1-mu)/tau;  logZ = log(Phi(a1)-Phi(a0)).
+// Explicit __fmaf_rn accumulation: identical instructions in every kernel.
+__device__ __forceinline__ void probit_option_params_shared(
+    const float* o, const float* w_mu, const float* w_tau, int d,
+    float* mu, float* raw, float* tau, float* a0, float* a1, float* logZ) {
+    float m = 0.0f;
+    float r = 0.0f;
+    for (int i = 0; i < d; i++) {
+        m = __fmaf_rn(o[i], w_mu[i], m);
+        r = __fmaf_rn(o[i], w_tau[i], r);
+    }
+    float t = probit_softplus(r);
+    t += PROBIT_TAU_FLOOR;
+    float aa0 = (0.0f - m) / t;
+    float aa1 = (1.0f - m) / t;
+    *mu = m;
+    *raw = r;
+    *tau = t;
+    *a0 = aa0;
+    *a1 = aa1;
+    *logZ = probit_logPhiDiff(aa1, aa0);
+}
+
+// logF[j][g] = log truncated-normal CDF of option j at grid point z_g = g/G:
+//   log(Phi((z_g-mu_j)/tau_j) - Phi(-mu_j/tau_j)) - logZ_j.
+__device__ __forceinline__ float probit_logF_entry(
+    const float* s_mu, const float* s_tau, const float* s_a0, const float* s_logZ,
+    int j, int g) {
+    float z = (float)g / (float)PROBIT_G;
+    float az = (z - s_mu[j]) / s_tau[j];
+    float raw = probit_logPhiDiff(az, s_a0[j]);
+    return raw - s_logZ[j];
+}
+
+// Quadrature term for option k at grid point g:
+//   term = log w_g + log f_k(z_g) + sum_{j != k, j < K} logF[j][g]
+// with log f_k(z) = -0.5 u^2 - log(tau_k) - 0.5 log(2pi) - logZ_k,
+// u = (z_g - mu_k)/tau_k, and Simpson log-weights
+// log w_g = log(1/(3G)) + {0 at endpoints, log 4 odd, log 2 even interior}.
+// At g = 0 every logF[j][0] = -inf, so term = -inf for K >= 2 (integrand is
+// exactly 0 at z = 0); for K = 1 the j-loop is empty and term stays finite.
+__device__ __forceinline__ float probit_term(
+    const float* s_logF, const float* s_mu, const float* s_tau, const float* s_logZ,
+    int k, int g, int K) {
+    float z = (float)g / (float)PROBIT_G;
+    float u = (z - s_mu[k]) / s_tau[k];
+    float u2 = __fmul_rn(u, u);
+    float logf_k = __fmul_rn(-0.5f, u2);
+    logf_k = __fsub_rn(logf_k, logf(s_tau[k]));
+    logf_k = __fsub_rn(logf_k, PROBIT_LOG_SQRT_2PI);
+    logf_k = __fsub_rn(logf_k, s_logZ[k]);
+    float logw = PROBIT_LOGW_BASE;
+    if (g == 0 || g == PROBIT_G) {
+        // endpoint Simpson weight 1: logw unchanged
+    } else if (g & 1) {
+        logw = __fadd_rn(logw, PROBIT_LOG4);
+    } else {
+        logw = __fadd_rn(logw, PROBIT_LOG2);
+    }
+    float term = __fadd_rn(logw, logf_k);
+    for (int j = 0; j < K; j++) {
+        if (j == k) continue;
+        term = __fadd_rn(term, s_logF[j * (PROBIT_G + 1) + g]);
+    }
+    return term;
+}
+
 // Readout head forward. One block per example b (128 threads).
 //   phase 1 (thread 0): find the [DECIDE] position p in [0, len); if absent
 //           (e.g. truncated sequence) fall back to len-1 and set found=0.
-//   phase 2: logits[b,k] = sum_i h[i] * W_head[i,k] for all k < k_max,
-//            h = lnfinal[b, p, :] (cached in shared memory).
-//   phase 3 (thread 0): masked softmax over k < K (logits for k >= K are
+//   phase 2: cache h = lnfinal[b, p, :] in shared memory (fallback path).
+//   phase 3 (pooled examples, pool_ok[b]): per-option mu/raw/tau/a0/a1/logZ
+//            from o_k via the shared w_mu/w_tau maps (threads k), then the
+//            logF table [k_max][G+1], then logP_k = logsumexp_g term_kg
+//            (fixed order over g, threads k) written into the logits buffer.
+//   phase 3 (fallback examples): logits[b,k] = sum_i h[i] * W_head[i,k].
+//   phase 4 (thread 0): masked softmax over k < K (logits for k >= K are
 //            ignored and probs written as exactly 0); in train mode also
 //            per-example nll/brier and dlogits = d(loss)/d(logits) scaled by
 //            1/B, including the brier_aux term:
 //              CE:    (p_k - t_k) / B
 //              Brier: brier_aux * 2 p_k ((p_k - t_k) - sum_j p_j (p_j - t_j)) / B
+//            (for pooled examples logits hold logP_k, so dlogits is
+//            d(loss)/d(logP_k) — identical formulas, logP in the logits role)
 __global__ void head_forward_kernel(const float* lnfinal, const uint16_t* tokens,
                                     const int32_t* lens, const int32_t* ks,
                                     int decide_id, const float* W_head,
+                                    const float* option_pool,
+                                    const int32_t* pool_ok,
+                                    const float* w_mu,
+                                    const float* w_tau,
                                     const float* targets, float brier_aux,
                                     float* logits, float* probs,
                                     int32_t* decide_pos, int32_t* found,
@@ -294,8 +546,15 @@ __global__ void head_forward_kernel(const float* lnfinal, const uint16_t* tokens
                                     int B, int T, int d, int k_max, int train_mode) {
     int b = blockIdx.x;
     if (b >= B) return;
-    extern __shared__ float smem[];  // h[d]
+    extern __shared__ float smem[];  // h[d] | mu,raw,tau,a0,a1,logZ [k_max] | logF[k_max][G+1]
     float* h = &smem[0];
+    float* s_mu = h + d;
+    float* s_raw = s_mu + k_max;
+    float* s_tau = s_raw + k_max;
+    float* s_a0 = s_tau + k_max;
+    float* s_a1 = s_a0 + k_max;
+    float* s_logZ = s_a1 + k_max;
+    float* s_logF = s_logZ + k_max;
     __shared__ int s_pos;
     __shared__ int s_found;
     int len = lens[b];
@@ -319,10 +578,54 @@ __global__ void head_forward_kernel(const float* lnfinal, const uint16_t* tokens
         h[i] = lnfinal[(b * T + p) * d + i];
     }
     __syncthreads();
-    for (int k = threadIdx.x; k < k_max; k += blockDim.x) {
-        float acc = 0.0f;
-        for (int i = 0; i < d; i++) acc += h[i] * W_head[i * k_max + k];
-        logits[b * k_max + k] = acc;
+    if (pool_ok[b]) {
+        // Pooled probit readout (loop14 combo): shared maps -> mu_k/tau_k ->
+        // Case-V quadrature aggregation -> logP_k into the logits buffer.
+        int K = ks[b];
+        for (int k = threadIdx.x; k < k_max; k += blockDim.x) {
+            const float* o = &option_pool[(b * k_max + k) * d];
+            float mu, raw, tau, a0, a1, logZ;
+            probit_option_params_shared(o, w_mu, w_tau, d,
+                                        &mu, &raw, &tau, &a0, &a1, &logZ);
+            s_mu[k] = mu;
+            s_raw[k] = raw;
+            s_tau[k] = tau;
+            s_a0[k] = a0;
+            s_a1[k] = a1;
+            s_logZ[k] = logZ;
+        }
+        __syncthreads();
+        int table = k_max * (PROBIT_G + 1);
+        for (int idx = threadIdx.x; idx < table; idx += blockDim.x) {
+            int j = idx / (PROBIT_G + 1);
+            int g = idx - j * (PROBIT_G + 1);
+            s_logF[idx] = probit_logF_entry(s_mu, s_tau, s_a0, s_logZ, j, g);
+        }
+        __syncthreads();
+        for (int k = threadIdx.x; k < k_max; k += blockDim.x) {
+            float m = -INFINITY;
+            for (int g = 0; g <= PROBIT_G; g++) {
+                float term = probit_term(s_logF, s_mu, s_tau, s_logZ, k, g, K);
+                m = fmaxf(m, term);
+            }
+            float logP = -INFINITY;
+            if (m > -INFINITY) {
+                float sum = 0.0f;
+                for (int g = 0; g <= PROBIT_G; g++) {
+                    float term = probit_term(s_logF, s_mu, s_tau, s_logZ, k, g, K);
+                    sum += expf(term - m);
+                }
+                logP = m + logf(sum);
+            }
+            logits[b * k_max + k] = logP;
+        }
+    } else {
+        // K-mismatch fallback: incumbent [DECIDE] -> W_head readout.
+        for (int k = threadIdx.x; k < k_max; k += blockDim.x) {
+            float acc = 0.0f;
+            for (int i = 0; i < d; i++) acc += h[i] * W_head[i * k_max + k];
+            logits[b * k_max + k] = acc;
+        }
     }
     __syncthreads();
     if (threadIdx.x == 0) {
@@ -368,6 +671,85 @@ __global__ void head_forward_kernel(const float* lnfinal, const uint16_t* tokens
     }
 }
 
+// Option-line detection + mean-pooling of value-token hidden states.
+// Thread 0 scans [1, first SEP) for option -> canonical number -> colon.
+// Each value span runs from after its colon to the next header or SEP. Only
+// those spans consult the numeric mask; header roles are never ORed into it.
+// Count/forward-pool/fallback semantics match the pinned V=162 control for
+// canonical generator sequences. Fixed-order loops; no atomicAdd.
+__global__ void option_pool_kernel(const uint16_t* tokens, const int32_t* lens,
+                                   const int32_t* ks, const float* lnfinal,
+                                   float* option_pool, int32_t* pool_info,
+                                   int32_t* pool_ok, OptionRoleView roles,
+                                   int B, int T, int d, int k_max) {
+    int b = blockIdx.x;
+    if (b >= B) return;
+    __shared__ int s_start[8];
+    __shared__ int s_end[8];
+    __shared__ int s_count[8];
+    __shared__ int s_nlines;
+    const uint16_t* tok = &tokens[b * T];
+    int len = lens[b];
+    if (threadIdx.x == 0) {
+        int sep = option_role_find_sep(roles, tok, len);
+        int n = 0;
+        int ok = (sep >= 0) ? 1 : 0;
+        if (sep >= 0) {
+            int prev = -1;
+            for (int t = 1; t + 2 < sep; t++) {
+                int number = option_role_header_number(roles, tok, t, sep);
+                if (number > 0) {
+                    if (number != n + 1) { ok = 0; continue; }
+                    if (n >= k_max || n >= 8) { ok = 0; continue; }
+                    s_start[n] = t + 3;
+                    if (prev >= 0) s_end[prev] = t;
+                    prev = n;
+                    n++;
+                }
+            }
+            if (prev >= 0) s_end[prev] = sep;
+            for (int j = 0; j < n; j++) {
+                int c = 0;
+                for (int t = s_start[j]; t < s_end[j]; t++) {
+                    bool valid = true;
+                    if (option_role_numeric_token(roles, (int)tok[t], &valid)) c++;
+                    if (!valid) ok = 0;
+                }
+                s_count[j] = c;
+                if (c == 0) ok = 0;
+            }
+            if (n != ks[b]) ok = 0;
+        }
+        s_nlines = n;
+        pool_ok[b] = ok;
+        for (int j = 0; j < k_max; j++) {
+            int32_t* info = &pool_info[(b * k_max + j) * 3];
+            if (j < n) {
+                info[0] = s_start[j]; info[1] = s_end[j]; info[2] = s_count[j];
+            } else {
+                info[0] = 0; info[1] = 0; info[2] = 0;
+            }
+        }
+    }
+    __syncthreads();
+    int n = s_nlines;
+    for (int i = threadIdx.x; i < d; i += blockDim.x) {
+        for (int j = 0; j < k_max; j++) {
+            float* out = &option_pool[(b * k_max + j) * d + i];
+            if (j < n && s_count[j] > 0) {
+                float acc = 0.0f;
+                for (int t = s_start[j]; t < s_end[j]; t++) {
+                    if (option_role_numeric_token(roles, (int)tok[t]))
+                        acc += lnfinal[(b * T + t) * d + i];
+                }
+                *out = acc / (float)s_count[j];
+            } else {
+                *out = 0.0f;
+            }
+        }
+    }
+}
+
 // ---------------------------------------------------------------------------
 // CUDA kernels — backward pass (all deterministic: single writer per output
 // element, fixed-order accumulation; NO atomicAdd anywhere)
@@ -375,7 +757,10 @@ __global__ void head_forward_kernel(const float* lnfinal, const uint16_t* tokens
 
 // Head backward, weight gradient: dW[i,k] += sum_b dlogits[b,k] * h_b[i],
 // h_b = lnfinal[b, decide_pos[b], :]. Thread per (i,k); fixed order over b.
+// Experiment A: examples using the pooled readout (pool_ok[b]) do not
+// involve W_head and are skipped.
 __global__ void head_backward_dw_kernel(const float* lnfinal, const int32_t* decide_pos,
+                                        const int32_t* pool_ok,
                                         const float* dlogits, float* dW,
                                         int B, int T, int d, int k_max) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;  // over d * k_max
@@ -384,6 +769,7 @@ __global__ void head_backward_dw_kernel(const float* lnfinal, const int32_t* dec
     int k = idx % k_max;
     float acc = 0.0f;
     for (int b = 0; b < B; b++) {
+        if (pool_ok[b]) continue;
         int p = decide_pos[b];
         acc += dlogits[b * k_max + k] * lnfinal[(b * T + p) * d + i];
     }
@@ -393,12 +779,15 @@ __global__ void head_backward_dw_kernel(const float* lnfinal, const int32_t* dec
 // Head backward, input gradient: scatter g_b[i] = sum_k dlogits[b,k] * W[i,k]
 // into d_lnfinal at (b, decide_pos[b]). Thread per (b,i); decide_pos is unique
 // per b so every element has exactly one writer. d_lnfinal must be zeroed first.
+// Experiment A: pooled examples (pool_ok[b]) have no [DECIDE] path; skipped.
 __global__ void head_backward_dh_kernel(const float* W_head, const int32_t* decide_pos,
+                                        const int32_t* pool_ok,
                                         const float* dlogits, float* d_lnfinal,
                                         int B, int T, int d, int k_max) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;  // over B * d
     if (idx >= B * d) return;
     int b = idx / d;
+    if (pool_ok[b]) return;
     int i = idx % d;
     int p = decide_pos[b];
     float acc = 0.0f;
@@ -406,6 +795,226 @@ __global__ void head_backward_dh_kernel(const float* W_head, const int32_t* deci
         acc += dlogits[b * k_max + k] * W_head[i * k_max + k];
     }
     d_lnfinal[(b * T + p) * d + i] = acc;
+}
+
+// Loop14 combo, pooled probit backward, stage 1 (one block per example b, 128
+// threads; pooled examples only): recompute mu/tau/logF/terms bit-identically
+// to the forward kernel from the pooled vectors o_k, form q[k][g] = softmax
+// over g of term_kg, then accumulate the analytic chain rule
+//   dL/dmu_j  = sum_g [ A_jg * dlogF_jg/dmu_j + gj*q_jg * dlogf_jg/dmu_j ]
+//   dL/dtau_j = sum_g [ A_jg * dlogF_jg/dtau_j + gj*q_jg * dlogf_jg/dtau_j ]
+//   A_jg = T_g - gj*q_jg,  T_g = sum_k dlogP_k * q_kg,  gj = dlogP_j
+// and write dL/dmu_j and dL/draw_j = dL/dtau_j * sigmoid(raw_j) per (b, j)
+// (0 for j >= K). Derivations identical to the gem-choice#1 probit head
+// (commit 5c181e4, finite-difference validated); only the parameter source
+// changes ([DECIDE] h with [d,k_max] columns -> pooled o_k with shared [d]
+// maps). Derivatives (validated by finite differences):
+//   dlogF/dmu  = (1/tau)(-e_az + e_a0F + e_a1 - e_a0Z)
+//   dlogF/dtau = (1/tau)(-az*e_az + a0*e_a0F + a1*e_a1 - a0*e_a0Z)
+//   dlogf/dmu  = (1/tau)(az + e_a1 - e_a0Z)
+//   dlogf/dtau = (1/tau)(az^2 - 1 + a1*e_a1 - a0*e_a0Z)
+// with e_az = phi(az)/(Phi(az)-Phi(a0)), e_a0F = phi(a0)/(Phi(az)-Phi(a0)),
+// e_a1 = phi(a1)/Z, e_a0Z = phi(a0)/Z, all evaluated in log space.
+// Zero-coefficient terms are skipped, which also avoids 0 * inf at g = 0
+// (where logF = -inf but q = 0 and T_0 = 0 exactly for K >= 2).
+__global__ void probit_pool_backward_kernel(
+    const float* option_pool, const int32_t* pool_ok, const int32_t* ks,
+    const float* w_mu, const float* w_tau, const float* dlogits,
+    float* dmu_out, float* draw_out, int B, int d, int k_max) {
+    int b = blockIdx.x;
+    if (b >= B || !pool_ok[b]) return;
+    extern __shared__ float smem[];  // 6*k_max | logF[k_max][G+1] | q[k_max][G+1] | T[G+1]
+    float* s_mu = &smem[0];
+    float* s_raw = s_mu + k_max;
+    float* s_tau = s_raw + k_max;
+    float* s_a0 = s_tau + k_max;
+    float* s_a1 = s_a0 + k_max;
+    float* s_logZ = s_a1 + k_max;
+    float* s_logF = s_logZ + k_max;
+    float* s_q = s_logF + k_max * (PROBIT_G + 1);
+    float* s_T = s_q + k_max * (PROBIT_G + 1);
+    int K = ks[b];
+    for (int k = threadIdx.x; k < k_max; k += blockDim.x) {
+        const float* o = &option_pool[(b * k_max + k) * d];
+        float mu, raw, tau, a0, a1, logZ;
+        probit_option_params_shared(o, w_mu, w_tau, d,
+                                    &mu, &raw, &tau, &a0, &a1, &logZ);
+        s_mu[k] = mu;
+        s_raw[k] = raw;
+        s_tau[k] = tau;
+        s_a0[k] = a0;
+        s_a1[k] = a1;
+        s_logZ[k] = logZ;
+    }
+    __syncthreads();
+    int table = k_max * (PROBIT_G + 1);
+    for (int idx = threadIdx.x; idx < table; idx += blockDim.x) {
+        int j = idx / (PROBIT_G + 1);
+        int g = idx - j * (PROBIT_G + 1);
+        s_logF[idx] = probit_logF_entry(s_mu, s_tau, s_a0, s_logZ, j, g);
+    }
+    __syncthreads();
+    for (int k = threadIdx.x; k < k_max; k += blockDim.x) {
+        float m = -INFINITY;
+        for (int g = 0; g <= PROBIT_G; g++) {
+            float term = probit_term(s_logF, s_mu, s_tau, s_logZ, k, g, K);
+            m = fmaxf(m, term);
+        }
+        if (m > -INFINITY) {
+            float sum = 0.0f;
+            for (int g = 0; g <= PROBIT_G; g++) {
+                float term = probit_term(s_logF, s_mu, s_tau, s_logZ, k, g, K);
+                s_q[k * (PROBIT_G + 1) + g] = term;
+                sum += expf(term - m);
+            }
+            float logP = m + logf(sum);
+            for (int g = 0; g <= PROBIT_G; g++) {
+                float term = s_q[k * (PROBIT_G + 1) + g];
+                s_q[k * (PROBIT_G + 1) + g] = expf(term - logP);
+            }
+        } else {
+            for (int g = 0; g <= PROBIT_G; g++) {
+                s_q[k * (PROBIT_G + 1) + g] = 0.0f;
+            }
+        }
+    }
+    __syncthreads();
+    for (int g = threadIdx.x; g <= PROBIT_G; g += blockDim.x) {
+        float acc = 0.0f;
+        for (int k = 0; k < k_max; k++) {
+            acc += dlogits[b * k_max + k] * s_q[k * (PROBIT_G + 1) + g];
+        }
+        s_T[g] = acc;
+    }
+    __syncthreads();
+    for (int j = threadIdx.x; j < k_max; j += blockDim.x) {
+        float dmu = 0.0f;
+        float dtau = 0.0f;
+        if (j < K) {
+            float gj = dlogits[b * k_max + j];
+            float mu = s_mu[j];
+            float tau = s_tau[j];
+            float a0 = s_a0[j];
+            float a1 = s_a1[j];
+            float logZ = s_logZ[j];
+            float lphi_a0 = probit_logphi(a0);
+            float lphi_a1 = probit_logphi(a1);
+            float e_a1 = expf(lphi_a1 - logZ);
+            float e_a0Z = expf(lphi_a0 - logZ);
+            float inv_tau = 1.0f / tau;
+            for (int g = 0; g <= PROBIT_G; g++) {
+                float q_jg = s_q[j * (PROBIT_G + 1) + g];
+                float gjq = gj * q_jg;
+                float A_jg = s_T[g] - gjq;
+                if (A_jg != 0.0f) {
+                    float z = (float)g / (float)PROBIT_G;
+                    float az = (z - mu) / tau;
+                    float Draw = s_logF[j * (PROBIT_G + 1) + g] + logZ;
+                    float e_az = expf(probit_logphi(az) - Draw);
+                    float e_a0F = expf(lphi_a0 - Draw);
+                    float t1 = -e_az + e_a0F;
+                    t1 += e_a1;
+                    t1 -= e_a0Z;
+                    float dlogF_dmu = t1 * inv_tau;
+                    float u1 = az * e_az;
+                    float u2 = a0 * e_a0F;
+                    float u3 = a1 * e_a1;
+                    float u4 = a0 * e_a0Z;
+                    float t2 = -u1 + u2;
+                    t2 += u3;
+                    t2 -= u4;
+                    float dlogF_dtau = t2 * inv_tau;
+                    dmu += A_jg * dlogF_dmu;
+                    dtau += A_jg * dlogF_dtau;
+                }
+                if (gjq != 0.0f) {
+                    float z = (float)g / (float)PROBIT_G;
+                    float az = (z - mu) / tau;
+                    float v1 = az + e_a1;
+                    v1 -= e_a0Z;
+                    float dlogf_dmu = v1 * inv_tau;
+                    float w1 = az * az;
+                    w1 -= 1.0f;
+                    float w2 = a1 * e_a1;
+                    w1 += w2;
+                    float w3 = a0 * e_a0Z;
+                    w1 -= w3;
+                    float dlogf_dtau = w1 * inv_tau;
+                    dmu += gjq * dlogf_dmu;
+                    dtau += gjq * dlogf_dtau;
+                }
+            }
+        }
+        dmu_out[b * k_max + j] = dmu;
+        float sig = probit_sigmoid(s_raw[j]);
+        draw_out[b * k_max + j] = dtau * sig;
+    }
+}
+
+// Loop14 combo, pooled-readout backward, shared-map gradients:
+//   dw_mu[i]  += sum_{b pooled} sum_{k<K} dmu[b,k]  * o_{b,k}[i]
+//   dw_tau[i] += sum_{b pooled} sum_{k<K} draw[b,k] * o_{b,k}[i]
+// Thread per i; fixed order over b then k; single writer per element.
+__global__ void option_pool_backward_dw_kernel(const float* option_pool,
+                                               const int32_t* pool_ok,
+                                               const int32_t* ks,
+                                               const float* dmu,
+                                               const float* draw,
+                                               float* dw_mu,
+                                               float* dw_tau,
+                                               int B, int d, int k_max) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i >= d) return;
+    float acc_mu = 0.0f;
+    float acc_tau = 0.0f;
+    for (int b = 0; b < B; b++) {
+        if (!pool_ok[b]) continue;
+        int K = ks[b];
+        for (int k = 0; k < K; k++) {
+            float o_i = option_pool[(b * k_max + k) * d + i];
+            acc_mu += dmu[b * k_max + k] * o_i;
+            acc_tau += draw[b * k_max + k] * o_i;
+        }
+    }
+    dw_mu[i] += acc_mu;
+    dw_tau[i] += acc_tau;
+}
+
+// Loop14 combo, pooled-readout backward, input gradient: scatter
+//   g = (dmu[b,k] * w_mu[i] + draw[b,k] * w_tau[i]) / count
+// back to every value-token position of line k (chain through
+// o_k[i] = mean of the line's value-token states and mu_k/raw_k = shared maps
+// on o_k). Lines are disjoint spans, so each d_lnfinal element has exactly one
+// writer; the buffer is zeroed before the head backward. Fixed-order loop
+// over t ascending; no atomicAdd.
+__global__ void option_pool_backward_dh_kernel(const uint16_t* tokens,
+                                               const int32_t* pool_ok,
+                                               const int32_t* ks,
+                                               const int32_t* pool_info,
+                                               const float* dmu,
+                                               const float* draw,
+                                               const float* w_mu,
+                                               const float* w_tau,
+                                               float* d_lnfinal,
+                                               OptionRoleView roles,
+                                               int B, int T, int d, int k_max) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;  // over B * k_max * d
+    if (idx >= B * k_max * d) return;
+    int i = idx % d;
+    int bk = idx / d;
+    int k = bk % k_max;
+    int b = bk / k_max;
+    if (!pool_ok[b] || k >= ks[b]) return;
+    const int32_t* info = &pool_info[(b * k_max + k) * 3];
+    int start = info[0], end = info[1], count = info[2];
+    if (count <= 0) return;
+    float g = (dmu[b * k_max + k] * w_mu[i] + draw[b * k_max + k] * w_tau[i])
+              / (float)count;
+    const uint16_t* tok = &tokens[b * T];
+    for (int t = start; t < end; t++) {
+        if (option_role_numeric_token(roles, (int)tok[t]))
+            d_lnfinal[(b * T + t) * d + i] += g;
+    }
 }
 
 // RMSNorm backward, input gradient only (weight gradient is the two-stage
@@ -560,26 +1169,58 @@ __global__ void silu_backward_kernel(const float* x, const float* dy, float* dx,
     dx[i] = dy[i] * s * (1.0f + x[i] * (1.0f - s));
 }
 
-// Attention backward, d_probs: d_probs[bh,t1,t2] = sum_i d_attn_out[b,t1,h,i]
-// * v[b,t2,h,i]. Thread per (bh,t1,t2); fixed order over i. No mask needed:
-// entries at invalid pairs are multiplied by probs=0 downstream.
+// Attention probs gradient: d_probs[bh,t1,t2] = sum_{i=0}^{dh-1}
+// d_attn_out[b,t1,h,i] * v[b,t2,h,i].
+//
+// P7: tiled shared-memory version. The original one-thread-per-(bh,t1,t2)
+// layout varies t2 fastest across lanes, so the v load strides d floats
+// between adjacent lanes: 32 separate 32-byte sectors per warp instruction
+// for 128 bytes of useful data (about 4.4 GB of sector traffic per call at
+// B=16, T=256, H=4, dh=32). This version computes 16x16 (t1,t2) output
+// tiles per block, loading both input tiles through shared memory with
+// fully coalesced global reads. Shared rows are padded to dh+1 floats so
+// the per-thread dot-product reads stay bank-conflict free. Each thread
+// still accumulates its own dot product over i = 0..dh-1 in the original
+// order with the original expression shape, so results are bit-identical.
+// block: (16, 16). grid: (ceil(T/16), ceil(T/16), B*H).
+// Dynamic shared memory: 2 * 16 * (dh+1) floats.
 __global__ void attn_dprobs_kernel(const float* d_attn_out, const float* v,
                                    float* d_probs, int B, int T, int H, int dh) {
-    int total = B * H * T * T;
-    int idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= total) return;
-    int t2 = idx % T;
-    int t1 = (idx / T) % T;
-    int bh = idx / (T * T);
+    extern __shared__ float smem[];
+    const int stride = dh + 1;   // padded to avoid bank conflicts
+    float* dA_s = smem;           // [16][stride] d_attn_out tile, rows are t1
+    float* v_s = smem + 16 * stride;  // [16][stride] v tile, rows are t2
+    int t1_base = blockIdx.y * 16;
+    int t2_base = blockIdx.x * 16;
+    int bh = blockIdx.z;
     int b = bh / H;
     int h = bh % H;
     int d = H * dh;
+    int r = threadIdx.y;  // t1 offset within tile
+    int c = threadIdx.x;  // t2 offset within tile
+
+    // Cooperative coalesced load of both tiles (adjacent threads read
+    // adjacent i within a row).
+    int tid = threadIdx.y * blockDim.x + threadIdx.x;
+    int tile_elems = 16 * dh;
+    for (int idx = tid; idx < tile_elems; idx += 256) {
+        int rr = idx / dh;
+        int ii = idx % dh;
+        dA_s[rr * stride + ii] = (t1_base + rr < T)
+            ? d_attn_out[(b * T + t1_base + rr) * d + h * dh + ii] : 0.0f;
+        v_s[rr * stride + ii] = (t2_base + rr < T)
+            ? v[(b * T + t2_base + rr) * d + h * dh + ii] : 0.0f;
+    }
+    __syncthreads();
+
+    int t1 = t1_base + r;
+    int t2 = t2_base + c;
+    if (t1 >= T || t2 >= T) return;
     float acc = 0.0f;
     for (int i = 0; i < dh; i++) {
-        acc += d_attn_out[(b * T + t1) * d + h * dh + i] *
-               v[(b * T + t2) * d + h * dh + i];
+        acc += dA_s[r * stride + i] * v_s[c * stride + i];
     }
-    d_probs[idx] = acc;
+    d_probs[bh * T * T + t1 * T + t2] = acc;
 }
 
 // Softmax backward: d_scores = probs * (d_probs - sum_t2 d_probs*probs).
@@ -829,6 +1470,7 @@ public:
     std::vector<int> off_ln1_, off_q_, off_k_, off_v_, off_out_;
     std::vector<int> off_ln2_, off_gate_, off_up_, off_down_;
     int off_ln_final_ = 0, off_head_ = 0;
+    int off_mu_ = 0, off_tau_ = 0;  // loop14 combo: shared probit maps [d]
 
     // Capacity (buffers are sized for max_B_ x max_T_; grown on demand)
     int max_B_ = 0, max_T_ = 0, max_bt_ = 0;
@@ -857,13 +1499,28 @@ public:
     float* d_dw_partials_ = nullptr;
     // Head outputs / per-example values
     float *d_logits_ = nullptr, *d_probs_head_ = nullptr, *d_dlogits_ = nullptr,
-          *d_ex_nll_ = nullptr, *d_ex_brier_ = nullptr;
+          *d_ex_nll_ = nullptr, *d_ex_brier_ = nullptr,
+          *d_dmu_ = nullptr, *d_draw_ = nullptr;  // loop14 combo: probit stage-1 grads
     int32_t* d_decide_pos_ = nullptr;
     int32_t* d_found_ = nullptr;
+    // Experiment A: option pooling
+    float* d_option_pool_ = nullptr;  // [B, k_max, d] pooled option vectors
+    int32_t* d_pool_info_ = nullptr;   // [B, k_max, 3] (start, end, count)
+    int32_t* d_pool_ok_ = nullptr;     // [B] 1 = pooled readout, 0 = fallback
     // Inputs (device copies)
     uint16_t* d_tokens_ = nullptr;
     int32_t *d_lens_ = nullptr, *d_ks_ = nullptr;
     float* d_targets_ = nullptr;
+
+    // Immutable span-scoped role image, built once at init. Host and device
+    // views have identical counts/bounds but point to their own separate tables.
+    std::unique_ptr<OptionRoleImage> role_image_;
+    OptionRoleView device_roles_;
+    uint64_t* d_numeric_value_mask_ = nullptr;
+    int32_t* d_option_keyword_ids_ = nullptr;
+    int32_t* d_colon_ids_ = nullptr;
+    int32_t* d_option_number_ids_ = nullptr;
+    int32_t* d_option_number_values_ = nullptr;
 
     bool warned_missing_decide_ = false;
 
@@ -896,6 +1553,10 @@ public:
         free_buf(d_x_final_); free_buf(d_dw_partials_);
         free_buf(d_logits_); free_buf(d_probs_head_); free_buf(d_dlogits_);
         free_buf(d_ex_nll_); free_buf(d_ex_brier_); free_buf(d_targets_);
+        free_buf(d_dmu_); free_buf(d_draw_);
+        free_buf(d_option_pool_);
+        if (d_pool_info_) { cudaFree(d_pool_info_); d_pool_info_ = nullptr; }
+        if (d_pool_ok_) { cudaFree(d_pool_ok_); d_pool_ok_ = nullptr; }
         for (auto& v : {&d_saved_xin_, &d_saved_ln1_, &d_saved_q_, &d_saved_k_,
                         &d_saved_v_, &d_saved_attn_out_, &d_saved_xmid_,
                         &d_saved_ln2_, &d_saved_gate_pre_, &d_saved_up_out_}) {
@@ -907,11 +1568,23 @@ public:
         if (d_tokens_) { cudaFree(d_tokens_); d_tokens_ = nullptr; }
         if (d_lens_) { cudaFree(d_lens_); d_lens_ = nullptr; }
         if (d_ks_) { cudaFree(d_ks_); d_ks_ = nullptr; }
+        if (d_numeric_value_mask_) { cudaFree(d_numeric_value_mask_); d_numeric_value_mask_ = nullptr; }
+        if (d_option_keyword_ids_) { cudaFree(d_option_keyword_ids_); d_option_keyword_ids_ = nullptr; }
+        if (d_colon_ids_) { cudaFree(d_colon_ids_); d_colon_ids_ = nullptr; }
+        if (d_option_number_ids_) { cudaFree(d_option_number_ids_); d_option_number_ids_ = nullptr; }
+        if (d_option_number_values_) { cudaFree(d_option_number_values_); d_option_number_values_ = nullptr; }
+        role_image_.reset();
+    }
+
+    template <typename T>
+    void allocate_typed(T*& buf, size_t n, const char* what) {
+        if (buf) { cudaFree(buf); buf = nullptr; }
+        const size_t bytes = option_roles_detail::checked_array_bytes(n, sizeof(T), what);
+        CUDA_CHECK(cudaMalloc(reinterpret_cast<void**>(&buf), bytes));
     }
 
     void allocate_buffer(float*& buf, size_t n) {
-        if (buf) cudaFree(buf);
-        CUDA_CHECK(cudaMalloc(&buf, n * sizeof(float)));
+        allocate_typed(buf, n, "float device buffer");
     }
 
     [[noreturn]] void fail(const std::string& msg) {
@@ -919,21 +1592,63 @@ public:
         std::exit(1);
     }
 
+    void init_role_image(const ModelConfig& cfg) {
+        role_image_.reset(new OptionRoleImage(cfg.option_roles, cfg.vocab_size,
+                                              cfg.k_max, cfg.sep_id, cfg.decide_id));
+        const auto& host = role_image_;
+        allocate_typed(d_numeric_value_mask_, host->numeric_value_mask.size(),
+                       "numeric value mask");
+        allocate_typed(d_option_keyword_ids_, host->option_keyword_ids.size(),
+                       "option keyword role table");
+        allocate_typed(d_colon_ids_, host->colon_ids.size(), "colon role table");
+        allocate_typed(d_option_number_ids_, host->option_number_ids.size(),
+                       "option number ID role table");
+        allocate_typed(d_option_number_values_, host->option_number_values.size(),
+                       "option number value role table");
+        CUDA_CHECK(cudaMemcpy(d_numeric_value_mask_, host->numeric_value_mask.data(),
+            option_roles_detail::checked_array_bytes(host->numeric_value_mask.size(),
+                sizeof(uint64_t), "numeric mask upload"), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_option_keyword_ids_, host->option_keyword_ids.data(),
+            option_roles_detail::checked_array_bytes(host->option_keyword_ids.size(),
+                sizeof(int32_t), "option keyword upload"), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_colon_ids_, host->colon_ids.data(),
+            option_roles_detail::checked_array_bytes(host->colon_ids.size(),
+                sizeof(int32_t), "colon upload"), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_option_number_ids_, host->option_number_ids.data(),
+            option_roles_detail::checked_array_bytes(host->option_number_ids.size(),
+                sizeof(int32_t), "option number ID upload"), cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_option_number_values_, host->option_number_values.data(),
+            option_roles_detail::checked_array_bytes(host->option_number_values.size(),
+                sizeof(int32_t), "option number value upload"), cudaMemcpyHostToDevice));
+
+        device_roles_ = host->view;
+        device_roles_.numeric_value_mask = d_numeric_value_mask_;
+        device_roles_.option_keyword_ids = d_option_keyword_ids_;
+        device_roles_.colon_ids = d_colon_ids_;
+        device_roles_.option_number_ids = d_option_number_ids_;
+        device_roles_.option_number_values = d_option_number_values_;
+    }
+
     void init(const ModelConfig& cfg, uint64_t seed) override {
         config = cfg;
         int d = cfg.d_model, ff = cfg.d_ff, V = cfg.vocab_size;
         int T = cfg.max_seq_len, L = cfg.n_layers, H = cfg.n_heads;
         int k_max = cfg.k_max;
-        if (V < 1) fail("vocab_size must be >= 1");
+        if (V < 1 || V > 65536) fail("vocab_size outside uint16 interface [1, 65536]");
         if (d < 1 || ff < 1 || L < 1 || H < 1 || T < 1) fail("dims must be >= 1");
         if (d % H != 0) fail("d_model must be divisible by n_heads");
         int dh = d / H;
         if (dh % 2 != 0) fail("head dim (d_model/n_heads) must be even for RoPE");
         if (d > 4096) fail("d_model > 4096 exceeds shared-memory kernel limits");
+        if (d / H > 380) fail("head dim > 380 exceeds attn_dprobs tile shared memory");
         if (k_max < 1) fail("k_max must be >= 1");
+        if (k_max > 8) fail("k_max > 8 exceeds the option-pool shared-span capacity");
+        if (cfg.sep_id < 0 || cfg.sep_id >= V)
+            fail("sep_id out of range [0, vocab_size)");
         if (cfg.decide_id < 0 || cfg.decide_id >= V)
             fail("decide_id out of range [0, vocab_size)");
         if (T > 65535) fail("max_seq_len > 65535 exceeds grid limits");
+        init_role_image(cfg);  // recomputes/validates the fingerprint before any run
 
         // Parameter layout (num_params is computed here in init() and exposed as
         // the Model::num_params member; the old v1 config-side formula was
@@ -943,24 +1658,38 @@ public:
         //                gate/up [d, ff], down [ff, d]
         //   ln_final [d]
         //   head [d, k_max]
+        //   util [d]          (experiment A: shared per-option utility map)
+        auto checked_int_mul = [this](int a, int b) {
+            const int64_t n = (int64_t)a * (int64_t)b;
+            if (n < 0 || n > std::numeric_limits<int>::max())
+                fail("integer overflow in parameter layout");
+            return (int)n;
+        };
         int off = 0;
-        off_tok_emb_ = off; off += V * d;
+        auto add_off = [this, &off](int n) {
+            if (n < 0 || off > std::numeric_limits<int>::max() - n)
+                fail("parameter count exceeds int interface");
+            off += n;
+        };
+        off_tok_emb_ = off; add_off(checked_int_mul(V, d));
         off_ln1_.resize(L); off_q_.resize(L); off_k_.resize(L); off_v_.resize(L);
         off_out_.resize(L); off_ln2_.resize(L); off_gate_.resize(L);
         off_up_.resize(L); off_down_.resize(L);
         for (int l = 0; l < L; l++) {
-            off_ln1_[l] = off; off += d;
-            off_q_[l] = off; off += d * d;
-            off_k_[l] = off; off += d * d;
-            off_v_[l] = off; off += d * d;
-            off_out_[l] = off; off += d * d;
-            off_ln2_[l] = off; off += d;
-            off_gate_[l] = off; off += d * ff;
-            off_up_[l] = off; off += d * ff;
-            off_down_[l] = off; off += ff * d;
+            off_ln1_[l] = off; add_off(d);
+            off_q_[l] = off; add_off(checked_int_mul(d, d));
+            off_k_[l] = off; add_off(checked_int_mul(d, d));
+            off_v_[l] = off; add_off(checked_int_mul(d, d));
+            off_out_[l] = off; add_off(checked_int_mul(d, d));
+            off_ln2_[l] = off; add_off(d);
+            off_gate_[l] = off; add_off(checked_int_mul(d, ff));
+            off_up_[l] = off; add_off(checked_int_mul(d, ff));
+            off_down_[l] = off; add_off(checked_int_mul(ff, d));
         }
-        off_ln_final_ = off; off += d;
-        off_head_ = off; off += d * k_max;
+        off_ln_final_ = off; add_off(d);
+        off_head_ = off; add_off(checked_int_mul(d, k_max));
+        off_mu_ = off; add_off(d);    // loop14 combo: shared mu map [d]
+        off_tau_ = off; add_off(d);   // loop14 combo: shared tau map [d]
         num_params = off;
 
         // Host-side initialization, fixed RNG draw order (deterministic).
@@ -989,6 +1718,10 @@ public:
         for (int i = 0; i < d; i++) host_params[off_ln_final_ + i] = 1.0f;
         for (int i = 0; i < d * k_max; i++)
             host_params[off_head_ + i] = rng.next_normal() * proj_std;
+        for (int i = 0; i < d; i++)  // loop14 combo: shared mu map takes the
+            host_params[off_mu_ + i] = rng.next_normal() * proj_std;  // loop13-A util draw sequence (bit-identical slots)
+        for (int i = 0; i < d; i++)  // loop14 combo: shared tau map, appended in fixed RNG order
+            host_params[off_tau_ + i] = rng.next_normal() * proj_std;
 
         allocate_buffer(d_params_, num_params);
         allocate_buffer(d_grads_, num_params);
@@ -1003,9 +1736,36 @@ public:
         // Initial capacity: batch 32 x max_seq_len (grows on demand).
         max_B_ = 32;
         max_T_ = T;
+        validate_capacity(max_B_, max_T_);
         max_bt_ = max_B_ * max_T_;
         if (max_B_ * H > 65535) fail("batch * n_heads exceeds gridDim.z limit");
         allocate_buffers();
+    }
+
+    void validate_capacity(int B, int T) {
+        if (B < 1 || T < 1) fail("batch/sequence capacity must be positive");
+        const size_t bt = option_roles_detail::checked_mul_size((size_t)B, (size_t)T,
+                                                                "B*T capacity");
+        const size_t elements = option_roles_detail::checked_mul_size(
+            bt, (size_t)config.d_model, "B*T*d capacity");
+        const size_t ff_elements = option_roles_detail::checked_mul_size(
+            bt, (size_t)config.d_ff, "B*T*ff capacity");
+        const size_t bh = option_roles_detail::checked_mul_size(
+            (size_t)B, (size_t)config.n_heads, "B*H capacity");
+        const size_t tt = option_roles_detail::checked_mul_size((size_t)T, (size_t)T,
+                                                                "T*T capacity");
+        const size_t scores = option_roles_detail::checked_mul_size(bh, tt,
+                                                                    "attention scores");
+        const size_t pool = option_roles_detail::checked_mul_size(
+            option_roles_detail::checked_mul_size((size_t)B, (size_t)config.k_max,
+                                                  "B*k_max capacity"),
+            (size_t)config.d_model, "B*k_max*d capacity");
+        // Leave room for every flat-index roundup (+255) as well as the
+        // DW_ROWS_PER_BLOCK roundup (+7) used by subsequent launch arithmetic.
+        const size_t index_limit = (size_t)std::numeric_limits<int>::max() - 255U;
+        if (bt > index_limit || elements > index_limit || ff_elements > index_limit ||
+            scores > index_limit || pool > index_limit)
+            fail("capacity exceeds signed-int kernel indexing or checked allocation bounds");
     }
 
     // (Re)allocate all activation/scratch buffers for the current capacity.
@@ -1060,19 +1820,27 @@ public:
         allocate_buffer(d_logits_, (size_t)B * k_max);
         allocate_buffer(d_probs_head_, (size_t)B * k_max);
         allocate_buffer(d_dlogits_, (size_t)B * k_max);
+        allocate_buffer(d_dmu_, (size_t)B * k_max);
+        allocate_buffer(d_draw_, (size_t)B * k_max);
         allocate_buffer(d_ex_nll_, B);
         allocate_buffer(d_ex_brier_, B);
         allocate_buffer(d_targets_, (size_t)B * k_max);
         if (d_decide_pos_) cudaFree(d_decide_pos_);
         if (d_found_) cudaFree(d_found_);
-        CUDA_CHECK(cudaMalloc(&d_decide_pos_, B * sizeof(int32_t)));
-        CUDA_CHECK(cudaMalloc(&d_found_, B * sizeof(int32_t)));
+        allocate_typed(d_decide_pos_, B, "decide positions");
+        allocate_typed(d_found_, B, "decide found flags");
         if (d_tokens_) cudaFree(d_tokens_);
         if (d_lens_) cudaFree(d_lens_);
         if (d_ks_) cudaFree(d_ks_);
-        CUDA_CHECK(cudaMalloc(&d_tokens_, (size_t)bt * sizeof(uint16_t)));
-        CUDA_CHECK(cudaMalloc(&d_lens_, B * sizeof(int32_t)));
-        CUDA_CHECK(cudaMalloc(&d_ks_, B * sizeof(int32_t)));
+        allocate_typed(d_tokens_, bt, "token inputs");
+        allocate_typed(d_lens_, B, "sequence lengths");
+        allocate_typed(d_ks_, B, "option counts");
+        // Experiment A: option-pooling buffers
+        allocate_buffer(d_option_pool_, (size_t)B * k_max * d);
+        if (d_pool_info_) cudaFree(d_pool_info_);
+        if (d_pool_ok_) cudaFree(d_pool_ok_);
+        allocate_typed(d_pool_info_, (size_t)B * k_max * 3, "option pool span info");
+        allocate_typed(d_pool_ok_, B, "option pool flags");
 
         // Per-layer saved activations (train mode)
         for (auto& v : {&d_saved_xin_, &d_saved_ln1_, &d_saved_q_, &d_saved_k_,
@@ -1082,16 +1850,16 @@ public:
             v->assign(L, nullptr);
         }
         for (int l = 0; l < L; l++) {
-            CUDA_CHECK(cudaMalloc(&d_saved_xin_[l], (size_t)bt * d * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_saved_ln1_[l], (size_t)bt * d * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_saved_q_[l], (size_t)bt * d * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_saved_k_[l], (size_t)bt * d * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_saved_v_[l], (size_t)bt * d * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_saved_attn_out_[l], (size_t)bt * d * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_saved_xmid_[l], (size_t)bt * d * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_saved_ln2_[l], (size_t)bt * d * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_saved_gate_pre_[l], (size_t)bt * ff * sizeof(float)));
-            CUDA_CHECK(cudaMalloc(&d_saved_up_out_[l], (size_t)bt * ff * sizeof(float)));
+            allocate_typed(d_saved_xin_[l], (size_t)bt * d, "saved xin");
+            allocate_typed(d_saved_ln1_[l], (size_t)bt * d, "saved ln1");
+            allocate_typed(d_saved_q_[l], (size_t)bt * d, "saved q");
+            allocate_typed(d_saved_k_[l], (size_t)bt * d, "saved k");
+            allocate_typed(d_saved_v_[l], (size_t)bt * d, "saved v");
+            allocate_typed(d_saved_attn_out_[l], (size_t)bt * d, "saved attention output");
+            allocate_typed(d_saved_xmid_[l], (size_t)bt * d, "saved xmid");
+            allocate_typed(d_saved_ln2_[l], (size_t)bt * d, "saved ln2");
+            allocate_typed(d_saved_gate_pre_[l], (size_t)bt * ff, "saved gate pre");
+            allocate_typed(d_saved_up_out_[l], (size_t)bt * ff, "saved up output");
         }
 
         // Muon / Newton-Schulz scratch, sized for the largest 2D matrix
@@ -1112,6 +1880,7 @@ public:
         if (B <= max_B_ && T <= max_T_) return;
         max_B_ = std::max(max_B_, B);
         max_T_ = std::max(max_T_, T);
+        validate_capacity(max_B_, max_T_);
         max_bt_ = max_B_ * max_T_;
         if (max_B_ * config.n_heads > 65535) {
             std::fprintf(stderr, "model error: batch * n_heads exceeds gridDim.z limit\n");
@@ -1149,6 +1918,19 @@ public:
             if ((int)tokens[i] >= V) {
                 std::fprintf(stderr, "model error: token id %d at flat index %d "
                              ">= vocab_size %d\n", (int)tokens[i], i, V);
+                std::exit(1);
+            }
+        }
+        if (!role_image_) {
+            std::fprintf(stderr, "model error: missing initialized option role image\n");
+            std::exit(1);
+        }
+        for (int b = 0; b < B; b++) {
+            std::string error;
+            if (!option_roles_detail::validate_sequence_spans(
+                    role_image_->view, tokens + (size_t)b * T, lens[b], ks[b], &error)) {
+                std::fprintf(stderr, "model error: example %d inconsistent option spans: %s\n",
+                             b, error.c_str());
                 std::exit(1);
             }
         }
@@ -1243,7 +2025,8 @@ public:
             int window = layer_window(l);
             dim3 block_scores(16, 16);
             dim3 grid_scores((T + 15) / 16, (T + 15) / 16, B * H);
-            attn_scores_kernel<<<grid_scores, block_scores>>>(d_q_, d_k_, d_scores_,
+            attn_scores_kernel<<<grid_scores, block_scores,
+                                 (size_t)2 * 16 * (dh + 1) * sizeof(float)>>>(d_q_, d_k_, d_scores_,
                                                               d_lens_, B, T, H, dh,
                                                               window);
             dim3 grid_softmax(T, B * H);
@@ -1314,10 +2097,21 @@ public:
                                        cudaMemcpyDeviceToDevice));
         }
 
-        // Readout head at the [DECIDE] position
-        head_forward_kernel<<<B, 128, smem_rmsnorm>>>(
+        // Experiment A: detect option lines and mean-pool value-token states
+        option_pool_kernel<<<B, 128>>>(d_tokens_, d_lens_, d_ks_, d_lnfinal_,
+                                       d_option_pool_, d_pool_info_, d_pool_ok_,
+                                       device_roles_, B, T, d, k_max);
+
+        // Readout head: pooled probit quadrature aggregation (loop14 combo),
+        // [DECIDE] -> W_head softmax fallback (unchanged). The logits buffer
+        // holds logP_k for pooled examples.
+        size_t smem_head = ((size_t)d + 6 * (size_t)k_max
+                            + (size_t)k_max * (PROBIT_G + 1)) * sizeof(float);
+        head_forward_kernel<<<B, 128, smem_head>>>(
             d_lnfinal_, d_tokens_, d_lens_, d_ks_, config.decide_id,
-            d_params_ + off_head_, d_targets_, config.brier_aux,
+            d_params_ + off_head_, d_option_pool_, d_pool_ok_,
+            d_params_ + off_mu_, d_params_ + off_tau_,
+            d_targets_, config.brier_aux,
             d_logits_, d_probs_head_, d_decide_pos_, d_found_,
             d_dlogits_, d_ex_nll_, d_ex_brier_, B, T, d, k_max,
             train_mode ? 1 : 0);
@@ -1345,11 +2139,27 @@ public:
         // --- Head backward ---
         CUDA_CHECK(cudaMemsetAsync(d_g_lnfinal_, 0, (size_t)bt * d * sizeof(float)));
         head_backward_dh_kernel<<<(B * d + 255) / 256, block256>>>(
-            d_params_ + off_head_, d_decide_pos_, d_dlogits_, d_g_lnfinal_,
-            B, T, d, k_max);
+            d_params_ + off_head_, d_decide_pos_, d_pool_ok_, d_dlogits_,
+            d_g_lnfinal_, B, T, d, k_max);
         head_backward_dw_kernel<<<(d * k_max + 255) / 256, block256>>>(
-            d_lnfinal_, d_decide_pos_, d_dlogits_, d_grads_ + off_head_,
-            B, T, d, k_max);
+            d_lnfinal_, d_decide_pos_, d_pool_ok_, d_dlogits_,
+            d_grads_ + off_head_, B, T, d, k_max);
+        // Loop14 combo: pooled probit backward (stage 1: dmu/draw from
+        // dlogits; stage 2: value-token scatter; stage 3: shared-map grads)
+        size_t smem_probit_bwd = (6 * (size_t)k_max
+                                  + 2 * (size_t)k_max * (PROBIT_G + 1)
+                                  + (size_t)(PROBIT_G + 1)) * sizeof(float);
+        probit_pool_backward_kernel<<<B, 128, smem_probit_bwd>>>(
+            d_option_pool_, d_pool_ok_, d_ks_,
+            d_params_ + off_mu_, d_params_ + off_tau_, d_dlogits_,
+            d_dmu_, d_draw_, B, d, k_max);
+        option_pool_backward_dh_kernel<<<(B * k_max * d + 255) / 256, block256>>>(
+            d_tokens_, d_pool_ok_, d_ks_, d_pool_info_, d_dmu_, d_draw_,
+            d_params_ + off_mu_, d_params_ + off_tau_, d_g_lnfinal_,
+            device_roles_, B, T, d, k_max);
+        option_pool_backward_dw_kernel<<<(d + 255) / 256, block256>>>(
+            d_option_pool_, d_pool_ok_, d_ks_, d_dmu_, d_draw_,
+            d_grads_ + off_mu_, d_grads_ + off_tau_, B, d, k_max);
 
         // --- Final RMSNorm backward ---
         rmsnorm_backward_dx_kernel<<<grid_rmsnorm, block256, smem_rmsnorm_bwd>>>(
@@ -1421,13 +2231,17 @@ public:
             int window = layer_window(l);
             dim3 block_scores(16, 16);
             dim3 grid_scores((T + 15) / 16, (T + 15) / 16, B * H);
-            attn_scores_kernel<<<grid_scores, block_scores>>>(
+            attn_scores_kernel<<<grid_scores, block_scores,
+                                 (size_t)2 * 16 * (dh + 1) * sizeof(float)>>>(
                 d_saved_q_[l], d_saved_k_[l], d_scores_, d_lens_, B, T, H, dh, window);
             dim3 grid_softmax(T, B * H);
             softmax_forward_kernel<<<grid_softmax, 1>>>(d_scores_, d_probs_, d_lens_,
                                                         B, T, H);
-            int scores_elems = B * H * T * T;
-            attn_dprobs_kernel<<<(scores_elems + 255) / 256, block256>>>(
+            // P7: 16x16 tiled launch (see kernel comment); shared memory 2*16*(dh+1) floats.
+            dim3 grid_dprobs((T + 15) / 16, (T + 15) / 16, B * H);
+            dim3 block_dprobs(16, 16);
+            attn_dprobs_kernel<<<grid_dprobs, block_dprobs,
+                                 (size_t)2 * 16 * (dh + 1) * sizeof(float)>>>(
                 d_g_attn_out_, d_saved_v_[l], d_g_probs_, B, T, H, dh);
             softmax_backward_kernel<<<grid_softmax, 1>>>(d_probs_, d_g_probs_,
                                                          d_g_scores_, B, T, H);
@@ -1613,24 +2427,31 @@ public:
             adamw_seg(off_ln1_[l], d);  // ln1 weight
             adamw_seg(off_ln2_[l], d);  // ln2 weight
         }
-        adamw_seg(off_ln_final_, num_params - off_ln_final_);  // ln_final + head
+        adamw_seg(off_ln_final_, num_params - off_ln_final_);  // ln_final + head + mu + tau (loop14)
 
         CUDA_CHECK(cudaDeviceSynchronize());
     }
 
     void save(const std::string& path) const override {
         std::vector<float> host_params(num_params);
-        CUDA_CHECK(cudaMemcpy(host_params.data(), d_params_,
-                              num_params * sizeof(float), cudaMemcpyDeviceToHost));
-        write_bytes(path, host_params.data(), num_params * sizeof(float));
+        const size_t payload_bytes = option_roles_detail::checked_array_bytes(
+            num_params, sizeof(float), "checkpoint save");
+        CUDA_CHECK(cudaMemcpy(host_params.data(), d_params_, payload_bytes,
+                              cudaMemcpyDeviceToHost));
+        const auto bytes = option_roles_detail::encode_checkpoint(
+            config.option_roles.role_image_sha256, num_params,
+            host_params.data(), payload_bytes);
+        write_bytes(path, bytes.data(), bytes.size());
     }
 
     void load(const std::string& path) override {
         auto data = read_bytes(path);
-        if (data.size() != (size_t)num_params * sizeof(float)) {
-            throw std::runtime_error("checkpoint size mismatch");
-        }
-        CUDA_CHECK(cudaMemcpy(d_params_, data.data(), data.size(),
+        const bool allow_pinned_raw = config.vocab_size == 162 &&
+            config.option_roles.role_image_sha256 ==
+                option_roles_detail::kLegacyV162RoleImageSha256;
+        const auto payload = option_roles_detail::decode_checkpoint(
+            data, config.option_roles.role_image_sha256, num_params, allow_pinned_raw);
+        CUDA_CHECK(cudaMemcpy(d_params_, payload.data, payload.size,
                               cudaMemcpyHostToDevice));
     }
 };

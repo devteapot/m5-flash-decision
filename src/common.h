@@ -19,6 +19,7 @@
 #include <initializer_list>
 #include <stdexcept>
 #include <algorithm>
+#include <limits>
 
 #if defined(__BYTE_ORDER__) && defined(__ORDER_BIG_ENDIAN__) && \
     __BYTE_ORDER__ == __ORDER_BIG_ENDIAN__
@@ -309,8 +310,11 @@ inline const JsonValue* json_find(const JsonValue& v,
 }
 
 // ---------------------------------------------------------------------------
-// meta.json (written by prepare.py; contract in docs/interface-changes.md)
+// meta.json (written by prepare.py / tasks/phase1/gen.py; contract in
+// docs/interface-changes.md and the generator-owned option_roles v1 table).
 // ---------------------------------------------------------------------------
+
+#include "option_roles.h"
 
 struct MetaInfo {
     int vocab_size = 0;    // required
@@ -319,10 +323,12 @@ struct MetaInfo {
     int num_train = 0;     // optional, informational
     int num_val = 0;       // optional, informational
     int cls_id = -1;       // optional
-    int sep_id = -1;       // optional
+    int sep_id = -1;       // required by the span-scoped readout
     int decide_id = -1;    // required: readout position token
     int pad_id = -1;       // required: padding token
     int unk_id = -1;       // optional
+    OptionRoles option_roles;  // validated against meta.json + vocab.json
+    std::string vocab_sha256;
 };
 
 namespace meta_detail {
@@ -330,18 +336,31 @@ namespace meta_detail {
 inline int get_int(const JsonValue& root,
                    std::initializer_list<const char*> aliases,
                    const char* name, bool required, int dflt) {
-    std::vector<std::string> low;
-    for (auto a : aliases) low.push_back(to_lower(a));
-    const JsonValue* v = json_find(root, low);
+    // Root metadata fields must be root fields. In particular, never satisfy a
+    // missing root vocab_size/sep_id from the nested option_roles object.
+    const JsonValue* v = nullptr;
+    for (const auto& kv : root.obj) {
+        std::string key = to_lower(kv.first);
+        for (auto a : aliases) {
+            if (key == to_lower(a)) {
+                if (v) throw std::runtime_error(std::string("meta.json: duplicate key '") +
+                                                name + "'");
+                v = &kv.second;
+            }
+        }
+    }
     if (!v) {
         if (required)
             throw std::runtime_error(std::string("meta.json: missing required key '") +
                                      name + "'");
         return dflt;
     }
-    if (v->type != JsonValue::NUM)
+    if (v->type != JsonValue::NUM || !std::isfinite(v->num) ||
+        std::trunc(v->num) != v->num ||
+        v->num < (double)std::numeric_limits<int>::min() ||
+        v->num > (double)std::numeric_limits<int>::max())
         throw std::runtime_error(std::string("meta.json: key '") + name +
-                                 "' is not a number");
+                                 "' is not a 32-bit integer");
     return (int)v->num;
 }
 
@@ -351,6 +370,7 @@ inline MetaInfo load_meta(const std::string& dir) {
     auto bytes = read_bytes(dir + "/meta.json");
     std::string text(bytes.begin(), bytes.end());
     JsonValue root = parse_json(text);
+    option_roles_detail::validate_unique_keys(root);
 
     MetaInfo m;
     m.vocab_size  = meta_detail::get_int(root, {"vocab_size"}, "vocab_size", true, 0);
@@ -361,7 +381,7 @@ inline MetaInfo load_meta(const std::string& dir) {
     m.cls_id      = meta_detail::get_int(root, {"cls_token", "cls_id", "cls"},
                                          "cls_token", false, -1);
     m.sep_id      = meta_detail::get_int(root, {"sep_token", "sep_id", "sep"},
-                                         "sep_token", false, -1);
+                                         "sep_token", true, -1);
     m.decide_id   = meta_detail::get_int(root, {"decide_token", "decide_id", "decide"},
                                          "decide_token", true, -1);
     m.pad_id      = meta_detail::get_int(root, {"pad_token", "pad_id", "pad"},
@@ -381,9 +401,24 @@ inline MetaInfo load_meta(const std::string& dir) {
     if (m.pad_id < 0 || m.pad_id >= m.vocab_size)
         throw std::runtime_error("meta.json: pad token id out of range [0, vocab_size): " +
                                  std::to_string(m.pad_id));
+    if (m.sep_id < 0 || m.sep_id >= m.vocab_size)
+        throw std::runtime_error("meta.json: sep token id out of range [0, vocab_size): " +
+                                 std::to_string(m.sep_id));
     if (m.decide_id < 0 || m.decide_id >= m.vocab_size)
         throw std::runtime_error("meta.json: decide token id out of range [0, vocab_size): " +
                                  std::to_string(m.decide_id));
+    if (m.cls_id >= m.vocab_size || m.unk_id >= m.vocab_size ||
+        m.cls_id < -1 || m.unk_id < -1)
+        throw std::runtime_error("meta.json: optional cls/unk token id out of range");
+
+    auto vocab_bytes = read_bytes(dir + "/vocab.json");
+    std::string vocab_text(vocab_bytes.begin(), vocab_bytes.end());
+    JsonValue vocab_root = parse_json(vocab_text);
+    option_roles_detail::validate_unique_keys(vocab_root);
+    m.vocab_sha256 = option_roles_detail::sha256_hex(vocab_bytes);
+    m.option_roles = option_roles_detail::load_roles(
+        root, vocab_root, m.vocab_size, m.k_max, m.sep_id, m.decide_id,
+        m.vocab_sha256);
     return m;
 }
 

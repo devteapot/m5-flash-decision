@@ -139,132 +139,108 @@ def build_vocab():
 
 
 def _is_numeric_token(tok):
-    """Numeric value token: '-', '.', or a digit string (e.g. '0', '00', '95').
+    """Numeric value token: '-', '.', or a nonempty ASCII digit string.
 
-    Per lead review e5070d96 and pod-model input 44c5590a: IDs 5='+' and 6=','
-    are NOT numeric. The V=180 numeric set is exactly contiguous IDs 7..118.
+    V=180 IDs 5='+' and 6=',' are deliberately excluded; its numeric IDs are
+    exactly 7..118. V=162 has a different table (5..116), derived per vocab.
     """
+    if not isinstance(tok, str):
+        return False
     if tok in ("-", "."):
         return True
-    return bool(re.match(r"^\d+$", tok))
+    return re.fullmatch(r"[0-9]+", tok) is not None
 
 
-def build_option_roles(vocab):
-    """Build the generator-owned option_roles contract from vocab.
+def _validate_role_vocab(vocab, k_max):
+    if not isinstance(vocab, dict) or not vocab:
+        raise RuntimeError("option_roles: vocab must be a non-empty object")
+    if isinstance(k_max, bool) or not isinstance(k_max, int) or not (1 <= k_max <= 4096):
+        raise RuntimeError(f"option_roles: invalid k_max {k_max!r}")
+    ids = []
+    for tok, vid in vocab.items():
+        if not isinstance(tok, str):
+            raise RuntimeError(f"option_roles: non-string vocab token {tok!r}")
+        if isinstance(vid, bool) or not isinstance(vid, int) or vid < 0:
+            raise RuntimeError(f"option_roles: invalid ID {vid!r} for vocab token {tok!r}")
+        ids.append(vid)
+    if len(set(ids)) != len(ids):
+        raise RuntimeError("option_roles: duplicate token IDs in vocab")
+    if sorted(ids) != list(range(len(vocab))):
+        raise RuntimeError("option_roles: vocab token IDs must be contiguous from zero")
+    if len(vocab) > 65536:
+        raise RuntimeError("option_roles: vocab_size exceeds the uint16 token interface")
 
-    Emits separate machine-readable role tables with span-scoped semantics
-    (per pod-model spec bb5a3a31): cross-table ID overlap is valid — the same
-    token ID may be an option-number in a header span and a numeric value in
-    a value span. Role is determined by span position, not disjoint IDs.
 
-    Returns a dict suitable for embedding in meta.json.
+def build_option_roles(vocab, k_max=K_MAX):
+    """Build the generator-owned, span-scoped option_roles v1 contract.
+
+    Numeric values and header roles are separate tables. Cross-table overlap
+    is expected: role is determined by header/value span position, never by a
+    combined role mask or a cross-table disjointness rule.
     """
     import hashlib
+
+    _validate_role_vocab(vocab, k_max)
 
     def _require(tok, role):
         if tok not in vocab:
             raise RuntimeError(f"option_roles: required token {tok!r} for role {role} missing from vocab")
         return vocab[tok]
 
-    sep_id = _require("[SEP]", "sep")
-    decide_id = _require("[DECIDE]", "decide")
-    option_keyword_ids = [_require("option", "option_keyword")]
-    colon_ids = [_require(":", "colon")]
-
     option_number_ids = {}
     option_number_values = {}
-    for k in range(1, K_MAX + 1):
+    for k in range(1, k_max + 1):
         tok = str(k)
         vid = _require(tok, f"option_number[{k}]")
         option_number_ids[tok] = vid
         option_number_values[str(vid)] = k
 
-    numeric_value_ids = sorted(vid for tok, vid in vocab.items() if _is_numeric_token(tok))
-
     roles = {
         "version": 1,
         "vocab_size": len(vocab),
-        "sep_id": sep_id,
-        "decide_id": decide_id,
-        "option_keyword_ids": option_keyword_ids,
-        "colon_ids": colon_ids,
+        "sep_id": _require("[SEP]", "sep"),
+        "decide_id": _require("[DECIDE]", "decide"),
+        "option_keyword_ids": [_require("option", "option_keyword")],
+        "colon_ids": [_require(":", "colon")],
         "option_number_ids": option_number_ids,
         "option_number_values": option_number_values,
-        "numeric_value_ids": numeric_value_ids,
+        "numeric_value_ids": sorted(
+            vid for tok, vid in vocab.items() if _is_numeric_token(tok)
+        ),
     }
-    # Role-image fingerprint: SHA-256 of canonical JSON (sorted keys, no whitespace)
+    if not roles["numeric_value_ids"]:
+        raise RuntimeError("option_roles: numeric_value_ids is empty")
     canonical = json.dumps(roles, sort_keys=True, separators=(",", ":"))
-    roles["role_image_sha256"] = hashlib.sha256(canonical.encode()).hexdigest()
+    roles["role_image_sha256"] = hashlib.sha256(canonical.encode("utf-8")).hexdigest()
     return roles
 
 
-def validate_option_roles(roles, vocab):
-    """Fail-closed validation of option_roles against vocab.
+def validate_option_roles(roles, vocab, k_max=K_MAX):
+    """Fail closed unless roles exactly match the vocab-derived v1 contract.
 
-    Rejects: missing roles, duplicate IDs within a table, wrong-type values,
-    out-of-range IDs, inconsistent number->value mapping, non-numeric spellings
-    in numeric table. Does NOT reject legitimate cross-table ID overlap
-    (span-scoped semantics per bb5a3a31).
+    This covers missing/unknown/wrong-type fields, duplicate or out-of-range
+    IDs, noncanonical/missing option numbers and inverse values, numeric-table
+    mismatches (including '+' and ','), root count mismatches, and stale or
+    malformed fingerprints. Legitimate header/value ID overlap is present in
+    the expected table and is therefore accepted, not rejected.
     """
+    expected = build_option_roles(vocab, k_max)
+    if not isinstance(roles, dict):
+        raise RuntimeError("option_roles validation failed (fail-closed): expected an object")
     errors = []
-    V = len(vocab)
-
-    if roles.get("vocab_size") != V:
-        errors.append(f"vocab_size mismatch: roles={roles.get('vocab_size')} vocab={V}")
-
-    for field in ("sep_id", "decide_id"):
-        vid = roles.get(field)
-        if not isinstance(vid, int) or not (0 <= vid < V):
-            errors.append(f"{field}={vid!r} missing/wrong-type/out-of-range")
-
-    for field in ("option_keyword_ids", "colon_ids"):
-        ids = roles.get(field)
-        if not isinstance(ids, list) or len(ids) == 0:
-            errors.append(f"{field} missing or empty")
-        elif len(set(ids)) != len(ids):
-            errors.append(f"{field} has duplicate IDs")
-        elif any(not isinstance(i, int) or not (0 <= i < V) for i in ids):
-            errors.append(f"{field} has wrong-type/out-of-range IDs")
-
-    ono = roles.get("option_number_ids", {})
-    onv = roles.get("option_number_values", {})
-    if not isinstance(ono, dict) or not ono:
-        errors.append("option_number_ids missing or empty")
-    else:
-        for tok, vid in ono.items():
-            if not tok.isdigit() or not (1 <= int(tok) <= K_MAX):
-                errors.append(f"option_number_ids key {tok!r} not canonical 1..{K_MAX}")
-            if not isinstance(vid, int) or not (0 <= vid < V):
-                errors.append(f"option_number_ids[{tok!r}]={vid!r} wrong-type/out-of-range")
-            if vocab.get(tok) != vid:
-                errors.append(f"option_number_ids[{tok!r}]={vid} != vocab[{tok!r}]={vocab.get(tok)}")
-        for vid_s, k in onv.items():
-            if str(ono.get(str(k))) != vid_s:
-                errors.append(f"option_number_values[{vid_s!r}]={k} inconsistent with option_number_ids")
-
-    nvi = roles.get("numeric_value_ids")
-    if not isinstance(nvi, list) or not nvi:
-        errors.append("numeric_value_ids missing or empty")
-    else:
-        if len(set(nvi)) != len(nvi):
-            errors.append("numeric_value_ids has duplicate IDs")
-        id_to_tok = {v: k for k, v in vocab.items()}
-        for vid in nvi:
-            if not isinstance(vid, int) or not (0 <= vid < V):
-                errors.append(f"numeric_value_ids contains wrong-type/out-of-range ID {vid!r}")
-            elif not _is_numeric_token(id_to_tok.get(vid, "")):
-                errors.append(f"numeric_value_ids ID {vid} maps to non-numeric token {id_to_tok.get(vid)!r}")
-        # Verify the table equals the generator-computed set (fail closed on mismatch)
-        expected = sorted(v for t, v in vocab.items() if _is_numeric_token(t))
-        if sorted(nvi) != expected:
-            errors.append("numeric_value_ids does not equal generator-computed numeric set from vocab spellings")
-
-    fp = roles.get("role_image_sha256")
-    if not isinstance(fp, str) or len(fp) != 64:
-        errors.append("role_image_sha256 missing or malformed")
-
+    for field in sorted(set(expected) | set(roles)):
+        if field not in roles:
+            errors.append(f"missing field {field}")
+        elif field not in expected:
+            errors.append(f"unknown field {field}")
+        elif roles[field] != expected[field]:
+            errors.append(
+                f"field {field} does not match the vocab-derived contract: "
+                f"got {roles[field]!r}, expected {expected[field]!r}"
+            )
     if errors:
-        raise RuntimeError("option_roles validation failed (fail-closed):\n  " + "\n  ".join(errors))
+        raise RuntimeError("option_roles validation failed (fail-closed):\n  " +
+                           "\n  ".join(errors))
     return True
 
 
