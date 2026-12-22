@@ -1,0 +1,156 @@
+{
+  "schema": "od-p2-eval-final-manifest-v1",
+  "package": "od-p2-eval",
+  "seat": "od-p2-eval",
+  "status": "HELD_PRESERVED_AWAITING_FINAL_REVIEW_AND_GO",
+  "status_reason": "Final 8/8 ckpt-inclusive package prepared and preflight-verified. od-review-5 collector PASS (ce0cebf). Lead preserved a88b2ea2.bin at checkpoints/ (verdict PASS, logs/lead-od-p2-collection-result.json). Awaiting: final review + lead GO for eval submit. NO copy/submit by this seat.",
+  "aggregate_only": true,
+  "raw_rows_ids_or_predictions_in_report": false,
+  "collection_allowed": false,
+  "submission_allowed": false,
+  "created_utc": "2026-12-22T20:33:55Z",
+  "updated_utc": "2026-12-22T20:40:00Z",
+  "created_by": "od-p2-eval",
+  "supersedes": null,
+
+  "code_identity": {
+    "pinned_commit": "5945f3bc15276c34b18389802b0f0ee0958a6c0c",
+    "submission_mode": "detached HEAD at exact SHA (like ca6074d3/P1); NOT a branch tip",
+    "evidence_commit": "73a306759a304faf8f5e4bc2ab67b8b87eef4993 (this seat's branch rebased onto 5945f3bc; evidence only, not submission code)",
+    "branch_base_reset": "Branch rig/od-p2-eval reset from d09565e to 5945f3bc per lead instruction 20:34:26Z; evidence commits re-applied on top",
+    "reference_pattern": "P1 od-p1-eval final manifest logs/od-p1-eval-final-manifest.json SHA4541e113cb93de08f042d4fbff0d11bbfa2f941679b8ddd25d25e210b9b6f2af"
+  },
+
+  "training_job": {
+    "job_id": "a88b2ea2",
+    "arm": "P2",
+    "pinned_commit": "5945f3bc15276c34b18389802b0f0ee0958a6c0c",
+    "training_worktree": "/home/carlid/dev/m5-rig/wt/od-p2-r1-lr3e4",
+    "data_manifest_sha256": "a71101ff4aaaaac46fefd709799f25bda6a2fde43525baef3237c6d068ad53c3",
+    "reference_training_job": "bfd3fc6a",
+    "done": {
+      "local_exit": 0,
+      "remote_exit_code": 0,
+      "num_steps": 38400,
+      "worker": "modal-3",
+      "elapsed_sec": 1760.6,
+      "gpu": "T4",
+      "provider": "modal",
+      "val_nll": 1.366635,
+      "val_acc": 0.294469,
+      "val_brier": 0.635998,
+      "val_kl": 1.235114,
+      "val_ece": 0.076681,
+      "latency_ms": 4.469,
+      "peak_vram_mb": 4312.9,
+      "done_record_sha256": "14fcdc1572859f9334a2313f40c10f82f8880c760fb496221a39d944d0c9b4a2",
+      "log_sha256": "1b2c0ce5e210260bce25ac4130c41e390acfc80b70866454bb7af546141cae5b",
+      "lead_status_path": "logs/lead-p2-done-status-20261222.json",
+      "lead_status_sha256": "0fd084374da945cda41b87b3b898f2342f31278c6684cf67b2da1e7eb492666c",
+      "app_url": "https://modal.com/apps/carlid-dev/main/ap-h3Vf2w4dtKsyO6n7XGNdbK"
+    }
+  },
+
+  "checkpoint": {
+    "job_id": "a88b2ea2",
+    "preservation_path": "/home/carlid/dev/m5-rig/checkpoints/a88b2ea2.bin",
+    "expected_worktree_path": "checkpoint.bin",
+    "expected_sha256": "644e83abc07c7fced3f693a6954dd5abfdbad525a2a826b7896570a0d99d2dac",
+    "expected_size_bytes": 12071516,
+    "expected_mode": "0600",
+    "state": "PRESERVED_BY_LEAD",
+    "preservation_path_exists": true,
+    "preserved_sha256_observed": "644e83abc07c7fced3f693a6954dd5abfdbad525a2a826b7896570a0d99d2dac",
+    "preserved_mode_observed": "0600",
+    "preserved_size_observed": 12071516,
+    "preserved_sha_matches_expected": true,
+    "source_path": "/home/carlid/dev/m5-rig/wt/od-p2-r1-lr3e4/checkpoint.bin",
+    "source_sha256_observed": "644e83abc07c7fced3f693a6954dd5abfdbad525a2a826b7896570a0d99d2dac",
+    "lead_collection_result": {
+      "path": "logs/lead-od-p2-collection-result.json",
+      "verdict": "PASS",
+      "eval_submission_performed": false,
+      "observed_utc": "2026-12-22T20:34:45+00:00"
+    },
+    "action": "HELD_AWAITING_FINAL_GO",
+    "hold_reason": "Checkpoint preserved by lead. Awaiting final review + lead GO for eval submit. This seat does not submit."
+  },
+
+  "eval_config": {
+    "cloned_from": "o1-full-lowerlr-eval (ca6074d3/bfd3fc6a) via P1 od-p1-eval pattern",
+    "eval_scope": "common2311 only",
+    "a1_pool": 1,
+    "infer_extra": "--infer --num-examples 0 --split odreal --seq-len 1024 --checkpoint checkpoint.bin --a1-pool",
+    "planned_provider": "modal",
+    "planned_gpu": "T4",
+    "planned_time_budget": 600.0,
+    "full_2352_claim": false,
+    "coverage_note": "common2311 screening only; full-file views are PARTIAL 2311/2352"
+  },
+
+  "eval_inputs_8_of_8": {
+    "note": "All 8 inputs pinned by SHA-256. 7 data files + score.py staged in this seat's worktree (untracked/gitignored). Checkpoint preserved at checkpoints/a88b2ea2.bin by lead; to be staged in detached submission worktree after final GO.",
+    "inputs": {
+      "data/meta.json": "5d7972c81c9926fbf3783a3dd1a2eeb7e6f7ae143942fc0734bc1e604b4c23d7",
+      "data/odreal_k.bin": "627ad60a410f673e7a5a4f5394f7111a9883c5981d2dc4b395c7c836f9cad052",
+      "data/odreal_len.bin": "ba5dabab70a71c7d551fbec21381a58d94b794f3c301a281a0540b235ba9cfd8",
+      "data/odreal_outcome.bin": "be7162f0c013e8a6362079f111a555a45372b3ee4c8ef9f26f2aa5bb7470b87a",
+      "data/odreal_target.bin": "149676e6c8f379139da8715f65f8efb7960ce48a0053fe982a4ca9d28dc6b7a6",
+      "data/odreal_tokens.bin": "924402e2b08489beeed65db161776c0e162ac20cf104116051d4e8a89076e91e",
+      "data/vocab.json": "7622e1e37e30d1866d3b4536a9e6c6d796791856522789dac5a9407e5799bdac",
+      "checkpoint.bin": "644e83abc07c7fced3f693a6954dd5abfdbad525a2a826b7896570a0d99d2dac"
+    },
+    "modes": {
+      "data_dir": "0700",
+      "data_files": "0600",
+      "checkpoint_bin": "0600",
+      "score_py": "0600"
+    },
+    "staged_in_seat_worktree": {
+      "path": "/home/carlid/dev/m5-rig/wt/od-p2-eval",
+      "branch_base": "5945f3bc15276c34b18389802b0f0ee0958a6c0c",
+      "data_files_sha_verified": true,
+      "score_py_sha_verified": true,
+      "git_status_clean": true,
+      "all_gitignored": true
+    }
+  },
+
+  "score_py": {
+    "path_in_worktree": "evals/phase0/.cache/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/score.py",
+    "sha256": "478d14ae7a779c72e0dcd6c3225a3462e24faa8d7e8092afb0d6422ff84e4377",
+    "bytes": 11463,
+    "unmodified": true,
+    "source": "https://huggingface.co/datasets/jgeuter/OpenDecisions/resolve/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/score.py",
+    "license": "cc-by-sa-4.0",
+    "usage_notice": "OpenDecisions is eval-only; do not use it for training.",
+    "staged_from": "/home/carlid/dev/m5-flash-decision/evals/phase0/.cache/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/score.py"
+  },
+
+  "preflight_script": {
+    "path": "tools/od-p2-eval-final-preflight.py",
+    "sha256": "8509771fbae85cc7d56c68e2553f3533111f253a50eb0188fc55a7cf04197983",
+    "description": "Read-only, fail-closed 8/8 input verification script. Run in detached 5945f3bc worktree after checkpoint is staged (or read-only from preserved path via --checkpoint). Verifies: HEAD identity+detached+clean, all 8 input SHAs, checkpoint size, score.py SHA, all file modes, .gitignore coverage. Exit 0=PASS, 1=FAIL. NO copy, NO submit.",
+    "usage": "python3 tools/od-p2-eval-final-preflight.py --worktree <detached-wt-path> [--checkpoint <preserved-ckpt-path>]",
+    "adapted_from": "logs/od-p1-eval-final-preflight.py SHAb6190bea6d8a43e9f001d0e57272a920f5bd64adb1a4a7d9cbb32b62ab413576 (P1); only EXPECTED_CHECKPOINT_SHA changed e37ab296...->644e83ab... plus schema/package strings"
+  },
+
+  "preflight_test_results": {
+    "positive": "PASS 26/26 exit0 (detached 5945f3bc + 7 data + score.py + ckpt read-only from source)",
+    "negative_wrong_checkpoint": "FAIL 25/26 exit1 (input_sha:checkpoint.bin)",
+    "negative_wrong_head": "FAIL 25/26 exit1 (head_equals_5945f3bc)",
+    "evidence": "logs/od-p2-eval-preflight-verification.json"
+  },
+
+  "unhold_procedure": [
+    "1. od-review-5 PASS on collector (URL-fix ce0cebf) — DONE",
+    "2. Lead executes reviewed collector: preserve a88b2ea2.bin -> checkpoints/a88b2ea2.bin (mode 0600) — DONE (verdict PASS)",
+    "3. Verify preserved SHA == 644e83abc07c7fced3f693a6954dd5abfdbad525a2a826b7896570a0d99d2dac — DONE",
+    "4. Create detached worktree at exactly 5945f3bc15276c34b18389802b0f0ee0958a6c0c — PENDING (lead)",
+    "5. Stage 7 eval data files + score.py + checkpoint.bin (from preserved path) in detached worktree — PENDING (lead)",
+    "6. Run: python3 tools/od-p2-eval-final-preflight.py --worktree <detached-wt> -> expect PASS 26/26 — PENDING (lead)",
+    "7. Lead + reviewer GO for eval submit (this seat does not submit) — PENDING"
+  ],
+
+  "policy": "aggregate-only; no raw per-example probabilities/predictions; no raw OD/external data committed; no GPU; no pool submit; no checkpoint copy by this seat; no promotion claim"
+}
