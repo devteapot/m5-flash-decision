@@ -514,5 +514,104 @@ class CollectorFlagTest(unittest.TestCase):
                 'no state line\n', 'odrec')
 
 
+class CollectorA1PoolFlagTest(unittest.TestCase):
+    """odperf_collect.check_a1_pool_flag fail-closed train+infer enforcement."""
+
+    INFER_CMD = ('./build/infer --data data --checkpoint checkpoint.bin '
+                 '--split {split} --num-examples 0 --seq-len 1024 '
+                 '--strict-seq-len {flag}--d-model 128')
+    INFER_LOG_OFF = ('model: d_model=128 n_heads=4 n_layers=4 d_ff=512 k_max=8 '
+                     'params=123 device=cpu a1_pool=0\n')
+    INFER_LOG_ON = ('model: d_model=128 n_heads=4 n_layers=4 d_ff=512 k_max=8 '
+                    'params=123 device=cpu a1_pool=1\n')
+    TRAIN_LOG_OFF = ('model: d_model=128 n_heads=4 n_layers=4 d_ff=512 k_max=8 '
+                     'params=123 (0.12M) device=cpu brier_aux=0.0000 a1_pool=0\n')
+    TRAIN_LOG_ON = ('model: d_model=128 n_heads=4 n_layers=4 d_ff=512 k_max=8 '
+                    'params=123 (0.12M) device=cpu brier_aux=0.0000 a1_pool=1\n')
+
+    def cmd(self, split, flag):
+        return [self.INFER_CMD.format(split=split, flag=flag)]
+
+    # --- default-off (expected_a1_pool=0) ---
+
+    def test_off_accepts_absent_everywhere(self):
+        collect.check_a1_pool_flag(
+            '--infer --split odrec', self.cmd('odrec', ''),
+            self.INFER_LOG_OFF, 0)
+
+    def test_off_rejects_flag_in_extra(self):
+        with self.assertRaises(ValueError):
+            collect.check_a1_pool_flag(
+                '--infer --split odrec --a1-pool', self.cmd('odrec', ''),
+                self.INFER_LOG_OFF, 0)
+
+    def test_off_rejects_flag_in_command(self):
+        with self.assertRaises(ValueError):
+            collect.check_a1_pool_flag(
+                '--infer --split odrec', self.cmd('odrec', '--a1-pool '),
+                self.INFER_LOG_OFF, 0)
+
+    def test_off_rejects_wrong_log_state(self):
+        with self.assertRaises(ValueError):
+            collect.check_a1_pool_flag(
+                '--infer --split odrec', self.cmd('odrec', ''),
+                self.INFER_LOG_ON, 0)
+
+    def test_off_rejects_missing_log_state(self):
+        with self.assertRaises(ValueError):
+            collect.check_a1_pool_flag(
+                '--infer --split odrec', self.cmd('odrec', ''),
+                'no a1_pool marker\n', 0)
+
+    # --- opt-in (expected_a1_pool=1) ---
+
+    def test_on_accepts_present_everywhere(self):
+        collect.check_a1_pool_flag(
+            '--infer --split odrec --a1-pool', self.cmd('odrec', '--a1-pool '),
+            self.INFER_LOG_ON, 1)
+
+    def test_on_rejects_missing_flag_in_extra(self):
+        with self.assertRaises(ValueError):
+            collect.check_a1_pool_flag(
+                '--infer --split odrec', self.cmd('odrec', '--a1-pool '),
+                self.INFER_LOG_ON, 1)
+
+    def test_on_rejects_missing_flag_in_command(self):
+        with self.assertRaises(ValueError):
+            collect.check_a1_pool_flag(
+                '--infer --split odrec --a1-pool', self.cmd('odrec', ''),
+                self.INFER_LOG_ON, 1)
+
+    def test_on_rejects_wrong_log_state(self):
+        with self.assertRaises(ValueError):
+            collect.check_a1_pool_flag(
+                '--infer --split odrec --a1-pool', self.cmd('odrec', '--a1-pool '),
+                self.INFER_LOG_OFF, 1)
+
+    # --- train+infer consistency ---
+
+    def test_train_infer_match_off(self):
+        collect.check_a1_pool_flag(
+            '--infer --split odrec', self.cmd('odrec', ''),
+            self.INFER_LOG_OFF, 0, train_log_text=self.TRAIN_LOG_OFF)
+
+    def test_train_infer_match_on(self):
+        collect.check_a1_pool_flag(
+            '--infer --split odrec --a1-pool', self.cmd('odrec', '--a1-pool '),
+            self.INFER_LOG_ON, 1, train_log_text=self.TRAIN_LOG_ON)
+
+    def test_train_infer_mismatch_rejected(self):
+        with self.assertRaises(ValueError):
+            collect.check_a1_pool_flag(
+                '--infer --split odrec', self.cmd('odrec', ''),
+                self.INFER_LOG_OFF, 0, train_log_text=self.TRAIN_LOG_ON)
+
+    def test_train_marker_missing_rejected(self):
+        with self.assertRaises(ValueError):
+            collect.check_a1_pool_flag(
+                '--infer --split odrec', self.cmd('odrec', ''),
+                self.INFER_LOG_OFF, 0, train_log_text='no marker\n')
+
+
 if __name__ == '__main__':
     unittest.main(verbosity=2)

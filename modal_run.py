@@ -382,7 +382,6 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--seed", type=int, default=42)
     parser.add_argument("--max-steps", type=int, default=0)
     parser.add_argument("--strict-seq-len", action="store_true",
-    parser.add_argument("--strict-seq-len", action="store_true",
                         help="Forward --strict-seq-len to ./build/train and "
                              "./build/infer: reject any runtime row truncation, "
                              "T above meta, or missing final [DECIDE] before "

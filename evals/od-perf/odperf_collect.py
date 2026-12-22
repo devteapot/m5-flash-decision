@@ -159,6 +159,52 @@ def check_role_row_fallback_flag(phase: str, extra: str,
         raise ValueError(f'opt-in state log line missing: {expected_state!r}')
 
 
+def check_a1_pool_flag(extra: str, infer_commands: list[str], log_text: str,
+                       expected_a1_pool: int,
+                       train_log_text: str | None = None) -> None:
+    """Fail-closed a1-pool train+infer marker enforcement (O-arm runtime flag).
+
+    The --a1-pool flag is not checkpoint-bound; train and eval must match and
+    the state is recorded in arm manifests (faadc82d contract). Both binaries
+    print "a1_pool=N" in their model init line.
+
+    expected_a1_pool=0 (default-off, all current phases): --a1-pool must be
+    absent from the job extra and every remote infer command, and the infer
+    log must show a1_pool=0. expected_a1_pool=1: --a1-pool must be present in
+    the extra and every infer command, and the infer log must show a1_pool=1.
+
+    When train_log_text is provided (train+infer consistency gate), the
+    train-side a1_pool=N marker must match the infer-side expected state:
+    a mismatched or missing train marker fails closed.
+    """
+    flag = '--a1-pool'
+    expected_marker = f'a1_pool={expected_a1_pool}'
+    wrong_marker = f'a1_pool={1 - expected_a1_pool}'
+    if expected_a1_pool == 1:
+        if flag not in extra:
+            raise ValueError('a1-pool job extra missing --a1-pool')
+        if not infer_commands or not all(flag in line for line in infer_commands):
+            raise ValueError('a1-pool infer command missing --a1-pool')
+    else:
+        if flag in extra:
+            raise ValueError('default-off job extra must not carry --a1-pool')
+        if any(flag in line for line in infer_commands):
+            raise ValueError('default-off infer command must not carry --a1-pool')
+    if wrong_marker in log_text:
+        raise ValueError(f'infer log shows wrong a1_pool state: {wrong_marker!r}')
+    if expected_marker not in log_text:
+        raise ValueError(f'infer a1_pool state marker missing: {expected_marker!r}')
+    if train_log_text is not None:
+        if wrong_marker in train_log_text:
+            raise ValueError(
+                f'train log shows wrong a1_pool state: {wrong_marker!r} '
+                f'(train/eval must match)')
+        if expected_marker not in train_log_text:
+            raise ValueError(
+                f'train a1_pool state marker missing: {expected_marker!r} '
+                '(train/eval must match)')
+
+
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument('--phase', required=True,
@@ -178,6 +224,12 @@ def main() -> int:
     parser.add_argument('--baseline-probs', default=None,
                         help='baseline phase position_probs.jsonl (overt controls)')
     parser.add_argument('--plan', default=None, help='recovery-plan.json (private)')
+    parser.add_argument('--expected-a1-pool', type=int, choices=[0, 1], default=0,
+                        help='expected a1_pool state (0=default-off, 1=opt-in); '
+                             'train and infer must match (faadc82d contract)')
+    parser.add_argument('--train-log', default=None,
+                        help='optional training-run log for train/infer a1_pool '
+                             'consistency cross-check')
     args = parser.parse_args()
     os.umask(0o077)
 
@@ -258,6 +310,10 @@ def main() -> int:
         raise ValueError('recovery infer command missing --strict-seq-len')
     check_role_row_fallback_flag(args.phase, extra, infer_commands, log_text,
                                  args.expected_split)
+    train_log_text = (Path(args.train_log).read_text()
+                      if args.train_log else None)
+    check_a1_pool_flag(extra, infer_commands, log_text,
+                       args.expected_a1_pool, train_log_text)
     n = len(items)
     required_log_lines = [
         f'vocab_sha256: {vocab_sha}',
@@ -336,6 +392,9 @@ def main() -> int:
         'strict_examples': len(strict),
         'role_row_fallback_opt_in':
             'on' if args.phase in ('rga', 'rgb') else 'off',
+        'a1_pool_opt_in': 'on' if args.expected_a1_pool == 1 else 'off',
+        'a1_pool_train_infer_consistent':
+            args.train_log is not None,
         'prediction_stream_sha256': sha(prediction_path),
         'position_probs_sha256': sha(position_path),
         'derived_artifacts_local_only': str(phase_dir),
