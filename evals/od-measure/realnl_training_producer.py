@@ -614,7 +614,19 @@ def plan_training_set(rows, od_rows, *, source_sha256,
     }
     members = [i for i in range(len(deduped)) if i in eligible and i in feasible]
     if not members:
-        raise ProducerBlocked("no_feasible_eligible_rows")
+        # Attach the aggregate audit/quarantine context so a BLOCKED manifest
+        # still carries the evidence (counts only, never row-level data).
+        raise ProducerBlocked(
+            "no_feasible_eligible_rows",
+            eligible_count=len(eligible),
+            feasible_count=len(feasible),
+            cap_quarantine=cap_quarantine,
+            supplementary_guard=supplementary_guard,
+            audit_status=audit_report["status"],
+            blocking_match_rows=audit_report["blocking_match_rows"],
+            direct_match_rows=audit_report["direct_match_rows"],
+            biggest_component_rows=audit_report["biggest_component_rows"],
+            component_cap_exceeded=audit_report["component_cap_exceeded"])
 
     # Feasible-component statistics over MEMBERS (the actual split units),
     # computed and recorded BEFORE any binary is written so the salt

@@ -27,5 +27,9 @@ reviews/
 evals/phase0/.cache/
 evals/phase0/__pycache__/
 
+# External-source smoke samples, fetched raw data, and producer outputs are
+# local only; only aggregate manifests are committed.
+evals/od-measure/.cache/
+
 # Phase-1 generated dataset binaries are local only.
 tasks/phase1/data/

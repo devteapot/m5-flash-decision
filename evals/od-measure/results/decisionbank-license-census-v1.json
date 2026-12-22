@@ -1,0 +1,1480 @@
+{
+  "aggregate_only": true,
+  "aggregate_output_audit": {
+    "artifacts": [
+      "manifest.json"
+    ],
+    "example_text_included": false,
+    "long_text_min_characters": 20,
+    "method": "Artifact text scanned against pinned raw JSONL lines, row/group IDs, dictionary keys and values, generated A1 option spans, and verbatim Unicode-isalpha token shingles; only aggregate match counts are emitted.",
+    "ok": true,
+    "raw_group_id_matches": 0,
+    "raw_item_id_matches": 0,
+    "raw_jsonl_row_matches": 0,
+    "raw_line_mode": "reserialized-legacy-rows",
+    "raw_long_text_matches": 0,
+    "raw_rows_included": false,
+    "rows_scanned": 2352,
+    "source_sha256_verified": false,
+    "verbatim_shingle_token_filter": "unicode-isalpha",
+    "verbatim_shingle_tokens": 12,
+    "verbatim_token_shingle_matches": 0
+  },
+  "decisionbank_pin": "fbeee67758966fe78bfb008b28fc771924c0bc71",
+  "generated_utc": "2026-12-22T21:52:53.416123+00:00",
+  "label_emission_policy": "labels matching ^[a-z0-9][a-z0-9._+-]{0,63}$ emitted raw with counts; other label values emitted as blake2b-128 hashes only when count >= SMALL_CELL=5, else suppressed; source_dataset always hashed with small-cell suppression; non-{choice,noul,score} qtype values hashed/suppressed the same way",
+  "labels": [
+    {
+      "allowlisted": false,
+      "invalid_reasons": {
+        "state_flag_inconsistent": 3412
+      },
+      "k_buckets": {
+        "10": 3180,
+        "11": 3,
+        "12": 629,
+        "2": 15010,
+        "3": 8274,
+        "4": 10322,
+        "5": 10610,
+        "6": 4667,
+        "7": 3160,
+        "8": 2266,
+        "9": 4
+      },
+      "k_buckets_strict_valid": {
+        "10": 2982,
+        "11": 3,
+        "12": 599,
+        "2": 14068,
+        "3": 7818,
+        "4": 9748,
+        "5": 9979,
+        "6": 4403,
+        "7": 2970,
+        "8": 2139,
+        "9": 4
+      },
+      "label": {
+        "count": 58125,
+        "emitted": "hashed",
+        "value_sha128": "cdc8f8390e5fdb64c4b2a518f06d4563"
+      },
+      "qtype_counts": {
+        "choice": 22779,
+        "noul": 13831,
+        "score": 21515
+      },
+      "rows": 58125,
+      "source_datasets": {
+        "distinct_hashed": 1,
+        "small_cell_suppressed_values": 0,
+        "top_hashed_counts": {
+          "19479d28dad74ffbadacf9f7592b0c5c": 58125
+        }
+      },
+      "state_is_json": {
+        "false": 47609,
+        "true": 10516
+      },
+      "strict_validation": {
+        "invalid": 3412,
+        "valid": 54713
+      }
+    },
+    {
+      "allowlisted": true,
+      "invalid_reasons": {
+        "state_flag_inconsistent": 14108
+      },
+      "k_buckets": {
+        "10": 2246,
+        "11": 262,
+        "12": 215,
+        "13": 147,
+        "14": 75,
+        "15": 27,
+        "16": 384,
+        "2": 18373,
+        "3": 2611,
+        "4": 7854,
+        "5": 2321,
+        "6": 4771,
+        "7": 1394,
+        "8": 2106,
+        "9": 407
+      },
+      "k_buckets_strict_valid": {
+        "10": 1859,
+        "11": 162,
+        "12": 136,
+        "13": 92,
+        "14": 47,
+        "15": 19,
+        "16": 380,
+        "2": 10649,
+        "3": 2317,
+        "4": 5617,
+        "5": 1305,
+        "6": 3810,
+        "7": 537,
+        "8": 1900,
+        "9": 255
+      },
+      "label": {
+        "count": 43193,
+        "emitted": "raw",
+        "value": "apache-2.0"
+      },
+      "qtype_counts": {
+        "choice": 31208,
+        "noul": 10070,
+        "score": 1915
+      },
+      "rows": 43193,
+      "source_datasets": {
+        "distinct_hashed": 7,
+        "small_cell_suppressed_values": 0,
+        "top_hashed_counts": {
+          "2fb1a74ea1ff63b2d5ca6ec313631e77": 30629,
+          "82dd6a4281a946cd66d5ed1b06e39848": 2094,
+          "a56f0bbe66ecb1acf70590931cab0ff8": 2094,
+          "b500a1d6637f625dd142b1e98c6586f3": 2094,
+          "b88d30a7f325ff4481391baf555320fc": 2094,
+          "bd18542bcdb69d409f220a583ec11e5a": 2094,
+          "d690e9523ad103eeed215fc19c20b331": 2094
+        }
+      },
+      "state_is_json": {
+        "false": 42765,
+        "true": 428
+      },
+      "strict_validation": {
+        "invalid": 14108,
+        "valid": 29085
+      }
+    },
+    {
+      "allowlisted": false,
+      "invalid_reasons": {
+        "state_flag_inconsistent": 117
+      },
+      "k_buckets": {
+        "10": 4808,
+        "11": 76,
+        "12": 53,
+        "13": 42,
+        "14": 51,
+        "15": 50,
+        "16": 1847,
+        "2": 20192,
+        "3": 3592,
+        "4": 7286,
+        "5": 3688,
+        "6": 51,
+        "7": 26,
+        "8": 29,
+        "9": 18
+      },
+      "k_buckets_strict_valid": {
+        "10": 4804,
+        "11": 76,
+        "12": 53,
+        "13": 42,
+        "14": 51,
+        "15": 50,
+        "16": 1840,
+        "2": 20135,
+        "3": 3576,
+        "4": 7267,
+        "5": 3674,
+        "6": 51,
+        "7": 26,
+        "8": 29,
+        "9": 18
+      },
+      "label": {
+        "count": 41809,
+        "emitted": "raw",
+        "value": "unknown"
+      },
+      "qtype_counts": {
+        "choice": 36527,
+        "noul": 5282
+      },
+      "rows": 41809,
+      "source_datasets": {
+        "distinct_hashed": 17,
+        "small_cell_suppressed_values": 0,
+        "top_hashed_counts": {
+          "022add62126629ee8f8b13ae5313dfb1": 2094,
+          "06dc8cc03ec885ad5b87c7739792a879": 2094,
+          "1eecb8b1e54c6433e134424750b15276": 2094,
+          "44d06c03c5b615dcf7f96d7b7b659538": 2094,
+          "52313ec6b6df1bf8322d20772d71e53c": 2094,
+          "63d68fb719d7257231e250bf59c535ca": 2094,
+          "6b8dcb16decc4ba3df9c82fc03c1fede": 2094,
+          "6eecf7c30b1204da07ba9d183546ce55": 2094,
+          "75cd867800064564c88c98a11cc94d4a": 2094,
+          "75da99b57435d08098eba8261ab4a6a6": 8305,
+          "9b88487e39546d385f9d66985000c5df": 2094,
+          "cab7a6b12f2682744454f468ceb9a16a": 2094,
+          "cd1bb94caf81ad6da543da132048742c": 2094,
+          "d6dc0d1965bdfd0e55520b1cad5cb42c": 2094,
+          "e6d471b7cddea1c3ef3fb58418003d21": 2094,
+          "ee1cfe38a839bda7d2d4a0d947ebd82e": 2094,
+          "ee24b7b266cd60cf838c2a1db44a9668": 2094
+        }
+      },
+      "state_is_json": {
+        "false": 41809
+      },
+      "strict_validation": {
+        "invalid": 117,
+        "valid": 41692
+      }
+    },
+    {
+      "allowlisted": false,
+      "invalid_reasons": {
+        "missing_targets": 19133
+      },
+      "k_buckets": {
+        "2": 11377,
+        "3": 4436,
+        "4": 10598,
+        "5": 1421,
+        "6": 294,
+        "7": 316
+      },
+      "k_buckets_strict_valid": {
+        "2": 4293,
+        "3": 2639,
+        "4": 2377
+      },
+      "label": {
+        "count": 28442,
+        "emitted": "hashed",
+        "value_sha128": "825b831884d81b7f26a68da9dc118f1d"
+      },
+      "qtype_counts": {
+        "choice": 10287,
+        "noul": 11377,
+        "score": 6778
+      },
+      "rows": 28442,
+      "source_datasets": {
+        "distinct_hashed": 1,
+        "small_cell_suppressed_values": 0,
+        "top_hashed_counts": {
+          "19479d28dad74ffbadacf9f7592b0c5c": 28442
+        }
+      },
+      "state_is_json": {
+        "false": 24855,
+        "true": 3587
+      },
+      "strict_validation": {
+        "invalid": 19133,
+        "valid": 9309
+      }
+    },
+    {
+      "allowlisted": true,
+      "invalid_reasons": {
+        "state_flag_inconsistent": 27
+      },
+      "k_buckets": {
+        "2": 2739,
+        "3": 402,
+        "4": 1919,
+        "5": 4562,
+        "7": 1198,
+        "8": 1744
+      },
+      "k_buckets_strict_valid": {
+        "2": 2739,
+        "3": 402,
+        "4": 1912,
+        "5": 4551,
+        "7": 1195,
+        "8": 1738
+      },
+      "label": {
+        "count": 12564,
+        "emitted": "raw",
+        "value": "cc-by-4.0"
+      },
+      "qtype_counts": {
+        "choice": 3663,
+        "noul": 2739,
+        "score": 6162
+      },
+      "rows": 12564,
+      "source_datasets": {
+        "distinct_hashed": 6,
+        "small_cell_suppressed_values": 0,
+        "top_hashed_counts": {
+          "1655c830f60bacce40b10075d83f08b4": 2094,
+          "1904887cf7744656d326106481459feb": 2094,
+          "2a5b424e08f591cf3cfcfe22a4e944da": 2094,
+          "5f1f51f7b16f0c7ee52a692a509c753d": 2094,
+          "7084a455ba61e31836352e2b53320ab2": 2094,
+          "92ad20d219ede407925d82fd153b3d23": 2094
+        }
+      },
+      "state_is_json": {
+        "false": 12564
+      },
+      "strict_validation": {
+        "invalid": 27,
+        "valid": 12537
+      }
+    },
+    {
+      "allowlisted": true,
+      "invalid_reasons": {
+        "state_flag_inconsistent": 23
+      },
+      "k_buckets": {
+        "10": 2256,
+        "11": 16,
+        "12": 8,
+        "13": 12,
+        "14": 5,
+        "15": 7,
+        "16": 802,
+        "2": 5621,
+        "4": 2036,
+        "5": 1801
+      },
+      "k_buckets_strict_valid": {
+        "10": 2256,
+        "11": 16,
+        "12": 8,
+        "13": 12,
+        "14": 5,
+        "15": 7,
+        "16": 797,
+        "2": 5613,
+        "4": 2033,
+        "5": 1794
+      },
+      "label": {
+        "count": 12564,
+        "emitted": "raw",
+        "value": "mit"
+      },
+      "qtype_counts": {
+        "choice": 12213,
+        "noul": 351
+      },
+      "rows": 12564,
+      "source_datasets": {
+        "distinct_hashed": 6,
+        "small_cell_suppressed_values": 0,
+        "top_hashed_counts": {
+          "03267c4f4dc0f9788b867481232ac589": 2094,
+          "0793eb93ea64524b2a6e6b690ebab365": 2094,
+          "4a191a8c22ef0c19b11a428fe691da39": 2094,
+          "ab5a33d0eb984f5bc742ae6ff98b906b": 2094,
+          "d2b2ed8ddbb0c3e5c87c6847b7ad6caf": 2094,
+          "ff8b19cf7399791eb297fdac287f92c8": 2094
+        }
+      },
+      "state_is_json": {
+        "false": 12564
+      },
+      "strict_validation": {
+        "invalid": 23,
+        "valid": 12541
+      }
+    },
+    {
+      "allowlisted": false,
+      "invalid_reasons": {
+        "state_flag_inconsistent": 33
+      },
+      "k_buckets": {
+        "2": 9877
+      },
+      "k_buckets_strict_valid": {
+        "2": 9844
+      },
+      "label": {
+        "count": 9877,
+        "emitted": "raw",
+        "value": "other"
+      },
+      "qtype_counts": {
+        "choice": 4642,
+        "noul": 5235
+      },
+      "rows": 9877,
+      "source_datasets": {
+        "distinct_hashed": 2,
+        "small_cell_suppressed_values": 0,
+        "top_hashed_counts": {
+          "0db8c47c8e654ce8e2a51402df24509e": 7783,
+          "91cd619d8057ad5c3adc12b2b638a618": 2094
+        }
+      },
+      "state_is_json": {
+        "false": 9877
+      },
+      "strict_validation": {
+        "invalid": 33,
+        "valid": 9844
+      }
+    },
+    {
+      "allowlisted": false,
+      "invalid_reasons": {},
+      "k_buckets": {
+        "10": 592,
+        "11": 10,
+        "12": 5,
+        "13": 3,
+        "14": 3,
+        "15": 2,
+        "16": 124,
+        "2": 3151,
+        "3": 2530,
+        "4": 635,
+        "5": 4,
+        "6": 8,
+        "7": 3,
+        "8": 2,
+        "9": 2
+      },
+      "k_buckets_strict_valid": {
+        "10": 592,
+        "11": 10,
+        "12": 5,
+        "13": 3,
+        "14": 3,
+        "15": 2,
+        "16": 124,
+        "2": 3151,
+        "3": 2530,
+        "4": 635,
+        "5": 4,
+        "6": 8,
+        "7": 3,
+        "8": 2,
+        "9": 2
+      },
+      "label": {
+        "count": 7074,
+        "emitted": "raw",
+        "value": "cc-by-nc-4.0"
+      },
+      "qtype_counts": {
+        "choice": 5029,
+        "noul": 2045
+      },
+      "rows": 7074,
+      "source_datasets": {
+        "distinct_hashed": 3,
+        "small_cell_suppressed_values": 0,
+        "top_hashed_counts": {
+          "34309f268874df78f2ecdce188ee3a44": 2094,
+          "ef0e8e0fffcdd3c5037e21637ef93e44": 2886,
+          "f22294ed0dc81cbae303144b5e64ac2b": 2094
+        }
+      },
+      "state_is_json": {
+        "false": 7074
+      },
+      "strict_validation": {
+        "valid": 7074
+      }
+    },
+    {
+      "allowlisted": false,
+      "invalid_reasons": {
+        "state_flag_inconsistent": 15
+      },
+      "k_buckets": {
+        "2": 4526
+      },
+      "k_buckets_strict_valid": {
+        "2": 4511
+      },
+      "label": {
+        "count": 4526,
+        "emitted": "hashed",
+        "value_sha128": "55dfc785ea5c8a387d4a784c7c6f6192"
+      },
+      "qtype_counts": {
+        "choice": 538,
+        "noul": 3988
+      },
+      "rows": 4526,
+      "source_datasets": {
+        "distinct_hashed": 1,
+        "small_cell_suppressed_values": 0,
+        "top_hashed_counts": {
+          "d8c6f625151686fb166a10466d2e4946": 4526
+        }
+      },
+      "state_is_json": {
+        "false": 4526
+      },
+      "strict_validation": {
+        "invalid": 15,
+        "valid": 4511
+      }
+    },
+    {
+      "allowlisted": false,
+      "invalid_reasons": {
+        "state_flag_inconsistent": 15
+      },
+      "k_buckets": {
+        "10": 1672,
+        "11": 34,
+        "12": 30,
+        "13": 46,
+        "14": 224,
+        "15": 7,
+        "16": 81,
+        "2": 2094
+      },
+      "k_buckets_strict_valid": {
+        "10": 1672,
+        "11": 34,
+        "12": 30,
+        "13": 46,
+        "14": 213,
+        "15": 7,
+        "16": 81,
+        "2": 2090
+      },
+      "label": {
+        "count": 4188,
+        "emitted": "raw",
+        "value": "cc-by-sa-3.0"
+      },
+      "qtype_counts": {
+        "choice": 2191,
+        "noul": 1997
+      },
+      "rows": 4188,
+      "source_datasets": {
+        "distinct_hashed": 2,
+        "small_cell_suppressed_values": 0,
+        "top_hashed_counts": {
+          "246c181f8b6484245c86ab1b70d74d6c": 2094,
+          "5eb42cc7c4935a4cb4779d396a71b403": 2094
+        }
+      },
+      "state_is_json": {
+        "false": 4188
+      },
+      "strict_validation": {
+        "invalid": 15,
+        "valid": 4173
+      }
+    },
+    {
+      "allowlisted": false,
+      "invalid_reasons": {
+        "state_flag_inconsistent": 17
+      },
+      "k_buckets": {
+        "10": 4,
+        "11": 4,
+        "12": 3,
+        "13": 3,
+        "14": 2,
+        "15": 2,
+        "16": 124,
+        "2": 244,
+        "3": 1783,
+        "4": 1651,
+        "5": 13,
+        "6": 8,
+        "7": 5,
+        "8": 5,
+        "9": 3
+      },
+      "k_buckets_strict_valid": {
+        "10": 4,
+        "11": 4,
+        "12": 3,
+        "13": 3,
+        "14": 2,
+        "15": 2,
+        "16": 124,
+        "2": 244,
+        "3": 1776,
+        "4": 1641,
+        "5": 13,
+        "6": 8,
+        "7": 5,
+        "8": 5,
+        "9": 3
+      },
+      "label": {
+        "count": 3854,
+        "emitted": "raw",
+        "value": "cc-by-sa-4.0"
+      },
+      "qtype_counts": {
+        "choice": 3610,
+        "noul": 244
+      },
+      "rows": 3854,
+      "source_datasets": {
+        "distinct_hashed": 2,
+        "small_cell_suppressed_values": 0,
+        "top_hashed_counts": {
+          "35b633f8e87a377bfc94f0aa3318f7d0": 1760,
+          "94af64ca2d3ec57927e65f791a8acf3c": 2094
+        }
+      },
+      "state_is_json": {
+        "false": 3854
+      },
+      "strict_validation": {
+        "invalid": 17,
+        "valid": 3837
+      }
+    },
+    {
+      "allowlisted": false,
+      "invalid_reasons": {
+        "state_flag_inconsistent": 8
+      },
+      "k_buckets": {
+        "10": 7,
+        "11": 5,
+        "12": 2,
+        "13": 1,
+        "14": 5,
+        "15": 4,
+        "16": 136,
+        "2": 112,
+        "3": 1783,
+        "4": 16,
+        "5": 8,
+        "6": 5,
+        "7": 3,
+        "8": 4,
+        "9": 3
+      },
+      "k_buckets_strict_valid": {
+        "10": 7,
+        "11": 5,
+        "12": 2,
+        "13": 1,
+        "14": 5,
+        "15": 4,
+        "16": 136,
+        "2": 112,
+        "3": 1775,
+        "4": 16,
+        "5": 8,
+        "6": 5,
+        "7": 3,
+        "8": 4,
+        "9": 3
+      },
+      "label": {
+        "count": 2094,
+        "emitted": "hashed",
+        "value_sha128": "f6f0934342dc9bf55fec4a46ad5948f6"
+      },
+      "qtype_counts": {
+        "choice": 1982,
+        "noul": 112
+      },
+      "rows": 2094,
+      "source_datasets": {
+        "distinct_hashed": 1,
+        "small_cell_suppressed_values": 0,
+        "top_hashed_counts": {
+          "8650600ea0823f6e19d9025b505f36b5": 2094
+        }
+      },
+      "state_is_json": {
+        "false": 2094
+      },
+      "strict_validation": {
+        "invalid": 8,
+        "valid": 2086
+      }
+    },
+    {
+      "allowlisted": false,
+      "invalid_reasons": {
+        "state_flag_inconsistent": 9
+      },
+      "k_buckets": {
+        "10": 6,
+        "11": 7,
+        "12": 3,
+        "13": 9,
+        "14": 1,
+        "15": 6,
+        "16": 123,
+        "2": 203,
+        "5": 1691,
+        "6": 20,
+        "7": 7,
+        "8": 9,
+        "9": 9
+      },
+      "k_buckets_strict_valid": {
+        "10": 6,
+        "11": 7,
+        "12": 3,
+        "13": 9,
+        "14": 1,
+        "15": 6,
+        "16": 123,
+        "2": 203,
+        "5": 1682,
+        "6": 20,
+        "7": 7,
+        "8": 9,
+        "9": 9
+      },
+      "label": {
+        "count": 2094,
+        "emitted": "hashed",
+        "value_sha128": "aa162c0ebff34bda50d1f5a37f682a2a"
+      },
+      "qtype_counts": {
+        "choice": 1891,
+        "noul": 203
+      },
+      "rows": 2094,
+      "source_datasets": {
+        "distinct_hashed": 1,
+        "small_cell_suppressed_values": 0,
+        "top_hashed_counts": {
+          "d87af42d3dd262a0bf22c0bbff739f1e": 2094
+        }
+      },
+      "state_is_json": {
+        "false": 2094
+      },
+      "strict_validation": {
+        "invalid": 9,
+        "valid": 2085
+      }
+    },
+    {
+      "allowlisted": false,
+      "invalid_reasons": {
+        "state_flag_inconsistent": 8
+      },
+      "k_buckets": {
+        "2": 81,
+        "4": 2013
+      },
+      "k_buckets_strict_valid": {
+        "2": 81,
+        "4": 2005
+      },
+      "label": {
+        "count": 2094,
+        "emitted": "hashed",
+        "value_sha128": "7fbdf7a0831c459834be326593590bdb"
+      },
+      "qtype_counts": {
+        "choice": 2013,
+        "noul": 81
+      },
+      "rows": 2094,
+      "source_datasets": {
+        "distinct_hashed": 1,
+        "small_cell_suppressed_values": 0,
+        "top_hashed_counts": {
+          "1fd3ac430060e7aa92c4fdeb7cd73cae": 2094
+        }
+      },
+      "state_is_json": {
+        "false": 2094
+      },
+      "strict_validation": {
+        "invalid": 8,
+        "valid": 2086
+      }
+    },
+    {
+      "allowlisted": false,
+      "invalid_reasons": {
+        "state_flag_inconsistent": 9
+      },
+      "k_buckets": {
+        "2": 2094
+      },
+      "k_buckets_strict_valid": {
+        "2": 2085
+      },
+      "label": {
+        "count": 2094,
+        "emitted": "hashed",
+        "value_sha128": "ff764691d767c3364437e72edfcdb4d6"
+      },
+      "qtype_counts": {
+        "choice": 2094
+      },
+      "rows": 2094,
+      "source_datasets": {
+        "distinct_hashed": 1,
+        "small_cell_suppressed_values": 0,
+        "top_hashed_counts": {
+          "e9a12c3c7400de5251516c7e5998d335": 2094
+        }
+      },
+      "state_is_json": {
+        "false": 2094
+      },
+      "strict_validation": {
+        "invalid": 9,
+        "valid": 2085
+      }
+    },
+    {
+      "allowlisted": false,
+      "invalid_reasons": {
+        "state_flag_inconsistent": 12
+      },
+      "k_buckets": {
+        "10": 3,
+        "11": 5,
+        "12": 1,
+        "13": 2,
+        "14": 1,
+        "15": 2,
+        "16": 114,
+        "2": 184,
+        "5": 1741,
+        "6": 16,
+        "7": 9,
+        "8": 10,
+        "9": 6
+      },
+      "k_buckets_strict_valid": {
+        "10": 3,
+        "11": 5,
+        "12": 1,
+        "13": 2,
+        "14": 1,
+        "15": 2,
+        "16": 114,
+        "2": 184,
+        "5": 1729,
+        "6": 16,
+        "7": 9,
+        "8": 10,
+        "9": 6
+      },
+      "label": {
+        "count": 2094,
+        "emitted": "hashed",
+        "value_sha128": "3c14453c9f83f50954a9d8208b2a6c53"
+      },
+      "qtype_counts": {
+        "choice": 1910,
+        "noul": 184
+      },
+      "rows": 2094,
+      "source_datasets": {
+        "distinct_hashed": 1,
+        "small_cell_suppressed_values": 0,
+        "top_hashed_counts": {
+          "4c61405586b8ea81071fcfecc2250b26": 2094
+        }
+      },
+      "state_is_json": {
+        "false": 2094
+      },
+      "strict_validation": {
+        "invalid": 12,
+        "valid": 2082
+      }
+    },
+    {
+      "allowlisted": false,
+      "invalid_reasons": {
+        "state_flag_inconsistent": 10
+      },
+      "k_buckets": {
+        "2": 2094
+      },
+      "k_buckets_strict_valid": {
+        "2": 2084
+      },
+      "label": {
+        "count": 2094,
+        "emitted": "hashed",
+        "value_sha128": "9df7842b04886f47602b3937c6820ac6"
+      },
+      "qtype_counts": {
+        "choice": 2094
+      },
+      "rows": 2094,
+      "source_datasets": {
+        "distinct_hashed": 1,
+        "small_cell_suppressed_values": 0,
+        "top_hashed_counts": {
+          "59c5e2adba7690d42731775e0c569d25": 2094
+        }
+      },
+      "state_is_json": {
+        "false": 2094
+      },
+      "strict_validation": {
+        "invalid": 10,
+        "valid": 2084
+      }
+    },
+    {
+      "allowlisted": true,
+      "invalid_reasons": {
+        "state_flag_inconsistent": 8
+      },
+      "k_buckets": {
+        "10": 1561,
+        "11": 9,
+        "13": 4,
+        "14": 4,
+        "15": 1,
+        "16": 515
+      },
+      "k_buckets_strict_valid": {
+        "10": 1561,
+        "11": 9,
+        "13": 4,
+        "14": 4,
+        "15": 1,
+        "16": 507
+      },
+      "label": {
+        "count": 2094,
+        "emitted": "raw",
+        "value": "cc-by-3.0"
+      },
+      "qtype_counts": {
+        "choice": 2094
+      },
+      "rows": 2094,
+      "source_datasets": {
+        "distinct_hashed": 1,
+        "small_cell_suppressed_values": 0,
+        "top_hashed_counts": {
+          "ec4b7964d085b4ab79d9ba427e034326": 2094
+        }
+      },
+      "state_is_json": {
+        "false": 2094
+      },
+      "strict_validation": {
+        "invalid": 8,
+        "valid": 2086
+      }
+    },
+    {
+      "allowlisted": false,
+      "invalid_reasons": {
+        "state_flag_inconsistent": 7
+      },
+      "k_buckets": {
+        "2": 2094
+      },
+      "k_buckets_strict_valid": {
+        "2": 2087
+      },
+      "label": {
+        "count": 2094,
+        "emitted": "hashed",
+        "value_sha128": "592fbfb187cb6c85df2e1cc35b55d2df"
+      },
+      "qtype_counts": {
+        "choice": 44,
+        "noul": 2050
+      },
+      "rows": 2094,
+      "source_datasets": {
+        "distinct_hashed": 1,
+        "small_cell_suppressed_values": 0,
+        "top_hashed_counts": {
+          "0ba54ba952468763ae195ae35c3d6f87": 2094
+        }
+      },
+      "state_is_json": {
+        "false": 2094
+      },
+      "strict_validation": {
+        "invalid": 7,
+        "valid": 2087
+      }
+    },
+    {
+      "allowlisted": false,
+      "invalid_reasons": {
+        "state_flag_inconsistent": 3
+      },
+      "k_buckets": {
+        "10": 4,
+        "11": 3,
+        "12": 2,
+        "13": 4,
+        "15": 3,
+        "16": 134,
+        "2": 113,
+        "3": 1787,
+        "4": 17,
+        "5": 11,
+        "6": 6,
+        "7": 5,
+        "8": 2,
+        "9": 3
+      },
+      "k_buckets_strict_valid": {
+        "10": 4,
+        "11": 3,
+        "12": 2,
+        "13": 4,
+        "15": 3,
+        "16": 134,
+        "2": 113,
+        "3": 1784,
+        "4": 17,
+        "5": 11,
+        "6": 6,
+        "7": 5,
+        "8": 2,
+        "9": 3
+      },
+      "label": {
+        "count": 2094,
+        "emitted": "hashed",
+        "value_sha128": "345fa752d13d35698028ed1de7fe2f8b"
+      },
+      "qtype_counts": {
+        "choice": 1981,
+        "noul": 113
+      },
+      "rows": 2094,
+      "source_datasets": {
+        "distinct_hashed": 1,
+        "small_cell_suppressed_values": 0,
+        "top_hashed_counts": {
+          "7defc9fed5620fdad67f5c9fc0ffd6b6": 2094
+        }
+      },
+      "state_is_json": {
+        "false": 2094
+      },
+      "strict_validation": {
+        "invalid": 3,
+        "valid": 2091
+      }
+    },
+    {
+      "allowlisted": false,
+      "invalid_reasons": {
+        "state_flag_inconsistent": 7
+      },
+      "k_buckets": {
+        "2": 240,
+        "3": 19,
+        "4": 99,
+        "5": 416,
+        "6": 1320
+      },
+      "k_buckets_strict_valid": {
+        "2": 240,
+        "3": 17,
+        "4": 99,
+        "5": 416,
+        "6": 1315
+      },
+      "label": {
+        "count": 2094,
+        "emitted": "hashed",
+        "value_sha128": "5c25f371ec6a68d093f0589b3284e8f8"
+      },
+      "qtype_counts": {
+        "choice": 1855,
+        "noul": 239
+      },
+      "rows": 2094,
+      "source_datasets": {
+        "distinct_hashed": 1,
+        "small_cell_suppressed_values": 0,
+        "top_hashed_counts": {
+          "e3c53373a9028af7a24ccc5d08b5cad3": 2094
+        }
+      },
+      "state_is_json": {
+        "false": 2094
+      },
+      "strict_validation": {
+        "invalid": 7,
+        "valid": 2087
+      }
+    },
+    {
+      "allowlisted": false,
+      "invalid_reasons": {
+        "state_flag_inconsistent": 2
+      },
+      "k_buckets": {
+        "10": 3,
+        "11": 6,
+        "12": 4,
+        "13": 1,
+        "14": 5,
+        "15": 5,
+        "16": 119,
+        "2": 208,
+        "6": 1719,
+        "7": 11,
+        "8": 7,
+        "9": 6
+      },
+      "k_buckets_strict_valid": {
+        "10": 3,
+        "11": 6,
+        "12": 4,
+        "13": 1,
+        "14": 5,
+        "15": 5,
+        "16": 119,
+        "2": 208,
+        "6": 1717,
+        "7": 11,
+        "8": 7,
+        "9": 6
+      },
+      "label": {
+        "count": 2094,
+        "emitted": "hashed",
+        "value_sha128": "77c66d31ed5e342aa5f3b270242f2a4b"
+      },
+      "qtype_counts": {
+        "choice": 1886,
+        "noul": 208
+      },
+      "rows": 2094,
+      "source_datasets": {
+        "distinct_hashed": 1,
+        "small_cell_suppressed_values": 0,
+        "top_hashed_counts": {
+          "4f2dac6077ab97516ff8bdc01f57a031": 2094
+        }
+      },
+      "state_is_json": {
+        "false": 2094
+      },
+      "strict_validation": {
+        "invalid": 2,
+        "valid": 2092
+      }
+    },
+    {
+      "allowlisted": false,
+      "invalid_reasons": {},
+      "k_buckets": {
+        "10": 1671,
+        "11": 171,
+        "12": 7,
+        "13": 13,
+        "14": 7,
+        "15": 6,
+        "16": 219
+      },
+      "k_buckets_strict_valid": {
+        "10": 1671,
+        "11": 171,
+        "12": 7,
+        "13": 13,
+        "14": 7,
+        "15": 6,
+        "16": 219
+      },
+      "label": {
+        "count": 2094,
+        "emitted": "raw",
+        "value": "cdla-sharing-1.0"
+      },
+      "qtype_counts": {
+        "choice": 2094
+      },
+      "rows": 2094,
+      "source_datasets": {
+        "distinct_hashed": 1,
+        "small_cell_suppressed_values": 0,
+        "top_hashed_counts": {
+          "f3908ca81973385a9480cf0a4b9c6490": 2094
+        }
+      },
+      "state_is_json": {
+        "false": 2094
+      },
+      "strict_validation": {
+        "valid": 2094
+      }
+    },
+    {
+      "allowlisted": false,
+      "invalid_reasons": {
+        "state_flag_inconsistent": 7
+      },
+      "k_buckets": {
+        "2": 2094
+      },
+      "k_buckets_strict_valid": {
+        "2": 2087
+      },
+      "label": {
+        "count": 2094,
+        "emitted": "hashed",
+        "value_sha128": "a4af2de8c02f74257b79ce0ed48a718a"
+      },
+      "qtype_counts": {
+        "choice": 40,
+        "noul": 2054
+      },
+      "rows": 2094,
+      "source_datasets": {
+        "distinct_hashed": 1,
+        "small_cell_suppressed_values": 0,
+        "top_hashed_counts": {
+          "0db8c47c8e654ce8e2a51402df24509e": 2094
+        }
+      },
+      "state_is_json": {
+        "false": 2094
+      },
+      "strict_validation": {
+        "invalid": 7,
+        "valid": 2087
+      }
+    },
+    {
+      "allowlisted": true,
+      "invalid_reasons": {},
+      "k_buckets": {
+        "2": 2094
+      },
+      "k_buckets_strict_valid": {
+        "2": 2094
+      },
+      "label": {
+        "count": 2094,
+        "emitted": "raw",
+        "value": "cc0-1.0"
+      },
+      "qtype_counts": {
+        "noul": 2094
+      },
+      "rows": 2094,
+      "source_datasets": {
+        "distinct_hashed": 1,
+        "small_cell_suppressed_values": 0,
+        "top_hashed_counts": {
+          "d4479f67d6641ac5e88f27637d9a5478": 2094
+        }
+      },
+      "state_is_json": {
+        "false": 2094
+      },
+      "strict_validation": {
+        "valid": 2094
+      }
+    },
+    {
+      "allowlisted": false,
+      "invalid_reasons": {},
+      "k_buckets": {
+        "6": 2094
+      },
+      "k_buckets_strict_valid": {
+        "6": 2094
+      },
+      "label": {
+        "count": 2094,
+        "emitted": "hashed",
+        "value_sha128": "03e2b2069edeaafdcf20df35ade61ffa"
+      },
+      "qtype_counts": {
+        "score": 2094
+      },
+      "rows": 2094,
+      "source_datasets": {
+        "distinct_hashed": 1,
+        "small_cell_suppressed_values": 0,
+        "top_hashed_counts": {
+          "ebbb447d31df261bda16ef770d88342e": 2094
+        }
+      },
+      "state_is_json": {
+        "false": 2094
+      },
+      "strict_validation": {
+        "valid": 2094
+      }
+    },
+    {
+      "allowlisted": false,
+      "invalid_reasons": {},
+      "k_buckets": {
+        "10": 52,
+        "12": 72,
+        "2": 695,
+        "3": 219,
+        "4": 309,
+        "5": 344,
+        "6": 174,
+        "7": 158,
+        "8": 66,
+        "9": 5
+      },
+      "k_buckets_strict_valid": {
+        "10": 52,
+        "12": 72,
+        "2": 695,
+        "3": 219,
+        "4": 309,
+        "5": 344,
+        "6": 174,
+        "7": 158,
+        "8": 66,
+        "9": 5
+      },
+      "label": {
+        "count": 2094,
+        "emitted": "hashed",
+        "value_sha128": "772e7706aa3580a9ffb8e83f4a2e3455"
+      },
+      "qtype_counts": {
+        "choice": 784,
+        "noul": 695,
+        "score": 615
+      },
+      "rows": 2094,
+      "source_datasets": {
+        "distinct_hashed": 1,
+        "small_cell_suppressed_values": 0,
+        "top_hashed_counts": {
+          "eb7d1bd1762f80ea232cdf3ecf567928": 2094
+        }
+      },
+      "state_is_json": {
+        "false": 1508,
+        "true": 586
+      },
+      "strict_validation": {
+        "valid": 2094
+      }
+    },
+    {
+      "allowlisted": false,
+      "invalid_reasons": {
+        "state_flag_inconsistent": 7
+      },
+      "k_buckets": {
+        "2": 1841
+      },
+      "k_buckets_strict_valid": {
+        "2": 1834
+      },
+      "label": {
+        "count": 1841,
+        "emitted": "hashed",
+        "value_sha128": "2f62a3b6fb41530cc3676d00452d7deb"
+      },
+      "qtype_counts": {
+        "choice": 203,
+        "noul": 1638
+      },
+      "rows": 1841,
+      "source_datasets": {
+        "distinct_hashed": 1,
+        "small_cell_suppressed_values": 0,
+        "top_hashed_counts": {
+          "af55e36de4b876a2792800c31d601495": 1841
+        }
+      },
+      "state_is_json": {
+        "false": 1841
+      },
+      "strict_validation": {
+        "invalid": 7,
+        "valid": 1834
+      }
+    }
+  ],
+  "license_allowlist": [
+    "apache-2.0",
+    "cc-by-3.0",
+    "cc-by-4.0",
+    "cc0-1.0",
+    "mit"
+  ],
+  "od_reference": {
+    "jsonl_sha256": "78614972006c5e5efbbfc121ce31e15cf576ef6c0cdf24a229b33d34d2bfcda6",
+    "pin": "ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe",
+    "rows": 2352
+  },
+  "raw_text_or_ids_emitted": false,
+  "schema": "decisionbank-license-census-v1",
+  "shard_verification": {
+    "all_verified": true,
+    "shards": {
+      "train-00000-of-00006.jsonl": {
+        "actual": "cc114a021bfb190ba347837d824be1a6c4bc66baffa16193128243484aa237fc",
+        "bytes": 66010452,
+        "expected": "cc114a021bfb190ba347837d824be1a6c4bc66baffa16193128243484aa237fc",
+        "status": "VERIFIED"
+      },
+      "train-00001-of-00006.jsonl": {
+        "actual": "58d1cbd0ab933a6e1d4b024797e36977f3fb3e44955ced8a3fc5c0dfb91251a3",
+        "bytes": 67427558,
+        "expected": "58d1cbd0ab933a6e1d4b024797e36977f3fb3e44955ced8a3fc5c0dfb91251a3",
+        "status": "VERIFIED"
+      },
+      "train-00002-of-00006.jsonl": {
+        "actual": "f2e73a854d18fe85ac561d03f6be0f9a9249cdd669f09fa42fe64d1cebe87179",
+        "bytes": 66941467,
+        "expected": "f2e73a854d18fe85ac561d03f6be0f9a9249cdd669f09fa42fe64d1cebe87179",
+        "status": "VERIFIED"
+      },
+      "train-00003-of-00006.jsonl": {
+        "actual": "81f52d0ed41262a8ff103484640a349fa07868348e81eaf4defc446577ce1fde",
+        "bytes": 66787215,
+        "expected": "81f52d0ed41262a8ff103484640a349fa07868348e81eaf4defc446577ce1fde",
+        "status": "VERIFIED"
+      },
+      "train-00004-of-00006.jsonl": {
+        "actual": "1a694f38c4b4e059467e18cfba482703492afd4d6b45550b4257acc1be4f236e",
+        "bytes": 168487331,
+        "expected": "1a694f38c4b4e059467e18cfba482703492afd4d6b45550b4257acc1be4f236e",
+        "status": "VERIFIED"
+      },
+      "train-00005-of-00006.jsonl": {
+        "actual": "f4802401f7ef7d38b5413d11578e15f16625ec40e67f3574aa95a181a3b8fa91",
+        "bytes": 97560079,
+        "expected": "f4802401f7ef7d38b5413d11578e15f16625ec40e67f3574aa95a181a3b8fa91",
+        "status": "VERIFIED"
+      }
+    }
+  },
+  "totals": {
+    "allowlist_rows": 72509,
+    "distinct_labels": 28,
+    "rows": 261561,
+    "suppressed_label_rows": 0,
+    "suppressed_labels": 0,
+    "unconsumed_rows": 189052
+  },
+  "training_authorized": false
+}
