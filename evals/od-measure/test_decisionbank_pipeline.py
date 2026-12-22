@@ -1,10 +1,13 @@
 #!/usr/bin/env python3
 """Tests for the DecisionBank aggregate pipeline."""
 
+import contextlib
 import importlib.util
+import io
 import json
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -366,6 +369,119 @@ class UnifiedConverterTests(unittest.TestCase):
         self.assertEqual(c1["option_lines"], c2["option_lines"])
 
 
+class FailClosedConverterTests(unittest.TestCase):
+    def test_missing_and_null_fields_never_default_to_text(self):
+        for field in ("state", "question", "qtype"):
+            row = make_db_row("r", "s", "q", {"a": "x", "b": "y"}, "mit")
+            del row[field]
+            self.assertFalse(db.convert_row(row)["valid"], field)
+            row = make_db_row("r", "s", "q", {"a": "x", "b": "y"}, "mit")
+            row[field] = None
+            self.assertFalse(db.convert_row(row)["valid"], field)
+
+    def test_duplicate_option_ids_and_empty_payloads_are_invalid(self):
+        row = make_db_row("r", "s", "q", {"a": "x", "b": "y"}, "mit")
+        row["options"].append({"id": "a", "description": "different"})
+        converted = db.convert_row(row)
+        self.assertFalse(converted["valid"])
+        self.assertEqual(converted["invalid_reason"], "invalid_duplicate_option_id")
+        row = make_db_row("r", "s", "q", {"a": "x", "b": "y"}, "mit")
+        row["options"][0]["description"] = "a: "
+        self.assertFalse(db.convert_row(row)["valid"])
+
+    def test_target_and_label_validation_is_exact(self):
+        row = make_db_row("r", "s", "q", {"a": "x", "b": "y"}, "mit",
+                          target=[0.25, 0.75], label=1)
+        targets, label, error = db.validated_targets_and_label(row, 2)
+        self.assertIsNone(error)
+        self.assertEqual(targets, [0.25, 0.75])
+        self.assertEqual(label, 1)
+        for bad in ([0.5, 0.4], [0.5, float("nan")], [0.5, -0.5], [True, 0.5]):
+            row["target_distribution"] = bad
+            self.assertIsNotNone(db.validated_targets_and_label(row, 2)[2])
+        row["target_distribution"] = [0.5, 0.5]
+        row["label"] = 2
+        self.assertEqual(db.validated_targets_and_label(row, 2)[2], "invalid_label_out_of_range")
+        row["label"] = True
+        self.assertEqual(db.validated_targets_and_label(row, 2)[2], "invalid_label_not_int")
+
+    def test_invalid_target_is_not_feasible(self):
+        row = make_db_row("r", "s", "q", {"a": "x", "b": "y"}, "mit",
+                          target=[0.5, 0.4])
+        result = db.compute_t1024_feasibility([row])
+        self.assertEqual(result["rows_feasible_t1024_kmax"], 0)
+        self.assertEqual(result["rows_invalid_targets"], 1)
+
+    def test_null_groups_do_not_collapse_and_percentages_are_checked(self):
+        rows = [make_db_row(f"r{i}", "s", "q", {"a": "x", "b": "y"}, "mit")
+                for i in range(3)]
+        for row in rows:
+            row["group_id"] = None
+        result = db.compute_group_disjoint_split(rows)
+        self.assertEqual(result["total_groups"], 3)
+        with self.assertRaises(ValueError):
+            db.compute_group_disjoint_split(rows, test_pct=11.0)
+
+
+class PipelineEntryTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.root = Path(self.tmp.name)
+        self.addCleanup(self.tmp.cleanup)
+        self.od_path = self.root / "od.jsonl"
+        self.od_path.write_text("")
+        self.row = make_db_row("r", "s", "q", {"a": "x", "b": "y"}, "mit")
+
+    def run_mocked_pipeline(self, audit_status, mismatches=0, allowed_rows=1):
+        counts = {
+            "total_rows": 1, "allowed_rows": allowed_rows, "malformed_rows": 0,
+            "per_shard_rows": {}, "per_shard_malformed": {}, "license_counts": {},
+        }
+        with mock.patch.object(db, "verify_shard_hashes",
+                               return_value={"all_verified": True}), \
+             mock.patch.object(db, "verify_od_hash",
+                               return_value={"status": "VERIFIED"}), \
+             mock.patch.object(db, "stream_filtered_rows",
+                               return_value=(iter([self.row]), {}, lambda: counts)), \
+             mock.patch.object(db, "prove_format_options_match",
+                               return_value={"format_options_mismatches": mismatches}), \
+             mock.patch.object(db.external, "audit_external",
+                               return_value={"status": audit_status}):
+            return db.run_pipeline(self.root, self.od_path)
+
+    def test_blocked_audit_precedes_allowlist_issues(self):
+        report = self.run_mocked_pipeline("BLOCKED", allowed_rows=0)
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertEqual(report["od_disjointness"]["status"], "BLOCKED")
+
+    def test_conversion_proof_mismatch_blocks(self):
+        report = self.run_mocked_pipeline("PASS", mismatches=1)
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertIn("proof mismatches", report["blocking_reason"])
+
+    def test_publication_is_confined_audited_and_no_clobber(self):
+        cache = self.root / "cache"
+        shards = self.root / "shards"
+        shards.mkdir()
+        out = cache / "report.json"
+        argv = ["--shard-dir", str(shards), "--od-jsonl", str(self.od_path),
+                "--out", str(out)]
+        with mock.patch.object(db, "run_pipeline", return_value={"status": "PASS"}), \
+             mock.patch.object(db.measure, "aggregate_output_audit", return_value={"ok": True}):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(db.main(argv, cache_root=cache), 0)
+            before = out.read_bytes()
+            self.assertTrue(out.with_name(out.name + ".audit.json").exists())
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(db.main(argv, cache_root=cache), 1)
+            self.assertEqual(out.read_bytes(), before)
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                self.assertEqual(db.main(["--shard-dir", str(shards),
+                                          "--od-jsonl", str(self.od_path),
+                                          "--out", str(self.root / "outside.json")],
+                                         cache_root=cache), 1)
+
+
 class ConversionReportTests(unittest.TestCase):
     """Tests for lead-requested conversion report additions."""
 
@@ -380,8 +496,22 @@ class ConversionReportTests(unittest.TestCase):
         rows[2]["target_origin"] = "human soft"
         result = db.compute_target_origin_aggregates(rows)
         self.assertEqual(result["distinct_origins"], 2)
-        self.assertEqual(result["counts"]["decider label"], 2)
-        self.assertEqual(result["counts"]["human soft"], 1)
+        self.assertEqual(result["counts"], [])
+        self.assertEqual(result["suppressed_origins"], 2)
+        self.assertEqual(result["suppressed_rows"], 3)
+        serialized = json.dumps(result)
+        self.assertNotIn("decider label", serialized)
+        self.assertNotIn("human soft", serialized)
+
+    def test_target_origin_emits_only_hashes_above_small_cell(self):
+        rows = [make_db_row(f"r{i}", "s", "q", {"a": "x", "b": "y"}, "mit")
+                for i in range(5)]
+        for row in rows:
+            row["target_origin"] = "decider label"
+        result = db.compute_target_origin_aggregates(rows)
+        expected = db.hashlib.sha256(b"realnl-target-origin-v1\0decider label").hexdigest()
+        self.assertEqual(result["counts"], [{"origin_sha256": expected, "rows": 5}])
+        self.assertNotIn("decider label", json.dumps(result))
 
     def test_normalized_dedup_removes_punctuation_variants(self):
         rows = [

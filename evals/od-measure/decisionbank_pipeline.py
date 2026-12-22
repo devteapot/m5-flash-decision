@@ -31,6 +31,7 @@ import argparse
 import hashlib
 import importlib.util
 import json
+import math
 import sys
 from collections import Counter
 from pathlib import Path
@@ -86,6 +87,7 @@ DEFAULT_OD_JSONL = Path(
 
 T1024 = 1024
 K_MAX = 8  # current model readout head width (expanded.py K_MAX)
+VALID_QTYPES = frozenset({"choice", "noul", "score"})
 
 
 # ---------------------------------------------------------------------------
@@ -167,46 +169,88 @@ def convert_row(row: dict) -> dict:
     valid = True
     invalid_reason = None
 
+    def reject(reason):
+        nonlocal valid, invalid_reason
+        valid = False
+        invalid_reason = invalid_reason or reason
+
+    if not isinstance(row, dict):
+        reject("invalid_row_not_dict")
+        row = {}
+
     # --- State canonicalization (issue 1: JSON states) ---
-    state_raw = row.get("state", "")
-    if row.get("state_is_json"):
+    state_raw = row.get("state")
+    state_flag = row.get("state_is_json")
+    state_text = ""
+    if not isinstance(state_raw, str):
+        reject("invalid_state_missing_or_not_string")
+    elif not isinstance(state_flag, bool):
+        reject("invalid_state_flag_not_bool")
+    elif state_flag:
         try:
-            state_obj = json.loads(state_raw) if isinstance(state_raw, str) else state_raw
+            state_obj = json.loads(state_raw)
             state_text = json.dumps(
                 state_obj, sort_keys=True, separators=(",", ":"), ensure_ascii=False
             )
         except (json.JSONDecodeError, TypeError):
-            # Fail-closed: invalid JSON state → valid=false, exclude row.
-            # Raw-on-parse-failure is fail-open and prohibited (lead addendum).
-            state_text = ""
-            valid = False
-            invalid_reason = "invalid_json_state"
+            reject("invalid_json_state")
     else:
-        state_text = str(state_raw)
+        state_text = state_raw
+        try:
+            parsed = json.loads(state_raw)
+        except (json.JSONDecodeError, TypeError):
+            parsed = None
+        else:
+            if isinstance(parsed, (dict, list)):
+                reject("invalid_state_flag_inconsistent")
 
-    instructions = str(row.get("question", ""))
-    qtype = str(row.get("qtype", "choice"))
+    question = row.get("question")
+    if not isinstance(question, str):
+        reject("invalid_instructions_missing_or_not_string")
+        instructions = ""
+    else:
+        instructions = question
+    qtype_raw = row.get("qtype")
+    if not isinstance(qtype_raw, str) or qtype_raw not in VALID_QTYPES:
+        reject("invalid_qtype")
+        qtype = qtype_raw if isinstance(qtype_raw, str) else "invalid"
+    else:
+        qtype = qtype_raw
     group = row.get("group_id")
 
     # --- Option validation + formatting (issues 2+3) ---
     options = row.get("options", [])
     if not isinstance(options, list) or len(options) == 0:
-        valid = False
-        invalid_reason = invalid_reason or "invalid_options_not_list_or_empty"
+        reject("invalid_options_not_list_or_empty")
         options = []
 
     option_lines = []
     option_ids = []
+    seen_option_ids = set()
     for opt in options:
         if not isinstance(opt, dict):
-            valid = False
-            invalid_reason = invalid_reason or "invalid_option_not_dict"
+            reject("invalid_option_not_dict")
             continue
-        opt_id = str(opt.get("id", ""))
-        opt_desc = str(opt.get("description", ""))
-        if not opt_id or not opt_desc:
-            valid = False
-            invalid_reason = invalid_reason or "invalid_option_empty_id_or_desc"
+        opt_id = opt.get("id")
+        opt_desc = opt.get("description")
+        if not isinstance(opt_id, str):
+            reject("invalid_option_id")
+            continue
+        if not opt_id.strip():
+            reject("invalid_option_empty_id_or_desc")
+            continue
+        if not isinstance(opt_desc, str):
+            reject("invalid_option_description")
+            continue
+        if not opt_desc.strip():
+            reject("invalid_option_empty_id_or_desc")
+            continue
+        if opt_id in seen_option_ids:
+            reject("invalid_duplicate_option_id")
+            continue
+        seen_option_ids.add(opt_id)
+        if opt_desc.startswith(f"{opt_id}:") and not opt_desc[len(opt_id) + 1:].strip():
+            reject("invalid_option_empty_payload")
             continue
         option_ids.append(opt_id)
         # Issue 3: descriptions already carrying "id: " prefix — use as-is.
@@ -228,7 +272,7 @@ def convert_row(row: dict) -> dict:
         "group": group,
         "k": len(option_lines),
         "option_ids": option_ids,
-        "state_is_json": bool(row.get("state_is_json")),
+        "state_is_json": state_flag if isinstance(state_flag, bool) else False,
         "valid": valid,
         "invalid_reason": invalid_reason,
     }
@@ -347,7 +391,7 @@ def decisionbank_key_fn(row: dict) -> dict:
             "exact": "", "group": None, "template": "", "optionset": "",
             "exact_np": "", "group_np": None, "template_np": "", "optionset_np": "",
             "shingles": frozenset(), "stream_shingles": frozenset(),
-            "insufficient_evidence": True,
+            "short_shingles": frozenset(), "insufficient_evidence": True,
         }
     # Extra guard texts from raw row fields for per-text shingle coverage.
     extra_guard = set()
@@ -374,34 +418,79 @@ def stream_filtered_rows(shard_dir: Path, allowlist: frozenset = LICENSE_ALLOWLI
     license_counts = Counter()
     total_rows = 0
     allowed_rows = 0
+    malformed_rows = 0
     per_shard_rows = {}
+    per_shard_malformed = {}
 
     def generator():
-        nonlocal total_rows, allowed_rows
+        nonlocal total_rows, allowed_rows, malformed_rows
         for filename in sorted(SHARD_SHA256.keys()):
             path = shard_dir / filename
             shard_count = 0
+            shard_malformed = 0
             with open(path, "r", encoding="utf-8") as f:
                 for line in f:
                     line = line.strip()
                     if not line:
                         continue
-                    row = json.loads(line)
                     total_rows += 1
                     shard_count += 1
+                    try:
+                        row = json.loads(line)
+                    except json.JSONDecodeError:
+                        malformed_rows += 1
+                        shard_malformed += 1
+                        continue
+                    if not isinstance(row, dict):
+                        malformed_rows += 1
+                        shard_malformed += 1
+                        continue
                     label = row.get("source_license", "")
                     license_counts[label] += 1
                     if label in allowlist:
                         allowed_rows += 1
                         yield row
             per_shard_rows[filename] = shard_count
+            per_shard_malformed[filename] = shard_malformed
 
     return generator(), license_counts, lambda: {
         "total_rows": total_rows,
         "allowed_rows": allowed_rows,
+        "malformed_rows": malformed_rows,
         "per_shard_rows": per_shard_rows,
+        "per_shard_malformed": per_shard_malformed,
         "license_counts": dict(license_counts),
     }
+
+
+def validated_targets_and_label(row: dict, k: int):
+    """Return (targets, label, error) without coercing malformed values.
+
+    The exact source distribution is preserved; no renormalization or silent
+    default target/outcome is permitted on the production path.
+    """
+    targets = row.get("target_distribution") if isinstance(row, dict) else None
+    if targets is None:
+        return None, None, "missing_targets"
+    if not isinstance(targets, list) or len(targets) != k:
+        return None, None, "invalid_targets_length"
+    total = 0.0
+    for value in targets:
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None, None, "invalid_targets_non_numeric"
+        if not math.isfinite(value):
+            return None, None, "invalid_targets_not_finite"
+        if value < 0:
+            return None, None, "invalid_targets_negative"
+        total += value
+    if abs(total - 1.0) > 1e-6:
+        return None, None, "invalid_targets_sum"
+    label = row.get("label")
+    if isinstance(label, bool) or not isinstance(label, int):
+        return None, None, "invalid_label_not_int"
+    if not 0 <= label < k:
+        return None, None, "invalid_label_out_of_range"
+    return list(targets), label, None
 
 
 # ---------------------------------------------------------------------------
@@ -421,18 +510,22 @@ def compute_t1024_feasibility(rows: list[dict]) -> dict:
     feasible = 0
     json_state_count = 0
     json_parse_failure_count = 0
+    invalid_converter = 0
+    invalid_labels = 0
 
     for row in rows:
         c = convert_row(row)
         if c["state_is_json"]:
             json_state_count += 1
-            # Detect parse failure: raw string was kept instead of canonical form
             raw = row.get("state", "")
-            if isinstance(raw, str) and c["state_text"] == raw:
+            if isinstance(raw, str):
                 try:
                     json.loads(raw)
                 except (json.JSONDecodeError, TypeError):
                     json_parse_failure_count += 1
+        if not c["valid"]:
+            invalid_converter += 1
+            continue
 
         n = sequence_length(c)
         k = c["k"]
@@ -444,19 +537,20 @@ def compute_t1024_feasibility(rows: list[dict]) -> dict:
         if k > K_MAX:
             over_kmax += 1
 
-        # Target validation
-        target = row.get("target_distribution")
-        if target is None:
+        _targets, _label, target_error = validated_targets_and_label(row, k)
+        if target_error == "missing_targets":
             missing_targets += 1
-        elif (not isinstance(target, list) or len(target) != k
-              or any(not isinstance(x, (int, float)) for x in target)):
+        elif target_error is not None and target_error.startswith("invalid_targets"):
             invalid_targets += 1
+        elif target_error is not None:
+            invalid_labels += 1
 
-        if n <= T1024 and k <= K_MAX and target is not None:
+        if n <= T1024 and k <= K_MAX and target_error is None:
             feasible += 1
 
     sorted_lengths = sorted(lengths)
-    n_rows = len(lengths)
+    n_rows = len(rows)
+    n_length_rows = len(lengths)
 
     def pct(p):
         if not sorted_lengths:
@@ -478,12 +572,14 @@ def compute_t1024_feasibility(rows: list[dict]) -> dict:
             "p95": pct(0.95),
             "p99": pct(0.99),
             "max": sorted_lengths[-1] if sorted_lengths else None,
-            "mean": sum(lengths) / n_rows if n_rows else None,
+            "mean": sum(lengths) / n_length_rows if n_length_rows else None,
         },
         "rows_over_t1024": over_t1024,
         "rows_over_kmax": over_kmax,
+        "rows_invalid_converter": invalid_converter,
         "rows_missing_targets": missing_targets,
         "rows_invalid_targets": invalid_targets,
+        "rows_invalid_labels": invalid_labels,
         "rows_feasible_t1024_kmax": feasible,
         "rows_infeasible_t1024_or_kmax": n_rows - feasible,
         "coverage_pct": round(feasible / n_rows * 100, 3) if n_rows else None,
@@ -502,15 +598,28 @@ def compute_t1024_feasibility(rows: list[dict]) -> dict:
 # Conversion report additions (lead request)
 # ---------------------------------------------------------------------------
 def compute_target_origin_aggregates(rows: list[dict]) -> dict:
-    """Aggregate row counts by target_origin field value."""
+    """Aggregate counts without emitting free-text provenance values."""
     counts = Counter()
     for row in rows:
-        origin = str(row.get("target_origin", "unknown"))
-        counts[origin] += 1
+        origin = row.get("target_origin") if isinstance(row, dict) else None
+        if not isinstance(origin, str) or not origin:
+            origin = "unknown"
+        digest = hashlib.sha256(
+            b"realnl-target-origin-v1\0" + origin.encode("utf-8")).hexdigest()
+        counts[digest] += 1
+    small_cell_threshold = 5
+    emitted = [
+        {"origin_sha256": digest, "rows": count}
+        for digest, count in counts.items() if count >= small_cell_threshold
+    ]
+    emitted.sort(key=lambda item: (-item["rows"], item["origin_sha256"]))
     return {
-        "description": "Aggregate row counts by target_origin field",
+        "description": "Aggregate row counts by domain-separated target_origin SHA256; raw values suppressed",
         "distinct_origins": len(counts),
-        "counts": dict(sorted(counts.items(), key=lambda x: -x[1])),
+        "small_cell_threshold": small_cell_threshold,
+        "suppressed_origins": sum(count < small_cell_threshold for count in counts.values()),
+        "suppressed_rows": sum(count for count in counts.values() if count < small_cell_threshold),
+        "counts": emitted,
     }
 
 
@@ -553,10 +662,18 @@ def compute_group_disjoint_split(rows: list[dict], *, train_pct: float = 80.0,
 
     Aggregate counts only — no group IDs emitted.
     """
-    # Group rows by group_id
+    if not all(isinstance(value, (int, float)) and not isinstance(value, bool)
+               and math.isfinite(value) and value >= 0
+               for value in (train_pct, val_pct, test_pct)):
+        raise ValueError("split percentages must be finite non-negative numbers")
+    if abs(train_pct + val_pct + test_pct - 100.0) > 1e-9:
+        raise ValueError("split percentages must sum to 100")
+    # Group rows by group_id; null and absent IDs remain distinct fail-closed
+    # singleton groups rather than collapsing into the literal string "None".
     groups = {}  # group_id -> list of row indices
     for idx, row in enumerate(rows):
-        gid = str(row.get("group_id", f"__no_group_{idx}"))
+        raw_gid = row.get("group_id") if isinstance(row, dict) else None
+        gid = str(raw_gid) if raw_gid is not None else f"__no_group_{idx}"
         if gid not in groups:
             groups[gid] = []
         groups[gid].append(idx)
@@ -604,8 +721,17 @@ def compute_k8_initial_subset(rows: list[dict], t1024_result: dict) -> dict:
     """
     k8_rows = []
     k8_t1024_rows = []
+    invalid_converter = 0
+    invalid_targets_or_labels = 0
     for row in rows:
         c = convert_row(row)
+        if not c["valid"]:
+            invalid_converter += 1
+            continue
+        _targets, _label, target_error = validated_targets_and_label(row, c["k"])
+        if target_error is not None:
+            invalid_targets_or_labels += 1
+            continue
         if c["k"] > K_MAX:
             continue
         k8_rows.append(row)
@@ -617,9 +743,11 @@ def compute_k8_initial_subset(rows: list[dict], t1024_result: dict) -> dict:
         "k_max": K_MAX,
         "t_max": T1024,
         "total_allowlist_rows": len(rows),
+        "invalid_converter_rows_excluded": invalid_converter,
+        "invalid_targets_or_labels_excluded": invalid_targets_or_labels,
         "k8_subset_rows": len(k8_rows),
         "k8_excluded_rows": len(rows) - len(k8_rows),
-        "k8_exclusion_reason": "K>8 pending K16 integration (per lead ruling)",
+        "k8_exclusion_reason": "K>8 pending K16 integration, or invalid converter/target/label; see counts",
         "k8_t1024_subset_rows": len(k8_t1024_rows),
         "k8_t1024_excluded_rows": len(k8_rows) - len(k8_t1024_rows),
         "k8_t1024_exclusion_reason": "sequence length > T1024",
@@ -712,7 +840,8 @@ def compute_converter_diagnostics(rows: list[dict]) -> dict:
 # ---------------------------------------------------------------------------
 # Main pipeline
 # ---------------------------------------------------------------------------
-def run_pipeline(shard_dir: Path, od_path: Path, *, component_cap: float = 1.0) -> dict:
+def run_pipeline(shard_dir: Path, od_path: Path, *,
+                 component_cap: float = external.COMPONENT_CAP) -> dict:
     """Run the full aggregate-only pipeline. Returns the report dict."""
     report = {
         "schema": "realnl-data-pipeline-v1",
@@ -752,6 +881,8 @@ def run_pipeline(shard_dir: Path, od_path: Path, *, component_cap: float = 1.0) 
         "expected_allowed_rows": EXPECTED_ALLOWLIST_ROWS,
         "allowlist_count_matches_expected": counts["allowed_rows"] == EXPECTED_ALLOWLIST_ROWS,
         "per_shard_rows": counts["per_shard_rows"],
+        "malformed_rows": counts["malformed_rows"],
+        "per_shard_malformed": counts["per_shard_malformed"],
         "license_label_counts": counts["license_counts"],
         "excluded_labels": sorted(
             label for label in counts["license_counts"] if label not in LICENSE_ALLOWLIST
@@ -763,6 +894,9 @@ def run_pipeline(shard_dir: Path, od_path: Path, *, component_cap: float = 1.0) 
         report["issue"] = (
             f"allowlist row count {counts['allowed_rows']} != expected {EXPECTED_ALLOWLIST_ROWS}"
         )
+    if counts["malformed_rows"]:
+        report["status"] = "ISSUES"
+        report["issue"] = f"malformed shard rows excluded: {counts['malformed_rows']}"
 
     # Step 3b: Fail-closed validation — exclude invalid rows (lead addendum)
     valid_rows = []
@@ -787,6 +921,10 @@ def run_pipeline(shard_dir: Path, od_path: Path, *, component_cap: float = 1.0) 
 
     # Use valid rows for all downstream processing
     filtered_rows = valid_rows
+    if not filtered_rows:
+        report["status"] = "BLOCKED"
+        report["blocking_reason"] = "no valid allowlisted rows"
+        return report
 
     # Step 3c: Prove format.options() == option_lines (lead addendum)
     report["format_options_proof"] = prove_format_options_match(all_filtered_rows)
@@ -806,12 +944,12 @@ def run_pipeline(shard_dir: Path, od_path: Path, *, component_cap: float = 1.0) 
     )
     report["od_disjointness"] = audit_report
 
-    # Step 5: T1024 feasibility
-    t1024 = compute_t1024_feasibility(filtered_rows)
+    # Step 5: T1024 feasibility (all rows, so invalid diagnostics are measured)
+    t1024 = compute_t1024_feasibility(all_filtered_rows)
     report["t1024_feasibility"] = t1024
 
-    # Step 5b: Converter diagnostics (lead-reported issues)
-    report["converter_diagnostics"] = compute_converter_diagnostics(filtered_rows)
+    # Step 5b: Converter diagnostics (all rows, not a valid-only vacuous subset)
+    report["converter_diagnostics"] = compute_converter_diagnostics(all_filtered_rows)
 
     # Step 6: Conversion report additions (lead request)
     # 6a. target_origin aggregates
@@ -841,41 +979,78 @@ def run_pipeline(shard_dir: Path, od_path: Path, *, component_cap: float = 1.0) 
                  "be used for training."),
     }
 
-    # Overall status
-    if report.get("status") == "ISSUES":
-        pass  # already set
-    elif audit_report["status"] == "BLOCKED":
+    # Overall status: BLOCKED > REVIEW_REQUIRED > ISSUES > PASS. In particular,
+    # an allowlist ISSUES must never mask an audit or conversion-proof BLOCKED.
+    issues = report.get("status") == "ISSUES"
+    proof_mismatches = report["format_options_proof"]["format_options_mismatches"]
+    report.pop("blocking_reason", None)
+    if audit_report["status"] == "BLOCKED" or proof_mismatches:
         report["status"] = "BLOCKED"
-        report["blocking_reason"] = "OD-disjointness audit BLOCKED"
+        report["blocking_reason"] = (
+            "OD-disjointness audit BLOCKED" if audit_report["status"] == "BLOCKED"
+            else f"format.options() proof mismatches: {proof_mismatches}"
+        )
     elif audit_report["status"] == "REVIEW_REQUIRED":
         report["status"] = "REVIEW_REQUIRED"
         report["blocking_reason"] = "OD-disjointness audit requires review"
-    elif report.get("status") != "ISSUES":
+    elif issues:
+        report["status"] = "ISSUES"
+    else:
         report["status"] = "PASS"
 
     return report
 
 
-def main(argv=None) -> int:
+def main(argv=None, *, cache_root=expanded.CACHE_ROOT) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--shard-dir", type=Path, default=DEFAULT_SHARD_DIR)
     parser.add_argument("--od-jsonl", type=Path, default=DEFAULT_OD_JSONL)
     parser.add_argument("--out", type=Path, required=True,
-                        help="aggregate report output path (must be in ignored cache)")
-    parser.add_argument("--component-cap", type=float, default=1.0)
+                        help="aggregate report output path inside the ignored cache")
+    parser.add_argument("--component-cap", type=float, default=external.COMPONENT_CAP)
     args = parser.parse_args(argv)
-
-    report = run_pipeline(args.shard_dir, args.od_jsonl,
-                          component_cap=args.component_cap)
-    out_bytes = json.dumps(report, indent=2, sort_keys=True, ensure_ascii=False).encode("utf-8") + b"\n"
-    args.out.parent.mkdir(parents=True, exist_ok=True)
-    args.out.write_bytes(out_bytes)
-    print(json.dumps({
-        "status": report.get("status"),
-        "out": str(args.out),
-        "out_sha256": hashlib.sha256(out_bytes).hexdigest(),
-    }, indent=2))
-    return 0 if report.get("status") == "PASS" else 2
+    try:
+        destination = expanded.require_new_path(
+            expanded.ensure_cache_path(args.out, cache_root))
+        audit_destination = expanded.require_new_path(
+            destination.with_name(destination.name + ".audit.json"))
+        expanded.reject_input_aliases(
+            [destination, audit_destination], [args.shard_dir, args.od_jsonl])
+        report = run_pipeline(args.shard_dir, args.od_jsonl,
+                              component_cap=args.component_cap)
+        report_bytes = expanded.canonical_json_bytes(report) + b"\n"
+        audit = measure.aggregate_output_audit(
+            {str(destination): report_bytes.decode("utf-8")},
+            source_path=args.od_jsonl, source_sha256=OD_JSONL_SHA256)
+        if not audit["ok"]:
+            raise ValueError("aggregate output audit failed; report not written")
+        audit_record = {
+            "schema": "od-detached-aggregate-audit-v1",
+            "aggregate_only": True,
+            "raw_text_or_ids_emitted": False,
+            "report_file": destination.name,
+            "report_sha256": expanded.sha256_bytes(report_bytes),
+            "audit": audit,
+        }
+        audit_bytes = expanded.canonical_json_bytes(audit_record) + b"\n"
+        audit_check = measure.aggregate_output_audit(
+            {str(audit_destination): audit_bytes.decode("utf-8")},
+            source_path=args.od_jsonl, source_sha256=OD_JSONL_SHA256)
+        if not audit_check["ok"]:
+            raise ValueError("detached audit failed its own output audit")
+        expanded.write_bytes_atomic(destination, report_bytes)
+        expanded.write_bytes_atomic(audit_destination, audit_bytes)
+        print(json.dumps({
+            "status": report.get("status"),
+            "out": str(destination),
+            "out_sha256": expanded.sha256_bytes(report_bytes),
+            "audit_sha256": expanded.sha256_bytes(audit_bytes),
+        }, indent=2))
+        return 0 if report.get("status") == "PASS" else 2
+    except (ValueError, KeyError, TypeError, RuntimeError, OSError,
+            json.JSONDecodeError) as exc:
+        print(f"DecisionBank pipeline failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
 
 
 if __name__ == "__main__":

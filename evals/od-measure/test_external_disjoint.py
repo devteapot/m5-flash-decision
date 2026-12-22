@@ -6,6 +6,7 @@ import io
 import json
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
@@ -64,13 +65,49 @@ def od_fixture():
 def clean_fixture(count=8):
     return [
         row(f"external-{index}",
-            " ".join(_words("extstate", 8, index * 3 + 100)),
+            " ".join(_words("extstate", 12, index * 3 + 100)),
             " ".join(_words("extinstr", 4, index * 5 + 200)),
             {"ka": " ".join(_words("extopta", 3, index * 7 + 300)),
              "kb": " ".join(_words("extoptb", 3, index * 11 + 400))},
             f"external-group-{index}")
         for index in range(count)
     ]
+
+
+def long_row(prefix, seed, group):
+    words = _words(prefix, 34, seed)
+    return row(f"{prefix}-id", " ".join(words[:16]), " ".join(words[16:22]),
+               {"a": " ".join(words[22:28]), "b": " ".join(words[28:34])}, group)
+
+
+def edited_variant(source, prefix, seed, mode="word"):
+    """Edit every sixth content word so exact 12-grams cannot survive.
+
+    Five-token windows do survive, making this a non-vacuous control for the
+    secondary near-duplicate channel rather than the evidence-threshold gate.
+    """
+    variant = copy.deepcopy(source)
+    variant["id"] = f"{prefix}-id"
+    variant["group"] = f"{prefix}-group"
+    fields = [variant["state"].split(), variant["question"]["instructions"].split()]
+    fields.extend(text.split() for text in variant["question"]["criteria"].values())
+    replacements = _words(prefix, sum(len(field) for field in fields), seed)
+    flat_index = 0
+    for field in fields:
+        for word_index, old_word in enumerate(field):
+            if flat_index % 6 == 5:
+                if mode == "diacritic":
+                    field[word_index] = old_word[0] + "\u0301" + old_word[1:]
+                elif mode == "boundary" and flat_index == 5:
+                    field[word_index] = "do not"
+                else:
+                    field[word_index] = replacements[flat_index]
+            flat_index += 1
+    variant["state"] = " ".join(fields[0])
+    variant["question"]["instructions"] = " ".join(fields[1])
+    for key, field in zip(variant["question"]["criteria"], fields[2:]):
+        variant["question"]["criteria"][key] = " ".join(field)
+    return variant
 
 
 class AuditTests(unittest.TestCase):
@@ -134,14 +171,14 @@ class AuditTests(unittest.TestCase):
 
     def test_generic_optionset_requires_review(self):
         generic_od = [
-            row(f"generic-{index}", " ".join(_words("genstate", 8, 700 + index)),
+            row(f"generic-{index}", " ".join(_words("genstate", 16, 700 + index)),
                 " ".join(_words("geninstr", 4, 710 + index)),
-                {"a": "same alpha bravo", "b": "options charlie delta"}, f"generic-group-{index}")
+                {"a": "same", "b": "charlie"}, f"generic-group-{index}")
             for index in range(3)
         ]
-        candidate = row("candidate", " ".join(_words("candstate", 8, 720)),
+        candidate = row("candidate", " ".join(_words("candstate", 16, 720)),
                         " ".join(_words("candinstr", 4, 721)),
-                        {"a": "same alpha bravo", "b": "options charlie delta"}, "candidate-group")
+                        {"a": "same", "b": "charlie"}, "candidate-group")
         report = external.audit_external([candidate], generic_od, generic_max=2, component_cap=1.0)
         self.assertEqual(report["status"], "REVIEW_REQUIRED")
         self.assertGreaterEqual(report["direct_match_rows"]["generic_optionset"], 1)
@@ -158,7 +195,7 @@ class AuditTests(unittest.TestCase):
     def test_split_plan_is_deterministic_and_leakage_free(self):
         rows = clean_fixture(20)
         kwargs = dict(source_sha256="b" * 64, approval_ref="a" * 64,
-                      tol_pp=100.0, component_cap=1.0)
+                      tol_pp=2.0, component_cap=1.0)
         first = external.plan_external_split(rows, self.od, **kwargs)
         second = external.plan_external_split(rows, self.od, **kwargs)
         self.assertEqual(first, second)
@@ -294,7 +331,7 @@ class Med1RegressionTests(unittest.TestCase):
         # Minimal row: state=1 alpha, instructions=1 alpha, one option line=2 alpha.
         # Total A1 content stream: 4 alpha tokens < 12 shingle width.
         tiny = [row("ext-tiny", "ab", "cd", {"e": "f"}, "g-tiny")]
-        report = external.audit_external(tiny, self.short_od, component_cap=1.0)
+        report = external.audit_external(tiny, od_fixture(), component_cap=1.0)
         self.assertEqual(report["status"], "REVIEW_REQUIRED")
         self.assertGreaterEqual(report["insufficient_evidence_rows"], 1)
         self.assertGreaterEqual(report["quarantined_rows"], 1)
@@ -343,6 +380,63 @@ class Med1RegressionTests(unittest.TestCase):
         self.assertGreaterEqual(report["direct_match_rows"]["group_np"], 1)
 
 
+class NearDuplicateRegressionTests(unittest.TestCase):
+    """Proven word-edit/diacritic/boundary evasions must fail closed."""
+
+    LEGACY_CHANNELS = (
+        "exact", "group", "template", "nongeneric_optionset", "shingle",
+        "exact_np", "group_np", "template_np", "nongeneric_optionset_np",
+        "stream_shingle",
+    )
+
+    def assert_short_channel_block(self, variant, od):
+        report = external.audit_external([variant], [od], component_cap=1.0)
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertGreaterEqual(report["direct_match_rows"]["short_shingle"], 1)
+        self.assertEqual(report["insufficient_evidence_rows"], 0)
+        self.assertEqual(report["od_insufficient_evidence_rows"], 0)
+        for channel in self.LEGACY_CHANNELS:
+            self.assertEqual(report["direct_match_rows"][channel], 0, channel)
+
+    def test_spaced_word_edits_block_via_short_channel(self):
+        od = long_row("wordbase", 12345, "wordbase-group")
+        self.assert_short_channel_block(edited_variant(od, "wordedit", 54321), od)
+
+    def test_diacritic_edits_block_via_short_channel(self):
+        od = long_row("diacbase", 12345, "diacbase-group")
+        self.assert_short_channel_block(
+            edited_variant(od, "diacedit", 54321, mode="diacritic"), od)
+
+    def test_word_boundary_expansion_blocks_via_short_channel(self):
+        od = long_row("boundbase", 12345, "boundbase-group")
+        state_words = od["state"].split()
+        state_words[5] = "dont"
+        od["state"] = " ".join(state_words)
+        self.assert_short_channel_block(
+            edited_variant(od, "boundedit", 54321, mode="boundary"), od)
+
+    def test_short_channel_coassigns_quarantine(self):
+        od = long_row("codbase", 12345, "shared-od-group")
+        first = long_row("coexternala", 777, "shared-od-group")
+        second = edited_variant(first, "coexternalb", 888)
+        report, details = external._audit_details([first, second], [od], component_cap=1.0)
+        self.assertEqual(report["status"], "BLOCKED")
+        self.assertEqual(report["quarantined_rows"], 2)
+        self.assertEqual(details["direct_matches"][0], {"group", "group_np"})
+        self.assertEqual(details["direct_matches"][1], set())
+        self.assertEqual(sorted(len(members) for members in details["components"].values()), [2])
+
+    def test_short_channel_component_stays_together_in_split(self):
+        rows = clean_fixture(100)
+        rows[1] = edited_variant(rows[0], "splitedit", 4242)
+        report = external.plan_external_split(
+            rows, od_fixture(), source_sha256="b" * 64, approval_ref="a" * 64)
+        self.assertGreaterEqual(report["largest_eligible_component_rows"], 2)
+        self.assertGreaterEqual(report["multirow_eligible_components"], 1)
+        self.assertEqual(report["leakage_metrics"]["L11_external_short_shingle_cross_split"], 0)
+        self.assertFalse(any(report["leakage_metrics"].values()))
+
+
 class CliTests(unittest.TestCase):
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory()
@@ -370,8 +464,10 @@ class CliTests(unittest.TestCase):
                 "--out", str(output)]
 
     def run_cli(self, argv):
-        with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
-            return external.main(argv, cache_root=self.cache)
+        synthetic_pin = external.expanded.sha256_file(self.od_path)
+        with mock.patch.object(external, "JSONL_SHA256", synthetic_pin):
+            with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()):
+                return external.main(argv, cache_root=self.cache)
 
     def test_clean_cli_writes_exact_audited_bytes(self):
         output = self.cache / "report.json"
@@ -395,6 +491,12 @@ class CliTests(unittest.TestCase):
         self.assertEqual(self.run_cli(self.argv(output)), 2)
         self.assertEqual(json.loads(output.read_text())["status"], "BLOCKED")
         self.assertTrue(output.with_name(output.name + ".audit.json").exists())
+
+    def test_od_hash_override_is_rejected(self):
+        output = self.cache / "pin-override.json"
+        argv = self.argv(output) + ["--od-sha256", "0" * 64]
+        self.assertEqual(self.run_cli(argv), 1)
+        self.assertFalse(output.exists())
 
     def test_hash_schema_and_cache_failures_return_one_without_output(self):
         output = self.cache / "bad.json"

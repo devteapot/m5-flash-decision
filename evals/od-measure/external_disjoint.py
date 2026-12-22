@@ -10,8 +10,9 @@ source prose, token strings, shingles, or denial keys.
 
 MED1 fixes (v2): punctuation-insensitive secondary keys catch punctuation-only
 variants; concatenated guard-stream shingles let short texts collectively
-produce shingles; rows with insufficient short-text evidence are quarantined
-fail-closed instead of silently passing.
+produce shingles; a diacritic-insensitive 5-token channel catches word-edit
+near-duplicates; rows below 24 alpha tokens and OD rows below that same
+threshold are quarantined/blocking fail-closed instead of silently passing.
 
 A synthetic PASS is a code test, not source/license approval or training GO.
 Real external data requires an independently reviewed source adapter,
@@ -28,6 +29,7 @@ import importlib.util
 import json
 import re
 import sys
+import unicodedata
 from collections import Counter, defaultdict
 from pathlib import Path
 
@@ -51,6 +53,26 @@ COMPONENT_CAP = measure.COMPONENT_CAP
 SPLIT_TOL_PP = measure.SPLIT_TOL_PP
 MAX_SALTS = measure.MAX_SALTS
 SHINGLE_WIDTH = measure.VERBATIM_SHINGLE_TOKENS
+SHORT_SHINGLE_WIDTH = 5
+MIN_EVIDENCE_ALPHA_TOKENS = 2 * SHINGLE_WIDTH
+
+
+def _normalized_alpha_tokens(text: str) -> list[str]:
+    """Casefold and strip diacritics for the secondary near-duplicate channel.
+
+    This normalization is used only for disjointness evidence, never for model
+    text, vocab IDs, or option spans.
+    """
+    decomposed = unicodedata.normalize("NFKD", str(text).casefold())
+    plain = "".join(char for char in decomposed if not unicodedata.combining(char))
+    return [token for token in measure.tokenize(plain) if token.isalpha()]
+
+
+def _width_shingles(tokens: list[str], width: int) -> frozenset:
+    return frozenset(
+        measure.h128(" ".join(tokens[start:start + width]))
+        for start in range(len(tokens) - width + 1)
+    )
 
 
 def _norm_no_punct(s) -> str:
@@ -111,12 +133,16 @@ def _keys_from_parts(state, instructions, option_lines, qtype, group,
     content_stream = "\n".join([state, instructions, *option_lines])
     stream_tokens = measure.tokenize(content_stream)
     stream_shingles = frozenset(measure._token_shingles(stream_tokens))
-    # MED1 fix part 3: fail-closed evidence flag. When the concatenated A1
-    # content stream has fewer isalpha tokens than the shingle width, no
-    # content shingle can be produced and the shingle channel cannot vet this
-    # row. The audit quarantines such rows instead of silently passing them.
-    alpha_count = sum(1 for token in stream_tokens if token.isalpha())
-    insufficient_evidence = alpha_count < measure.VERBATIM_SHINGLE_TOKENS
+    # A shorter, diacritic-insensitive channel covers word-edit near-duplicates
+    # that can remove every exact 12-token window. It uses canonical A1 content
+    # only, so source metadata cannot create artificial components.
+    evidence_tokens = _normalized_alpha_tokens(content_stream)
+    short_shingles = _width_shingles(evidence_tokens, SHORT_SHINGLE_WIDTH)
+    # Fail closed below two original shingle widths. The pinned real OD reference
+    # has at least 25 alpha tokens per row, so this threshold leaves every OD row
+    # vetted while quarantining the proven 12..23-token external evasion band.
+    alpha_count = len(evidence_tokens)
+    insufficient_evidence = alpha_count < MIN_EVIDENCE_ALPHA_TOKENS
     return {
         "exact": exact,
         "group": group_key,
@@ -128,6 +154,7 @@ def _keys_from_parts(state, instructions, option_lines, qtype, group,
         "optionset_np": optionset_np,
         "shingles": frozenset(shingles),
         "stream_shingles": stream_shingles,
+        "short_shingles": short_shingles,
         "insufficient_evidence": insufficient_evidence,
     }
 
@@ -176,6 +203,9 @@ class _ODIndex:
         self.generic_optionsets_np = _generic_optionsets_np(self.keys, generic_max)
         self.shingles = set().union(*(key["shingles"] for key in self.keys)) if self.keys else set()
         self.stream_shingles = set().union(*(key["stream_shingles"] for key in self.keys)) if self.keys else set()
+        self.short_shingles = set().union(*(key["short_shingles"] for key in self.keys)) if self.keys else set()
+        self.od_insufficient_evidence_rows = sum(
+            bool(key["insufficient_evidence"]) for key in self.keys)
 
     def matches(self, key: dict) -> set[str]:
         matches = set()
@@ -207,6 +237,8 @@ class _ODIndex:
                 matches.add("nongeneric_optionset_np")
         if key["stream_shingles"] & self.stream_shingles:
             matches.add("stream_shingle")
+        if key["short_shingles"] & self.short_shingles:
+            matches.add("short_shingle")
         return matches
 
 
@@ -275,6 +307,15 @@ def _audit_details(external_rows: list[dict], od_rows: list[dict], *,
                 union_find.union(index_, stream_shingle_first[shingle])
             else:
                 stream_shingle_first[shingle] = index_
+    # Near-duplicate channel is wired into both direct OD matching and
+    # external-external co-assignment; otherwise related variants could split.
+    short_shingle_first = {}
+    for index_, key in enumerate(keys):
+        for shingle in sorted(key["short_shingles"]):
+            if shingle in short_shingle_first:
+                union_find.union(index_, short_shingle_first[shingle])
+            else:
+                short_shingle_first[shingle] = index_
 
     components = defaultdict(list)
     for index_ in range(n):
@@ -302,7 +343,8 @@ def _audit_details(external_rows: list[dict], od_rows: list[dict], *,
         match_counts.update(matches)
     blocking_categories = (
         "exact", "group", "template", "nongeneric_optionset", "shingle",
-        "exact_np", "group_np", "template_np", "nongeneric_optionset_np", "stream_shingle",
+        "exact_np", "group_np", "template_np", "nongeneric_optionset_np",
+        "stream_shingle", "short_shingle",
     )
     blocking_rows = sum(
         1 for matches in direct_matches if any(category in matches for category in blocking_categories)
@@ -312,7 +354,7 @@ def _audit_details(external_rows: list[dict], od_rows: list[dict], *,
         1 for matches in direct_matches if any(category in matches for category in generic_categories)
     )
     insufficient_rows = len(insufficient_indices)
-    if blocking_rows or cap_exceeded:
+    if blocking_rows or cap_exceeded or index.od_insufficient_evidence_rows:
         status = "BLOCKED"
     elif generic_rows or insufficient_rows:
         status = "REVIEW_REQUIRED"
@@ -339,11 +381,13 @@ def _audit_details(external_rows: list[dict], od_rows: list[dict], *,
                 "generic_optionset", "shingle",
                 "exact_np", "group_np", "template_np",
                 "nongeneric_optionset_np", "generic_optionset_np", "stream_shingle",
+                "short_shingle",
             )
         },
         "blocking_match_rows": blocking_rows,
         "generic_optionset_match_rows": generic_rows,
         "insufficient_evidence_rows": insufficient_rows,
+        "od_insufficient_evidence_rows": index.od_insufficient_evidence_rows,
         "quarantined_rows": len(quarantined),
         "unquarantined_rows_before_approval": len(eligible),
         "generic_optionsets_od": len(index.generic_optionsets),
@@ -352,19 +396,25 @@ def _audit_details(external_rows: list[dict], od_rows: list[dict], *,
         "generic_optionsets_external_np": len(external_generic_np),
         "shingle_width": SHINGLE_WIDTH,
         "shingle_token_filter": "unicode-isalpha",
+        "short_shingle_width": SHORT_SHINGLE_WIDTH,
+        "short_shingle_normalization": "NFKD-casefold-diacritic-strip-unicode-isalpha",
+        "min_evidence_alpha_tokens": MIN_EVIDENCE_ALPHA_TOKENS,
         "med1_fixes": {
             "punctuation_insensitive_secondary_keys": True,
             "concatenated_guard_stream_shingles": True,
             "fail_closed_insufficient_evidence": True,
+            "word_edit_short_shingles_direct_and_coassignment": True,
+            "od_side_fail_closed_evidence": True,
         },
         "status": status,
         "method": (
             "OD-schema exact/group/template/option-set keys (primary + "
-            "punctuation-insensitive secondary) and Unicode-isalpha 12-token "
-            "shingles (per-text + concatenated guard-stream); external rows "
-            "co-assigned by shared keys/shingles; any OD-touching component "
-            "quarantined; rows with insufficient short-text evidence "
-            "quarantined fail-closed; counts only."
+            "punctuation-insensitive secondary), Unicode-isalpha 12-token "
+            "shingles (per-text + concatenated guard-stream), and NFKD "
+            "casefold/diacritic-stripped 5-token canonical-content shingles; "
+            "external rows co-assigned by every shared key/shingle channel; "
+            "any OD-touching or under-24-alpha-token component quarantined; "
+            "OD rows below the same evidence threshold block the audit; counts only."
         ),
     }
     details = {
@@ -471,6 +521,11 @@ def plan_external_split(external_rows: list[dict], od_rows: list[dict], *,
         for shingle in details["keys"][index_]["stream_shingles"]:
             stream_shingle_splits[shingle].add(split_of[index_])
     stream_shingle_cross = sum(1 for splits in stream_shingle_splits.values() if len(splits) > 1)
+    short_shingle_splits = defaultdict(set)
+    for index_ in eligible:
+        for shingle in details["keys"][index_]["short_shingles"]:
+            short_shingle_splits[shingle].add(split_of[index_])
+    short_shingle_cross = sum(1 for splits in short_shingle_splits.values() if len(splits) > 1)
     report = {
         "schema": "external-disjoint-split-plan-v2",
         "aggregate_only": True,
@@ -509,6 +564,7 @@ def plan_external_split(external_rows: list[dict], od_rows: list[dict], *,
                 "optionset_np", skip_generic=True, generic_reference=details["generic_sets_np"]
             ),
             "L10_external_stream_shingle_cross_split": stream_shingle_cross,
+            "L11_external_short_shingle_cross_split": short_shingle_cross,
         },
         "method": "Deterministic BLAKE2b source-pin/salt component assignment; aggregate plan only.",
     }
@@ -537,6 +593,8 @@ def main(argv: list[str] | None = None, *,
                              help="advisory 64-hex review reference; not verified by this tool")
     args = parser.parse_args(argv)
     try:
+        if args.od_sha256 != JSONL_SHA256:
+            raise ValueError("--od-sha256 must equal the pinned OpenDecisions SHA256")
         destination = expanded.require_new_path(
             expanded.ensure_cache_path(args.out, cache_root)
         )
@@ -584,7 +642,7 @@ def main(argv: list[str] | None = None, *,
         expanded.write_bytes_atomic(destination, report_bytes)
         expanded.write_bytes_atomic(audit_destination, audit_bytes)
         print(json.dumps(report, ensure_ascii=False, sort_keys=True))
-        return 0 if report.get("status", "PASS") == "PASS" else 2
+        return 0 if report.get("status") == "PASS" else 2
     except (ValueError, KeyError, TypeError, RuntimeError, OSError, json.JSONDecodeError) as exc:
         print(f"external disjointness failed: {type(exc).__name__}", file=sys.stderr)
         return 1
