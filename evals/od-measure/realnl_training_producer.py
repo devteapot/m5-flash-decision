@@ -378,7 +378,7 @@ def feasibility_exclusion(entry, max_seq_len, k_max):
     if entry["seq_len"] > max_seq_len:
         return "over_t"
     try:
-        format_mod.validate_a1_state_for_option_roles(entry["model_item"])
+        format_mod.validate_a1_state_for_option_roles(entry["model_item"], k_max=k_max)
     except ValueError:
         return "role_guard_reject"
     return None
@@ -704,11 +704,12 @@ def plan_training_set(rows, od_rows, *, source_sha256,
 # ---------------------------------------------------------------------------
 # Stage 7: train-only vocab
 # ---------------------------------------------------------------------------
-def build_train_vocab(train_items, vocab_target=DEFAULT_VOCAB_TARGET):
+def build_train_vocab(train_items, vocab_target=DEFAULT_VOCAB_TARGET,
+                      k_max=DEFAULT_K_MAX):
     """Brief item 5. Base = fixed specials + option-role tokens; deterministic
     format.expand_vocab from TRAIN item counts only. OD-derived vocabs and
     val/test text are never consumed. Returns (vocab, roles, base_vocab)."""
-    base_vocab = format_mod.build_vocab([], include_option_roles=True)
+    base_vocab = format_mod.build_vocab([], include_option_roles=True, k_max=k_max)
     if (isinstance(vocab_target, bool) or not isinstance(vocab_target, int)
             or vocab_target < len(base_vocab)):
         raise ValueError(
@@ -717,8 +718,8 @@ def build_train_vocab(train_items, vocab_target=DEFAULT_VOCAB_TARGET):
     if not train_counts:
         raise ProducerBlocked("empty_train_split")
     vocab = format_mod.expand_vocab(base_vocab, train_counts, vocab_target)
-    vocab = format_mod.complete_option_roles_vocab(vocab)
-    roles = format_mod.build_option_roles(vocab)
+    vocab = format_mod.complete_option_roles_vocab(vocab, k_max=k_max)
+    roles = format_mod.build_option_roles(vocab, k_max=k_max)
     return vocab, roles, base_vocab
 
 
@@ -810,7 +811,7 @@ def produce_training_set(rows, od_rows, *, source_sha256, out_dir,
     expanded.require_new_path(out_dir)
     if require_ignored:
         _require_git_ignored(out_dir)
-    base_size = len(format_mod.build_vocab([], include_option_roles=True))
+    base_size = len(format_mod.build_vocab([], include_option_roles=True, k_max=k_max))
     if (isinstance(vocab_target, bool) or not isinstance(vocab_target, int)
             or vocab_target < base_size):
         raise ValueError(
@@ -1055,7 +1056,8 @@ def produce_training_set(rows, od_rows, *, source_sha256, out_dir,
     split_items = {
         s: [deduped[i]["model_item"] for i in split_member_idx[s]] for s in SPLITS}
     try:
-        vocab, roles, base_vocab = build_train_vocab(split_items["train"], vocab_target)
+        vocab, roles, base_vocab = build_train_vocab(
+            split_items["train"], vocab_target, k_max=k_max)
     except ProducerBlocked as blocked:
         manifest["status"] = "BLOCKED"
         manifest["blocking_reasons"] = [blocked.reason]
@@ -1102,7 +1104,7 @@ def produce_training_set(rows, od_rows, *, source_sha256, out_dir,
                     items, vocab, max_seq_len, s, staging,
                     targets=targets, outcomes=outcomes,
                     validate_k_bounds=True, p1_truncation=False,
-                    validate_verbatim=True, emit_format_report=True)
+                    validate_verbatim=True, emit_format_report=True, k_max=k_max)
             except ValueError as exc:
                 raise ProducerBlocked("binary_build_failed", split=s, error=str(exc))
             format_reports[s] = meta.pop("format_report")
@@ -1118,7 +1120,7 @@ def produce_training_set(rows, od_rows, *, source_sha256, out_dir,
             "k_values": sorted({k for m in split_metas.values() for k in m["k_values"]}),
         }
         try:
-            meta = format_mod.build_metadata(agg_meta, vocab, roles=roles)
+            meta = format_mod.build_metadata(agg_meta, vocab, k_max=k_max, roles=roles)
         except ValueError as exc:
             raise ProducerBlocked("metadata_contract_failed", error=str(exc))
         (staging / "meta.json").write_bytes(
@@ -1242,6 +1244,7 @@ def main(argv=None):
                         help="NEW git-ignored output directory")
     parser.add_argument("--vocab-target", type=int, default=DEFAULT_VOCAB_TARGET)
     parser.add_argument("--max-seq-len", type=int, default=DEFAULT_MAX_SEQ_LEN)
+    parser.add_argument("--k-max", type=int, default=DEFAULT_K_MAX)
     parser.add_argument("--no-require-ignored", action="store_true")
     args = parser.parse_args(argv)
 
@@ -1273,7 +1276,7 @@ def main(argv=None):
     manifest = produce_training_set(
         rows, od_rows, source_sha256=args.source_sha256, out_dir=args.out_dir,
         vocab_target=args.vocab_target, max_seq_len=args.max_seq_len,
-        require_ignored=not args.no_require_ignored,
+        k_max=args.k_max, require_ignored=not args.no_require_ignored,
         od_source_path=od_source_path, od_source_sha256=od_source_sha256)
     print(json.dumps(manifest, indent=2, sort_keys=True, ensure_ascii=False))
     return 0 if manifest.get("status") == "PASS" else 2
