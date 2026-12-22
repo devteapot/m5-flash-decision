@@ -9,6 +9,13 @@
 //   - alternating attention: layer l uses FULL attention iff l % 3 == 2 (the
 //     3rd, 6th, 9th, ... layer, 1-indexed); all other layers use sliding-window
 //     attention with |t1 - t2| <= SLIDING_WINDOW (128)
+//   - Gem 4 frontier (pod-perf/ssm-gem4 branch): layers with
+//     layer_window(l) != -1 replace the whole attention sublayer (q/k/v
+//     projections + RoPE + scores/softmax/out) with a CAUSAL selective
+//     diagonal SSM scan (ssm_scan_kernel; Mamba-style input-dependent
+//     Delta/B/C via shared low-rank maps, per-layer A/D); layer l % 3 == 2
+//     keeps full attention + RoPE unchanged. See docs/research/
+//     pod-perf-glascan-plan.md addendum 5 for the resolved design.
 //   - final RMSNorm, then readout (loop14 gem-choice combo = Gem1 link x Gem2
 //     pooled statistics): option lines are detected and their value-token
 //     hidden states mean-pooled per option (option_pool_kernel); pooled
@@ -72,6 +79,7 @@ static constexpr float ROPE_BASE = 10000.0f;
 static constexpr int TILE = 16;              // matmul tile
 static constexpr int RM_BLOCK = 256;         // rmsnorm block (power of two)
 static constexpr int DW_ROWS_PER_BLOCK = 8;  // rmsnorm dw stage-1 rows/block
+static constexpr int SSM_R = 32;             // Gem 4: low-rank bottleneck r
 
 // Per-layer attention window: -1 = full bidirectional attention.
 // Every 3rd layer (0-indexed l % 3 == 2, i.e. the 3rd/6th/9th... layer) is
@@ -327,6 +335,128 @@ __global__ void attn_out_kernel(const float* probs, const float* v, float* out,
         sum += p[t2] * v[(b * T + t2) * d + h * dh + i];
     }
     out[(b * T + t1) * d + h * dh + i] = sum;
+}
+
+// ---------------------------------------------------------------------------
+// Gem 4 frontier (pod-perf/ssm-gem4): causal selective diagonal SSM scan
+// (Mamba-style) replacing the attention sublayer in scan layers
+// (layer_window(l) != -1). Resolved design: docs/research/
+// pod-perf-glascan-plan.md addendum 5.
+//
+// Per channel i in [0,d), per example b (CAUSAL — the task layout is
+// causally ordered, evidence first, [DECIDE] readout last):
+//   z_t     = W_down^T x_t            (r-dim bottleneck, W_down [d,r])
+//   Dpre_t  = U_D z_t,  b_t = U_B z_t,  c_t = U_C z_t   (U_* [r,d])
+//   s_t     = softplus(Dpre_t)         (per channel)
+//   a_t     = exp(s_t * A_i)           (A_i < 0 => a in (0,1], stable decay)
+//   h_i(t)  = a_i(t) * h_i(t-1) + b_i(t) * x_i(t)      h(-1) = 0
+//   y_i(t)  = c_i(t) * h_i(t) + D_i * x_i(t)
+// Coefficients (z/Dpre/b/c) are precomputed for ALL positions by tiled
+// matmul kernels (fully parallel over bt); the scan kernel itself is a pure
+// per-thread elementwise chain — thread i owns channel i, h_i lives in a
+// register, NO syncthreads, O(1) work per t. This is what makes a
+// sequential-over-T scan fast at batch-1 (contrast Gem 3's dh x dh matrix
+// state, which needed per-t row updates + reads through shared memory).
+//
+// Determinism: fixed-order loops everywhere, one writer per element, no
+// atomics, no cross-thread state. Padding rows t >= len: y zeroed (forward),
+// all grad buffers zeroed (backward) — buffers are reused across layers.
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ float ssm_softplus(float x) {
+    // stable softplus: max(x,0) + log1p(exp(-|x|))
+    return fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x)));
+}
+
+// Forward scan. block: 128 threads (channel i = threadIdx.x, strided if
+// d > 128; init guards d <= 1024). grid: B blocks (one per example).
+// x/Dpre/b/c/y/hsave are [B*T, d] token-major; A/D are [d].
+// hsave may be nullptr (eval mode) — per-layer h save for the backward.
+__global__ void ssm_scan_kernel(const float* x, const float* Dpre,
+                                const float* b, const float* c,
+                                const float* A, const float* D, float* y,
+                                float* hsave, const int32_t* lens,
+                                int B, int T, int d) {
+    int ex = blockIdx.x;   // example index (avoids colliding with coeff b)
+    if (ex >= B) return;
+    int len = lens[ex];
+    for (int i = threadIdx.x; i < d; i += blockDim.x) {
+        float h = 0.0f;
+        float Ai = A[i], Di = D[i];
+        for (int t = 0; t < len; t++) {
+            int idx = (ex * T + t) * d + i;
+            float s = ssm_softplus(Dpre[idx]);
+            float a = expf(s * Ai);
+            float xi = x[idx];
+            h = a * h + b[idx] * xi;
+            y[idx] = c[idx] * h + Di * xi;
+            if (hsave) hsave[idx] = h;
+        }
+        for (int t = len; t < T; t++) y[(ex * T + t) * d + i] = 0.0f;
+    }
+}
+
+// Backward scan (reverse fixed order, per-thread channel chain).
+// Inputs: d_y (=[bt,d] grad w.r.t. y), saved h (hsave, from forward), the
+// forward coefficient buffers Dpre/b/c, x, params A/D.
+// Outputs (all [bt,d] unless noted, padding rows zeroed):
+//   d_x   -> written directly into d_g_ln1_ (ASSIGN; caller adds the
+//            via-z path afterwards)
+//   d_dpre, d_b, d_c -> scratch buffers for the matmul backward chain
+//   d_A, d_D -> per-layer param grads (+= single writer per channel)
+// Chain rule per channel i, t = len-1..0 (carry = d h_i(t+1) total):
+//   g        = d_y[t,i]*c[t,i] + carry
+//   d_a      = g * h[t-1,i]                    (h[-1] = 0)
+//   d_b[t,i] = g * x[t,i]
+//   d_c[t,i] = d_y[t,i] * h[t,i]
+//   d_x[t,i] = g * b[t,i] + d_y[t,i] * D_i
+//   d_D[i]  += d_y[t,i] * x[t,i]
+//   d_Dpre[t,i] = d_a * A_i * a * sigmoid(Dpre[t,i])
+//   d_A[i]  += d_a * s * a                     (a = exp(s*A), s = softplus)
+//   carry    = g * a[t,i]
+__global__ void ssm_scan_backward_kernel(const float* x, const float* Dpre,
+                                         const float* b, const float* c,
+                                         const float* A, const float* D,
+                                         const float* d_y, const float* hsave,
+                                         const int32_t* lens,
+                                         float* d_x, float* d_dpre,
+                                         float* d_b, float* d_c,
+                                         float* d_A, float* d_D,
+                                         int B, int T, int d) {
+    int ex = blockIdx.x;   // example index (avoids colliding with coeff b)
+    if (ex >= B) return;
+    int len = lens[ex];
+    for (int i = threadIdx.x; i < d; i += blockDim.x) {
+        float Ai = A[i], Di = D[i];
+        float carry = 0.0f, accA = 0.0f, accD = 0.0f;
+        for (int t = len - 1; t >= 0; t--) {
+            int idx = (ex * T + t) * d + i;
+            float dpre = Dpre[idx];
+            float s = ssm_softplus(dpre);
+            float a = expf(s * Ai);
+            float h_t = hsave[idx];
+            float h_prev = (t > 0) ? hsave[idx - d] : 0.0f;
+            float dy = d_y[idx];
+            float xi = x[idx];
+            float g = dy * c[idx] + carry;
+            float d_a = g * h_prev;
+            d_b[idx] = g * xi;
+            d_c[idx] = dy * h_t;
+            d_x[idx] = g * b[idx] + dy * Di;
+            accD += dy * xi;
+            // d_dpre = d_a * (da/ds) * (ds/ddpre) = d_a * (a*Ai) * sigmoid(dpre)
+            d_dpre[idx] = d_a * (a * Ai) / (1.0f + expf(-dpre));
+            accA += d_a * s * a;
+            carry = g * a;
+        }
+        for (int t = len; t < T; t++) {
+            int idx = (ex * T + t) * d + i;
+            d_x[idx] = 0.0f; d_dpre[idx] = 0.0f;
+            d_b[idx] = 0.0f; d_c[idx] = 0.0f;
+        }
+        d_A[i] += accA;
+        d_D[i] += accD;
+    }
 }
 
 // SiLU: y[i] = x[i] * sigmoid(x[i])
@@ -1486,6 +1616,10 @@ public:
     std::vector<int> off_ln2_, off_gate_, off_up_, off_down_;
     int off_ln_final_ = 0, off_head_ = 0;
     int off_mu_ = 0, off_tau_ = 0;  // loop14 combo: shared probit maps [d]
+    // Gem 4 frontier (ssm-gem4): shared low-rank SSM maps + per-scan-layer
+    // A/D. off_q_/off_k_/off_v_ hold -1 for scan layers (sublayer replaced).
+    int off_ssm_wdown_ = 0, off_ssm_Ud_ = 0, off_ssm_Ub_ = 0, off_ssm_Uc_ = 0;
+    std::vector<int> off_ssm_A_, off_ssm_D_;
 
     // Capacity (buffers are sized for max_B_ x max_T_; grown on demand)
     int max_B_ = 0, max_T_ = 0, max_bt_ = 0;
@@ -1510,6 +1644,11 @@ public:
         d_saved_v_, d_saved_attn_out_, d_saved_xmid_, d_saved_ln2_,
         d_saved_gate_pre_, d_saved_up_out_;
     float* d_x_final_ = nullptr;  // x before final RMSNorm
+    // Gem 4 frontier (ssm-gem4) buffers
+    float *d_ssm_z_ = nullptr, *d_ssm_dpre_ = nullptr, *d_ssm_b_ = nullptr,
+          *d_ssm_c_ = nullptr, *d_ssm_ddpre_ = nullptr, *d_ssm_db_ = nullptr,
+          *d_ssm_dc_ = nullptr, *d_ssm_dz_ = nullptr, *d_ssm_dzb_ = nullptr;
+    std::vector<float*> d_ssm_h_;  // per-layer saved scan state h [bt,d]
     // RMSNorm dw two-stage reduction scratch
     float* d_dw_partials_ = nullptr;
     // Head outputs / per-example values
@@ -1556,6 +1695,11 @@ public:
         free_buf(d_g_scores_); free_buf(d_g_q_); free_buf(d_g_k_); free_buf(d_g_v_);
         free_buf(d_g_ln1_); free_buf(d_g_ln1_b_); free_buf(d_g_xin_ln_);
         free_buf(d_x_final_); free_buf(d_dw_partials_);
+        free_buf(d_ssm_z_); free_buf(d_ssm_dpre_); free_buf(d_ssm_b_);
+        free_buf(d_ssm_c_); free_buf(d_ssm_ddpre_); free_buf(d_ssm_db_);
+        free_buf(d_ssm_dc_); free_buf(d_ssm_dz_); free_buf(d_ssm_dzb_);
+        for (auto p : d_ssm_h_) cudaFree(p);
+        d_ssm_h_.clear();
         free_buf(d_logits_); free_buf(d_probs_head_); free_buf(d_dlogits_);
         free_buf(d_ex_nll_); free_buf(d_ex_brier_); free_buf(d_targets_);
         free_buf(d_dmu_); free_buf(d_draw_);
@@ -1618,9 +1762,16 @@ public:
         off_up_.resize(L); off_down_.resize(L);
         for (int l = 0; l < L; l++) {
             off_ln1_[l] = off; off += d;
-            off_q_[l] = off; off += d * d;
-            off_k_[l] = off; off += d * d;
-            off_v_[l] = off; off += d * d;
+            if (layer_window(l) == -1) {
+                off_q_[l] = off; off += d * d;
+                off_k_[l] = off; off += d * d;
+                off_v_[l] = off; off += d * d;
+            } else {
+                // Gem 4: scan layers drop the q/k/v projections (the SSM
+                // consumes ln1 directly). -1 sentinel; step()/forward/
+                // backward guard on it.
+                off_q_[l] = off_k_[l] = off_v_[l] = -1;
+            }
             off_out_[l] = off; off += d * d;
             off_ln2_[l] = off; off += d;
             off_gate_[l] = off; off += d * ff;
@@ -1631,6 +1782,20 @@ public:
         off_head_ = off; off += d * k_max;
         off_mu_ = off; off += d;    // loop14 combo: shared mu map [d] (loop13-A util slot)
         off_tau_ = off; off += d;   // loop14 combo: shared tau map [d]
+        // Gem 4 frontier (ssm-gem4): SSM params APPENDED at the end so every
+        // incumbent parameter keeps its bit-identical init draw (see init
+        // below: q/k/v draws are consumed-and-discarded in scan layers).
+        // Shared across the 3 scan layers: W_down [d,r], U_D/U_B/U_C [r,d].
+        off_ssm_wdown_ = off; off += d * SSM_R;
+        off_ssm_Ud_ = off; off += SSM_R * d;
+        off_ssm_Ub_ = off; off += SSM_R * d;
+        off_ssm_Uc_ = off; off += SSM_R * d;
+        off_ssm_A_.assign(L, -1); off_ssm_D_.assign(L, -1);
+        for (int l = 0; l < L; l++) {
+            if (layer_window(l) == -1) continue;
+            off_ssm_A_[l] = off; off += d;
+            off_ssm_D_[l] = off; off += d;
+        }
         num_params = off;
 
         // Host-side initialization, fixed RNG draw order (deterministic).
@@ -1642,11 +1807,24 @@ public:
             host_params[off_tok_emb_ + i] = rng.next_normal() * emb_std;
         for (int l = 0; l < L; l++) {
             for (int i = 0; i < d; i++) host_params[off_ln1_[l] + i] = 1.0f;
-            for (int i = 0; i < d * d; i++) {
-                host_params[off_q_[l] + i] = rng.next_normal() * proj_std;
-                host_params[off_k_[l] + i] = rng.next_normal() * proj_std;
-                host_params[off_v_[l] + i] = rng.next_normal() * proj_std;
-                host_params[off_out_[l] + i] = rng.next_normal() * proj_std;
+            if (layer_window(l) == -1) {
+                for (int i = 0; i < d * d; i++) {
+                    host_params[off_q_[l] + i] = rng.next_normal() * proj_std;
+                    host_params[off_k_[l] + i] = rng.next_normal() * proj_std;
+                    host_params[off_v_[l] + i] = rng.next_normal() * proj_std;
+                    host_params[off_out_[l] + i] = rng.next_normal() * proj_std;
+                }
+            } else {
+                // Gem 4: scan layers have no q/k/v params. Consume-and-
+                // discard their draws IN THE SAME INTERLEAVED ORDER so every
+                // incumbent parameter keeps its bit-identical d1ee891 init
+                // value (single-change isolation for the quality probe).
+                for (int i = 0; i < d * d; i++) {
+                    rng.next_normal();  // q draw (discarded)
+                    rng.next_normal();  // k draw (discarded)
+                    rng.next_normal();  // v draw (discarded)
+                    host_params[off_out_[l] + i] = rng.next_normal() * proj_std;
+                }
             }
             for (int i = 0; i < d; i++) host_params[off_ln2_[l] + i] = 1.0f;
             for (int i = 0; i < d * ff; i++) {
@@ -1663,6 +1841,30 @@ public:
             host_params[off_mu_ + i] = rng.next_normal() * proj_std;  // loop13-A util draw sequence (bit-identical slots)
         for (int i = 0; i < d; i++)  // loop14 combo: shared tau map, appended in fixed RNG order
             host_params[off_tau_ + i] = rng.next_normal() * proj_std;
+        // Gem 4 frontier: SSM params, drawn LAST in fixed order (all
+        // incumbent draws above are untouched). W_down [d,r] at proj_std
+        // (z = x@W_down stays unit-scale for unit-scale ln1); U_D/U_B/U_C
+        // [r,d] at 1/sqrt(r) (coeff = z@U stays unit-scale for unit z);
+        // A_l log-init A_i = -exp(u*log(16)) in (-16,-1] (Mamba-style);
+        // D_l init 1.0 (Mamba default).
+        {
+            float ssm_std = 1.0f / std::sqrt((float)SSM_R);
+            for (int i = 0; i < d * SSM_R; i++)
+                host_params[off_ssm_wdown_ + i] = rng.next_normal() * proj_std;
+            for (int i = 0; i < SSM_R * d; i++) {
+                host_params[off_ssm_Ud_ + i] = rng.next_normal() * ssm_std;
+                host_params[off_ssm_Ub_ + i] = rng.next_normal() * ssm_std;
+                host_params[off_ssm_Uc_ + i] = rng.next_normal() * ssm_std;
+            }
+            for (int l = 0; l < L; l++) {
+                if (layer_window(l) == -1) continue;
+                for (int i = 0; i < d; i++) {
+                    float u = rng.next_f32();
+                    host_params[off_ssm_A_[l] + i] = -expf(u * 2.772588722f);  // log(16)
+                    host_params[off_ssm_D_[l] + i] = 1.0f;
+                }
+            }
+        }
 
         allocate_buffer(d_params_, num_params);
         allocate_buffer(d_grads_, num_params);
@@ -1706,6 +1908,20 @@ public:
         allocate_buffer(d_mlp_h_, (size_t)bt * ff);
         allocate_buffer(d_mlp_out_, (size_t)bt * d);
         allocate_buffer(d_lnfinal_, (size_t)bt * d);
+        // Gem 4 frontier (ssm-gem4) buffers
+        allocate_buffer(d_ssm_z_, (size_t)bt * SSM_R);
+        allocate_buffer(d_ssm_dpre_, (size_t)bt * d);
+        allocate_buffer(d_ssm_b_, (size_t)bt * d);
+        allocate_buffer(d_ssm_c_, (size_t)bt * d);
+        allocate_buffer(d_ssm_ddpre_, (size_t)bt * d);
+        allocate_buffer(d_ssm_db_, (size_t)bt * d);
+        allocate_buffer(d_ssm_dc_, (size_t)bt * d);
+        allocate_buffer(d_ssm_dz_, (size_t)bt * SSM_R);
+        allocate_buffer(d_ssm_dzb_, (size_t)bt * SSM_R);
+        for (auto p : d_ssm_h_) cudaFree(p);
+        d_ssm_h_.assign(L, nullptr);
+        for (int l = 0; l < L; l++)
+            CUDA_CHECK(cudaMalloc(&d_ssm_h_[l], (size_t)bt * d * sizeof(float)));
 
         allocate_buffer(d_g_lnfinal_, (size_t)bt * d);
         allocate_buffer(d_g_x_, (size_t)bt * d);
@@ -1898,8 +2114,10 @@ public:
                                            (size_t)bt * d * sizeof(float),
                                            cudaMemcpyDeviceToDevice));
             }
-            // Q, K, V projections
+            int window = layer_window(l);
             dim3 grid_matmul((d + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
+            if (window == -1) {
+            // Q, K, V projections
             matmul_kernel<<<grid_matmul, block_matmul>>>(d_ln1_, d_params_ + off_q_[l],
                                                           d_q_, bt, d, d);
             matmul_kernel<<<grid_matmul, block_matmul>>>(d_ln1_, d_params_ + off_k_[l],
@@ -1922,7 +2140,6 @@ public:
                                            cudaMemcpyDeviceToDevice));
             }
             // Attention scores (bidirectional + per-layer window), softmax, out
-            int window = layer_window(l);
             dim3 block_scores(16, 16);
             dim3 grid_scores((T + 15) / 16, (T + 15) / 16, B * H);
             attn_scores_kernel<<<grid_scores, block_scores,
@@ -1935,6 +2152,31 @@ public:
             dim3 grid_attnout((dh + 63) / 64, T, B * H);
             attn_out_kernel<<<grid_attnout, 64>>>(d_probs_, d_v_act_, d_attn_out_,
                                                   B, T, H, dh);
+            } else {
+                // Gem 4 frontier: causal selective diagonal SSM replaces the
+                // whole attention sublayer (no q/k/v, no RoPE). Coefficients
+                // are precomputed for ALL positions by tiled matmuls (fully
+                // parallel over bt); the scan kernel is a per-thread
+                // elementwise chain (register state, no syncthreads).
+                //   z    = x @ W_down            [bt, r]   (W_down [d, r])
+                //   Dpre = z @ U_D, b = z @ U_B, c = z @ U_C   [bt, d] (U_* [r, d])
+                dim3 grid_z((SSM_R + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
+                matmul_kernel<<<grid_z, block_matmul>>>(d_ln1_, d_params_ + off_ssm_wdown_,
+                                                        d_ssm_z_, bt, d, SSM_R);
+                dim3 grid_coeff((d + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
+                matmul_kernel<<<grid_coeff, block_matmul>>>(d_ssm_z_, d_params_ + off_ssm_Ud_,
+                                                            d_ssm_dpre_, bt, SSM_R, d);
+                matmul_kernel<<<grid_coeff, block_matmul>>>(d_ssm_z_, d_params_ + off_ssm_Ub_,
+                                                            d_ssm_b_, bt, SSM_R, d);
+                matmul_kernel<<<grid_coeff, block_matmul>>>(d_ssm_z_, d_params_ + off_ssm_Uc_,
+                                                            d_ssm_c_, bt, SSM_R, d);
+                ssm_scan_kernel<<<B, 128>>>(d_ln1_, d_ssm_dpre_, d_ssm_b_, d_ssm_c_,
+                                            d_params_ + off_ssm_A_[l],
+                                            d_params_ + off_ssm_D_[l],
+                                            d_attn_out_,
+                                            train_mode ? d_ssm_h_[l] : nullptr,
+                                            d_lens_, B, T, d);
+            }
             if (train_mode) {
                 CUDA_CHECK(cudaMemcpyAsync(d_saved_attn_out_[l], d_attn_out_,
                                            (size_t)bt * d * sizeof(float),
@@ -2129,6 +2371,7 @@ public:
             // Recompute this layer's probs (same kernels/inputs as forward ->
             // bit-identical), then attention backward
             int window = layer_window(l);
+            if (window == -1) {
             dim3 block_scores(16, 16);
             dim3 grid_scores((T + 15) / 16, (T + 15) / 16, B * H);
             attn_scores_kernel<<<grid_scores, block_scores,
@@ -2173,6 +2416,61 @@ public:
                 d_saved_ln1_[l], d_g_k_, d_grads_ + off_k_[l], bt, d, d);
             matmul_backward_b_accum_kernel<<<grid_mbb_dd, block_matmul>>>(
                 d_saved_ln1_[l], d_g_v_, d_grads_ + off_v_[l], bt, d, d);
+            } else {
+                // Gem 4 frontier: SSM backward. Recompute coefficients from
+                // saved ln1 (same matmuls as forward -> bit-identical), then
+                // the reverse scan (writes d_x ASSIGNED into d_g_ln1_, plus
+                // coefficient grads), then the matmul backward chain for the
+                // shared low-rank maps and W_down.
+                dim3 grid_z((SSM_R + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
+                matmul_kernel<<<grid_z, block_matmul>>>(d_saved_ln1_[l],
+                                                        d_params_ + off_ssm_wdown_,
+                                                        d_ssm_z_, bt, d, SSM_R);
+                dim3 grid_coeff((d + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
+                matmul_kernel<<<grid_coeff, block_matmul>>>(d_ssm_z_, d_params_ + off_ssm_Ud_,
+                                                            d_ssm_dpre_, bt, SSM_R, d);
+                matmul_kernel<<<grid_coeff, block_matmul>>>(d_ssm_z_, d_params_ + off_ssm_Ub_,
+                                                            d_ssm_b_, bt, SSM_R, d);
+                matmul_kernel<<<grid_coeff, block_matmul>>>(d_ssm_z_, d_params_ + off_ssm_Uc_,
+                                                            d_ssm_c_, bt, SSM_R, d);
+                ssm_scan_backward_kernel<<<B, 128>>>(
+                    d_saved_ln1_[l], d_ssm_dpre_, d_ssm_b_, d_ssm_c_,
+                    d_params_ + off_ssm_A_[l], d_params_ + off_ssm_D_[l],
+                    d_g_attn_out_, d_ssm_h_[l], d_lens_,
+                    d_g_ln1_, d_ssm_ddpre_, d_ssm_db_, d_ssm_dc_,
+                    d_grads_ + off_ssm_A_[l], d_grads_ + off_ssm_D_[l],
+                    B, T, d);
+                // d_z = d_Dpre @ U_D^T + d_b @ U_B^T + d_c @ U_C^T   [bt, r]
+                dim3 grid_mba_r((SSM_R + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
+                matmul_backward_a_kernel<<<grid_mba_r, block_matmul>>>(
+                    d_ssm_ddpre_, d_params_ + off_ssm_Ud_, d_ssm_dz_, bt, SSM_R, d);
+                matmul_backward_a_kernel<<<grid_mba_r, block_matmul>>>(
+                    d_ssm_db_, d_params_ + off_ssm_Ub_, d_ssm_dzb_, bt, SSM_R, d);
+                add_kernel<<<(bt * SSM_R + 255) / 256, 256>>>(d_ssm_dz_, d_ssm_dzb_,
+                                                              d_ssm_dz_, bt * SSM_R);
+                matmul_backward_a_kernel<<<grid_mba_r, block_matmul>>>(
+                    d_ssm_dc_, d_params_ + off_ssm_Uc_, d_ssm_dzb_, bt, SSM_R, d);
+                add_kernel<<<(bt * SSM_R + 255) / 256, 256>>>(d_ssm_dz_, d_ssm_dzb_,
+                                                              d_ssm_dz_, bt * SSM_R);
+                // d_U_D/U_B/U_C += z^T @ d_Dpre/d_b/d_c (shared maps: += 
+                // accumulates over the 3 scan layers in fixed descending order)
+                dim3 grid_mbb_rd((d + TILE - 1) / TILE, (SSM_R + TILE - 1) / TILE);
+                matmul_backward_b_accum_kernel<<<grid_mbb_rd, block_matmul>>>(
+                    d_ssm_z_, d_ssm_ddpre_, d_grads_ + off_ssm_Ud_, bt, SSM_R, d);
+                matmul_backward_b_accum_kernel<<<grid_mbb_rd, block_matmul>>>(
+                    d_ssm_z_, d_ssm_db_, d_grads_ + off_ssm_Ub_, bt, SSM_R, d);
+                matmul_backward_b_accum_kernel<<<grid_mbb_rd, block_matmul>>>(
+                    d_ssm_z_, d_ssm_dc_, d_grads_ + off_ssm_Uc_, bt, SSM_R, d);
+                // d_x += d_z @ W_down^T (added into the scan-assigned d_g_ln1_)
+                matmul_backward_a_kernel<<<grid_mba_d, block_matmul>>>(
+                    d_ssm_dz_, d_params_ + off_ssm_wdown_, d_g_ln1_b_, bt, d, SSM_R);
+                add_kernel<<<(n_elements + 255) / 256, 256>>>(d_g_ln1_, d_g_ln1_b_,
+                                                              d_g_ln1_, n_elements);
+                // d_W_down += x^T @ d_z
+                dim3 grid_mbb_dr((SSM_R + TILE - 1) / TILE, (d + TILE - 1) / TILE);
+                matmul_backward_b_accum_kernel<<<grid_mbb_dr, block_matmul>>>(
+                    d_saved_ln1_[l], d_ssm_dz_, d_grads_ + off_ssm_wdown_, bt, d, SSM_R);
+            }
             // RMSNorm 1 backward
             rmsnorm_backward_dx_kernel<<<grid_rmsnorm, block256, smem_rmsnorm_bwd>>>(
                 d_saved_xin_[l], d_params_ + off_ln1_[l], d_g_ln1_,
@@ -2297,12 +2595,14 @@ public:
         const float muon_lr = 0.00125f;
         const float muon_momentum = 0.95f;
         for (int l = 0; l < L; l++) {
-            muon_step_matrix(d_params_ + off_q_[l],    d_grads_ + off_q_[l],
-                             d_m_ + off_q_[l],    d,  d,  muon_lr, muon_momentum);
-            muon_step_matrix(d_params_ + off_k_[l],    d_grads_ + off_k_[l],
-                             d_m_ + off_k_[l],    d,  d,  muon_lr, muon_momentum);
-            muon_step_matrix(d_params_ + off_v_[l],    d_grads_ + off_v_[l],
-                             d_m_ + off_v_[l],    d,  d,  muon_lr, muon_momentum);
+            if (off_q_[l] >= 0) {  // Gem 4: scan layers have no q/k/v (-1)
+                muon_step_matrix(d_params_ + off_q_[l],    d_grads_ + off_q_[l],
+                                 d_m_ + off_q_[l],    d,  d,  muon_lr, muon_momentum);
+                muon_step_matrix(d_params_ + off_k_[l],    d_grads_ + off_k_[l],
+                                 d_m_ + off_k_[l],    d,  d,  muon_lr, muon_momentum);
+                muon_step_matrix(d_params_ + off_v_[l],    d_grads_ + off_v_[l],
+                                 d_m_ + off_v_[l],    d,  d,  muon_lr, muon_momentum);
+            }
             muon_step_matrix(d_params_ + off_out_[l],  d_grads_ + off_out_[l],
                              d_m_ + off_out_[l],  d,  d,  muon_lr, muon_momentum);
             muon_step_matrix(d_params_ + off_gate_[l], d_grads_ + off_gate_[l],
