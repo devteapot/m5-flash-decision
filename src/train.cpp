@@ -65,6 +65,9 @@ struct TrainArgs {
     // distributions. train.cpp addition authorized for this experiment only;
     // default false keeps the baseline code path bit-identical.
     bool fit_temperature = false;
+    // O-arm (od-readout): opt-in A1 post-SEP option-line pooling readout mode.
+    // Runtime flag only (not checkpoint-bound); default false is bit-identical.
+    bool a1_pool = false;
 };
 
 void parse_args(int argc, char** argv, TrainArgs& args) {
@@ -102,6 +105,7 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
             throw std::runtime_error(
                 "--role-row-fallback is infer-only; train hard-rejects this flag");
         }
+        else if (a == "--a1-pool") args.a1_pool = true;
         else throw std::runtime_error("unknown arg: " + a);
     }
     if (!args.time_budget_set)
@@ -469,16 +473,17 @@ int main(int argc, char** argv) {
     cfg.n_layers = args.n_layers;
     cfg.d_ff = args.d_ff;
     cfg.brier_aux = args.brier_aux;
+    cfg.a1_pool = args.a1_pool ? 1 : 0;
 
     Model* model = create_model();
     model->init(cfg, args.seed);
     std::printf("role_image_sha256: %s\n", cfg.option_roles.role_image_sha256.c_str());
     std::printf("vocab_sha256: %s\n", cfg.vocab_sha256.c_str());
     std::printf("model: d_model=%d n_heads=%d n_layers=%d d_ff=%d k_max=%d "
-                "params=%d (%.2fM) device=%s brier_aux=%.4f\n",
+                "params=%d (%.2fM) device=%s brier_aux=%.4f a1_pool=%d\n",
                 cfg.d_model, cfg.n_heads, cfg.n_layers, cfg.d_ff, cfg.k_max,
                 model->num_params, model->num_params / 1e6,
-                model->device_name().c_str(), args.brier_aux);
+                model->device_name().c_str(), args.brier_aux, cfg.a1_pool);
 
     // --- Training loop ---
     int B = args.batch_size;

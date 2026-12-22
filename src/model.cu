@@ -826,6 +826,7 @@ __global__ void option_pool_kernel(const uint16_t* tokens, const int32_t* lens,
                                    const int32_t* ks, const float* lnfinal,
                                    float* option_pool, int32_t* pool_info,
                                    int32_t* pool_ok, OptionRoleView roles,
+                                   int a1_mode, int decide_id,
                                    int B, int T, int d, int k_max) {
     int b = blockIdx.x;
     if (b >= B) return;
@@ -836,9 +837,48 @@ __global__ void option_pool_kernel(const uint16_t* tokens, const int32_t* lens,
     const uint16_t* tok = &tokens[b * T];
     int len = lens[b];
     if (threadIdx.x == 0) {
-        int sep = option_role_find_sep(roles, tok, len);
         int n = 0;
-        int ok = (sep >= 0) ? 1 : 0;
+        int ok = 1;
+        if (a1_mode) {
+            // O-arm A1 mode: option lines live AFTER the second SEP as
+            // SEP-delimited spans, position-indexed (span j -> option j).
+            // A1 option ids are frequently multi-token, so the canonical
+            // header grammar cannot parse them; position indexing is exact
+            // for the A1 contract [CLS] state [SEP] instr [SEP]
+            // (optline [SEP])*K [DECIDE]. Every span token is pooled (the
+            // numeric-mask gate is a canonical-grammar concept; A1 value
+            // spans are frequently zero-numeric, e.g. score levels).
+            // Fail closed: missing SEPs, missing final [DECIDE], empty
+            // spans, K mismatch, or trailing tokens before [DECIDE] all
+            // keep the incumbent pool_ok=0 [DECIDE] fallback.
+            int sep1 = option_role_find_sep(roles, tok, len);
+            int sep2 = -1;
+            if (sep1 >= 0) {
+                for (int t = sep1 + 1; t < len; t++) {
+                    if ((int)tok[t] == roles.sep_id) { sep2 = t; break; }
+                }
+            }
+            if (sep2 < 0 || len < 1 || (int)tok[len - 1] != decide_id) {
+                ok = 0;
+            } else {
+                int start = sep2 + 1;
+                for (int t = sep2 + 1; t < len; t++) {
+                    if ((int)tok[t] != roles.sep_id) continue;
+                    if (n >= k_max || n >= kOptionPoolMaxK) { ok = 0; break; }
+                    if (t <= start) { ok = 0; break; }  // empty span
+                    s_start[n] = start;
+                    s_end[n] = t;
+                    s_count[n] = t - start;  // A1 mode pools every span token
+                    n++;
+                    start = t + 1;
+                }
+                if (ok && start < len - 1) ok = 0;  // tokens between last SEP and [DECIDE]
+                if (ok && n != ks[b]) ok = 0;
+                if (ok && n < 1) ok = 0;
+            }
+        } else {
+        int sep = option_role_find_sep(roles, tok, len);
+        ok = (sep >= 0) ? 1 : 0;
         if (sep >= 0) {
             int prev = -1;
             for (int t = 1; t + 2 < sep; t++) {
@@ -865,6 +905,7 @@ __global__ void option_pool_kernel(const uint16_t* tokens, const int32_t* lens,
             }
             if (n != ks[b]) ok = 0;
         }
+        }  // !a1_mode
         s_nlines = n;
         pool_ok[b] = ok;
         for (int j = 0; j < k_max; j++) {
@@ -884,7 +925,9 @@ __global__ void option_pool_kernel(const uint16_t* tokens, const int32_t* lens,
             if (j < n && s_count[j] > 0) {
                 float acc = 0.0f;
                 for (int t = s_start[j]; t < s_end[j]; t++) {
-                    if (option_role_numeric_token(roles, (int)tok[t]))
+                    // A1 mode pools every span token (s_count = span length);
+                    // canonical mode pools numeric-mask tokens only.
+                    if (a1_mode || option_role_numeric_token(roles, (int)tok[t]))
                         acc += lnfinal[(b * T + t) * d + i];
                 }
                 *out = acc / (float)s_count[j];
@@ -1142,6 +1185,7 @@ __global__ void option_pool_backward_dh_kernel(const uint16_t* tokens,
                                                const float* w_tau,
                                                float* d_lnfinal,
                                                OptionRoleView roles,
+                                               int a1_mode,
                                                int B, int T, int d, int k_max) {
     int idx = blockIdx.x * blockDim.x + threadIdx.x;  // over B * k_max * d
     if (idx >= B * k_max * d) return;
@@ -1157,7 +1201,9 @@ __global__ void option_pool_backward_dh_kernel(const uint16_t* tokens,
               / (float)count;
     const uint16_t* tok = &tokens[b * T];
     for (int t = start; t < end; t++) {
-        if (option_role_numeric_token(roles, (int)tok[t]))
+        // A1 mode scatters to every span token (matching the forward pool);
+        // canonical mode scatters to numeric-mask tokens only.
+        if (a1_mode || option_role_numeric_token(roles, (int)tok[t]))
             d_lnfinal[(b * T + t) * d + i] += g;
     }
 }
@@ -1672,6 +1718,9 @@ public:
     // views have identical counts/bounds but point to their own separate tables.
     std::unique_ptr<OptionRoleImage> role_image_;
     OptionRoleView device_roles_;
+    // O-arm runtime readout mode (ModelConfig::a1_pool). Not checkpoint-bound;
+    // 0 preserves the incumbent canonical scan bit-identically.
+    int a1_pool_ = 0;
     uint64_t* d_numeric_value_mask_ = nullptr;
     int32_t* d_option_keyword_ids_ = nullptr;
     int32_t* d_colon_ids_ = nullptr;
@@ -1814,6 +1863,9 @@ public:
         if (T > 65535) fail("max_seq_len > 65535 exceeds grid limits");
         if (!option_roles_detail::lowercase_sha256(config.vocab_sha256))
             fail("vocab_sha256 missing or malformed");
+        if (cfg.a1_pool != 0 && cfg.a1_pool != 1)
+            fail("a1_pool must be 0 or 1");
+        a1_pool_ = cfg.a1_pool;
         init_role_image(cfg);  // recomputes/validates the fingerprint before any run
 
         // Parameter layout + host init: single source of truth in
@@ -2306,7 +2358,8 @@ public:
         // Experiment A: detect option lines and mean-pool value-token states
         option_pool_kernel<<<B, 128>>>(d_tokens_, d_lens_, d_ks_, d_lnfinal_,
                                        d_option_pool_, d_pool_info_, d_pool_ok_,
-                                       device_roles_, B, T, d, k_max);
+                                       device_roles_, a1_pool_, config.decide_id,
+                                       B, T, d, k_max);
 
         // Readout head: pooled probit quadrature aggregation (loop14 combo),
         // [DECIDE] -> W_head softmax fallback (unchanged). The logits buffer
@@ -2362,7 +2415,7 @@ public:
         option_pool_backward_dh_kernel<<<(B * k_max * d + 255) / 256, block256>>>(
             d_tokens_, d_pool_ok_, d_ks_, d_pool_info_, d_dmu_, d_draw_,
             d_params_ + off_mu_, d_params_ + off_tau_, d_g_lnfinal_,
-            device_roles_, B, T, d, k_max);
+            device_roles_, a1_pool_, B, T, d, k_max);
         option_pool_backward_dw_kernel<<<(d + 255) / 256, block256>>>(
             d_option_pool_, d_pool_ok_, d_ks_, d_dmu_, d_draw_,
             d_grads_ + off_mu_, d_grads_ + off_tau_, B, d, k_max);
