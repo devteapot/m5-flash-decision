@@ -1,0 +1,53 @@
+{
+  "job_id": "2c6e60a9",
+  "description": "phase-2 FULL-LENGTH 38400 benchmark on d1ee891 (loop14 winner arch)",
+  "worktree": "/home/carlid/dev/m5-p2-d1ee891",
+  "commit": "d1ee891",
+  "provider": "modal",
+  "worker": "modal-4",
+  "gpu": "T4",
+  "seed": 7042,
+  "max_steps": 38400,
+  "elapsed_sec": 4249.1,
+  "local_exit": 0,
+  "metrics": {
+    "val_nll": 0.749789,
+    "val_brier": 0.105972,
+    "val_kl": 0.205937,
+    "val_ece": 0.053251,
+    "val_acc": 0.784,
+    "latency_ms": 1.483,
+    "num_steps": 38400,
+    "peak_vram_mb": 747.1,
+    "exit_code": 0
+  },
+  "analysis": {
+    "floor": 0.543852,
+    "uniform": 1.317220,
+    "bayes_identity": {
+      "nll_minus_kl": 0.543852,
+      "floor": 0.543852,
+      "diff": 0.0,
+      "status": "EXACT"
+    },
+    "gap_closure_pct": 73.37,
+    "arch_comparison": {
+      "old_arch_job": "6a41cfd8",
+      "old_arch_commit": "ef7baf4",
+      "metrics_identical": true,
+      "all_5_val_metrics_bit_identical": true,
+      "performance": {
+        "elapsed_old_sec": 5365.2,
+        "elapsed_new_sec": 4249.1,
+        "speedup": 1.263,
+        "speedup_pct": 26.3,
+        "latency_old_ms": 1.803,
+        "latency_new_ms": 1.483,
+        "latency_reduction_pct": 17.7
+      },
+      "conclusion": "d1ee891 (probit Case-V quadrature + P7+P8) is NUMERICS-PRESERVING on phase-2 data (all 5 val metrics bit-identical) and SIGNIFICANTLY FASTER (26.3% wall-clock, 17.7% latency). Architecture change is safe: same results, better performance."
+    }
+  },
+  "log": "/home/carlid/dev/m5-flash-decision/pool/logs/2c6e60a9.log",
+  "done_json": "/home/carlid/dev/m5-flash-decision/pool/done/2c6e60a9.json"
+}
