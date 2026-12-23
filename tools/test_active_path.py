@@ -59,8 +59,8 @@ def protocol_dtype_errors(interface, train_argv, train_declared,
 
     This is a test oracle, not execution authority or a replacement preflight.
     It encodes the current single-model train/train-time-eval interface, the
-    FP32-only standalone infer interface, and the sm_80 BF16 gate. Raw-LM remains
-    unsupported.
+    FP32-only standalone infer interface, an explicit GPU sm major for every new
+    protocol, and the sm_80 BF16 gate. Raw-LM remains unsupported.
     """
     if interface != "decision-v2":
         return [f"unsupported interface requiring a separate ruling: {interface}"]
@@ -84,12 +84,11 @@ def protocol_dtype_errors(interface, train_argv, train_declared,
             errors.append("train declaration does not match train argv")
     if train_declared not in ("fp32", "bf16"):
         errors.append("train dtype declaration is missing or invalid")
-    if train_declared == "bf16":
-        if (not isinstance(gpu_sm_major, int) or
-                isinstance(gpu_sm_major, bool)):
-            errors.append("bf16 protocol must pin an integer GPU sm major")
-        elif gpu_sm_major < 8:
-            errors.append("bf16 requires sm_80 or newer")
+    if (not isinstance(gpu_sm_major, int) or
+            isinstance(gpu_sm_major, bool)):
+        errors.append("protocol must pin an integer GPU sm major")
+    elif train_declared == "bf16" and gpu_sm_major < 8:
+        errors.append("bf16 requires sm_80 or newer")
     if train_eval_declared != train_declared:
         errors.append("train-time eval must be explicit and match the single model dtype")
     if eval_declared != "fp32":
@@ -546,7 +545,11 @@ int main() {
                                      for token in eval_argv))
 
     def test_compute_dtype_pool_transport_characterization(self):
-        """Capture pool shell argv with every subprocess call fully mocked."""
+        """Characterize the stale worktree pool with all processes mocked.
+
+        Lead ruling 1f0cb8bd classifies this copy as a historical defect. This
+        test is not a verdict on the fixed executing pool 5242bcb4.
+        """
         class FakeSubprocess:
             def __init__(self):
                 self.calls = []
@@ -596,9 +599,10 @@ int main() {
                 mod = self.colab if provider == "colab" else self.modal
                 parser = mod.build_parser()
                 if provider == "colab":
-                    # The rig/main flock string splits the nested quotes before
-                    # argparse. This is a characterized BLOCKED transport, not
-                    # a passing Stage-2 integration path.
+                    # This stale worktree flock string splits nested quotes.
+                    # Ruling 1f0cb8bd classifies it as a historical defect already
+                    # fixed in executing pool 5242bcb4, not a current production
+                    # verdict or a passing Stage-2 integration path.
                     self.expect_rejected(parser.parse_args, argv)
                 else:
                     args = parser.parse_args(argv)
@@ -648,6 +652,11 @@ int main() {
              "explicit fp32"),
             ("eval flag", {"eval_argv": ["infer", "--compute-dtype", "fp32"]},
              "infer rejects"),
+            ("fp32 GPU missing", {"train_argv": ["train", "--compute-dtype", "fp32"],
+                                  "train_declared": "fp32",
+                                  "train_eval_declared": "fp32",
+                                  "gpu_sm_major": None},
+             "pin an integer GPU sm major"),
             ("bf16 GPU missing", {"gpu_sm_major": None},
              "pin an integer GPU sm major"),
             ("bf16 on T4 sm75", {"gpu_sm_major": 7}, "sm_80"),
@@ -661,11 +670,15 @@ int main() {
                 errors = protocol_dtype_errors(**fixture)
                 self.assertTrue(any(expected in error for error in errors),
                                 (name, errors))
-        historical = dict(base)
-        historical.update(train_argv=["train", "--eval-every", "50"],
-                          train_declared="fp32", train_eval_declared="fp32")
+        # This oracle applies only to new post-IC17 protocols. Historical
+        # pre-IC17 FP32 pins are grandfathered by ruling 1f0cb8bd and are not
+        # reclassified by this fixture.
+        new_protocol_missing_flag = dict(base)
+        new_protocol_missing_flag.update(
+            train_argv=["train", "--eval-every", "50"],
+            train_declared="fp32", train_eval_declared="fp32")
         self.assertTrue(any("exactly one" in error for error in
-                            protocol_dtype_errors(**historical)))
+                            protocol_dtype_errors(**new_protocol_missing_flag)))
 
     # --- runner file lists --------------------------------------------------
     def test_runner_file_lists_clean(self):

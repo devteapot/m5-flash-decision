@@ -2,9 +2,13 @@
 
 ## Status
 
-This document records a CPU-only design and its test contracts for lead review. It does not amend a Stage 1 or Stage 2 protocol. It does not authorize a provider call, GPU run, training run, merge, or promotion.
+This document records CPU-only design and test contracts together with lead ruling `1f0cb8bd`. It does not amend a Stage 1 or Stage 2 protocol. It does not authorize a provider call, GPU run, training run, merge, or promotion.
 
 The code base is `da8ca88a497a0626c99efedb3134acaf55948ada`. The controlling merge record is `logs/lead-bf16-core-merge-da8ca88-20261223.json`, SHA-256 `d566253c093f3a513a4c4087e76e1045a090c7c10175eaec6dffa3407413a33e`.
+
+Lead ruling `logs/lead-pod-arch-dtype-stage-ruling-cc60df6-20261223.json`, SHA-256 `1f0cb8bde6fd1598425985296400669432c1ff25f2a5201a80fe2e28ee871c7d`, accepts the `cc60df6` CPU evidence and rules the protocol questions. Independent review `logs/pod-arch-dtype-stage-independent-review-cc60df6-20261223.json`, SHA-256 `5f7e959c3d42f711ba743eda0e4e5cfa4e1773d7be1698ae537145792f980a95`, returns PASS.
+
+This amendment corrects the stale-pool classification and adds exact executing-pool evidence. The accepted `cc60df6` evidence remains preserved unchanged.
 
 The Modal runner and provider HOLD in `logs/lead-bf16-affe7ba-cleanup-spend-hold-20261223.json`, SHA-256 `2b2e2f8adbbcbbf4d41d1a8c3a929f0a379f3e8a5eef2b15808e10e6f48e521d`, remains active. A separate protocol GO is required before any provider call. Any rig/main placement needs separate review and lead GO.
 
@@ -22,7 +26,7 @@ The tests characterize these facts. They do not turn the current gaps into new e
 
 ## Stage 2 decision protocol
 
-The historical C0 GO in `logs/lead-synth-stage2-scale01-c0-go-20261223.json`, SHA-256 `c39108da6305c9ac024871f48c9244318a7cf934e0b7107be875f31971e0450b`, pins HEAD `7ff0ae2f65166fdba1440686c8be5472fc279bf3`. Its train argv has no dtype flag. That HEAD predates IC-17, so the FP32 default applies. Do not rewrite that historical record.
+The historical C0 GO in `logs/lead-synth-stage2-scale01-c0-go-20261223.json`, SHA-256 `c39108da6305c9ac024871f48c9244318a7cf934e0b7107be875f31971e0450b`, pins HEAD `7ff0ae2f65166fdba1440686c8be5472fc279bf3`. Its train argv has no dtype flag. That HEAD is on a divergent line and predates IC-17 temporally and by content, so the FP32 default applies. Lead ruling `1f0cb8bd` grandfathers historical pre-IC17 pins. Do not rewrite or rerun them solely for this policy.
 
 The same GO pins `"gpu": "T4"`. NVIDIA lists T4 at compute capability 7.5 in the [CUDA compute capability table](https://docs.nvidia.com/cuda/cuda-programming-guide/05-appendices/compute-capabilities.html). BF16 requires sm_80 or newer at `da8ca88`. BF16 is therefore BLOCKED on this exact C0 contract. FP32 remains valid.
 
@@ -32,19 +36,25 @@ A new Stage 2 protocol at `da8ca88` must declare three fields:
 - `train_time_eval_compute_dtype`.
 - `standalone_eval_compute_dtype`.
 
-The exact train argv must contain one separate `--compute-dtype fp32` or `--compute-dtype bf16` token pair. Its value must match `train_compute_dtype`.
+Every new protocol must also pin an integer `gpu_sm_major`. BF16 requires major version 8 or newer. The exact train argv must contain one separate `--compute-dtype fp32` or `--compute-dtype bf16` token pair. Its value must match `train_compute_dtype`.
 
 Under the current single-model interface, `train_time_eval_compute_dtype` must equal `train_compute_dtype`. A different value is BLOCKED pending an interface amendment.
 
 Under the current infer interface, `standalone_eval_compute_dtype` must be `fp32`. The eval argv must not contain `--compute-dtype`. A CLI-explicit eval dtype needs a separate infer interface change.
 
-Matched arms must declare the same interface, train dtype, train-time eval dtype, standalone eval dtype, and GPU sm major. Their pinned data and checkpoint paths may differ. `matched_protocol_dtype_errors` in `tools/test_active_path.py` is the reference test oracle.
+Matched arms must declare the same interface, train dtype, train-time eval dtype, standalone eval dtype, and GPU sm major. Their pinned data and checkpoint paths may differ. `matched_protocol_dtype_errors` in `tools/test_active_path.py` is the reference test oracle. The oracle requires the GPU pin for both FP32 and BF16.
 
 The matched conditions in `logs/lead-ruling-pod-oov-next-20261223.json`, SHA-256 `46b53e0a0c178f0077f2dcf736471ffa027e223cccb1e4865a9ac61ec4443076`, specify FP32. BF16 cannot replace FP32 in that matched protocol without a new matched design and lead GO.
 
 The current runner transport is the exact `--train-args` string. A future preflight must reject missing, repeated, malformed, and declaration-mismatched dtype arguments. The reference rules in `tools/test_active_path.py` are test fixtures, not a production preflight.
 
-Direct runner tests do not prove pool transport. The rig/main `pool/pool.py` builds shell command strings. The mocked shell-token test preserves the nested Modal `--train-args` quotes. It splits the nested Colab quotes and the resulting runner argv fails parsing. This is a BLOCKED characterization of that pool copy. A real Stage 2 preflight must pin and test the exact pool code and final runner argv. This candidate changes no pool code.
+The stale rig/main worktree `pool/pool.py`, SHA-256 `177fac430bce2b289c6d90f024ca6e26f23ae7f571f1efecf1c925499bada21c`, builds shell command strings. The mocked test preserves nested Modal quotes but splits nested Colab quotes. Lead ruling `1f0cb8bd` classifies this as a historical defect already fixed in the executing pool. The test is not a current production-risk verdict.
+
+The executing pool is `/home/carlid/dev/m5-flash-decision/pool/pool.py`, SHA-256 `5242bcb4d44f2ac74dbfed9a0809dfeffa860d54a8e98d2beef26f815cfb2185`. It uses `shlex.split` and direct subprocess argv with explicit cwd and log redirection. Its provenance includes fix record `6ce7f1aed04e90ea81934b7fad928657c8ef5c6ca39e7a5f8acb18d821ff0e7b` and restart record `74684da19f471779045c2b74a774a797704988fe4c79c461bcf603e3c49dba30`.
+
+Exact-file CPU characterization is recorded in `logs/pod-arch-dtype-stage-executing-pool-5242bcb4-20261223/results.json`, SHA-256 `0925cdee9680d69a37b77f932633fc181c59911e91782aec1f76b8a2efd2fd89`. It preserves the registered C0 and T quote form and an explicit-FP32 future form. C0 `49bbed7e` and T `6b313ab7` exited 0 with 4,000 steps. This proves those registered forms succeeded, not blanket transport approval.
+
+The same characterization blocks BF16 on sm_75 through the protocol oracle. An unclosed quote fails before a provider call. Duplicate dtype flags remain preserved by the pool and are rejected only by the test oracle. A production duplicate and malformed-quote preflight remains required before any future dtype-protocol GO. This candidate changes no pool code.
 
 ## Stage 1 paths
 
@@ -54,7 +64,7 @@ The raw-LM design in `logs/pod-oov-stage1-rawlm-design-proposal-20261223.md`, SH
 
 The pod-branch ruling in `logs/lead-pod-oov-stage1-rawlm-design-ruling-20261223.json`, SHA-256 `5a96772b5c97198fdb75b59cf9dc63137bdba177d3795948ffa5201b2f0fda80`, approves isolated interface names and a synthetic data-path package. It authorizes no training. It marks the host-model step `BLOCKED_AS_WRITTEN`. No raw-LM model or trainer exists at `da8ca88`.
 
-The pod branch records its data path as IC-17. The rig/main `da8ca88` record uses IC-17 for BF16 compute dtype. These branch-local records are distinct. Do not cite or merge them interchangeably.
+The pod branch records its data path as IC-17. The rig/main `da8ca88` record uses IC-17 for BF16 compute dtype. Lead ruling `1f0cb8bd` requires branch and record SHA citations. At its next append, the pod entry must be renumbered or prefixed, for example `POD-IC-17`, so bare IC-17 unambiguously means the rig/main BF16 record.
 
 Raw-LM dtype integration and raw-LM capacity are therefore BLOCKED. Do not reuse decision-model parameter counts, checkpoint bytes, or dtype behavior for raw LM. A future raw-LM protocol needs its own model interface, layout, train and eval dtype declarations, and capacity evidence.
 
@@ -88,20 +98,21 @@ python3 tools/test_capacity_layout.py
 - Real train parser defaults, explicit values, invalid inputs, and repeat behavior.
 - Real infer parser rejection of every dtype flag form.
 - Runner train forwarding and infer isolation without calling runner main functions.
-- Mocked pool shell transport characterization for nested Colab and Modal arguments.
-- Protocol fixtures for missing, repeated, malformed, mismatched, split, wrong-GPU, and matched-arm dtype declarations.
+- Stale-worktree pool characterization plus separate exact executing-pool evidence for registered, future, duplicate, and malformed arguments.
+- Protocol fixtures for missing, repeated, malformed, mismatched, split, missing-GPU, wrong-GPU, and matched-arm dtype declarations.
 - Source-level train-time eval dataflow, the sm_80 and WMMA gates, and FP32 attention, readout, and Muon boundaries.
 
 `tools/test_capacity_layout.py` builds the host test with ASan and UBSan when available. It checks all five configs and the checkpoint size formula. It uses no CUDA compiler or device.
 
 These tests make no provider, network, GPU, or real training calls. Source inspection is not device execution evidence.
 
-## Rulings needed before protocol use
+## Requirements before any future dtype-protocol GO
 
-1. Confirm that new FP32 arms must pass `--compute-dtype fp32`. Accept the three dtype declarations and the current train-time eval constraint, or authorize an interface amendment for independent dtypes.
-2. Accept manifest-only standalone eval FP32, or authorize an infer CLI change.
-3. Accept exact `--train-args` transport with a duplicate-rejecting preflight, or authorize first-class runner flags.
-4. Name the exact pool code for Stage 2 and rule on the blocked Colab quote transport. This candidate changes no pool code.
-5. Keep raw-LM Stage 1 dtype integration and capacity blocked until a separate model-interface and capacity GO. Set the citation policy for the two branch-local IC-17 records before a future raw-LM protocol.
+1. Use the ruled dtype triple and exactly one valid train dtype flag. Pin an integer GPU sm major and match the triple and GPU major across matched arms. Historical pre-IC17 FP32 pins remain grandfathered.
+2. Train-time eval and latency share the training dtype. Independent train and eval dtypes and an infer dtype CLI remain BLOCKED pending separate interface review and GO. Standalone infer remains manifest-declared FP32 with no dtype flag.
+3. Pin the exact executing pool, runner, and remote-command SHAs. Implement production duplicate and malformed-quote rejection before submission. The exact-file characterization is evidence, not blanket transport approval.
+4. Keep BF16 blocked on every T4/sm75 contract. Any BF16 arm needs verified sm_80 or newer hardware and a separate provider GO.
+5. Keep raw-LM dtype integration and capacity blocked. Cite branch and record SHA, and prefix or renumber the pod IC-17 entry at its next append.
+6. Provider and Modal HOLD `2b2e2f8a` and the rig/main merge and push HOLD remain. No quality, timing, scaling, promotion, or readiness claim is authorized.
 
 No provider call is requested by this document or its tests.
