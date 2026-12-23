@@ -12,6 +12,117 @@
 // CudaModel::init rejects larger k_max values.
 inline constexpr int kOptionPoolMaxK = 16;
 
+// Runtime compute precision. This is deliberately absent from
+// checkpoint_context_from_config: precision changes arithmetic, not checkpoint
+// identity, parameter layout, or checkpoint encoding.
+enum class ComputeDtype : int {
+    FP32 = 0,
+    BF16 = 1,
+};
+
+inline ComputeDtype parse_compute_dtype(const std::string& value) {
+    if (value == "fp32") return ComputeDtype::FP32;
+    if (value == "bf16") return ComputeDtype::BF16;
+    throw std::invalid_argument("--compute-dtype must be exactly fp32 or bf16");
+}
+
+inline const char* compute_dtype_name(ComputeDtype dtype) {
+    if (dtype == ComputeDtype::FP32) return "fp32";
+    if (dtype == ComputeDtype::BF16) return "bf16";
+    throw std::invalid_argument("invalid ComputeDtype");
+}
+
+#if defined(__CUDACC__)
+#define M5_BF16_HOST_DEVICE __host__ __device__
+#else
+#define M5_BF16_HOST_DEVICE
+#endif
+
+// Float32 -> BF16 round-to-nearest-even, including ties and NaN handling.
+// The CUDA WMMA loaders and the host conversion-boundary tests call this same
+// function. The returned bits can be bit-cast to __nv_bfloat16 on device.
+M5_BF16_HOST_DEVICE inline uint16_t bf16_rne_bits(float value) {
+#if defined(__CUDA_ARCH__)
+    const uint32_t bits = __float_as_uint(value);
+#else
+    uint32_t bits = 0;
+    static_assert(sizeof(bits) == sizeof(value), "float must be 32-bit");
+    std::memcpy(&bits, &value, sizeof(bits));
+#endif
+    const uint32_t exponent = bits & 0x7f800000U;
+    const uint32_t mantissa = bits & 0x007fffffU;
+    if (exponent == 0x7f800000U && mantissa != 0) {
+        // Preserve sign and NaN-ness; quiet the payload and never round a NaN
+        // into infinity.
+        return static_cast<uint16_t>((bits >> 16) | 0x0040U);
+    }
+    const uint32_t rounded = bits + 0x00007fffU + ((bits >> 16) & 1U);
+    return static_cast<uint16_t>(rounded >> 16);
+}
+
+M5_BF16_HOST_DEVICE inline float bf16_bits_to_float(uint16_t value) {
+    const uint32_t bits = static_cast<uint32_t>(value) << 16;
+#if defined(__CUDA_ARCH__)
+    return __uint_as_float(bits);
+#else
+    float result = 0.0f;
+    std::memcpy(&result, &bits, sizeof(result));
+    return result;
+#endif
+}
+
+// The three tiled GEMM operations have different transpose/bounds rules.
+// Return the BF16 bits for one logical GEMM input element, or +0 for padding.
+// output_row/output_col are coordinates in the operation's FP32 output;
+// reduction is the global reduction coordinate. load_a selects the first
+// logical matrix (A or A^T), otherwise the second (B or B^T).
+enum class Bf16GemmKind : int {
+    FORWARD = 0,     // C[m,n] = A[m,k] @ B[k,n]
+    BACKWARD_A = 1,  // dA[m,k] = dC[m,n] @ B[k,n]^T
+    BACKWARD_B = 2,  // dB[k,n] = A[m,k]^T @ dC[m,n]
+};
+
+M5_BF16_HOST_DEVICE inline uint16_t bf16_gemm_load_bits(
+        Bf16GemmKind kind, const float* A, const float* B,
+        int m, int k, int n, int output_row, int output_col,
+        int reduction, bool load_a) {
+    const float* src = load_a ? A : B;
+    int row = 0, col = 0, rows = 0, cols = 0, leading_dim = 0;
+    if (kind == Bf16GemmKind::FORWARD) {
+        if (load_a) {
+            row = output_row; col = reduction;
+            rows = m; cols = k; leading_dim = k;
+        } else {
+            row = reduction; col = output_col;
+            rows = k; cols = n; leading_dim = n;
+        }
+    } else if (kind == Bf16GemmKind::BACKWARD_A) {
+        if (load_a) {
+            row = output_row; col = reduction;
+            rows = m; cols = n; leading_dim = n;
+        } else {
+            // Logical B^T[reduction, output_col] = B[output_col, reduction].
+            row = output_col; col = reduction;
+            rows = k; cols = n; leading_dim = n;
+        }
+    } else if (kind == Bf16GemmKind::BACKWARD_B) {
+        if (load_a) {
+            // Logical A^T[output_row, reduction] = A[reduction, output_row].
+            row = reduction; col = output_row;
+            rows = m; cols = k; leading_dim = k;
+        } else {
+            row = reduction; col = output_col;
+            rows = m; cols = n; leading_dim = n;
+        }
+    } else {
+        return 0x7fc0U;  // invalid internal opcode: poison rather than hide it
+    }
+    if (row < 0 || col < 0 || row >= rows || col >= cols) return 0;
+    return bf16_rne_bits(src[static_cast<int64_t>(row) * leading_dim + col]);
+}
+
+#undef M5_BF16_HOST_DEVICE
+
 // od-review-2 (2026-12-22) design ruling, condition 2: the infer-only
 // role-row runtime fallback opt-in is honored ONLY for pinned one-row
 // recovery splits in the original (odrec_rg_*) and Arm2 (odarm2_rg_*)
@@ -37,6 +148,8 @@ struct ModelConfig {
     int sep_id = -1;         // Gem4: state-boundary token id; required at init
     int decide_id = 0;       // v2: DECIDE token id (readout position)
     float brier_aux = 0.0f;  // v2: auxiliary Brier loss weight (0 = off)
+    ComputeDtype compute_dtype = ComputeDtype::FP32;  // runtime GEMM precision;
+                            // NOT checkpoint-bound; default preserves FP32 path
     int a1_pool = 0;        // O-arm runtime readout mode: 1 = A1 post-SEP option-line
                             // pooling (position-indexed, all span tokens); 0 = incumbent
                             // canonical pre-SEP header scan. Runtime flag only: NOT

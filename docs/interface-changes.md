@@ -351,3 +351,24 @@ No other discrepancy in the reviewer targeted check. No ruling change.
   controls, Gem4 parameter-count oracles, and four standard/eval-only dataset
   cases pass in `evals/od-adapter/checkpoint_cpu_test.cpp` and
   `test_expanded_infrastructure.py`.
+
+## IC-17: explicit BF16 compute dtype for training matmuls (2026-12-23)
+
+- `ModelConfig::compute_dtype` and `TrainArgs::compute_dtype` use
+  `ComputeDtype::FP32` by default. `train --compute-dtype fp32` keeps the
+  existing kernel, grid, and block path. `train --compute-dtype bf16` selects
+  the BF16 path and prints `compute_dtype: bf16`. Invalid values and unknown
+  arguments fail closed.
+- `parse_compute_dtype` and `compute_dtype_name` define the CLI conversion.
+  The header helpers `bf16_rne_bits`, `bf16_bits_to_float`, `Bf16GemmKind`, and
+  `bf16_gemm_load_bits` define round-to-nearest-even conversion and fragment
+  loads. Out-of-range fragment loads return zero. Store and accumulation
+  semantics match the corresponding FP32 matmul kernels.
+- BF16 mode covers only the `matmul_kernel` family on devices with major
+  version 8 or newer. Attention QK^T/PV, the readout head, and Muon
+  Newton-Schulz remain FP32. Non-NVCC builds and devices with major version
+  below 8 fail closed.
+- Checkpoint parameters remain FP32. `compute_dtype` is absent from checkpoint
+  identity and layout. `infer.cpp` and `model_config_from_meta` leave the dtype
+  at FP32. A training protocol must set train and eval dtypes explicitly;
+  checkpoint metadata does not record that choice.

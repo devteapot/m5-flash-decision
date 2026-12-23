@@ -58,6 +58,7 @@ struct TrainArgs {
     int n_layers = 4;
     int d_ff = 512;
     float brier_aux = 0.0f;  // auxiliary Brier loss weight; 0 = off (spec default)
+    ComputeDtype compute_dtype = ComputeDtype::FP32;  // runtime only; not checkpoint-bound
     int max_steps = 0;  // 0 = no cap (time budget only); >0 enables bit-reproducible runs
     uint64_t seed = 42;
     // loop2/E4 (idea queue, calibration methods): post-hoc temperature scaling.
@@ -103,6 +104,7 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         else if (a == "--n-layers") args.n_layers = std::stoi(next());
         else if (a == "--d-ff") args.d_ff = std::stoi(next());
         else if (a == "--brier-aux") args.brier_aux = std::stof(next());
+        else if (a == "--compute-dtype") args.compute_dtype = parse_compute_dtype(next());
         else if (a == "--max-steps") args.max_steps = std::stoi(next());
         else if (a == "--seed") args.seed = std::stoull(next());
         else if (a == "--fit-temperature") args.fit_temperature = true;
@@ -483,12 +485,14 @@ int main(int argc, char** argv) {
     cfg.n_layers = args.n_layers;
     cfg.d_ff = args.d_ff;
     cfg.brier_aux = args.brier_aux;
+    cfg.compute_dtype = args.compute_dtype;
     cfg.a1_pool = args.a1_pool ? 1 : 0;
 
     Model* model = create_model();
     model->init(cfg, args.seed);
     std::printf("role_image_sha256: %s\n", cfg.option_roles.role_image_sha256.c_str());
     std::printf("vocab_sha256: %s\n", cfg.vocab_sha256.c_str());
+    std::printf("compute_dtype: %s\n", compute_dtype_name(cfg.compute_dtype));
     std::printf("model: d_model=%d n_heads=%d n_layers=%d d_ff=%d k_max=%d "
                 "params=%d (%.2fM) device=%s brier_aux=%.4f a1_pool=%d\n",
                 cfg.d_model, cfg.n_heads, cfg.n_layers, cfg.d_ff, cfg.k_max,

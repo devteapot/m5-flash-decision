@@ -56,6 +56,16 @@
 #endif
 
 #include <cuda_runtime.h>
+#if defined(__NVCC__)
+#include <cuda_bf16.h>
+#include <mma.h>
+#define M5_BF16_WMMA_AVAILABLE 1
+#else
+#define M5_BF16_WMMA_AVAILABLE 0
+#endif
+#if defined(__clang__) && !defined(__align__)
+#define __align__(value) __attribute__((aligned(value)))
+#endif
 #include <cstdio>
 #include <cstring>
 #include <cmath>
@@ -1352,6 +1362,158 @@ __global__ void matmul_backward_b_accum_kernel(const float* A, const float* dC,
     if (row < k && col < n) dB[row * n + col] += sum;
 }
 
+// ---------------------------------------------------------------------------
+// Optional BF16 tensor-core GEMMs. The original FP32 kernels above are kept
+// byte-identical and remain the default. BF16 is used only for logical GEMM
+// inputs; WMMA accumulators and all outputs remain FP32. Each warp owns one
+// 16x16 output tile, eight warps form a block, and out-of-range loads are exact
+// +0 through the same host-testable mapping/conversion helper.
+// ---------------------------------------------------------------------------
+#if M5_BF16_WMMA_AVAILABLE
+static constexpr int BF16_WARPS_PER_BLOCK = 8;
+static constexpr int BF16_ROWS_PER_BLOCK = BF16_WARPS_PER_BLOCK * TILE;
+static_assert(sizeof(__nv_bfloat16) == sizeof(uint16_t),
+              "BF16 bit cast requires 16-bit storage");
+
+__device__ __forceinline__ __nv_bfloat16 bf16_from_bits(uint16_t bits) {
+    const __nv_bfloat16_raw raw{bits};
+    return __nv_bfloat16(raw);  // documented raw-bit constructor; no aliasing
+}
+
+template <Bf16GemmKind Kind>
+__global__ void matmul_bf16_kernel(const float* A, const float* B, float* C,
+                                   int m, int k, int n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
+    // BF16 WMMA is sm_80+. CudaModel::init rejects this request before launch;
+    // trap defensively if a bypassed caller ever launches the stub.
+    trap();
+#else
+    __shared__ __align__(16) __nv_bfloat16 As[BF16_WARPS_PER_BLOCK][TILE][TILE];
+    __shared__ __align__(16) __nv_bfloat16 Bs[BF16_WARPS_PER_BLOCK][TILE][TILE];
+    __shared__ __align__(16) float Cs[BF16_WARPS_PER_BLOCK][TILE][TILE];
+
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int row0 = (blockIdx.y * BF16_WARPS_PER_BLOCK + warp) * TILE;
+    const int col0 = blockIdx.x * TILE;
+    const int output_rows = Kind == Bf16GemmKind::BACKWARD_B ? k : m;
+    const int output_cols = Kind == Bf16GemmKind::BACKWARD_A ? k : n;
+    const int reduction_count = Kind == Bf16GemmKind::FORWARD ? k
+                               : Kind == Bf16GemmKind::BACKWARD_A ? n : m;
+    if (row0 >= output_rows) return;
+
+    nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, TILE, TILE, TILE,
+                           __nv_bfloat16, nvcuda::wmma::row_major> a_frag;
+    nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, TILE, TILE, TILE,
+                           __nv_bfloat16, nvcuda::wmma::row_major> b_frag;
+    nvcuda::wmma::fragment<nvcuda::wmma::accumulator, TILE, TILE, TILE,
+                           float> c_frag;
+    nvcuda::wmma::fill_fragment(c_frag, 0.0f);
+
+    for (int red0 = 0; red0 < reduction_count; red0 += TILE) {
+        // Logical A is [output_row, reduction] for all three operations;
+        // BACKWARD_B's helper applies the required A transpose.
+        for (int i = lane; i < TILE * TILE; i += 32) {
+            const int r = i / TILE, c = i % TILE;
+            const uint16_t bits = bf16_gemm_load_bits(
+                Kind, A, B, m, k, n, row0 + r, col0, red0 + c, true);
+            As[warp][r][c] = bf16_from_bits(bits);
+        }
+        // Logical B is [reduction, output_col]; BACKWARD_A's helper applies
+        // the required B transpose.
+        for (int i = lane; i < TILE * TILE; i += 32) {
+            const int r = i / TILE, c = i % TILE;
+            const uint16_t bits = bf16_gemm_load_bits(
+                Kind, A, B, m, k, n, row0, col0 + c, red0 + r, false);
+            Bs[warp][r][c] = bf16_from_bits(bits);
+        }
+        __syncwarp();
+        nvcuda::wmma::load_matrix_sync(a_frag, &As[warp][0][0], TILE);
+        nvcuda::wmma::load_matrix_sync(b_frag, &Bs[warp][0][0], TILE);
+        nvcuda::wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);
+        __syncwarp();  // all lanes finish reading tiles before the next load
+    }
+
+    nvcuda::wmma::store_matrix_sync(&Cs[warp][0][0], c_frag, TILE,
+                                    nvcuda::wmma::mem_row_major);
+    __syncwarp();
+    for (int i = lane; i < TILE * TILE; i += 32) {
+        const int r = i / TILE, c = i % TILE;
+        const int row = row0 + r, col = col0 + c;
+        if (row < output_rows && col < output_cols) {
+            if (Kind == Bf16GemmKind::BACKWARD_B) {
+                // One warp owns each output element: deterministic FP32 +=.
+                C[static_cast<int64_t>(row) * output_cols + col] +=
+                    Cs[warp][r][c];
+            } else {
+                C[static_cast<int64_t>(row) * output_cols + col] =
+                    Cs[warp][r][c];
+            }
+        }
+    }
+#endif  // __CUDA_ARCH__ >= 800 or host pass
+}
+#endif  // M5_BF16_WMMA_AVAILABLE
+
+// Selection wrappers preserve the exact original FP32 kernel/grid/block when
+// use_bf16=false. Newton-Schulz calls bypass these wrappers and stay FP32.
+inline void launch_matmul_forward(const float* A, const float* B, float* C,
+                                  int m, int k, int n, dim3 grid, dim3 block,
+                                  bool use_bf16) {
+    if (use_bf16) {
+#if M5_BF16_WMMA_AVAILABLE
+        dim3 bf16_grid((n + TILE - 1) / TILE,
+                       (m + BF16_ROWS_PER_BLOCK - 1) / BF16_ROWS_PER_BLOCK);
+        dim3 bf16_block(BF16_WARPS_PER_BLOCK * 32);
+        matmul_bf16_kernel<Bf16GemmKind::FORWARD><<<bf16_grid, bf16_block>>>(
+            A, B, C, m, k, n);
+#else
+        std::fprintf(stderr, "BF16 WMMA is unavailable in this build\n");
+        std::exit(1);
+#endif
+    } else {
+        matmul_kernel<<<grid, block>>>(A, B, C, m, k, n);
+    }
+}
+
+inline void launch_matmul_backward_a(const float* dC, const float* B, float* dA,
+                                     int m, int k, int n, dim3 grid, dim3 block,
+                                     bool use_bf16) {
+    if (use_bf16) {
+#if M5_BF16_WMMA_AVAILABLE
+        dim3 bf16_grid((k + TILE - 1) / TILE,
+                       (m + BF16_ROWS_PER_BLOCK - 1) / BF16_ROWS_PER_BLOCK);
+        dim3 bf16_block(BF16_WARPS_PER_BLOCK * 32);
+        matmul_bf16_kernel<Bf16GemmKind::BACKWARD_A><<<bf16_grid, bf16_block>>>(
+            dC, B, dA, m, k, n);
+#else
+        std::fprintf(stderr, "BF16 WMMA is unavailable in this build\n");
+        std::exit(1);
+#endif
+    } else {
+        matmul_backward_a_kernel<<<grid, block>>>(dC, B, dA, m, k, n);
+    }
+}
+
+inline void launch_matmul_backward_b(const float* A, const float* dC, float* dB,
+                                     int m, int k, int n, dim3 grid, dim3 block,
+                                     bool use_bf16) {
+    if (use_bf16) {
+#if M5_BF16_WMMA_AVAILABLE
+        dim3 bf16_grid((n + TILE - 1) / TILE,
+                       (k + BF16_ROWS_PER_BLOCK - 1) / BF16_ROWS_PER_BLOCK);
+        dim3 bf16_block(BF16_WARPS_PER_BLOCK * 32);
+        matmul_bf16_kernel<Bf16GemmKind::BACKWARD_B><<<bf16_grid, bf16_block>>>(
+            A, dC, dB, m, k, n);
+#else
+        std::fprintf(stderr, "BF16 WMMA is unavailable in this build\n");
+        std::exit(1);
+#endif
+    } else {
+        matmul_backward_b_accum_kernel<<<grid, block>>>(A, dC, dB, m, k, n);
+    }
+}
+
 // SiLU backward: dx[i] = dy[i] * silu'(x[i])
 __global__ void silu_backward_kernel(const float* x, const float* dy, float* dx, int n) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1721,6 +1883,7 @@ public:
     // O-arm runtime readout mode (ModelConfig::a1_pool). Not checkpoint-bound;
     // 0 preserves the incumbent canonical scan bit-identically.
     int a1_pool_ = 0;
+    bool use_bf16_ = false;  // runtime GEMM selector; never checkpoint-bound
     uint64_t* d_numeric_value_mask_ = nullptr;
     int32_t* d_option_keyword_ids_ = nullptr;
     int32_t* d_colon_ids_ = nullptr;
@@ -1865,7 +2028,21 @@ public:
             fail("vocab_sha256 missing or malformed");
         if (cfg.a1_pool != 0 && cfg.a1_pool != 1)
             fail("a1_pool must be 0 or 1");
+        if (cfg.compute_dtype != ComputeDtype::FP32 &&
+            cfg.compute_dtype != ComputeDtype::BF16)
+            fail("compute_dtype must be FP32 or BF16");
         a1_pool_ = cfg.a1_pool;
+        use_bf16_ = cfg.compute_dtype == ComputeDtype::BF16;
+        if (use_bf16_) {
+#if M5_BF16_WMMA_AVAILABLE
+            cudaDeviceProp prop{};
+            CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
+            if (prop.major < 8)
+                fail("compute-dtype bf16 requires sm_80 or newer");
+#else
+            fail("compute-dtype bf16 requires an NVCC build with WMMA headers");
+#endif
+        }
         init_role_image(cfg);  // recomputes/validates the fingerprint before any run
 
         // Parameter layout + host init: single source of truth in
@@ -2247,12 +2424,12 @@ public:
             dim3 grid_matmul((d + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
             int window = layer_window(l);
             if (window == -1) {
-            matmul_kernel<<<grid_matmul, block_matmul>>>(d_ln1_, d_params_ + off_q_[l],
-                                                          d_q_, bt, d, d);
-            matmul_kernel<<<grid_matmul, block_matmul>>>(d_ln1_, d_params_ + off_k_[l],
-                                                          d_k_, bt, d, d);
-            matmul_kernel<<<grid_matmul, block_matmul>>>(d_ln1_, d_params_ + off_v_[l],
-                                                          d_v_act_, bt, d, d);
+            launch_matmul_forward(d_ln1_, d_params_ + off_q_[l],
+                                                          d_q_, bt, d, d, grid_matmul, block_matmul, use_bf16_);
+            launch_matmul_forward(d_ln1_, d_params_ + off_k_[l],
+                                                          d_k_, bt, d, d, grid_matmul, block_matmul, use_bf16_);
+            launch_matmul_forward(d_ln1_, d_params_ + off_v_[l],
+                                                          d_v_act_, bt, d, d, grid_matmul, block_matmul, use_bf16_);
             // RoPE on q/k (in place)
             int rope_total = bt * d / 2;
             rope_kernel<<<(rope_total + 255) / 256, block256>>>(d_q_, d_k_, B, T, H,
@@ -2290,15 +2467,15 @@ public:
                 //   z    = x @ W_down            [bt, r]   (W_down [d, r])
                 //   Dpre = z @ U_D, b = z @ U_B, c = z @ U_C   [bt, d] (U_* [r, d])
                 dim3 grid_z((SSM_R + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
-                matmul_kernel<<<grid_z, block_matmul>>>(d_ln1_, d_params_ + off_ssm_wdown_,
-                                                        d_ssm_z_, bt, d, SSM_R);
+                launch_matmul_forward(d_ln1_, d_params_ + off_ssm_wdown_,
+                                                        d_ssm_z_, bt, d, SSM_R, grid_z, block_matmul, use_bf16_);
                 dim3 grid_coeff((d + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
-                matmul_kernel<<<grid_coeff, block_matmul>>>(d_ssm_z_, d_params_ + off_ssm_Ud_,
-                                                            d_ssm_dpre_, bt, SSM_R, d);
-                matmul_kernel<<<grid_coeff, block_matmul>>>(d_ssm_z_, d_params_ + off_ssm_Ub_,
-                                                            d_ssm_b_, bt, SSM_R, d);
-                matmul_kernel<<<grid_coeff, block_matmul>>>(d_ssm_z_, d_params_ + off_ssm_Uc_,
-                                                            d_ssm_c_, bt, SSM_R, d);
+                launch_matmul_forward(d_ssm_z_, d_params_ + off_ssm_Ud_,
+                                                            d_ssm_dpre_, bt, SSM_R, d, grid_coeff, block_matmul, use_bf16_);
+                launch_matmul_forward(d_ssm_z_, d_params_ + off_ssm_Ub_,
+                                                            d_ssm_b_, bt, SSM_R, d, grid_coeff, block_matmul, use_bf16_);
+                launch_matmul_forward(d_ssm_z_, d_params_ + off_ssm_Uc_,
+                                                            d_ssm_c_, bt, SSM_R, d, grid_coeff, block_matmul, use_bf16_);
                 ssm_scan_kernel<<<B, 128>>>(d_ln1_, d_ssm_dpre_, d_ssm_b_, d_ssm_c_,
                                             d_params_ + off_ssm_A_[l],
                                             d_params_ + off_ssm_D_[l],
@@ -2312,9 +2489,9 @@ public:
                                            cudaMemcpyDeviceToDevice));
             }
             // Output projection + residual
-            matmul_kernel<<<grid_matmul, block_matmul>>>(d_attn_out_,
+            launch_matmul_forward(d_attn_out_,
                                                           d_params_ + off_out_[l],
-                                                          d_proj_, bt, d, d);
+                                                          d_proj_, bt, d, d, grid_matmul, block_matmul, use_bf16_);
             int n_elements = bt * d;
             add_kernel<<<(n_elements + 255) / 256, 256>>>(d_x_, d_proj_, d_xmid_,
                                                           n_elements);
@@ -2333,12 +2510,12 @@ public:
             }
             // SwiGLU MLP
             dim3 grid_matmul_ff((ff + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
-            matmul_kernel<<<grid_matmul_ff, block_matmul>>>(d_ln2_,
+            launch_matmul_forward(d_ln2_,
                                                              d_params_ + off_gate_[l],
-                                                             d_gate_pre_, bt, d, ff);
-            matmul_kernel<<<grid_matmul_ff, block_matmul>>>(d_ln2_,
+                                                             d_gate_pre_, bt, d, ff, grid_matmul_ff, block_matmul, use_bf16_);
+            launch_matmul_forward(d_ln2_,
                                                              d_params_ + off_up_[l],
-                                                             d_up_out_, bt, d, ff);
+                                                             d_up_out_, bt, d, ff, grid_matmul_ff, block_matmul, use_bf16_);
             if (train_mode) {
                 CUDA_CHECK(cudaMemcpyAsync(d_saved_gate_pre_[l], d_gate_pre_,
                                            (size_t)bt * ff * sizeof(float),
@@ -2352,9 +2529,9 @@ public:
                                                              n_ff);
             mul_kernel<<<(n_ff + 255) / 256, 256>>>(d_gate_act_, d_up_out_, d_mlp_h_,
                                                     n_ff);
-            matmul_kernel<<<grid_matmul, block_matmul>>>(d_mlp_h_,
+            launch_matmul_forward(d_mlp_h_,
                                                           d_params_ + off_down_[l],
-                                                          d_mlp_out_, bt, ff, d);
+                                                          d_mlp_out_, bt, ff, d, grid_matmul, block_matmul, use_bf16_);
             add_kernel<<<(n_elements + 255) / 256, 256>>>(d_xmid_, d_mlp_out_, d_x_,
                                                           n_elements);
         }
@@ -2450,12 +2627,10 @@ public:
                                                     d_mlp_h_, n_ff);
             // d_mlp_h = d_g_x_ @ Wdown^T   (mba: m=bt, k=ff, n=d)
             dim3 grid_mba_ff((ff + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
-            matmul_backward_a_kernel<<<grid_mba_ff, block_matmul>>>(
-                d_g_x_, d_params_ + off_down_[l], d_g_mlp_h_, bt, ff, d);
+            launch_matmul_backward_a(d_g_x_, d_params_ + off_down_[l], d_g_mlp_h_, bt, ff, d, grid_mba_ff, block_matmul, use_bf16_);
             // d_Wdown += mlp_h^T @ d_g_x_   (mbb: m=bt, k=ff, n=d)
             dim3 grid_mbb_down((d + TILE - 1) / TILE, (ff + TILE - 1) / TILE);
-            matmul_backward_b_accum_kernel<<<grid_mbb_down, block_matmul>>>(
-                d_mlp_h_, d_g_x_, d_grads_ + off_down_[l], bt, ff, d);
+            launch_matmul_backward_b(d_mlp_h_, d_g_x_, d_grads_ + off_down_[l], bt, ff, d, grid_mbb_down, block_matmul, use_bf16_);
             // d_gate_act = d_mlp_h * up_out ; d_up_out = d_mlp_h * gate_act
             mul_kernel<<<(n_ff + 255) / 256, 256>>>(d_g_mlp_h_, d_saved_up_out_[l],
                                                     d_g_gate_act_, n_ff);
@@ -2467,18 +2642,14 @@ public:
                                                                d_g_gate_pre_, n_ff);
             // d_ln2 = d_gate_pre @ Wgate^T + d_up_out @ Wup^T  (mba: m=bt,k=d,n=ff)
             dim3 grid_mba_d((d + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
-            matmul_backward_a_kernel<<<grid_mba_d, block_matmul>>>(
-                d_g_gate_pre_, d_params_ + off_gate_[l], d_g_ln2_, bt, d, ff);
-            matmul_backward_a_kernel<<<grid_mba_d, block_matmul>>>(
-                d_g_up_out_, d_params_ + off_up_[l], d_g_ln2_b_, bt, d, ff);
+            launch_matmul_backward_a(d_g_gate_pre_, d_params_ + off_gate_[l], d_g_ln2_, bt, d, ff, grid_mba_d, block_matmul, use_bf16_);
+            launch_matmul_backward_a(d_g_up_out_, d_params_ + off_up_[l], d_g_ln2_b_, bt, d, ff, grid_mba_d, block_matmul, use_bf16_);
             add_kernel<<<(n_elements + 255) / 256, 256>>>(d_g_ln2_, d_g_ln2_b_,
                                                           d_g_ln2_, n_elements);
             // d_Wgate/d_Wup += ln2^T @ d_gate_pre / d_up_out  (mbb: m=bt,k=d,n=ff)
             dim3 grid_mbb_ff((ff + TILE - 1) / TILE, (d + TILE - 1) / TILE);
-            matmul_backward_b_accum_kernel<<<grid_mbb_ff, block_matmul>>>(
-                d_saved_ln2_[l], d_g_gate_pre_, d_grads_ + off_gate_[l], bt, d, ff);
-            matmul_backward_b_accum_kernel<<<grid_mbb_ff, block_matmul>>>(
-                d_saved_ln2_[l], d_g_up_out_, d_grads_ + off_up_[l], bt, d, ff);
+            launch_matmul_backward_b(d_saved_ln2_[l], d_g_gate_pre_, d_grads_ + off_gate_[l], bt, d, ff, grid_mbb_ff, block_matmul, use_bf16_);
+            launch_matmul_backward_b(d_saved_ln2_[l], d_g_up_out_, d_grads_ + off_up_[l], bt, d, ff, grid_mbb_ff, block_matmul, use_bf16_);
             // RMSNorm 2 backward
             rmsnorm_backward_dx_kernel<<<grid_rmsnorm, block256, smem_rmsnorm_bwd>>>(
                 d_saved_xmid_[l], d_params_ + off_ln2_[l], d_g_ln2_,
@@ -2493,11 +2664,9 @@ public:
 
             // --- Attention backward ---
             // d_attn_out = d_xmid @ Wout^T ; d_Wout += attn_out^T @ d_xmid
-            matmul_backward_a_kernel<<<grid_mba_d, block_matmul>>>(
-                d_g_xmid_, d_params_ + off_out_[l], d_g_attn_out_, bt, d, d);
+            launch_matmul_backward_a(d_g_xmid_, d_params_ + off_out_[l], d_g_attn_out_, bt, d, d, grid_mba_d, block_matmul, use_bf16_);
             dim3 grid_mbb_dd((d + TILE - 1) / TILE, (d + TILE - 1) / TILE);
-            matmul_backward_b_accum_kernel<<<grid_mbb_dd, block_matmul>>>(
-                d_saved_attn_out_[l], d_g_xmid_, d_grads_ + off_out_[l], bt, d, d);
+            launch_matmul_backward_b(d_saved_attn_out_[l], d_g_xmid_, d_grads_ + off_out_[l], bt, d, d, grid_mbb_dd, block_matmul, use_bf16_);
             // Recompute this layer's probs (same kernels/inputs as forward ->
             // bit-identical), then attention backward
             int window = layer_window(l);
@@ -2529,23 +2698,17 @@ public:
             rope_kernel<<<(rope_total + 255) / 256, block256>>>(d_g_q_, d_g_k_, B, T,
                                                                 H, dh, -1.0f);
             // d_ln1 = d_q @ Wq^T + d_k @ Wk^T + d_v @ Wv^T
-            matmul_backward_a_kernel<<<grid_mba_d, block_matmul>>>(
-                d_g_q_, d_params_ + off_q_[l], d_g_ln1_, bt, d, d);
-            matmul_backward_a_kernel<<<grid_mba_d, block_matmul>>>(
-                d_g_k_, d_params_ + off_k_[l], d_g_ln1_b_, bt, d, d);
+            launch_matmul_backward_a(d_g_q_, d_params_ + off_q_[l], d_g_ln1_, bt, d, d, grid_mba_d, block_matmul, use_bf16_);
+            launch_matmul_backward_a(d_g_k_, d_params_ + off_k_[l], d_g_ln1_b_, bt, d, d, grid_mba_d, block_matmul, use_bf16_);
             add_kernel<<<(n_elements + 255) / 256, 256>>>(d_g_ln1_, d_g_ln1_b_,
                                                           d_g_ln1_, n_elements);
-            matmul_backward_a_kernel<<<grid_mba_d, block_matmul>>>(
-                d_g_v_, d_params_ + off_v_[l], d_g_ln1_b_, bt, d, d);
+            launch_matmul_backward_a(d_g_v_, d_params_ + off_v_[l], d_g_ln1_b_, bt, d, d, grid_mba_d, block_matmul, use_bf16_);
             add_kernel<<<(n_elements + 255) / 256, 256>>>(d_g_ln1_, d_g_ln1_b_,
                                                           d_g_ln1_, n_elements);
             // d_Wq/d_Wk/d_Wv += ln1^T @ d_q/d_k/d_v
-            matmul_backward_b_accum_kernel<<<grid_mbb_dd, block_matmul>>>(
-                d_saved_ln1_[l], d_g_q_, d_grads_ + off_q_[l], bt, d, d);
-            matmul_backward_b_accum_kernel<<<grid_mbb_dd, block_matmul>>>(
-                d_saved_ln1_[l], d_g_k_, d_grads_ + off_k_[l], bt, d, d);
-            matmul_backward_b_accum_kernel<<<grid_mbb_dd, block_matmul>>>(
-                d_saved_ln1_[l], d_g_v_, d_grads_ + off_v_[l], bt, d, d);
+            launch_matmul_backward_b(d_saved_ln1_[l], d_g_q_, d_grads_ + off_q_[l], bt, d, d, grid_mbb_dd, block_matmul, use_bf16_);
+            launch_matmul_backward_b(d_saved_ln1_[l], d_g_k_, d_grads_ + off_k_[l], bt, d, d, grid_mbb_dd, block_matmul, use_bf16_);
+            launch_matmul_backward_b(d_saved_ln1_[l], d_g_v_, d_grads_ + off_v_[l], bt, d, d, grid_mbb_dd, block_matmul, use_bf16_);
             } else {
                 // Gem 4 frontier: SSM backward. Recompute coefficients from
                 // saved ln1 (same matmuls as forward -> bit-identical), then
@@ -2553,16 +2716,16 @@ public:
                 // coefficient grads), then the matmul backward chain for the
                 // shared low-rank maps and W_down.
                 dim3 grid_z((SSM_R + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
-                matmul_kernel<<<grid_z, block_matmul>>>(d_saved_ln1_[l],
+                launch_matmul_forward(d_saved_ln1_[l],
                                                         d_params_ + off_ssm_wdown_,
-                                                        d_ssm_z_, bt, d, SSM_R);
+                                                        d_ssm_z_, bt, d, SSM_R, grid_z, block_matmul, use_bf16_);
                 dim3 grid_coeff((d + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
-                matmul_kernel<<<grid_coeff, block_matmul>>>(d_ssm_z_, d_params_ + off_ssm_Ud_,
-                                                            d_ssm_dpre_, bt, SSM_R, d);
-                matmul_kernel<<<grid_coeff, block_matmul>>>(d_ssm_z_, d_params_ + off_ssm_Ub_,
-                                                            d_ssm_b_, bt, SSM_R, d);
-                matmul_kernel<<<grid_coeff, block_matmul>>>(d_ssm_z_, d_params_ + off_ssm_Uc_,
-                                                            d_ssm_c_, bt, SSM_R, d);
+                launch_matmul_forward(d_ssm_z_, d_params_ + off_ssm_Ud_,
+                                                            d_ssm_dpre_, bt, SSM_R, d, grid_coeff, block_matmul, use_bf16_);
+                launch_matmul_forward(d_ssm_z_, d_params_ + off_ssm_Ub_,
+                                                            d_ssm_b_, bt, SSM_R, d, grid_coeff, block_matmul, use_bf16_);
+                launch_matmul_forward(d_ssm_z_, d_params_ + off_ssm_Uc_,
+                                                            d_ssm_c_, bt, SSM_R, d, grid_coeff, block_matmul, use_bf16_);
                 ssm_scan_backward_kernel<<<B, 128>>>(
                     d_saved_ln1_[l], d_ssm_dpre_, d_ssm_b_, d_ssm_c_,
                     d_params_ + off_ssm_A_[l], d_params_ + off_ssm_D_[l],
@@ -2578,34 +2741,26 @@ public:
                                                       d_grads_ + off_ssm_D_[l], B, d);
                 // d_z = d_Dpre @ U_D^T + d_b @ U_B^T + d_c @ U_C^T   [bt, r]
                 dim3 grid_mba_r((SSM_R + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
-                matmul_backward_a_kernel<<<grid_mba_r, block_matmul>>>(
-                    d_ssm_ddpre_, d_params_ + off_ssm_Ud_, d_ssm_dz_, bt, SSM_R, d);
-                matmul_backward_a_kernel<<<grid_mba_r, block_matmul>>>(
-                    d_ssm_db_, d_params_ + off_ssm_Ub_, d_ssm_dzb_, bt, SSM_R, d);
+                launch_matmul_backward_a(d_ssm_ddpre_, d_params_ + off_ssm_Ud_, d_ssm_dz_, bt, SSM_R, d, grid_mba_r, block_matmul, use_bf16_);
+                launch_matmul_backward_a(d_ssm_db_, d_params_ + off_ssm_Ub_, d_ssm_dzb_, bt, SSM_R, d, grid_mba_r, block_matmul, use_bf16_);
                 add_kernel<<<(bt * SSM_R + 255) / 256, 256>>>(d_ssm_dz_, d_ssm_dzb_,
                                                               d_ssm_dz_, bt * SSM_R);
-                matmul_backward_a_kernel<<<grid_mba_r, block_matmul>>>(
-                    d_ssm_dc_, d_params_ + off_ssm_Uc_, d_ssm_dzb_, bt, SSM_R, d);
+                launch_matmul_backward_a(d_ssm_dc_, d_params_ + off_ssm_Uc_, d_ssm_dzb_, bt, SSM_R, d, grid_mba_r, block_matmul, use_bf16_);
                 add_kernel<<<(bt * SSM_R + 255) / 256, 256>>>(d_ssm_dz_, d_ssm_dzb_,
                                                               d_ssm_dz_, bt * SSM_R);
                 // d_U_D/U_B/U_C += z^T @ d_Dpre/d_b/d_c (shared maps: +=
                 // accumulates over the scan layers in fixed descending order)
                 dim3 grid_mbb_rd((d + TILE - 1) / TILE, (SSM_R + TILE - 1) / TILE);
-                matmul_backward_b_accum_kernel<<<grid_mbb_rd, block_matmul>>>(
-                    d_ssm_z_, d_ssm_ddpre_, d_grads_ + off_ssm_Ud_, bt, SSM_R, d);
-                matmul_backward_b_accum_kernel<<<grid_mbb_rd, block_matmul>>>(
-                    d_ssm_z_, d_ssm_db_, d_grads_ + off_ssm_Ub_, bt, SSM_R, d);
-                matmul_backward_b_accum_kernel<<<grid_mbb_rd, block_matmul>>>(
-                    d_ssm_z_, d_ssm_dc_, d_grads_ + off_ssm_Uc_, bt, SSM_R, d);
+                launch_matmul_backward_b(d_ssm_z_, d_ssm_ddpre_, d_grads_ + off_ssm_Ud_, bt, SSM_R, d, grid_mbb_rd, block_matmul, use_bf16_);
+                launch_matmul_backward_b(d_ssm_z_, d_ssm_db_, d_grads_ + off_ssm_Ub_, bt, SSM_R, d, grid_mbb_rd, block_matmul, use_bf16_);
+                launch_matmul_backward_b(d_ssm_z_, d_ssm_dc_, d_grads_ + off_ssm_Uc_, bt, SSM_R, d, grid_mbb_rd, block_matmul, use_bf16_);
                 // d_x += d_z @ W_down^T (added into the scan-assigned d_g_ln1_)
-                matmul_backward_a_kernel<<<grid_mba_d, block_matmul>>>(
-                    d_ssm_dz_, d_params_ + off_ssm_wdown_, d_g_ln1_b_, bt, d, SSM_R);
+                launch_matmul_backward_a(d_ssm_dz_, d_params_ + off_ssm_wdown_, d_g_ln1_b_, bt, d, SSM_R, grid_mba_d, block_matmul, use_bf16_);
                 add_kernel<<<(n_elements + 255) / 256, 256>>>(d_g_ln1_, d_g_ln1_b_,
                                                               d_g_ln1_, n_elements);
                 // d_W_down += x^T @ d_z
                 dim3 grid_mbb_dr((SSM_R + TILE - 1) / TILE, (d + TILE - 1) / TILE);
-                matmul_backward_b_accum_kernel<<<grid_mbb_dr, block_matmul>>>(
-                    d_saved_ln1_[l], d_ssm_dz_, d_grads_ + off_ssm_wdown_, bt, d, SSM_R);
+                launch_matmul_backward_b(d_saved_ln1_[l], d_ssm_dz_, d_grads_ + off_ssm_wdown_, bt, d, SSM_R, grid_mbb_dr, block_matmul, use_bf16_);
             }
             // RMSNorm 1 backward
             rmsnorm_backward_dx_kernel<<<grid_rmsnorm, block256, smem_rmsnorm_bwd>>>(
