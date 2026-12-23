@@ -344,6 +344,28 @@ class SpendGateTests(unittest.TestCase):
                     else:
                         self.assertIs(adapter.spend_check(launcher, "test", reserve), snapshot)
 
+    def test_credits_cover_remaining_submission_cap(self):
+        for delta, credits, reserve, blocked in (
+            (0.0, 0.49, 0.0, True), (0.0, 0.5, 0.0, False),
+            (0.25, 0.24, 0.0, True), (0.25, 0.25, 0.0, False),
+            (0.5, 0.0, 0.0, False),
+            (0.4, 0.09, 0.1, True), (0.4, 0.1, 0.1, False),
+        ):
+            with self.subTest(delta=delta, credits=credits, reserve=reserve):
+                launcher, snapshot, reconciliation = self.launcher(delta)
+                snapshot["credits_remaining_usd"] = credits
+                with mock.patch.object(self.local, "budget_snapshot", return_value=snapshot), \
+                        mock.patch.object(self.local, "spend_reconciliation",
+                                          return_value=reconciliation):
+                    if blocked:
+                        with self.assertRaises(self.local.Fail) as caught:
+                            adapter.spend_check(launcher, "test", reserve)
+                        self.assertEqual(caught.exception.code, "USD_CAP_EXCEEDED")
+                    else:
+                        adapter.spend_check(launcher, "test", reserve)
+                checkpoint = launcher.record["budget_checkpoints"][-1]
+                self.assertAlmostEqual(checkpoint["credits_required_usd"], 0.5 - delta)
+
     def test_negative_reserve_and_final_cap(self):
         launcher, snapshot, reconciliation = self.launcher(0.0)
         with self.assertRaises(self.local.Fail) as caught:

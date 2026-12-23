@@ -445,9 +445,11 @@ def spend_check(self, label, required_headroom_usd=0.0):
     self.require_budget_snapshot_fresh(snapshot)
     reconciliation = local.spend_reconciliation(self.budget_before, snapshot)
     delta = reconciliation["spend_delta_usd"]
+    credits_required = SUBMISSION_USD_CAP - delta
     self.record.setdefault("budget_checkpoints", []).append({
         "label": label, "spend_delta_usd": delta,
         "required_headroom_usd": required_headroom_usd,
+        "credits_required_usd": credits_required,
         "credits_remaining_usd": snapshot["credits_remaining_usd"],
         "live_containers": snapshot["live_containers"],
         "snapshot": copy.deepcopy(snapshot),
@@ -456,9 +458,11 @@ def spend_check(self, label, required_headroom_usd=0.0):
     local.require(math.isfinite(delta) and delta >= 0 and
                   math.isfinite(delta + required_headroom_usd) and
                   delta + required_headroom_usd <= SUBMISSION_USD_CAP and
-                  snapshot["credits_remaining_usd"] >= required_headroom_usd,
+                  math.isfinite(credits_required) and credits_required >= 0 and
+                  snapshot["credits_remaining_usd"] >= credits_required,
                   "USD_CAP_EXCEEDED",
-                  f"{label}: spend_delta={delta}, reserve={required_headroom_usd}")
+                  f"{label}: spend_delta={delta}, reserve={required_headroom_usd}, "
+                  f"credits_required={credits_required}")
     return snapshot
 
 
