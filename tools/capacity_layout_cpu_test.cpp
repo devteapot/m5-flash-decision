@@ -19,6 +19,11 @@
 //      new checkpoint identity (num_params changes), not eval-only changes.
 //   5. Host-checkable init guards hold: d/H <= 380 (attn_dprobs tile smem,
 //      src/model.cu:1856) and readout smem formulas < 48 KiB at each config.
+//   6. FP32/BF16 compute_dtype leaves the parameter layout, seed-42 host init,
+//      checkpoint identity, and encoded checkpoint bytes bit-identical.
+//
+// Item 6 is parameter/storage capacity evidence only. It makes no activation,
+// VRAM, timing, quality, scaling, or device-execution claim.
 
 #include "src/model.h"
 #include "src/param_init.h"
@@ -55,7 +60,24 @@ static ModelConfig make_config(const ProbeConfig& c) {
     cfg.d_ff = c.ff;
     cfg.max_seq_len = 1024;   // activations only; no param effect
     cfg.k_max = 8;
+    cfg.option_roles.role_image_sha256 = std::string(64, 'a');
+    cfg.vocab_sha256 = std::string(64, 'b');
     return cfg;
+}
+
+static bool layout_equal(const param_init::Layout& a,
+                         const param_init::Layout& b) {
+    return a.off_tok_emb == b.off_tok_emb &&
+           a.off_ln1 == b.off_ln1 && a.off_q == b.off_q &&
+           a.off_k == b.off_k && a.off_v == b.off_v &&
+           a.off_out == b.off_out && a.off_ln2 == b.off_ln2 &&
+           a.off_gate == b.off_gate && a.off_up == b.off_up &&
+           a.off_down == b.off_down && a.off_ln_final == b.off_ln_final &&
+           a.off_head == b.off_head && a.off_mu == b.off_mu &&
+           a.off_tau == b.off_tau && a.off_ssm_wdown == b.off_ssm_wdown &&
+           a.off_ssm_Ud == b.off_ssm_Ud && a.off_ssm_Ub == b.off_ssm_Ub &&
+           a.off_ssm_Uc == b.off_ssm_Uc && a.off_ssm_A == b.off_ssm_A &&
+           a.off_ssm_D == b.off_ssm_D && a.num_params == b.num_params;
 }
 
 int main() {
@@ -96,6 +118,35 @@ int main() {
         check(std::memcmp(a.data(), b.data(), a.size() * sizeof(float)) == 0,
               tag + ": seed-42 fills not bit-identical");
 
+        // IC-17 storage-capacity controls: compute dtype changes arithmetic,
+        // not parameter layout, host initialization, identity, or FP32 bytes.
+        ModelConfig bf16_cfg = cfg;
+        bf16_cfg.compute_dtype = ComputeDtype::BF16;
+        const param_init::Layout bf16_lay = param_init::compute_layout(bf16_cfg);
+        check(layout_equal(lay, bf16_lay),
+              tag + ": FP32/BF16 parameter layouts differ");
+        std::vector<float> bf16_fill;
+        param_init::fill_host_params(bf16_cfg, bf16_lay, /*seed=*/42, bf16_fill);
+        check(bf16_fill.size() == a.size() &&
+                  std::memcmp(a.data(), bf16_fill.data(),
+                              a.size() * sizeof(float)) == 0,
+              tag + ": FP32/BF16 seed-42 host fills differ");
+        const auto fp32_context = checkpoint_context_from_config(cfg, lay.num_params);
+        const auto bf16_context = checkpoint_context_from_config(bf16_cfg,
+                                                                  lay.num_params);
+        check(option_roles_detail::checkpoint_identity_sha256(fp32_context) ==
+                  option_roles_detail::checkpoint_identity_sha256(bf16_context),
+              tag + ": FP32/BF16 checkpoint identities differ");
+        const auto encoded_fp32 = option_roles_detail::encode_checkpoint(
+            fp32_context, a.data(), a.size() * sizeof(float));
+        const auto encoded_bf16 = option_roles_detail::encode_checkpoint(
+            bf16_context, bf16_fill.data(), bf16_fill.size() * sizeof(float));
+        check(encoded_fp32 == encoded_bf16,
+              tag + ": FP32/BF16 encoded checkpoints differ");
+        const size_t checkpoint_bytes = encoded_fp32.size();
+        check(checkpoint_bytes == 92 + a.size() * sizeof(float),
+              tag + ": checkpoint header/payload size mismatch");
+
         // Host-checkable guards (src/model.cu init): head dim tile + smem.
         check(cfg.d_model / cfg.n_heads <= 380,
               tag + ": d/H exceeds the 380 attn_dprobs tile guard");
@@ -109,9 +160,11 @@ int main() {
               tag + ": readout smem exceeds 48 KiB static limit");
 
         std::printf("%s: num_params=%d (pinned match), tok_emb=%lld, "
-                    "non_emb=%lld, init deterministic, smem fwd=%zu bwd=%zu\n",
+                    "non_emb=%lld, init deterministic, smem fwd=%zu bwd=%zu, "
+                    "checkpoint_bytes=%zu dtype_storage=invariant\n",
                     c.name, lay.num_params, (long long)tok_emb,
-                    (long long)(lay.num_params - tok_emb), fwd, bwd);
+                    (long long)(lay.num_params - tok_emb), fwd, bwd,
+                    checkpoint_bytes);
 
         if (std::strcmp(c.name, "baseline") == 0) {
             baseline_fill = std::move(a);
@@ -132,6 +185,7 @@ int main() {
         }
     }
 
-    std::printf("CAPACITY_LAYOUT_OK checks=%d configs=5\n", checks);
+    std::printf("CAPACITY_LAYOUT_OK checks=%d configs=5 compute_dtype_storage=invariant\n",
+                checks);
     return 0;
 }

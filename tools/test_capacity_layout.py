@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 """Driver for tools/capacity_layout_cpu_test.cpp (pod-arch capacity arm).
 
-Builds the host-only capacity-config layout proof with g++/clang++ (ASan/UBSan
-when available) and runs it. No CUDA compiler or device is used.
+Builds the host-only capacity-config layout and FP32/BF16 storage-invariance
+proof with g++/clang++ (ASan/UBSan when available) and runs it. No CUDA
+compiler or device is used; no activation/VRAM/timing claim is made.
 
 Run from the repo root: python3 tools/test_capacity_layout.py
 """
@@ -66,6 +67,9 @@ class TestCapacityLayout(unittest.TestCase):
                          "C3-wide-deep: num_params=11446016",
                          "C4-ff: num_params=5377152"):
                 self.assertIn(line, run.stdout)
+            self.assertIn("checkpoint_bytes=12071516 dtype_storage=invariant",
+                          run.stdout)
+            self.assertIn("compute_dtype_storage=invariant", run.stdout)
             print("sanitizers:", "ASan+UBSan" if sanitizers else "unavailable",
                   flush=True)
 

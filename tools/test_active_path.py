@@ -5,10 +5,11 @@ and the legacy-scanner cleanliness goal.
 
 Hermetic by construction: the runner modules are copied into a temp directory
 and loaded from there, so their REPO_ROOT / POOL_DIR point at the temp copy.
-Tests only call build_parser() / validate_args() / build_command() /
-render_app_source() / cmd_status() on those copies — never main(), submit(),
-run_job(), or any network/GPU path — and assert that no pool queue state
-directories appear. Real pool state is never touched.
+Tests call pure parser and command-render functions on those copies and compile
+host-side argument-parser tests. Pool run_job() appears only with its subprocess
+module fully mocked to capture shell argv. Tests never call runner main(), submit(),
+a train/infer driver main, an unmocked pool subprocess, or any provider/network/GPU
+path. Real pool state is never touched.
 
 Run from the repo root:
     python3 tools/test_active_path.py
@@ -18,6 +19,7 @@ import contextlib
 import importlib.util
 import io
 import json
+import shlex
 import shutil
 import subprocess
 import sys
@@ -33,6 +35,79 @@ def load_module(name, path):
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
     return mod
+
+
+def cpp_function(source, signature):
+    """Return one C++ function body for source-level boundary regressions."""
+    start = source.index(signature)
+    opening = source.index("{", start)
+    depth = 0
+    for index in range(opening, len(source)):
+        if source[index] == "{":
+            depth += 1
+        elif source[index] == "}":
+            depth -= 1
+            if depth == 0:
+                return source[start:index + 1]
+    raise AssertionError(f"unterminated C++ function: {signature}")
+
+
+def protocol_dtype_errors(interface, train_argv, train_declared,
+                          train_eval_declared, eval_argv, eval_declared,
+                          gpu_sm_major=None):
+    """Reference fail-closed rules for a FUTURE decision-v2 protocol fixture.
+
+    This is a test oracle, not execution authority or a replacement preflight.
+    It encodes the current single-model train/train-time-eval interface, the
+    FP32-only standalone infer interface, and the sm_80 BF16 gate. Raw-LM remains
+    unsupported.
+    """
+    if interface != "decision-v2":
+        return [f"unsupported interface requiring a separate ruling: {interface}"]
+    errors = []
+
+    def dtype_indices(argv):
+        return [index for index, token in enumerate(argv)
+                if token == "--compute-dtype" or
+                token.startswith("--compute-dtype=")]
+
+    train_indices = dtype_indices(train_argv)
+    if len(train_indices) != 1:
+        errors.append("train requires exactly one explicit --compute-dtype")
+    else:
+        index = train_indices[0]
+        if (train_argv[index] != "--compute-dtype" or
+                index + 1 >= len(train_argv) or
+                train_argv[index + 1] not in ("fp32", "bf16")):
+            errors.append("train dtype must use a separate valid fp32|bf16 value")
+        elif train_declared != train_argv[index + 1]:
+            errors.append("train declaration does not match train argv")
+    if train_declared not in ("fp32", "bf16"):
+        errors.append("train dtype declaration is missing or invalid")
+    if train_declared == "bf16":
+        if (not isinstance(gpu_sm_major, int) or
+                isinstance(gpu_sm_major, bool)):
+            errors.append("bf16 protocol must pin an integer GPU sm major")
+        elif gpu_sm_major < 8:
+            errors.append("bf16 requires sm_80 or newer")
+    if train_eval_declared != train_declared:
+        errors.append("train-time eval must be explicit and match the single model dtype")
+    if eval_declared != "fp32":
+        errors.append("standalone infer eval declaration must be explicit fp32")
+    if dtype_indices(eval_argv):
+        errors.append("standalone infer rejects --compute-dtype; use manifest declaration")
+    return errors
+
+
+def matched_protocol_dtype_errors(left, right):
+    """Apply the single-protocol rules and compare matched-arm dtype pins."""
+    errors = ([f"left: {error}" for error in protocol_dtype_errors(**left)] +
+              [f"right: {error}" for error in protocol_dtype_errors(**right)])
+    for field in ("interface", "train_declared", "train_eval_declared",
+                  "eval_declared", "gpu_sm_major"):
+        if left.get(field) != right.get(field):
+            errors.append(f"matched arms differ in {field}")
+    return errors
 
 
 class ActivePathTest(unittest.TestCase):
@@ -210,6 +285,387 @@ int main() {
                                  timeout=60)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertIn("PARSE_CONTRACT_OK", run.stdout)
+
+    # --- IC-17 Stage protocol integration (CPU-only characterization) --------
+    @unittest.skipUnless(shutil.which("g++"), "g++ not available")
+    def test_compute_dtype_train_parse_behavioral(self):
+        """Exercise the real train parser; never call the driver main or a GPU."""
+        harness = r'''
+#include <cstdio>
+#include <string>
+#include <vector>
+#define main train_driver_main
+#include "src/train.cpp"
+#undef main
+Model* create_model() { return nullptr; }
+
+static int failures = 0;
+static TrainArgs parse_train(std::vector<std::string> args) {
+    std::vector<char*> argv;
+    for (auto& s : args) argv.push_back(const_cast<char*>(s.c_str()));
+    TrainArgs parsed;
+    parse_args((int)argv.size(), argv.data(), parsed);
+    return parsed;
+}
+static void expect_throw(const char* name, std::vector<std::string> args) {
+    try {
+        (void)parse_train(args);
+        std::printf("FAIL: %s did not throw\n", name);
+        failures++;
+    } catch (const std::exception& e) {
+        std::printf("ok: %s rejected: %s\n", name, e.what());
+    }
+}
+static bool same_args(const TrainArgs& a, const TrainArgs& b) {
+    return a.data_dir == b.data_dir && a.output_path == b.output_path &&
+           a.time_budget_sec == b.time_budget_sec &&
+           a.time_budget_set == b.time_budget_set &&
+           a.batch_size == b.batch_size && a.seq_len == b.seq_len &&
+           a.strict_seq_len == b.strict_seq_len && a.lr == b.lr &&
+           a.eval_every_steps == b.eval_every_steps &&
+           a.eval_batches == b.eval_batches && a.d_model == b.d_model &&
+           a.n_heads == b.n_heads && a.n_layers == b.n_layers &&
+           a.d_ff == b.d_ff && a.brier_aux == b.brier_aux &&
+           a.compute_dtype == b.compute_dtype && a.max_steps == b.max_steps &&
+           a.seed == b.seed && a.fit_temperature == b.fit_temperature &&
+           a.a1_pool == b.a1_pool && a.init_from == b.init_from;
+}
+int main() {
+    TrainArgs defaults;
+    ModelConfig model_defaults;
+    MetaInfo meta;
+    meta.vocab_size = 16384;
+    meta.max_seq_len = 1024;
+    meta.k_max = 8;
+    if (defaults.compute_dtype != ComputeDtype::FP32 ||
+        model_defaults.compute_dtype != ComputeDtype::FP32 ||
+        model_config_from_meta(meta).compute_dtype != ComputeDtype::FP32) {
+        std::printf("FAIL: FP32 defaults changed\n");
+        failures++;
+    }
+    const std::vector<std::string> base = {
+        "train", "--data", "data", "--output", "ckpt.bin",
+        "--time-budget", "7200", "--batch-size", "1", "--seq-len", "1024",
+        "--strict-seq-len", "--lr", "0.0003", "--eval-every", "50",
+        "--eval-batches", "2", "--d-model", "128", "--n-heads", "4",
+        "--n-layers", "4", "--d-ff", "512", "--brier-aux", "0",
+        "--max-steps", "4000", "--seed", "42", "--fit-temperature",
+        "--a1-pool", "--init-from", "init.bin"};
+    std::vector<std::string> explicit_fp32 = base;
+    explicit_fp32.insert(explicit_fp32.end(), {"--compute-dtype", "fp32"});
+    if (!same_args(parse_train(base), parse_train(explicit_fp32))) {
+        std::printf("FAIL: explicit fp32 is not parse-identical to default\n");
+        failures++;
+    }
+    std::vector<std::string> explicit_bf16 = base;
+    explicit_bf16.insert(explicit_bf16.end(), {"--compute-dtype", "bf16"});
+    if (parse_train(explicit_bf16).compute_dtype != ComputeDtype::BF16) {
+        std::printf("FAIL: explicit bf16 not stored\n");
+        failures++;
+    }
+    std::vector<std::string> duplicate = base;
+    duplicate.insert(duplicate.end(), {"--compute-dtype", "fp32",
+                                      "--compute-dtype", "bf16"});
+    if (parse_train(duplicate).compute_dtype != ComputeDtype::BF16) {
+        std::printf("FAIL: duplicate characterization changed\n");
+        failures++;
+    }
+    for (const std::string& bad : {std::string("BF16"), std::string("fp16"),
+                                   std::string(""), std::string("bf16 ")}) {
+        std::vector<std::string> args = base;
+        args.insert(args.end(), {"--compute-dtype", bad});
+        expect_throw("invalid dtype", args);
+    }
+    expect_throw("missing dtype value",
+                 {"train", "--time-budget", "60", "--compute-dtype"});
+    expect_throw("equals form is not train CLI syntax",
+                 {"train", "--time-budget", "60", "--compute-dtype=bf16"});
+    if (failures == 0)
+        std::printf("TRAIN_DTYPE_PARSE_OK default=FP32 explicit_fp32=parse_identical "
+                    "bf16=explicit invalid=rejected duplicates=last_wins "
+                    "meta_infer_default=FP32\n");
+    return failures ? 1 : 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as td:
+            cpp = Path(td) / "train_dtype_parse.cpp"
+            exe = Path(td) / "train_dtype_parse"
+            cpp.write_text(harness)
+            comp = subprocess.run(
+                ["g++", "-std=c++17", "-I", str(REPO), "-o", str(exe), str(cpp)],
+                capture_output=True, text=True, timeout=300)
+            self.assertEqual(comp.returncode, 0, comp.stderr)
+            run = subprocess.run([str(exe)], capture_output=True, text=True,
+                                 timeout=60)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("TRAIN_DTYPE_PARSE_OK", run.stdout)
+
+    @unittest.skipUnless(shutil.which("g++"), "g++ not available")
+    def test_compute_dtype_infer_parse_rejects_flag(self):
+        """Standalone eval is FP32-only and rejects even an explicit fp32 flag."""
+        harness = r'''
+#include <cstdio>
+#include <string>
+#include <vector>
+#define main infer_driver_main
+#include "src/infer.cpp"
+#undef main
+Model* create_model() { return nullptr; }
+static int failures = 0;
+static void expect_reject(const char* name, std::vector<std::string> args) {
+    std::vector<char*> argv;
+    for (auto& s : args) argv.push_back(const_cast<char*>(s.c_str()));
+    InferArgs parsed;
+    try {
+        parse_args((int)argv.size(), argv.data(), parsed);
+        std::printf("FAIL: %s was accepted\n", name);
+        failures++;
+    } catch (const std::exception& e) {
+        std::printf("ok: %s rejected: %s\n", name, e.what());
+    }
+}
+int main() {
+    expect_reject("infer bf16 flag", {"infer", "--compute-dtype", "bf16"});
+    expect_reject("infer fp32 flag", {"infer", "--compute-dtype", "fp32"});
+    expect_reject("infer equals flag", {"infer", "--compute-dtype=fp32"});
+    std::vector<std::string> valid = {"infer", "--data", "data", "--split", "val",
+                                     "--num-examples", "0", "--eval-only"};
+    std::vector<char*> argv;
+    for (auto& s : valid) argv.push_back(const_cast<char*>(s.c_str()));
+    InferArgs parsed;
+    try {
+        parse_args((int)argv.size(), argv.data(), parsed);
+        if (!parsed.eval_only || parsed.num_examples != 0) failures++;
+    } catch (const std::exception& e) {
+        std::printf("FAIL: canonical infer rejected: %s\n", e.what());
+        failures++;
+    }
+    if (failures == 0)
+        std::printf("INFER_DTYPE_PARSE_OK standalone_eval=FP32_only dtype_flag=rejected\n");
+    return failures ? 1 : 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as td:
+            cpp = Path(td) / "infer_dtype_parse.cpp"
+            exe = Path(td) / "infer_dtype_parse"
+            cpp.write_text(harness)
+            comp = subprocess.run(
+                ["g++", "-std=c++17", "-I", str(REPO), "-o", str(exe), str(cpp)],
+                capture_output=True, text=True, timeout=300)
+            self.assertEqual(comp.returncode, 0, comp.stderr)
+            run = subprocess.run([str(exe)], capture_output=True, text=True,
+                                 timeout=60)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("INFER_DTYPE_PARSE_OK", run.stdout)
+
+    def test_compute_dtype_source_dataflow_and_fp32_boundaries(self):
+        """Source-level contracts only; this is not device execution evidence."""
+        train = (REPO / "src" / "train.cpp").read_text()
+        self.assertIn("cfg.compute_dtype = args.compute_dtype;", train)
+        self.assertEqual(train.count("Model* model = create_model();"), 1)
+        self.assertIn("model->init(cfg, args.seed);", train)
+        final_eval = train.split("// --- Final evaluation", 1)[1]
+        self.assertIn("evaluate(model, val_data", final_eval)
+        self.assertIn("benchmark_latency_ms(model, val_data", final_eval)
+        self.assertNotIn("create_model", final_eval)
+
+        model = (REPO / "src" / "model.cu").read_text()
+        self.assertIn("if (prop.major < 8)", model)
+        self.assertIn('fail("compute-dtype bf16 requires sm_80 or newer")', model)
+        self.assertIn(
+            'fail("compute-dtype bf16 requires an NVCC build with WMMA headers")',
+            model)
+        fp32_kernels = (
+            "attn_scores_kernel", "attn_out_kernel", "attn_dprobs_kernel",
+            "attn_dv_kernel", "attn_dk_kernel", "attn_dq_kernel",
+            "option_pool_kernel", "head_forward_kernel",
+            "head_backward_dw_kernel", "head_backward_dh_kernel",
+            "probit_pool_backward_kernel", "option_pool_backward_dw_kernel",
+            "option_pool_backward_dh_kernel", "ns_gram_kernel",
+            "ns_combine_kernel", "ns_update_kernel",
+        )
+        for name in fp32_kernels:
+            with self.subTest(kernel=name):
+                body = cpp_function(model, f"__global__ void {name}")
+                self.assertNotIn("bf16", body.lower())
+                self.assertNotIn("use_bf16", body)
+        muon = cpp_function(model, "void muon_step_matrix")
+        self.assertIn("matmul_kernel<<<", muon)
+        self.assertNotIn("launch_matmul", muon)
+        self.assertNotIn("bf16", muon.lower())
+
+    def runner_command(self, mod, argv):
+        parser = mod.build_parser()
+        args = parser.parse_args(argv)
+        mod.validate_args(parser, args)
+        if mod is self.colab:
+            return mod.build_run_command(args)
+        return mod.build_command(args)
+
+    def binary_argv(self, command, binary):
+        marker = f"./build/{binary} "
+        self.assertIn(marker, command)
+        return shlex.split(command.split(marker, 1)[1])
+
+    def test_compute_dtype_runner_forwarding_and_protocol_fixture(self):
+        for mod in (self.colab, self.modal):
+            for dtype in ("fp32", "bf16"):
+                with self.subTest(runner=mod.__name__, dtype=dtype):
+                    command = self.runner_command(mod, [
+                        "--time-budget", "1800", "--max-steps", "4000",
+                        "--batch-size", "1", "--seq-len", "1024",
+                        "--strict-seq-len", "--seed", "42",
+                        "--train-args", f"--compute-dtype {dtype}",
+                    ])
+                    train_argv = self.binary_argv(command, "train")
+                    self.assertEqual(train_argv.count("--compute-dtype"), 1)
+                    errors = protocol_dtype_errors(
+                        "decision-v2", train_argv, dtype, dtype,
+                        ["infer", "--eval-only"], "fp32", gpu_sm_major=8)
+                    self.assertEqual(errors, [])
+
+    def test_compute_dtype_runner_eval_isolation_and_direct_flag_gap(self):
+        # Current runners have no first-class dtype flag; only train-args can
+        # forward it. This characterizes the gap; it is not a runner GO.
+        for mod in (self.colab, self.modal):
+            with self.subTest(runner=mod.__name__, mode="direct-flag"):
+                parser = mod.build_parser()
+                self.expect_rejected(
+                    parser.parse_args,
+                    ["--time-budget", "60", "--compute-dtype", "fp32"])
+            with self.subTest(runner=mod.__name__, mode="infer-isolation"):
+                (self.tmp / "checkpoint.bin").write_bytes(b"CPU fixture")
+                command = self.runner_command(mod, [
+                    "--infer", "--time-budget", "600",
+                    "--num-examples", "0", "--eval-only",
+                    "--train-args", "--compute-dtype bf16",
+                ])
+                eval_argv = self.binary_argv(command, "infer")
+                self.assertNotIn("--compute-dtype", eval_argv)
+                self.assertFalse(any(token.startswith("--compute-dtype=")
+                                     for token in eval_argv))
+
+    def test_compute_dtype_pool_transport_characterization(self):
+        """Capture pool shell argv with every subprocess call fully mocked."""
+        class FakeSubprocess:
+            def __init__(self):
+                self.calls = []
+
+            def run(self, argv, **kwargs):
+                self.calls.append(list(argv))
+                if argv[0] == "git":
+                    return type("Result", (), {"stdout": "deadbeef\n"})()
+                if argv[0] == "bash":
+                    return type("Result", (), {"returncode": 0})()
+                raise AssertionError(f"unexpected real process attempt: {argv}")
+
+        def captured_runner_argv(provider, command):
+            outer = shlex.split(command)
+            inner = (outer[outer.index("-c") + 1]
+                     if provider == "colab" else command)
+            tokens = shlex.split(inner)
+            runner = tokens.index(f"{provider}_run.py")
+            argv = tokens[runner + 1:]
+            if ">" in argv:
+                argv = argv[:argv.index(">")]
+            return argv
+
+        for provider in ("modal", "colab"):
+            with self.subTest(provider=provider):
+                fake = FakeSubprocess()
+                original = self.pool.subprocess
+                self.pool.subprocess = fake
+                job = {
+                    "id": f"cpu-{provider}",
+                    "worktree": str(self.tmp),
+                    "provider": provider,
+                    "gpu": "T4",
+                    "time_budget": 1800,
+                    "extra": ("--train-args \"--eval-every 50 "
+                              "--compute-dtype bf16\""),
+                    "desc": "CPU transport fixture",
+                }
+                try:
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        self.pool.run_job(job, "cpu-fixture")
+                finally:
+                    self.pool.subprocess = original
+                self.assertEqual(len(fake.calls), 2)
+                command = fake.calls[1][2]
+                argv = captured_runner_argv(provider, command)
+                mod = self.colab if provider == "colab" else self.modal
+                parser = mod.build_parser()
+                if provider == "colab":
+                    # The rig/main flock string splits the nested quotes before
+                    # argparse. This is a characterized BLOCKED transport, not
+                    # a passing Stage-2 integration path.
+                    self.expect_rejected(parser.parse_args, argv)
+                else:
+                    args = parser.parse_args(argv)
+                    self.assertEqual(
+                        args.train_args,
+                        "--eval-every 50 --compute-dtype bf16")
+
+    def test_compute_dtype_protocol_fail_closed_fixtures(self):
+        base = dict(
+            interface="decision-v2",
+            train_argv=["train", "--compute-dtype", "bf16"],
+            train_declared="bf16",
+            train_eval_declared="bf16",
+            eval_argv=["infer", "--eval-only"],
+            eval_declared="fp32",
+            gpu_sm_major=8,
+        )
+        self.assertEqual(protocol_dtype_errors(**base), [])
+        fp32_t4 = dict(base)
+        fp32_t4.update(train_argv=["train", "--compute-dtype", "fp32"],
+                       train_declared="fp32", train_eval_declared="fp32",
+                       gpu_sm_major=7)
+        self.assertEqual(protocol_dtype_errors(**fp32_t4), [])
+        self.assertEqual(matched_protocol_dtype_errors(base, dict(base)), [])
+        mismatched = dict(base)
+        mismatched.update(train_argv=["train", "--compute-dtype", "fp32"],
+                          train_declared="fp32", train_eval_declared="fp32")
+        self.assertTrue(any("train_declared" in error for error in
+                            matched_protocol_dtype_errors(base, mismatched)))
+        cases = [
+            ("duplicate", {"train_argv": ["train", "--compute-dtype", "fp32",
+                                           "--compute-dtype", "bf16"]},
+             "exactly one"),
+            ("equals", {"train_argv": ["train", "--compute-dtype=bf16"]},
+             "separate valid"),
+            ("invalid", {"train_argv": ["train", "--compute-dtype", "fp16"]},
+             "separate valid"),
+            ("missing declaration", {"train_declared": None},
+             "missing or invalid"),
+            ("declaration mismatch", {"train_declared": "fp32"},
+             "does not match"),
+            ("missing train-eval declaration", {"train_eval_declared": None},
+             "train-time eval"),
+            ("split train-eval requires amendment", {"train_eval_declared": "fp32"},
+             "train-time eval"),
+            ("standalone eval bf16", {"eval_declared": "bf16"},
+             "explicit fp32"),
+            ("eval flag", {"eval_argv": ["infer", "--compute-dtype", "fp32"]},
+             "infer rejects"),
+            ("bf16 GPU missing", {"gpu_sm_major": None},
+             "pin an integer GPU sm major"),
+            ("bf16 on T4 sm75", {"gpu_sm_major": 7}, "sm_80"),
+            ("rawlm unsupported", {"interface": "rawlm-v1"},
+             "unsupported interface"),
+        ]
+        for name, changes, expected in cases:
+            with self.subTest(case=name):
+                fixture = dict(base)
+                fixture.update(changes)
+                errors = protocol_dtype_errors(**fixture)
+                self.assertTrue(any(expected in error for error in errors),
+                                (name, errors))
+        historical = dict(base)
+        historical.update(train_argv=["train", "--eval-every", "50"],
+                          train_declared="fp32", train_eval_declared="fp32")
+        self.assertTrue(any("exactly one" in error for error in
+                            protocol_dtype_errors(**historical)))
 
     # --- runner file lists --------------------------------------------------
     def test_runner_file_lists_clean(self):
