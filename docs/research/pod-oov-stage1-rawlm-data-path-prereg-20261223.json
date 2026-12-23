@@ -1,0 +1,166 @@
+{
+  "schema": "pod-oov-stage1-rawlm-data-path-prereg-v1",
+  "status": "SOURCE_PACKAGE_ONLY__EXECUTION_HELD_FOR_EXACT_SHA_PREFLIGHT_AND_SEPARATE_LEAD_GO",
+  "aggregate_only": true,
+  "base_head": "7ff0ae2f65166fdba1440686c8be5472fc279bf3",
+  "fix_parent_head": "08703d4f64a4516783af5c7ce0c7d9bb15645d6e",
+  "package_branch": "rig/pod-oov-rawlm-data-path",
+  "ruling_sha256": "5a96772b5c97198fdb75b59cf9dc63137bdba177d3795948ffa5201b2f0fda80",
+  "design": {
+    "design_path": "/home/carlid/dev/m5-rig/logs/pod-oov-stage1-rawlm-design-proposal-20261223.md",
+    "design_sha256": "082a201d75a3d82f4fe2eda36f68986431fc8ab92c6b41ee376b26d41220acd9",
+    "json_path": "/home/carlid/dev/m5-rig/logs/pod-oov-stage1-rawlm-design-proposal-20261223.json",
+    "json_sha256": "85404e22d2986bfc5ae154879d20ead76ccacae446cf4fd2132883fa303bdb3c"
+  },
+  "candidate_acceptance": {
+    "path": "/home/carlid/dev/m5-rig/logs/lead-pod-oov-amend2048-review-20261223/build-comparison.json",
+    "sha256": "c9d706847930bbbea752b2114f61040ec0b77ecf3cdde90f35d3212a259dfbad"
+  },
+  "candidate": {
+    "directory": "/mnt/ssd/m5-datasets/pod-oov-s1-standard-20261223/candidate-amend2048-20261223",
+    "manifest_sha256": "f480f8a4fb9938bc147e40db97c7617a4a3ae1f1ad29e2a79ed1013ec3826b03",
+    "model_sha256": "c19c4e267797011dce19ad730163c2dea8e62e9925f771a88c4c5fd8a3c23be3",
+    "vocab_sha256": "fb4e0399e85d833d01b53d5d59fb107fedb8e49a6b1b33704929082e6557c565",
+    "vocab_target": 16384,
+    "vocab_size_effective": 16374,
+    "read_intent": "SHA256_AND_IDENTITY_ONLY__NEVER_LOADED_INTO_A_TOKENIZER"
+  },
+  "code_sha256": {
+    "tools/pod_oov_rawlm_data_path.py": "2456caf3b3e1eae31c43fa468262f15bdbdad1e884c91dce9f0f482dfdd70ca5",
+    "tools/test_pod_oov_rawlm_data_path.py": "14d2ed0b926174e15e533eabfd961523e76bf518426fb8e10c088092c7945c3d",
+    "tools/pod_oov_rawlm_data_path_runner.py": "0fc08d0f78f2bc14b0339ccc7fed7927c794c4f0e7bbd8328e4b238b49dcd311"
+  },
+  "package_sha256": {
+    "docs/interface-changes.md": "99cd78d2502301e15a59fc56f8cd6bdba22d95a4a42dde347799d519488fa138",
+    "docs/research/pod-oov-stage1-rawlm-data-path-prereg-20261223.md": "a4be44519a125c71e34e00932d80d3e55b252f1c56899f0f2c76e08bd87d7f1d"
+  },
+  "source_sha256": {
+    "format": "f043c57c35a1433f4a6386d6f337deb346d8505bc0330ed07b052d197ff11a9e",
+    "arm2": "f9aa106ebb23b66cb34ee7ae946037aadd1290b01448ef5393bac27d5f1e16e5",
+    "armcommon": "86f02740d0ef8b89d280da19e1cf7c49863ffaec520da39537117180976292e5",
+    "gen": "aa2e0e784315ba809246c9e23f42452ea5b8f26dc550ab84f79dfb90025f93f7"
+  },
+  "toolchain": {
+    "platform": "linux_x86_64",
+    "numpy_version": "2.4.6",
+    "python_executable_sha256": "df5a95e6119c051c43ab78993af48f8a53c54a25a475dacd1428c322251eb8b0"
+  },
+  "caps": {
+    "memory_max_bytes": 8589934592,
+    "swap_max_bytes": 2147483648,
+    "wall_cap_seconds": 600
+  },
+  "scope_env": {
+    "M5_BG_MEM_MAX": "8G",
+    "M5_BG_SWAP_MAX": "2G",
+    "RAWLM_WALL_CAP_SECONDS": "600"
+  },
+  "output": {
+    "parent": "/mnt/ssd/m5-datasets/pod-oov-s1-rawlm-data-path-20261223",
+    "result_name": "result.json",
+    "sidecar_suffix": ".sha256",
+    "dir_mode": 448,
+    "file_mode": 384
+  },
+  "argv_hash_rule": "SHA256 of canonical JSON argv after removing --expected-argv-sha256 and its value; all other arguments including output and caps are covered.",
+  "argv_template": [
+    "/mnt/ssd/m5-datasets/pod-oov-s1-standard-20261223/venv/bin/python",
+    "-B",
+    "__EVIDENCE_WORKTREE__/tools/pod_oov_rawlm_data_path_runner.py",
+    "--prereg",
+    "__EVIDENCE_WORKTREE__/docs/research/pod-oov-stage1-rawlm-data-path-prereg-20261223.json",
+    "--prereg-sha256",
+    "__PREREG_SHA256__",
+    "--ruling",
+    "/home/carlid/dev/m5-rig/logs/lead-pod-oov-stage1-rawlm-design-ruling-20261223.json",
+    "--ruling-sha256",
+    "5a96772b5c97198fdb75b59cf9dc63137bdba177d3795948ffa5201b2f0fda80",
+    "--expected-head",
+    "__PACKAGE_HEAD__",
+    "--expected-argv-sha256",
+    "__ARGV_SHA256__",
+    "--out",
+    "/mnt/ssd/m5-datasets/pod-oov-s1-rawlm-data-path-20261223/result.json",
+    "--memory-max-bytes",
+    "8589934592",
+    "--swap-max-bytes",
+    "2147483648",
+    "--wall-cap-seconds",
+    "600"
+  ],
+  "external_execution_template": {
+    "rig_bg": "/home/carlid/dev/m5-rig/rig-bg pod-oov s1-rawlm-data-path --",
+    "timeout": "timeout --signal=TERM --kill-after=30s 600s",
+    "python": "/mnt/ssd/m5-datasets/pod-oov-s1-standard-20261223/venv/bin/python",
+    "scope_env": {
+      "M5_BG_MEM_MAX": "8G",
+      "M5_BG_SWAP_MAX": "2G",
+      "RAWLM_WALL_CAP_SECONDS": "600"
+    }
+  },
+  "preflight": {
+    "fresh_detached_exact_head_worktree_required": true,
+    "exact_head_fix_parent_and_base_ancestors_required": true,
+    "clean_worktree_required": true,
+    "output_parent_must_exist_with_mode_0700": true,
+    "symlinked_output_components_rejected_at_preflight_and_write": true,
+    "malformed_argv_before_output_identification": "INVALID_ARGV_STDERR_ONLY_NO_TEST",
+    "result_and_sidecar_must_be_absent": true,
+    "o_excl_and_forced_file_mode_0600": true,
+    "file_and_parent_fsync_required": true,
+    "max_attempts": 1,
+    "implicit_retry": false,
+    "caps_applied_before_any_project_module_import": true,
+    "hard_rlimit_as_required": true,
+    "repeating_wall_timer_and_shared_deadline_required": true,
+    "wall_expiry_exit_code": 2,
+    "lead_independent_result_and_resource_comparison_required": true
+  },
+  "metric": {
+    "primary": "val_lm_nll",
+    "aggregation": "Corpus-level token-weighted micro average over the exact val split; never a mean of row or batch means.",
+    "numerator": "Sum of token-level cross-entropy over every unmasked next-token position.",
+    "denominator": "Total predicted-position count across the exact val split.",
+    "accumulate": "Fixed deterministic order with numerator, denominator, and ignored-boundary totals reported.",
+    "secondary": "perplexity=exp(val_lm_nll)",
+    "split_binding": "Future scoring must match val pack totals and rejects test-split scoring.",
+    "comparability": "Identical T, C, segmentation, special mapping, tokenizer/apply identity, and val split only."
+  },
+  "required_coverage": [
+    "All FORCE_ATOMIC spellings, single-character and sentinel-variant fallback, sentinel-boundary multi-character matches, and UNK cases.",
+    "Bounded-cache and multi-token streaming ID equivalence against the pinned SubwordTokenizer with deterministic repeats.",
+    "Empty-article rejection, exact chunk boundaries at T8 and provisional T1024, offset/length/flag invariants, special-ID guards, malformed inputs, and decision/raw-LM mutual cross-rejection.",
+    "Article start/end/order guards, canonical payload capacity, exact file sets, no-follow reads, modes, hashes, O_EXCL preservation, and build count/cap guards.",
+    "Aggregate-only code, argv, fixture, input, and output SHA-256 records with explicit memory/swap/wall caps and one attempt.",
+    "Runner argv, cap, output-parent, and aggregate-shape contract tests; full main error-path evidence remains a lead preflight gate."
+  ],
+  "execution_disclosures": {
+    "execution_authorized_by_this_record": false,
+    "tests_executed_for_this_submission": false,
+    "real_corpus_reads": 0,
+    "real_pack_builds": 0,
+    "encoded_length_censuses": 0,
+    "model_or_host_model_runs": 0,
+    "lm_runs": 0,
+    "network_calls": 0,
+    "gpu_or_provider_calls": 0,
+    "temporary_files": "Constructed synthetic loader fixtures only for file-set, mode, hash, and O_EXCL tests; no real text and no real pack build.",
+    "candidate_files": "Hash and identity verification only; never loaded into a tokenizer.",
+    "decision_generator": "tasks/phase1/gen.py is imported only for synthetic decision metadata cross-validation; no generator data function is called and no target, K, or outcome data is written.",
+    "real_data_execution": "The package loader rejects every non-synthetic data class. Real split counts are available to a future builder through expected_articles and expected_split_article_count."
+  },
+  "host_model": {
+    "status": "BLOCKED_AS_WRITTEN",
+    "cmake_or_model_impl_changes": false,
+    "legacy_policy_or_scanner_changes": false,
+    "provider_or_runner_changes": false
+  },
+  "not_authorized": [
+    "Any execution under this source submission",
+    "Real corpus reading, real pack construction, encoded-length census, or final T selection",
+    "Host reference model, non-CUDA model target, causal-mask or gradient test",
+    "LM training, synthetic training step, GPU/provider submission, or external weights",
+    "rig/main merge, production/promotion, quality/timing/readiness/scaling claims",
+    "Tokenizer repeat, native SentencePiece encode, effective-V16384 claim, or decision-checkpoint warm start"
+  ]
+}

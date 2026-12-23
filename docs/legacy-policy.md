@@ -56,6 +56,7 @@ The scanner skips these paths entirely:
 | `docs/archive/` | Byte-preserved program, reflection, and interface history; never active instructions and never rewritten |
 | `docs/reflections.md` | Manager feedback log (history) |
 | `docs/interface-changes.md` | Append-only interface decision log (IC-1..IC-9); later entries supersede earlier ones, including IC-8's v2 infer restoration and IC-9's active-code cleanup |
+| `tools/bf16_stage0/model_cpu_test.cpp` and `tools/bf16_stage0/run_model_tests.py` | Frozen BF16 Stage-0 host-only fixtures for the current v2 model. CMake does not build them. Exact paths only; neighboring files stay scanned |
 | `m5-loop*/`, `worktrees/` | Old experiment worktrees — frozen experiment state; never rewrite |
 | `reviews/`, `swarm/`, `pool/queue/`, `pool/hold/`, `pool/claimed/`, `pool/done/`, `pool/logs/`, `pool/daemon.*`, `pool/agent-census.json` | Runtime state, not the main active path |
 | `.git/`, `node_modules/`, `build/`, `__pycache__/`, `checkpoint.bin`, `run.log`, `nohup.out`, `.nohup.out`, `.agents/skills/modal/references/` | Git/dependency/build/runtime artifacts and cached provider references |

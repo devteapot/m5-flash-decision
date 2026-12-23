@@ -55,6 +55,9 @@ ALLOWLIST_EXACT = {
     "docs/pivot-jev-style.md",  # pivot rationale/history
     "docs/reflections.md",      # manager feedback log (history)
     "docs/interface-changes.md",  # interface decision log IC-1..IC-8 (history)
+    # Frozen BF16 Stage-0 host-only fixtures, not the active model/build path.
+    "tools/bf16_stage0/model_cpu_test.cpp",
+    "tools/bf16_stage0/run_model_tests.py",
 }
 
 # Frozen-history directory prefixes (repo-relative).

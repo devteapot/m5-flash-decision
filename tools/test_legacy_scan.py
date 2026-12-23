@@ -268,6 +268,33 @@ class LegacyScanFixtureTest(unittest.TestCase):
         report = json.loads(proc.stdout)
         self.assertGreaterEqual(report["allowlisted_skipped"], 7)
 
+    def test_bf16_stage0_fixture_allowlist_is_exact_and_narrow(self):
+        self.make_clean_tree()
+        legacy_text = "model_cpu.cpp eval_batch num_seqs seq_mask\n"
+        fixtures = (
+            "tools/bf16_stage0/model_cpu_test.cpp",
+            "tools/bf16_stage0/run_model_tests.py",
+        )
+        for relative in fixtures:
+            write(self.root, relative, legacy_text)
+        active = (
+            "tools/bf16_stage0/active_copy.txt",
+            "src/active_note.txt",
+        )
+        for relative in active:
+            write(self.root, relative, legacy_text)
+        proc = run_scan(self.root, "--all-files", "--json")
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        hit_files = {f["file"] for f in findings_of(proc)}
+        for relative in active:
+            self.assertIn(relative, hit_files)
+        for relative in fixtures:
+            self.assertNotIn(relative, hit_files)
+        for relative in active:
+            os.remove(self.root / relative)
+        proc = run_scan(self.root, "--all-files", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+
     def test_archive_is_skipped_but_active_copy_fires(self):
         self.make_clean_tree()
         legacy_text = "model_cpu.cpp eval_batch num_seqs seq_mask\n"
