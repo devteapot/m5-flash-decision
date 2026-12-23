@@ -132,6 +132,22 @@ def make_siqa_row(i, *, label="2"):
     }
 
 
+def make_csqa_row(i, *, label="C"):
+    labels = list("ABCDE")
+    return {
+        "id": "qzxcsqa%04d" % i,
+        "question_concept": " ".join(qword(i * 1000000 + 700000 + j)
+                                     for j in range(4)),
+        "question": " ".join(qword(i * 1000000 + 400000 + j) for j in range(8)),
+        "choices": {
+            "label": labels,
+            "text": [" ".join(qword(i * 1000000 + 500000 + k * 10000 + j)
+                              for j in range(5)) for k in range(5)],
+        },
+        "answerKey": label,
+    }
+
+
 def make_banking77_row(i, *, label=11, n_words=12):
     return {
         "text": " ".join(qword(i * 1000000 + j) for j in range(n_words)),
@@ -292,6 +308,84 @@ class AdapterRoutingTest(unittest.TestCase):
         rows, reason = adapters.adapt_goemotions(bad)
         self.assertIsNone(rows)
         self.assertEqual(reason, "missing_id")
+
+    def test_csqa_routing_and_determinism(self):
+        row = make_csqa_row(30, label="C")
+        adapted, reason = adapters.adapt_commonsense_qa(row)
+        self.assertIsNone(reason)
+        self.assertEqual(adapted["state"], row["question_concept"])
+        self.assertEqual(adapted["question"], row["question"])
+        self.assertEqual([o["id"] for o in adapted["options"]], list("ABCDE"))
+        self.assertEqual([o["description"] for o in adapted["options"]],
+                         row["choices"]["text"])
+        self.assertEqual(adapted["label"], 2)
+        self.assertEqual(adapted["target_distribution"], [0.0, 0.0, 1.0, 0.0, 0.0])
+        self.assertEqual(adapted["group_id"], "commonsenseqa:" + row["id"])
+        self.assertEqual(adapted["source_license"], "mit")
+        self.assertEqual(adapted["target_origin"], "hard_label")
+        self._check_adapted(adapted)
+        again, reason = adapters.adapt_commonsense_qa(row)
+        self.assertIsNone(reason)
+        self.assertEqual(again, adapted)
+
+    def test_csqa_skip_controls(self):
+        bad = make_csqa_row(31)
+        bad["question_concept"] = ""
+        self.assertEqual(adapters.adapt_commonsense_qa(bad), (None, "missing_question_concept"))
+        bad = make_csqa_row(32)
+        bad["question"] = ""
+        self.assertEqual(adapters.adapt_commonsense_qa(bad), (None, "missing_question"))
+        bad = make_csqa_row(33)
+        bad["choices"] = None
+        self.assertEqual(adapters.adapt_commonsense_qa(bad), (None, "bad_choices"))
+        bad = make_csqa_row(34)
+        bad["choices"]["label"] = bad["choices"]["label"][:4]
+        self.assertEqual(adapters.adapt_commonsense_qa(bad), (None, "bad_choice_lists"))
+        bad = make_csqa_row(35)
+        bad["choices"]["text"][0] = ""
+        self.assertEqual(adapters.adapt_commonsense_qa(bad), (None, "bad_choice_values"))
+        bad = make_csqa_row(38)
+        bad["answerKey"] = "Z"
+        self.assertEqual(adapters.adapt_commonsense_qa(bad), (None, "bad_answer_key"))
+        bad = make_csqa_row(39)
+        bad["id"] = ""
+        self.assertEqual(adapters.adapt_commonsense_qa(bad), (None, "missing_id"))
+        bad = make_csqa_row(40)
+        bad["id"] = True
+        self.assertEqual(adapters.adapt_commonsense_qa(bad), (None, "missing_id"))
+
+    def test_csqa_duplicate_options_follow_validator_contract(self):
+        row = make_csqa_row(41)
+        row["choices"]["label"][1] = row["choices"]["label"][0]
+        adapted, reason = adapters.adapt_commonsense_qa(row)
+        self.assertIsNone(reason)
+        valid, validation_reason = prod.strict_validate_row(adapted)
+        self.assertFalse(valid)
+        self.assertEqual(validation_reason, "duplicate_option_id")
+
+        row = make_csqa_row(42)
+        row["choices"]["text"][1] = row["choices"]["text"][0]
+        adapted, reason = adapters.adapt_commonsense_qa(row)
+        self.assertIsNone(reason)
+        self.assertEqual([o["description"] for o in adapted["options"]],
+                         row["choices"]["text"])
+        entry, reason = prod.validate_and_convert(adapted, 0)
+        self.assertIsNotNone(entry, reason)
+
+    def test_csqa_native_rows_plan_without_scaffold_collapse(self):
+        rows = []
+        for i in range(120):
+            adapted, reason = adapters.adapt_commonsense_qa(
+                make_csqa_row(1000 + i, label="ABCDE"[i % 5]))
+            self.assertIsNone(reason)
+            rows.append(adapted)
+        od_rows = [make_od_row(900 + k) for k in range(8)]
+        plan = prod.plan_training_set(rows, od_rows, source_sha256=SRC)
+        self.assertEqual(len(plan["members"]), 120)
+        self.assertEqual(plan["audit_report"]["blocking_match_rows"], 0)
+        self.assertFalse(plan["audit_report"]["component_cap_exceeded"])
+        self.assertEqual(plan["audit_report"]["biggest_component_rows"], 1)
+        self.assertTrue(all(value == 0 for value in plan["leaks"].values()))
 
     def test_banking77_routing_and_determinism(self):
         row = make_banking77_row(20, label=11)

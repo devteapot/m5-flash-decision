@@ -18,7 +18,7 @@ Design rules (fail-closed, aggregate-only downstream):
   2026-12-21): Civil Comments = 7 separate K=2 attribute tasks with
   annotator-fraction soft targets; GoEmotions = 28 separate K=2 label
   tasks; HellaSwag = K=4 choice; SIQA = K=3 choice; Arena-55K = K=2
-  preference choice with tie handling.
+  preference choice with tie handling; CommonsenseQA = native K=5 choice.
 
 No raw data is emitted by this module; it only transforms in memory.
 """
@@ -163,6 +163,21 @@ LICENSE_EVIDENCE = {
             "CC BY 4.0, 13,083 queries / 77 intents — verified'",
         ],
         "source_url": "https://huggingface.co/datasets/PolyAI/banking77",
+    },
+    "commonsense_qa": {
+        "claimed_license": "mit",
+        "spdx": "MIT",
+        "status": "verified-primary",
+        "revision": "94630fe30dad47192a8546eb75f094926d47e155",
+        "evidence": [
+            "huggingface.co/datasets/tau/commonsense_qa API cardData.license=[mit] "
+            "at revision 94630fe30dad47192a8546eb75f094926d47e155 "
+            "(accessed %s)" % ACCESSED_UTC,
+            "README.md at the pinned revision states 'The dataset is licensed "
+            "under the MIT License'; SHA-256 "
+            "172917e887dcc013fe0f0bd6aa8c810aea1e2be67d3bc7ff63e9b9d92075cc34",
+        ],
+        "source_url": "https://huggingface.co/datasets/tau/commonsense_qa",
     },
     "hellaswag": {
         "claimed_license": "mit",
@@ -499,6 +514,59 @@ def adapt_banking77(row):
     return adapted, None
 
 
+# ---------------------------------------------------------------------------
+# CommonsenseQA (native K=5 choice; deterministic verbatim field routing)
+# ---------------------------------------------------------------------------
+def adapt_commonsense_qa(row):
+    """Route one CommonsenseQA row without rewriting text or fabricating options.
+
+    state=question_concept, question=question, options=native choices.label/text,
+    target=answerKey, group_id=commonsenseqa:<source id>. Invalid rows are
+    skipped with a counted reason by the caller; identical input always produces
+    identical output. Option ID uniqueness is enforced by the downstream strict
+    validator; duplicate descriptions remain verbatim, preserving the
+    established validation funnel.
+    """
+    concept = row.get("question_concept")
+    question = row.get("question")
+    choices = row.get("choices")
+    answer = row.get("answerKey")
+    row_id = row.get("id")
+    if not isinstance(concept, str) or not concept:
+        return None, "missing_question_concept"
+    if not isinstance(question, str) or not question:
+        return None, "missing_question"
+    if not isinstance(choices, dict):
+        return None, "bad_choices"
+    labels = choices.get("label")
+    texts = choices.get("text")
+    if (not isinstance(labels, list) or not isinstance(texts, list)
+            or len(labels) != len(texts) or not 2 <= len(texts) <= 8):
+        return None, "bad_choice_lists"
+    if any(not isinstance(value, str) or not value
+           for value in labels + texts):
+        return None, "bad_choice_values"
+    if answer not in labels:
+        return None, "bad_answer_key"
+    if (not isinstance(row_id, (str, int)) or isinstance(row_id, bool)
+            or (isinstance(row_id, str) and not row_id)):
+        return None, "missing_id"
+    label = labels.index(answer)
+    adapted = _base_row(
+        state=concept,
+        state_is_json=False,
+        question=question,
+        options=[{"id": option_id, "description": description}
+                 for option_id, description in zip(labels, texts)],
+        targets=_one_hot(len(texts), label),
+        label=label,
+        group_id="commonsenseqa:%s" % row_id,
+        source="commonsense_qa",
+        target_origin="hard_label",
+    )
+    return adapted, None
+
+
 ADAPTERS = {
     "hellaswag": adapt_hellaswag,
     "siqa": adapt_siqa,
@@ -506,6 +574,7 @@ ADAPTERS = {
     "civil_comments": adapt_civil_comments,
     "goemotions": adapt_goemotions,
     "banking77": adapt_banking77,
+    "commonsense_qa": adapt_commonsense_qa,
 }
 
 # Mapping notes recorded in smoke manifests (aggregate documentation only).
@@ -542,6 +611,13 @@ MAPPING_NOTES = {
         "config gives HARD one-hot targets (soft per-rater targets need the "
         "raw config — flagged follow-up); group_id=goemotions:<id>. Same "
         "fixed-template structure as civil_comments primary."),
+    "commonsense_qa": (
+        "Native K=5 choice; state=question_concept and question=question "
+        "verbatim, options=native choices.label/text verbatim, one-hot target "
+        "on answerKey, group_id=commonsenseqa:<source id>. No option or "
+        "framing fabrication; deterministic for identical input. MIT license "
+        "evidence and raw-input SHA provenance are pinned in "
+        "commonsense_qa_probe.py."),
     "banking77": (
         "K=8 candidate-intent choice per landscape doc section 4D (77 "
         "intents exceed k_max=8): state=query text, question=fixed intent "
