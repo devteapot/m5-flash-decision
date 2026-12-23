@@ -21,7 +21,11 @@ ARTIFACT_ROOT = Path("/mnt/ssd/m5-datasets/pod-arch-l4-integration")
 ENVELOPE_PATH = REPO / "logs/lead-l4-envelope-20261223.json"
 ENVELOPE_SHA = "afbaf18a086cfd9f6da4b05126f8a734b3cc9473fd313c6770df1c446d70bb53"
 BASE_HEAD = "1d06297fceb0191fb2cbe6a3d41bae001a9efbe2"
-PRESERVED_INTEGRATION_HEAD = "0e3bda4e5011e9af7cf70ba278d476f7f4fff9a0"
+MODIFIED_FILE_PINS = {
+    "docs/legacy-policy.md": "6eb68f19f58de3ca3c4080712e0bff7f7e037c271106cd492e6d727b96694379",
+    "tools/legacy_scan.py": "76c5827fd8994fe2264bc413f48c91ddb2ff2f1fc7097cd56020a4ff01a34a7e",
+    "tools/test_legacy_scan.py": "ad22cfd6c18bf3fc150cc4f3d6b3ddc25bb45e37fc6b0edd9dd30c0e2d247efa",
+}
 BF16_SOURCE_HEAD = "7dad3004054d9de141b275416970ba6c341c403e"
 L4_SOURCE_HEAD = "3c4a8edc123cae96b3d28a23a3b0a0f60236e0c2"
 RAWLM_SOURCE_HEAD = "06b1d18e2573c8f6650c55da0d8b45ceaff8e3a1"
@@ -161,9 +165,11 @@ def validate_worktree():
         for relative in relatives:
             require(_blob("HEAD", relative) == _blob(commit, relative),
                     "PORTED_BLOB_MISMATCH", relative)
-    for relative in sorted(EXPECTED_MODIFIED):
-        require(_blob("HEAD", relative) == _blob(PRESERVED_INTEGRATION_HEAD, relative),
-                "PRESERVED_INTEGRATION_BLOB_MISMATCH", relative)
+    require(set(MODIFIED_FILE_PINS) == EXPECTED_MODIFIED,
+            "MODIFIED_PIN_SCOPE", "all three modified files require exact pins")
+    for relative, expected_sha in MODIFIED_FILE_PINS.items():
+        require(sha256_file(ROOT / relative) == expected_sha,
+                "MODIFIED_FILE_PIN", relative)
     for relative, expected_sha in SOURCE_PINS.items():
         require(sha256_file(ROOT / relative) == expected_sha,
                 "ENVELOPE_SOURCE_PIN", relative)

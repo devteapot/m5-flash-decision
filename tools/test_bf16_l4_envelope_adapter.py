@@ -203,6 +203,12 @@ class EnvelopeAdapterTests(unittest.TestCase):
         self.assertEqual(adapter.SUBMISSION_USD_CAP, 0.5)
         self.assertEqual(self.local.EXPECTED_ROOT, ROOT)
 
+    def test_modified_file_pin_scope_is_complete(self):
+        self.assertEqual(set(adapter.MODIFIED_FILE_PINS), adapter.EXPECTED_MODIFIED)
+        for relative, pin in adapter.MODIFIED_FILE_PINS.items():
+            with self.subTest(relative=relative):
+                self.assertRegex(pin, r"^[0-9a-f]{64}$")
+
     def test_valid_two_job_matrix(self):
         result = adapter.validate_matrix(self.matrix, self.worktree)
         self.assertEqual(result, {"jobs": 2, "projected_spend_usd": 1.0})

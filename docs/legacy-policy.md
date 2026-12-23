@@ -86,12 +86,20 @@ decision; until then, treat them as append-only evidence either way.
 - **Enforcement machinery is exempt** (it must quote legacy patterns to define
   the rules): `tools/legacy_scan.py`, `tools/test_legacy_scan.py`,
   `tools/test_active_path.py`, and this file (`docs/legacy-policy.md`).
+- **One rule-specific provenance literal is exempt:** for `legacy-model-ref`
+  only, the exact full line `    "tools/bf16_stage0/model_cpu_test.cpp",` in
+  `tools/bf16_l4_envelope_adapter.py` is allowed because that adapter names the
+  frozen fixture solely to verify its Git blob and never compiles or executes
+  it. This is not a file exemption: adjacent lines, different indentation or
+  content, the same literal in every other file, and every other scanner rule
+  remain active. `test_adapter_provenance_literal_exception_is_exact_and_narrow`
+  proves those boundaries in both walk and tracked-path use.
 
 ## 4. Scanner rules (`tools/legacy_scan.py`)
 
 | Rule | Fires on | Rationale |
 | --- | --- | --- |
-| `legacy-model-ref` | `model_cpu` anywhere in a scanned file | Reference to the removed gridworld CPU reference model; no CPU model exists for the current target |
+| `legacy-model-ref` | `model_cpu` anywhere in a scanned file, except the single exact adapter provenance line documented in section 3 | Reference to the removed gridworld CPU reference model; no CPU model exists for the current target |
 | `gridworld-v1-api` | `\b(eval_batch\|num_seqs\|seq_mask)\b` | Gridworld v1 Model/Dataset API in the active path; v2 is `train_batch(uint16 tokens, lens, ks, targets)` / `eval_probs` |
 | `dl-framework` | `import/from torch\|tensorflow\|keras\|jax\|flax\|haiku\|optax`, or `torch.`/`tensorflow.`/`jax.`; matches inside `http(s)://` or `www.` URL spans are ignored (citation links such as dataset-catalog URLs are not framework usage), while real references in prose/code still fire — including on the same line as a URL; scheme-less bare domains still fire | Active stack must stay plain CUDA/C++; PyTorch is not authorized in project source |
 | `cpu-fallback-build` | `CMakeLists.txt` builds `model_impl` from anything other than `src/model.cu` | No non-CUDA model may be built |

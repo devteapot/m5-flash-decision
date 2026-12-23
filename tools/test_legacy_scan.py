@@ -295,6 +295,33 @@ class LegacyScanFixtureTest(unittest.TestCase):
         proc = run_scan(self.root, "--all-files", "--json")
         self.assertEqual(proc.returncode, 0, proc.stdout)
 
+    def test_adapter_provenance_literal_exception_is_exact_and_narrow(self):
+        self.make_clean_tree()
+        adapter = "tools/bf16_l4_envelope_adapter.py"
+        allowed = '    "tools/bf16_stage0/model_cpu_test.cpp",\n'
+        write(self.root, adapter, allowed)
+        proc = run_scan(self.root, "--all-files", "--json")
+        self.assertEqual(proc.returncode, 0, proc.stdout)
+
+        other = "tools/other_adapter.py"
+        write(self.root, other, allowed)
+        proc = run_scan(self.root, "--all-files", "--json")
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        self.assertEqual({f["file"] for f in findings_of(proc)}, {other})
+        os.remove(self.root / other)
+
+        write(self.root, adapter, allowed + "model_cpu adjacent active line\n")
+        proc = run_scan(self.root, "--all-files", "--json")
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        hits = findings_of(proc)
+        self.assertEqual([(f["file"], f["line"]) for f in hits], [(adapter, 2)])
+
+        write(self.root, adapter, allowed.lstrip())
+        proc = run_scan(self.root, "--all-files", "--json")
+        self.assertEqual(proc.returncode, 1, proc.stdout)
+        hits = findings_of(proc)
+        self.assertEqual([(f["file"], f["line"]) for f in hits], [(adapter, 1)])
+
     def test_archive_is_skipped_but_active_copy_fires(self):
         self.make_clean_tree()
         legacy_text = "model_cpu.cpp eval_batch num_seqs seq_mask\n"

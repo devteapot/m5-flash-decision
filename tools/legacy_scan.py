@@ -42,7 +42,7 @@ import re
 import subprocess
 import sys
 
-VERSION = 4
+VERSION = 5
 
 # ---------------------------------------------------------------------------
 # Scope: what is scanned and what is allowlisted (docs/legacy-policy.md)
@@ -73,6 +73,17 @@ MACHINERY_EXACT = {
     "tools/test_legacy_scan.py",
     "tools/test_active_path.py",
     "docs/legacy-policy.md",
+}
+
+# Narrow provenance-literal exceptions, keyed by (rule, exact repo path). The
+# L4 adapter must name the frozen Stage-0 fixture to verify its Git blob, but
+# never compiles or executes it. Only the exact full line is exempt for that
+# one rule; adjacent lines, other indentation, other files, and all other
+# rules remain fully scanned (docs/legacy-policy.md sections 3 and 4).
+RULE_LITERAL_ALLOWLIST = {
+    ("legacy-model-ref", "tools/bf16_l4_envelope_adapter.py"): frozenset({
+        '    "tools/bf16_stage0/model_cpu_test.cpp",',
+    }),
 }
 
 # Old experiment worktrees and runtime state: never part of the main active
@@ -330,6 +341,11 @@ def _line_match(rx, line, ignore_urls=False):
     return None
 
 
+def _rule_literal_allowed(rule_id, rel, line):
+    """Whether this exact full line is a documented provenance exception."""
+    return line in RULE_LITERAL_ALLOWLIST.get((rule_id, rel), frozenset())
+
+
 # ---------------------------------------------------------------------------
 # File enumeration
 # ---------------------------------------------------------------------------
@@ -488,6 +504,8 @@ def scan(root, all_files=False, list_only=False):
                     })
                 continue
             for i, line in enumerate(lines, 1):
+                if _rule_literal_allowed(rule["id"], rel, line):
+                    continue
                 m = _line_match(rx, line, rule.get("ignore_urls"))
                 if m:
                     findings.append({
