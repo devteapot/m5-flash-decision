@@ -6,28 +6,8 @@
   },
   "adapted_sha256": "c7fe508c08962006e9e29f15b702979b07385f368af9a0739287ec172a39a95b",
   "aggregate_only": true,
-  "aggregate_output_audit": {
-    "artifacts": [
-      "manifest.json"
-    ],
-    "example_text_included": false,
-    "long_text_min_characters": 20,
-    "method": "Artifact text scanned against pinned raw JSONL lines, row/group IDs, dictionary keys and values, generated A1 option spans, and verbatim Unicode-isalpha token shingles; only aggregate match counts are emitted.",
-    "ok": true,
-    "raw_group_id_matches": 0,
-    "raw_item_id_matches": 0,
-    "raw_jsonl_row_matches": 0,
-    "raw_line_mode": "reserialized-legacy-rows",
-    "raw_long_text_matches": 0,
-    "raw_rows_included": false,
-    "rows_scanned": 2352,
-    "source_sha256_verified": false,
-    "verbatim_shingle_token_filter": "unicode-isalpha",
-    "verbatim_shingle_tokens": 12,
-    "verbatim_token_shingle_matches": 0
-  },
   "code_hashes": {
-    "commonsense_qa_probe.py": "fcb8346278c4e8a6a711f595684f9e21411b93facca21a637f7c6f31b44c8b1a",
+    "commonsense_qa_probe.py": "cc691f2be1919c20877751213f10019391474646b258d02bec868c81c96010cb",
     "external_source_adapters.py": "74e20b148c0fee0022e59b15e8643985ce20c51390ad3cff4ef0debbde82e67b"
   },
   "dataset": "tau/commonsense_qa",
@@ -59,7 +39,7 @@
   "pack_produced": false,
   "producer_plan_executed": false,
   "raw_input_sha256": "59fff658cd2f6a9332473c021b693827346f67036dadc2cdaaf1d2ad5751128b",
-  "raw_provenance_sha256": "3b511af67f42c585e0e98a89084f06a259b74f31c051178c7a43b8cbb536fae8",
+  "raw_provenance_sha256": "5b08a6b085c51cf03ec5972f1b46abe3b2ffad7ec5c51770b72a3db7c24e9122",
   "raw_rows_ids_text_emitted": false,
   "revision": "94630fe30dad47192a8546eb75f094926d47e155",
   "schema": "commonsense-qa-adaptation-v1",

@@ -1,27 +1,7 @@
 {
   "aggregate_only": true,
-  "aggregate_output_audit": {
-    "artifacts": [
-      "manifest.json"
-    ],
-    "example_text_included": false,
-    "long_text_min_characters": 20,
-    "method": "Artifact text scanned against pinned raw JSONL lines, row/group IDs, dictionary keys and values, generated A1 option spans, and verbatim Unicode-isalpha token shingles; only aggregate match counts are emitted.",
-    "ok": true,
-    "raw_group_id_matches": 0,
-    "raw_item_id_matches": 0,
-    "raw_jsonl_row_matches": 0,
-    "raw_line_mode": "reserialized-legacy-rows",
-    "raw_long_text_matches": 0,
-    "raw_rows_included": false,
-    "rows_scanned": 2352,
-    "source_sha256_verified": false,
-    "verbatim_shingle_token_filter": "unicode-isalpha",
-    "verbatim_shingle_tokens": 12,
-    "verbatim_token_shingle_matches": 0
-  },
   "code_hashes": {
-    "commonsense_qa_probe.py": "fcb8346278c4e8a6a711f595684f9e21411b93facca21a637f7c6f31b44c8b1a",
+    "commonsense_qa_probe.py": "cc691f2be1919c20877751213f10019391474646b258d02bec868c81c96010cb",
     "external_source_adapters.py": "74e20b148c0fee0022e59b15e8643985ce20c51390ad3cff4ef0debbde82e67b"
   },
   "config": "default",
@@ -46,16 +26,16 @@
   "readme_sha256": "172917e887dcc013fe0f0bd6aa8c810aea1e2be67d3bc7ff63e9b9d92075cc34",
   "readme_url": "https://huggingface.co/datasets/tau/commonsense_qa/raw/94630fe30dad47192a8546eb75f094926d47e155/README.md",
   "request_urls": [
-    "https://datasets-server.huggingface.co/rows?dataset=tau%2Fcommonsense_qa&config=default&split=train&offset=0&length=100",
-    "https://datasets-server.huggingface.co/rows?dataset=tau%2Fcommonsense_qa&config=default&split=train&offset=100&length=100",
-    "https://datasets-server.huggingface.co/rows?dataset=tau%2Fcommonsense_qa&config=default&split=train&offset=200&length=100",
-    "https://datasets-server.huggingface.co/rows?dataset=tau%2Fcommonsense_qa&config=default&split=train&offset=300&length=100",
-    "https://datasets-server.huggingface.co/rows?dataset=tau%2Fcommonsense_qa&config=default&split=train&offset=400&length=100",
-    "https://datasets-server.huggingface.co/rows?dataset=tau%2Fcommonsense_qa&config=default&split=train&offset=500&length=100",
-    "https://datasets-server.huggingface.co/rows?dataset=tau%2Fcommonsense_qa&config=default&split=train&offset=600&length=100",
-    "https://datasets-server.huggingface.co/rows?dataset=tau%2Fcommonsense_qa&config=default&split=train&offset=700&length=100",
-    "https://datasets-server.huggingface.co/rows?dataset=tau%2Fcommonsense_qa&config=default&split=train&offset=800&length=100",
-    "https://datasets-server.huggingface.co/rows?dataset=tau%2Fcommonsense_qa&config=default&split=train&offset=900&length=100"
+    "https://datasets-server.huggingface.co/rows?dataset=tau%2Fcommonsense_qa&config=default&split=train&revision=94630fe30dad47192a8546eb75f094926d47e155&offset=0&length=100",
+    "https://datasets-server.huggingface.co/rows?dataset=tau%2Fcommonsense_qa&config=default&split=train&revision=94630fe30dad47192a8546eb75f094926d47e155&offset=100&length=100",
+    "https://datasets-server.huggingface.co/rows?dataset=tau%2Fcommonsense_qa&config=default&split=train&revision=94630fe30dad47192a8546eb75f094926d47e155&offset=200&length=100",
+    "https://datasets-server.huggingface.co/rows?dataset=tau%2Fcommonsense_qa&config=default&split=train&revision=94630fe30dad47192a8546eb75f094926d47e155&offset=300&length=100",
+    "https://datasets-server.huggingface.co/rows?dataset=tau%2Fcommonsense_qa&config=default&split=train&revision=94630fe30dad47192a8546eb75f094926d47e155&offset=400&length=100",
+    "https://datasets-server.huggingface.co/rows?dataset=tau%2Fcommonsense_qa&config=default&split=train&revision=94630fe30dad47192a8546eb75f094926d47e155&offset=500&length=100",
+    "https://datasets-server.huggingface.co/rows?dataset=tau%2Fcommonsense_qa&config=default&split=train&revision=94630fe30dad47192a8546eb75f094926d47e155&offset=600&length=100",
+    "https://datasets-server.huggingface.co/rows?dataset=tau%2Fcommonsense_qa&config=default&split=train&revision=94630fe30dad47192a8546eb75f094926d47e155&offset=700&length=100",
+    "https://datasets-server.huggingface.co/rows?dataset=tau%2Fcommonsense_qa&config=default&split=train&revision=94630fe30dad47192a8546eb75f094926d47e155&offset=800&length=100",
+    "https://datasets-server.huggingface.co/rows?dataset=tau%2Fcommonsense_qa&config=default&split=train&revision=94630fe30dad47192a8546eb75f094926d47e155&offset=900&length=100"
   ],
   "revision": "94630fe30dad47192a8546eb75f094926d47e155",
   "row_count": 1000,

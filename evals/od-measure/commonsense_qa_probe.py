@@ -11,9 +11,15 @@ materialization is only for a reviewer's independent private rerun; it is
 written mode 0600 inside a mode 0700 git-ignored cache and is never tracked.
 
 Usage:
-  python3 commonsense_qa_probe.py fetch --cache-dir <ignored> --out <report.json>
+  python3 commonsense_qa_probe.py fetch --cache-dir <ignored> \
+    --od-jsonl <pinned-od.jsonl> --out <report.json>
   python3 commonsense_qa_probe.py adapt --cache-dir <ignored> \
-    --provenance <report.json> --out <report.json> [--materialize]
+    --od-jsonl <pinned-od.jsonl> --provenance <report.json> \
+    --out <report.json> [--materialize]
+
+The OD reference path is an explicit CLI parameter, never a machine-specific
+default. Each aggregate report has a detached <report-stem>.audit.json sidecar
+that audits the exact final report bytes; neither file contains raw rows/IDs/text.
 """
 
 from __future__ import annotations
@@ -23,12 +29,14 @@ import hashlib
 import importlib.util
 import json
 import os
+import subprocess
 import urllib.parse
 import urllib.request
 from collections import Counter
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent
+REPO_ROOT = HERE.parents[1]
 DATASET = "tau/commonsense_qa"
 REVISION = "94630fe30dad47192a8546eb75f094926d47e155"
 README_SHA256 = "172917e887dcc013fe0f0bd6aa8c810aea1e2be67d3bc7ff63e9b9d92075cc34"
@@ -50,6 +58,30 @@ def _load(name, path):
 adapters = _load("csqa_probe_adapters", HERE / "external_source_adapters.py")
 smoke = _load("csqa_probe_smoke", HERE / "external_source_smoke.py")
 prod = _load("csqa_probe_producer", HERE / "realnl_training_producer.py")
+OD_JSONL_SHA256 = prod.db.OD_JSONL_SHA256
+
+
+def require_git_ignored(cache_dir: Path) -> Path:
+    """Fail closed before any caller-supplied cache write.
+
+    Raw and adapted JSONL may only live below an ignored path inside this
+    worktree.  ``git check-ignore`` also works for a not-yet-created directory
+    when an existing ignore rule covers it.
+    """
+    path = Path(cache_dir).expanduser().resolve()
+    try:
+        relative = path.relative_to(REPO_ROOT)
+    except ValueError as exc:
+        raise ValueError(
+            "cache directory must be inside the repository and git-ignored: %s"
+            % path) from exc
+    result = subprocess.run(
+        ["git", "check-ignore", "--", str(relative)], cwd=str(REPO_ROOT),
+        capture_output=True, text=True)
+    if result.returncode != 0:
+        raise ValueError(
+            "cache directory is not git-ignored: %s" % path)
+    return path
 
 
 def _sha256(data: bytes) -> str:
@@ -106,6 +138,7 @@ def verify_raw_bytes(data: bytes, *, expected_sha: str, expected_rows: int):
 
 def download_raw(cache_dir: Path):
     """Fetch and verify the exact pinned sample; no adaptation or pack output."""
+    cache_dir = require_git_ignored(cache_dir)
     info = _get("%s/api/datasets/%s" % (HF_API, DATASET))
     if info.get("sha") != REVISION:
         raise ValueError("dataset revision mismatch: got %s, pinned %s"
@@ -121,7 +154,7 @@ def download_raw(cache_dir: Path):
     urls = []
     for offset in range(0, ROW_COUNT, PAGE_SIZE):
         params = {"dataset": DATASET, "config": "default", "split": "train",
-                  "offset": offset, "length": PAGE_SIZE}
+                  "revision": REVISION, "offset": offset, "length": PAGE_SIZE}
         payload = _get("%s/rows" % DS_SERVER, params=params)
         batch = [entry["row"] for entry in payload.get("rows", [])]
         urls.append("%s/rows?%s" % (DS_SERVER, urllib.parse.urlencode(params)))
@@ -292,36 +325,97 @@ def _write_new_or_identical(path: Path, data: bytes, *, mode: int) -> None:
     os.chmod(path, mode)
 
 
-def write_aggregate_report(report, out: Path) -> bytes:
-    od_rows, od_sha = prod._read_jsonl_single_buffer(prod.db.DEFAULT_OD_JSONL)
-    if od_sha != prod.db.OD_JSONL_SHA256:
-        raise ValueError("pinned OD reference SHA-256 mismatch")
-    initial = _report_bytes(report)
+def audit_sidecar_path(out: Path) -> Path:
+    out = Path(out)
+    if out.suffix == ".json":
+        return out.with_name(out.stem + ".audit.json")
+    return out.with_name(out.name + ".audit.json")
+
+
+def load_od_reference(path) -> tuple:
+    """Read the explicit, caller-supplied OD reference once and verify its pin."""
+    if not path:
+        raise ValueError("--od-jsonl is required; no machine-specific OD default")
+    od_path = Path(path).expanduser().resolve()
+    try:
+        od_rows, od_sha = prod._read_jsonl_single_buffer(od_path)
+    except OSError as exc:
+        raise ValueError("unable to read explicit OD reference: %s" % od_path) from exc
+    if od_sha != OD_JSONL_SHA256:
+        raise ValueError(
+            "pinned OD reference SHA-256 mismatch: got %s, pinned %s"
+            % (od_sha, OD_JSONL_SHA256))
+    return od_rows, od_path, od_sha
+
+
+def write_aggregate_report(report, out: Path, *, od_jsonl) -> bytes:
+    """Publish aggregate bytes only after auditing those exact final bytes.
+
+    The report cannot contain its own final-byte hash, so evidence is detached
+    in ``<report-stem>.audit.json``.  Both the report and sidecar are audited
+    under their real artifact names before either is written.
+    """
+    out = Path(out)
+    sidecar_path = audit_sidecar_path(out)
+    od_rows, od_path, od_sha = load_od_reference(od_jsonl)
+    data = _report_bytes(report)
     audit = prod.measure.aggregate_output_audit(
-        {"manifest.json": initial.decode("utf-8")}, rows=od_rows)
+        {out.name: data.decode("utf-8")}, rows=od_rows)
     if not audit["ok"]:
         raise RuntimeError("aggregate output audit failed; report not written")
-    report["aggregate_output_audit"] = audit
-    data = _report_bytes(report)
-    _write_new_or_identical(Path(out), data, mode=0o644)
+    audit_record = {
+        "schema": "commonsense-qa-final-byte-audit-v1",
+        "aggregate_only": True,
+        "raw_rows_ids_text_emitted": False,
+        "report_file": out.name,
+        "report_sha256": _sha256(data),
+        "report_bytes": len(data),
+        "audit": audit,
+        "od_reference": {
+            "path": str(od_path),
+            "sha256": od_sha,
+            "rows": len(od_rows),
+            "sha256_verified": True,
+        },
+    }
+    sidecar_data = _report_bytes(audit_record)
+    sidecar_audit = prod.measure.aggregate_output_audit(
+        {sidecar_path.name: sidecar_data.decode("utf-8")}, rows=od_rows)
+    if not sidecar_audit["ok"]:
+        raise RuntimeError("aggregate audit sidecar failed; report not written")
+    for path, payload in ((out, data), (sidecar_path, sidecar_data)):
+        if path.exists() and path.read_bytes() != payload:
+            raise ValueError("refusing to overwrite a different artifact: %s" % path)
+    _write_new_or_identical(out, data, mode=0o644)
+    _write_new_or_identical(sidecar_path, sidecar_data, mode=0o644)
     return data
+
+
+def _print_report_result(args, data, **extra) -> None:
+    sidecar = audit_sidecar_path(Path(args.out))
+    print(json.dumps({
+        "out": args.out,
+        "out_sha256": _sha256(data),
+        "audit_sidecar": str(sidecar),
+        "audit_sidecar_sha256": _file_sha256(sidecar),
+        "final_report_bytes_audited": True,
+        **extra,
+    }, indent=2, sort_keys=True))
 
 
 def cmd_fetch(args) -> int:
     raw_path, rows, metadata = download_raw(Path(args.cache_dir))
     report = build_provenance(rows, metadata)
-    data = write_aggregate_report(report, Path(args.out))
-    print(json.dumps({
-        "out": args.out, "out_sha256": _sha256(data), "raw_path": str(raw_path),
-        "raw_jsonl_sha256": RAW_JSONL_SHA256, "rows": len(rows),
-        "revision": REVISION, "readme_sha256": README_SHA256,
-        "pack_produced": False,
-    }, indent=2, sort_keys=True))
+    data = write_aggregate_report(report, Path(args.out), od_jsonl=args.od_jsonl)
+    _print_report_result(
+        args, data, raw_path=str(raw_path), raw_jsonl_sha256=RAW_JSONL_SHA256,
+        rows=len(rows), revision=REVISION, readme_sha256=README_SHA256,
+        pack_produced=False)
     return 0
 
 
 def cmd_adapt(args) -> int:
-    cache_dir = Path(args.cache_dir)
+    cache_dir = require_git_ignored(Path(args.cache_dir))
     provenance_path = Path(args.provenance)
     rows, provenance = load_verified_raw(cache_dir, provenance_path)
     report, adapted = build_adaptation_report(
@@ -329,7 +423,7 @@ def cmd_adapt(args) -> int:
     if report["adapted_sha256"] != EXPECTED_ADAPTED_SHA256:
         raise ValueError("adapted SHA-256 mismatch: got %s, expected %s"
                          % (report["adapted_sha256"], EXPECTED_ADAPTED_SHA256))
-    data = write_aggregate_report(report, Path(args.out))
+    data = write_aggregate_report(report, Path(args.out), od_jsonl=args.od_jsonl)
     materialized = None
     if args.materialize:
         materialized = cache_dir / "adapted.jsonl"
@@ -338,15 +432,13 @@ def cmd_adapt(args) -> int:
             raise RuntimeError("materialized adapted SHA-256 mismatch")
         _write_new_or_identical(materialized, adapted_bytes, mode=0o600)
         os.chmod(cache_dir, 0o700)
-    print(json.dumps({
-        "out": args.out, "out_sha256": _sha256(data),
-        "raw_input_sha256": report["raw_input_sha256"],
-        "adapted_sha256": report["adapted_sha256"],
-        "adapted_rows": report["adaptation"]["adapted_rows"],
-        "deterministic_repeat_identical": report["deterministic_repeat_identical"],
-        "materialized_private_jsonl": str(materialized) if materialized else None,
-        "producer_plan_executed": False, "pack_produced": False,
-    }, indent=2, sort_keys=True))
+    _print_report_result(
+        args, data, raw_input_sha256=report["raw_input_sha256"],
+        adapted_sha256=report["adapted_sha256"],
+        adapted_rows=report["adaptation"]["adapted_rows"],
+        deterministic_repeat_identical=report["deterministic_repeat_identical"],
+        materialized_private_jsonl=str(materialized) if materialized else None,
+        producer_plan_executed=False, pack_produced=False)
     return 0
 
 
@@ -355,10 +447,14 @@ def main(argv=None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     fetch = sub.add_parser("fetch", help="fetch and pin raw-input provenance only")
     fetch.add_argument("--cache-dir", required=True)
+    fetch.add_argument("--od-jsonl", required=True,
+                       help="explicit pinned OD reference JSONL; no default path")
     fetch.add_argument("--out", required=True)
     fetch.set_defaults(func=cmd_fetch)
     adapt = sub.add_parser("adapt", help="verify raw input and adapt deterministically")
     adapt.add_argument("--cache-dir", required=True)
+    adapt.add_argument("--od-jsonl", required=True,
+                       help="explicit pinned OD reference JSONL; no default path")
     adapt.add_argument("--provenance", required=True)
     adapt.add_argument("--out", required=True)
     adapt.add_argument("--materialize", action="store_true",

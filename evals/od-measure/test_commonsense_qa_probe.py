@@ -8,6 +8,7 @@ from pathlib import Path
 import shutil
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest import mock
 
 HERE = Path(__file__).resolve().parent
@@ -52,6 +53,7 @@ class CommonsenseQAProbeTest(unittest.TestCase):
         raw_pin = hashlib.sha256(data).hexdigest()
         readme = b"The dataset is licensed under the MIT License.\n"
         readme_pin = hashlib.sha256(readme).hexdigest()
+        row_params = []
 
         def fake_get(url, *, params=None, raw=False):
             if "/api/datasets/" in url:
@@ -59,10 +61,13 @@ class CommonsenseQAProbeTest(unittest.TestCase):
             if url.endswith("/README.md"):
                 return readme
             if url.endswith("/rows"):
+                row_params.append(dict(params))
                 return {"rows": [{"row": row} for row in rows]}
             raise AssertionError(url)
 
         with mock.patch.object(probe, "_get", side_effect=fake_get), \
+                mock.patch.object(probe, "require_git_ignored",
+                                  side_effect=lambda path: Path(path)), \
                 mock.patch.object(probe, "ROW_COUNT", 2), \
                 mock.patch.object(probe, "PAGE_SIZE", 2), \
                 mock.patch.object(probe, "RAW_JSONL_SHA256", raw_pin), \
@@ -72,9 +77,34 @@ class CommonsenseQAProbeTest(unittest.TestCase):
             self.assertEqual(raw_path.read_bytes(), data)
             self.assertEqual(os.stat(raw_path).st_mode & 0o777, 0o600)
             self.assertEqual(len(metadata["request_urls"]), 1)
+            self.assertEqual(row_params[0]["revision"], probe.REVISION)
+            self.assertIn("revision=" + probe.REVISION,
+                          metadata["request_urls"][0])
             raw_path.write_bytes(probe.canonical_jsonl([rows[0]]))
             with self.assertRaises(ValueError):
                 probe.download_raw(self.tmp)
+
+    def test_cache_ignore_is_enforced_before_any_write_or_fetch(self):
+        ignored = probe.REPO_ROOT / "evals/od-measure/.cache/csqa-probe-test"
+        self.assertEqual(probe.require_git_ignored(ignored), ignored.resolve())
+        not_ignored = probe.HERE / "csqa-probe-test-not-ignored"
+        with self.assertRaises(ValueError):
+            probe.require_git_ignored(not_ignored)
+        with self.assertRaises(ValueError):
+            probe.require_git_ignored(self.tmp)
+        with mock.patch.object(probe, "_get") as get:
+            with self.assertRaises(ValueError):
+                probe.download_raw(not_ignored)
+            get.assert_not_called()
+        args = SimpleNamespace(
+            cache_dir=str(not_ignored), od_jsonl="unused",
+            provenance=str(self.tmp / "provenance.json"),
+            out=str(self.tmp / "report.json"), materialize=True)
+        with mock.patch.object(probe, "load_verified_raw") as load:
+            with self.assertRaises(ValueError):
+                probe.cmd_adapt(args)
+            load.assert_not_called()
+        self.assertFalse((self.tmp / "report.json").exists())
 
     def test_adapt_rows_deterministic_and_skip_counts(self):
         good_a = fixtures.make_csqa_row(20)
@@ -137,6 +167,60 @@ class CommonsenseQAProbeTest(unittest.TestCase):
         self.assertEqual(os.stat(path).st_mode & 0o777, 0o600)
         with self.assertRaises(ValueError):
             probe._write_new_or_identical(path, b"different\n", mode=0o600)
+
+    def test_final_byte_sidecar_and_explicit_od_path(self):
+        od_rows = [fixtures.make_od_row(901), fixtures.make_od_row(902)]
+        od_path = self.tmp / "synthetic-od.jsonl"
+        od_path.write_bytes(probe.canonical_jsonl(od_rows))
+        od_sha = hashlib.sha256(od_path.read_bytes()).hexdigest()
+        out = self.tmp / "aggregate.json"
+        sidecar = self.tmp / "aggregate.audit.json"
+        report = {"schema": "synthetic-aggregate-v1", "aggregate_only": True,
+                  "row_count": 2}
+        with mock.patch.object(probe, "OD_JSONL_SHA256", od_sha):
+            data = probe.write_aggregate_report(report, out, od_jsonl=od_path)
+            self.assertEqual(out.read_bytes(), data)
+            self.assertEqual(sidecar, probe.audit_sidecar_path(out))
+            evidence = json.loads(sidecar.read_text(encoding="utf-8"))
+            self.assertEqual(evidence["report_file"], out.name)
+            self.assertEqual(evidence["report_sha256"],
+                             hashlib.sha256(data).hexdigest())
+            self.assertEqual(evidence["report_bytes"], len(data))
+            self.assertEqual(evidence["audit"]["artifacts"], [out.name])
+            self.assertTrue(evidence["audit"]["ok"])
+            self.assertEqual(evidence["od_reference"]["path"],
+                             str(od_path.resolve()))
+            self.assertEqual(evidence["od_reference"]["sha256"], od_sha)
+            self.assertEqual(evidence["od_reference"]["rows"], 2)
+            self.assertNotIn("aggregate_output_audit",
+                             json.loads(data.decode("utf-8")))
+            report_audit = probe.prod.measure.aggregate_output_audit(
+                {out.name: out.read_text(encoding="utf-8")}, rows=od_rows)
+            sidecar_audit = probe.prod.measure.aggregate_output_audit(
+                {sidecar.name: sidecar.read_text(encoding="utf-8")}, rows=od_rows)
+            self.assertEqual(report_audit, evidence["audit"])
+            self.assertTrue(sidecar_audit["ok"])
+            self.assertEqual(sidecar_audit["artifacts"], [sidecar.name])
+            with self.assertRaises(ValueError):
+                probe.load_od_reference(None)
+            with self.assertRaises(ValueError):
+                probe.load_od_reference(self.tmp / "missing.jsonl")
+
+    def test_final_byte_audit_failure_writes_neither_artifact(self):
+        od_rows = [fixtures.make_od_row(911)]
+        od_path = self.tmp / "synthetic-od.jsonl"
+        od_path.write_bytes(probe.canonical_jsonl(od_rows))
+        od_sha = hashlib.sha256(od_path.read_bytes()).hexdigest()
+        out = self.tmp / "leaking.json"
+        sidecar = self.tmp / "leaking.audit.json"
+        report = {"schema": "synthetic-aggregate-v1", "leak": od_rows[0]["id"]}
+        with mock.patch.object(probe, "OD_JSONL_SHA256", od_sha):
+            with self.assertRaises(RuntimeError):
+                probe.write_aggregate_report(report, out, od_jsonl=od_path)
+        self.assertFalse(out.exists())
+        self.assertFalse(sidecar.exists())
+        source = (probe.HERE / "commonsense_qa_probe.py").read_text(encoding="utf-8")
+        self.assertNotIn("DEFAULT_OD_JSONL", source)
 
     def test_exact_review_pins(self):
         self.assertEqual(probe.REVISION,

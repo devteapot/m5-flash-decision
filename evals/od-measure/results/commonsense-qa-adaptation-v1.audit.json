@@ -1,0 +1,34 @@
+{
+  "aggregate_only": true,
+  "audit": {
+    "artifacts": [
+      "commonsense-qa-adaptation-v1.json"
+    ],
+    "example_text_included": false,
+    "long_text_min_characters": 20,
+    "method": "Artifact text scanned against pinned raw JSONL lines, row/group IDs, dictionary keys and values, generated A1 option spans, and verbatim Unicode-isalpha token shingles; only aggregate match counts are emitted.",
+    "ok": true,
+    "raw_group_id_matches": 0,
+    "raw_item_id_matches": 0,
+    "raw_jsonl_row_matches": 0,
+    "raw_line_mode": "reserialized-legacy-rows",
+    "raw_long_text_matches": 0,
+    "raw_rows_included": false,
+    "rows_scanned": 2352,
+    "source_sha256_verified": false,
+    "verbatim_shingle_token_filter": "unicode-isalpha",
+    "verbatim_shingle_tokens": 12,
+    "verbatim_token_shingle_matches": 0
+  },
+  "od_reference": {
+    "path": "/home/carlid/dev/m5-flash-decision/evals/phase0/.cache/ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/opendecisions.jsonl",
+    "rows": 2352,
+    "sha256": "78614972006c5e5efbbfc121ce31e15cf576ef6c0cdf24a229b33d34d2bfcda6",
+    "sha256_verified": true
+  },
+  "raw_rows_ids_text_emitted": false,
+  "report_bytes": 2128,
+  "report_file": "commonsense-qa-adaptation-v1.json",
+  "report_sha256": "bccb1070cc5250cef7fefb03d911b47ca0e1e5c9c504f2b38c851ed6481cc621",
+  "schema": "commonsense-qa-final-byte-audit-v1"
+}
