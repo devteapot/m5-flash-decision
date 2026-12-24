@@ -1010,7 +1010,7 @@ int main(int argc, char** argv) {
             try {
                 const PeriodicSaveRecord record = save_periodic_checkpoint(
                     args, step_idx, [&](const std::string& path) { model->save(path); },
-                    checkpoint_context_from_config(cfg, model->num_params));
+                    ckpt_context);
                 std::printf("periodic_checkpoint step=%d path=%s bytes=%zu sha256=%s\n",
                             record.step, record.path.c_str(), record.bytes,
                             record.sha256.c_str());

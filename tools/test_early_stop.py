@@ -159,9 +159,9 @@ class HostEarlyStopTest(unittest.TestCase):
         cls.driver = cls.root / "host"
         driver_source = periodic.HOST_DRIVER.replace(
             "        (void)option_roles_detail::decode_checkpoint(\n"
-            "            bytes, checkpoint_context_from_config(config, num_params));",
+            "            bytes, param_init::checkpoint_context_from_layout(config, param_init::compute_layout(config)));",
             "        const auto payload = option_roles_detail::decode_checkpoint(\n"
-            "            bytes, checkpoint_context_from_config(config, num_params));\n"
+            "            bytes, param_init::checkpoint_context_from_layout(config, param_init::compute_layout(config)));\n"
             "        float restored = 0.0f;\n"
             "        std::memcpy(&restored, payload.data, sizeof(restored));\n"
             "        train_digest = static_cast<uint64_t>(restored);")

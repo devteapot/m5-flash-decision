@@ -423,7 +423,7 @@ public:
         const size_t payload_bytes = option_roles_detail::checked_checkpoint_payload_size(
             num_params);
         const auto bytes = option_roles_detail::encode_checkpoint(
-            checkpoint_context_from_config(config, num_params), params.data(), payload_bytes);
+            param_init::checkpoint_context_from_layout(config, param_init::compute_layout(config)), params.data(), payload_bytes);
         if (path.find("/step") != std::string::npos &&
             std::getenv("PERIODIC_TEST_SHORT_WRITE")) {
             FILE* file = std::fopen(path.c_str(), "wb");
@@ -442,7 +442,7 @@ public:
     void load(const std::string& path) override {
         const auto bytes = read_bytes(path);
         (void)option_roles_detail::decode_checkpoint(
-            bytes, checkpoint_context_from_config(config, num_params));
+            bytes, param_init::checkpoint_context_from_layout(config, param_init::compute_layout(config)));
     }
     std::string device_name() const override { return "host-fake"; }
     float peak_memory_mb() const override { return 0.0f; }
