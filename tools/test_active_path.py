@@ -309,6 +309,131 @@ int main() {
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertIn("PARSE_CONTRACT_OK", run.stdout)
 
+    @unittest.skipUnless(shutil.which("g++"), "g++ not available")
+    def test_train_schedule_and_model_selection_contract(self):
+        harness = r'''
+#include <cmath>
+#include <cstdio>
+#include <cstring>
+#include <string>
+#include <vector>
+#define main train_driver_main
+#include "src/train.cpp"
+#undef main
+Model* create_model() { return nullptr; }
+
+static int failures = 0;
+static void check(bool condition, const char* message) {
+    if (!condition) {
+        std::printf("FAIL: %s\n", message);
+        failures++;
+    }
+}
+static bool same_float(float a, float b) {
+    return std::memcmp(&a, &b, sizeof(float)) == 0;
+}
+static TrainArgs parse(std::vector<std::string> args) {
+    std::vector<char*> argv;
+    for (auto& s : args) argv.push_back(const_cast<char*>(s.c_str()));
+    TrainArgs parsed;
+    parse_args((int)argv.size(), argv.data(), parsed);
+    return parsed;
+}
+static void expect_throw(const char* name, std::vector<std::string> args) {
+    try {
+        (void)parse(args);
+        std::printf("FAIL: %s did not throw\n", name);
+        failures++;
+    } catch (const std::exception& e) {
+        std::printf("ok: %s rejected: %s\n", name, e.what());
+    }
+}
+int main() {
+    const float initial = 0.0003f, final = 0.00003f;
+    TrainArgs defaults;
+    ModelConfig model_defaults;
+    check(defaults.lr_final == -1.0f && defaults.muon_lr_final == -1.0f &&
+          defaults.lr_warmup == 0 && defaults.val_every_steps == 0 &&
+          defaults.best_output_path.empty(), "schedule/model-selection defaults must be off");
+    check(model_defaults.muon_lr == 0.00125f, "incumbent Muon default changed");
+    check(same_float(scheduled_lr(initial, -1.0f, 123, 1000, 0), initial),
+          "default-off schedule is not bit-identical");
+    check(same_float(scheduled_lr(initial, final, 0, 101, 0), initial),
+          "cosine does not start at initial LR");
+    check(same_float(scheduled_lr(initial, final, 100, 101, 0), final),
+          "cosine does not end at exact final LR");
+    check(std::fabs(scheduled_lr(initial, final, 50, 101, 0) - 0.000165f) < 1e-9f,
+          "cosine midpoint is incorrect");
+    check(std::fabs(scheduled_lr(initial, final, 0, 101, 10) - 0.00003f) < 1e-9f,
+          "warmup first step is incorrect");
+    check(same_float(scheduled_lr(initial, final, 9, 101, 10), initial),
+          "warmup does not reach initial LR");
+    check(same_float(scheduled_lr(initial, final, 10, 101, 10), initial),
+          "decay does not start at initial LR after warmup");
+    check(std::fabs(scheduled_lr(initial, final, 55, 101, 10) - 0.000165f) < 1e-9f,
+          "post-warmup cosine midpoint is incorrect");
+    check(same_float(scheduled_lr(initial, final, 100, 101, 10), final),
+          "warmup schedule does not end at exact final LR");
+    check(same_float(scheduled_lr(initial, -1.0f, 55, 101, 10), initial),
+          "warmup-only schedule must preserve post-warmup LR");
+
+    ModelConfig left, right;
+    left.vocab_size = right.vocab_size = 128;
+    left.option_roles.role_image_sha256 = right.option_roles.role_image_sha256 =
+        std::string(64, 'a');
+    left.vocab_sha256 = right.vocab_sha256 = std::string(64, 'b');
+    left.muon_lr = 0.00125f;
+    right.muon_lr = 0.000125f;
+    check(option_roles_detail::checkpoint_identity_sha256(
+              checkpoint_context_from_config(left, 123)) ==
+          option_roles_detail::checkpoint_identity_sha256(
+              checkpoint_context_from_config(right, 123)),
+          "runtime Muon LR leaked into checkpoint identity");
+
+    TrainArgs parsed = parse({"train", "--time-budget", "60", "--max-steps", "101",
+        "--lr-final", "0.00003", "--muon-lr", "0.00125",
+        "--muon-lr-final", "0.000125", "--lr-warmup", "10",
+        "--val-every", "10", "--val-batches", "2",
+        "--best-output", "best.bin"});
+    check(parsed.lr_final == final && parsed.muon_lr_final == 0.000125f &&
+          parsed.lr_warmup == 10 && parsed.val_every_steps == 10 &&
+          parsed.val_batches == 2 && parsed.best_output_path == "best.bin",
+          "schedule/model-selection arguments were not stored");
+    expect_throw("schedule without max-steps",
+                 {"train", "--time-budget", "60", "--lr-final", "0.00003"});
+    expect_throw("warmup beyond run",
+                 {"train", "--time-budget", "60", "--max-steps", "10",
+                  "--lr-warmup", "10"});
+    expect_throw("final LR above initial",
+                 {"train", "--time-budget", "60", "--max-steps", "10",
+                  "--lr-final", "0.001"});
+    expect_throw("best output without periodic validation",
+                 {"train", "--time-budget", "60", "--max-steps", "10",
+                  "--best-output", "best.bin"});
+    expect_throw("periodic validation beyond run",
+                 {"train", "--time-budget", "60", "--max-steps", "10",
+                  "--val-every", "11", "--best-output", "best.bin"});
+    expect_throw("negative periodic batches",
+                 {"train", "--time-budget", "60", "--val-batches", "-1"});
+    expect_throw("zero initial LR",
+                 {"train", "--time-budget", "60", "--lr", "0"});
+    if (failures == 0) std::printf("TRAIN_SCHEDULE_CONTRACT_OK\n");
+    return failures ? 1 : 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as td:
+            cpp = Path(td) / "schedule_harness.cpp"
+            cpp.write_text(harness)
+            exe = Path(td) / "schedule_harness"
+            comp = subprocess.run(
+                ["g++", "-std=c++17", "-I", str(REPO), "-o", str(exe), str(cpp)],
+                capture_output=True, text=True, timeout=300)
+            self.assertEqual(comp.returncode, 0, comp.stderr)
+            run = subprocess.run([str(exe)], capture_output=True, text=True,
+                                 timeout=60)
+            self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
+            self.assertIn("TRAIN_SCHEDULE_CONTRACT_OK", run.stdout)
+
     # --- IC-17 Stage protocol integration (CPU-only characterization) --------
     @unittest.skipUnless(shutil.which("g++"), "g++ not available")
     def test_compute_dtype_train_parse_behavioral(self):

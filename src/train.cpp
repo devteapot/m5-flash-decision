@@ -17,6 +17,10 @@
 //     the flag was supplied and rejects missing or nonpositive values with a
 //     clear error. All runners pass it explicitly, so canonical runs are
 //     unchanged.
+//   - optional cosine LR decay/warmup (--lr-final, --muon-lr-final,
+//     --lr-warmup) and periodic validation/model selection (--val-every,
+//     --val-batches, --best-output). Every option is default-off; incumbent
+//     runs keep their original LR, loop, metrics, and checkpoint bytes.
 //
 // REQUIRES the Jev-style model interface (MODEL_INTERFACE_JEV_V2).
 // The exact minimal model.h / model.cu changes are specified in
@@ -30,6 +34,8 @@
 #include <vector>
 #include <algorithm>
 #include <numeric>
+#include <cmath>
+#include <limits>
 
 #ifndef MODEL_INTERFACE_JEV_V2
 #error "src/train.cpp requires the Jev-style model interface (MODEL_INTERFACE_JEV_V2). See docs/interface-changes.md for the required minimal model.h/model.cu changes."
@@ -51,8 +57,15 @@ struct TrainArgs {
     int seq_len = 0;  // 0 = use MAX_SEQ_LEN from meta.json
     bool strict_seq_len = false;  // opt-in: reject any runtime row truncation
     float lr = 3e-4f;
+    float lr_final = -1.0f;  // <0 = fixed AdamW LR (incumbent default)
+    float muon_lr = 0.00125f;
+    float muon_lr_final = -1.0f;  // <0 = fixed Muon LR (incumbent default)
+    int lr_warmup = 0;  // steps; schedule flags require --max-steps > 0
     int eval_every_steps = 50;
     int eval_batches = 0;  // 0 = full val split (deterministic order)
+    int val_every_steps = 0;  // 0 = no periodic validation (incumbent default)
+    int val_batches = 0;  // periodic-val cap; independent of final eval_batches
+    std::string best_output_path;  // empty = no best-checkpoint selection
     int d_model = 128;
     int n_heads = 4;
     int n_layers = 4;
@@ -97,8 +110,15 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         else if (a == "--seq-len") args.seq_len = std::stoi(next());
         else if (a == "--strict-seq-len") args.strict_seq_len = true;
         else if (a == "--lr") args.lr = std::stof(next());
+        else if (a == "--lr-final") args.lr_final = std::stof(next());
+        else if (a == "--muon-lr") args.muon_lr = std::stof(next());
+        else if (a == "--muon-lr-final") args.muon_lr_final = std::stof(next());
+        else if (a == "--lr-warmup") args.lr_warmup = std::stoi(next());
         else if (a == "--eval-every") args.eval_every_steps = std::stoi(next());
         else if (a == "--eval-batches") args.eval_batches = std::stoi(next());
+        else if (a == "--val-every") args.val_every_steps = std::stoi(next());
+        else if (a == "--val-batches") args.val_batches = std::stoi(next());
+        else if (a == "--best-output") args.best_output_path = next();
         else if (a == "--d-model") args.d_model = std::stoi(next());
         else if (a == "--n-heads") args.n_heads = std::stoi(next());
         else if (a == "--n-layers") args.n_layers = std::stoi(next());
@@ -128,6 +148,59 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
     if (args.seq_len < 0) throw std::runtime_error("--seq-len must be >= 0");
     if (args.brier_aux < 0.0f) throw std::runtime_error("--brier-aux must be >= 0");
     if (args.max_steps < 0) throw std::runtime_error("--max-steps must be >= 0");
+    if (!std::isfinite(args.lr) || args.lr <= 0.0f)
+        throw std::runtime_error("--lr must be finite and > 0");
+    if (!std::isfinite(args.muon_lr) || args.muon_lr <= 0.0f)
+        throw std::runtime_error("--muon-lr must be finite and > 0");
+    if (args.lr_final < -1.0f || !std::isfinite(args.lr_final))
+        throw std::runtime_error("--lr-final must be -1 (off) or finite and >= 0");
+    if (args.muon_lr_final < -1.0f || !std::isfinite(args.muon_lr_final))
+        throw std::runtime_error("--muon-lr-final must be -1 (off) or finite and >= 0");
+    if (args.lr_final >= 0.0f && args.lr_final > args.lr)
+        throw std::runtime_error("--lr-final must be <= --lr");
+    if (args.muon_lr_final >= 0.0f && args.muon_lr_final > args.muon_lr)
+        throw std::runtime_error("--muon-lr-final must be <= --muon-lr");
+    if (args.lr_warmup < 0) throw std::runtime_error("--lr-warmup must be >= 0");
+    const bool schedule = args.lr_warmup > 0 || args.lr_final >= 0.0f ||
+                          args.muon_lr_final >= 0.0f;
+    if (schedule && args.max_steps <= 0)
+        throw std::runtime_error("LR schedules require --max-steps > 0");
+    if (schedule && args.lr_warmup >= args.max_steps)
+        throw std::runtime_error("--lr-warmup must be < --max-steps");
+    if (args.eval_every_steps < 0 || args.eval_batches < 0)
+        throw std::runtime_error("--eval-every/--eval-batches must be >= 0");
+    if (args.val_every_steps < 0 || args.val_batches < 0)
+        throw std::runtime_error("--val-every/--val-batches must be >= 0");
+    if (!args.best_output_path.empty() && args.val_every_steps <= 0)
+        throw std::runtime_error("--best-output requires --val-every > 0");
+    if (!args.best_output_path.empty() && args.max_steps > 0 &&
+        args.val_every_steps > args.max_steps)
+        throw std::runtime_error("--best-output requires --val-every <= --max-steps");
+}
+
+// Cosine decay with optional linear warmup. The early return is intentional:
+// with every schedule flag off, the incumbent LR float is returned bit-for-bit.
+// Step indices are zero-based; the final step reaches lr_final exactly when
+// one is supplied. With no final value, the post-warmup multiplier stays 1.
+float scheduled_lr(float initial, float final, int step, int max_steps,
+                   int warmup) {
+    if (final < 0.0f && warmup <= 0) return initial;
+    if (step == 0 && warmup == 0) return initial;
+    if (final >= 0.0f && step == max_steps - 1) return final;
+    if (step < warmup) {
+        const double factor = static_cast<double>(step + 1) / warmup;
+        return static_cast<float>(initial * factor);
+    }
+    const int decay_steps = max_steps - warmup;
+    const int decay_index = step - warmup;
+    const double progress = decay_steps <= 1 ? 1.0
+        : static_cast<double>(decay_index) / (decay_steps - 1);
+    const double final_ratio = final >= 0.0f
+        ? static_cast<double>(final) / initial : 1.0;
+    constexpr double kPi = 3.14159265358979323846;
+    const double envelope = 0.5 * (1.0 + std::cos(kPi * progress));
+    const double factor = final_ratio + (1.0 - final_ratio) * envelope;
+    return static_cast<float>(initial * factor);
 }
 
 // ---------------------------------------------------------------------------
@@ -485,6 +558,7 @@ int main(int argc, char** argv) {
     cfg.n_layers = args.n_layers;
     cfg.d_ff = args.d_ff;
     cfg.brier_aux = args.brier_aux;
+    cfg.muon_lr = args.muon_lr;
     cfg.compute_dtype = args.compute_dtype;
     cfg.a1_pool = args.a1_pool ? 1 : 0;
 
@@ -527,8 +601,18 @@ int main(int argc, char** argv) {
     Timer train_timer;
     int step_idx = 0;
     long total_examples = 0;
+    double best_val_nll = std::numeric_limits<double>::infinity();
+    int best_step = 0;
+    const bool lr_schedule = args.lr_warmup > 0 || args.lr_final >= 0.0f ||
+                             args.muon_lr_final >= 0.0f;
 
     std::printf("training for %.0f seconds...\n", args.time_budget_sec);
+    if (lr_schedule) {
+        std::printf("lr_schedule: lr=%.9g lr_final=%.9g muon_lr=%.9g "
+                    "muon_lr_final=%.9g warmup=%d max_steps=%d\n",
+                    args.lr, args.lr_final, args.muon_lr, args.muon_lr_final,
+                    args.lr_warmup, args.max_steps);
+    }
 
     // Time budget always applies; --max-steps > 0 additionally caps the step
     // count so same-seed runs are bit-reproducible (spec section 4 requires
@@ -543,23 +627,79 @@ int main(int argc, char** argv) {
                          b, k_max);
         }
 
+        float step_lr = args.lr;
+        float step_muon_lr = args.muon_lr;
+        if (lr_schedule) {
+            step_lr = scheduled_lr(args.lr, args.lr_final, step_idx,
+                                   args.max_steps, args.lr_warmup);
+            step_muon_lr = scheduled_lr(args.muon_lr, args.muon_lr_final, step_idx,
+                                        args.max_steps, args.lr_warmup);
+        }
+        model->config.muon_lr = step_muon_lr;
         model->zero_grad();
         BatchResult r = model->train_batch(batch_tokens.data(), batch_lens.data(),
                                            batch_ks.data(), batch_targets.data(),
                                            B, T);
-        model->step(args.lr);
+        model->step(step_lr);
 
         total_examples += r.num_examples > 0 ? r.num_examples : B;
         step_idx++;
 
         if (args.eval_every_steps > 0 && step_idx % args.eval_every_steps == 0) {
+            if (lr_schedule) {
+                std::printf("lr_step %d: lr=%.9g muon_lr=%.9g\n",
+                            step_idx, step_lr, step_muon_lr);
+            }
             std::printf("step %d (%.1fs): train_nll=%.4f train_brier=%.4f\n",
                         step_idx, train_timer.elapsed(), r.nll, r.brier);
+            std::fflush(stdout);
+        }
+
+        if (args.val_every_steps > 0 && step_idx % args.val_every_steps == 0) {
+            MetricsAccum periodic = evaluate(model, val_data, B, T, k_max, pad_id,
+                                             args.val_batches);
+            const double count = periodic.count > 0 ? periodic.count : 1.0;
+            const double periodic_nll = periodic.nll / count;
+            const double periodic_acc = periodic.correct / count;
+            std::printf("val_step %d (%.1fs): val_nll=%.6f val_acc=%.6f "
+                        "val_examples=%ld\n", step_idx, train_timer.elapsed(),
+                        periodic_nll, periodic_acc, periodic.count);
+            if (!args.best_output_path.empty() && periodic_nll < best_val_nll) {
+                try {
+                    model->save(args.best_output_path);
+                } catch (const std::exception& e) {
+                    std::fprintf(stderr, "best checkpoint save error: %s\n", e.what());
+                    delete model;
+                    return 1;
+                }
+                best_val_nll = periodic_nll;
+                best_step = step_idx;
+                std::printf("best_checkpoint step=%d val_nll=%.6f path=%s\n",
+                            best_step, best_val_nll, args.best_output_path.c_str());
+            }
             std::fflush(stdout);
         }
     }
 
     double training_seconds = train_timer.elapsed();
+
+    // Restore the selected parameters before any final metric or checkpoint.
+    if (!args.best_output_path.empty()) {
+        if (best_step <= 0) {
+            std::fprintf(stderr, "best checkpoint error: no periodic validation ran\n");
+            delete model;
+            return 1;
+        }
+        try {
+            model->load(args.best_output_path);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "best checkpoint load error: %s\n", e.what());
+            delete model;
+            return 1;
+        }
+        std::printf("loaded_best_checkpoint step=%d val_nll=%.6f path=%s\n",
+                    best_step, best_val_nll, args.best_output_path.c_str());
+    }
 
     // --- Final evaluation (deterministic, fixed val order) ---
     int val_examples = val_data.num_examples;
@@ -637,6 +777,10 @@ int main(int argc, char** argv) {
     std::printf("total_seconds:    %.1f\n", total_seconds);
     std::printf("peak_vram_mb:     %.1f\n", peak_mb);
     std::printf("num_steps:        %d\n", step_idx);
+    if (!args.best_output_path.empty()) {
+        std::printf("best_step:        %d\n", best_step);
+        std::printf("best_val_nll:     %.6f\n", best_val_nll);
+    }
     std::printf("num_params_M:     %.2f\n", model->num_params / 1e6);
     std::printf("val_examples:     %ld\n", val.count);
     std::printf("train_examples:   %ld\n", total_examples);
