@@ -143,6 +143,7 @@ def driver_argv(binary: Path, arm: dict, output: Path, report: Path,
                 overrides: dict[str, str] | None = None) -> list[str]:
     values = {
         "--source-checkpoint": str(arm["source"]),
+        "--source-evidence": str(arm["evidence"]),
         "--source-meta": str(SOURCE_META),
         "--source-vocab": str(SOURCE_VOCAB),
         "--target-data-dir": str(TARGET),
@@ -381,6 +382,7 @@ def main() -> int:
             {"--expected-target-layout-sha256": "0" * 64},
             {"--expected-target-identity-sha256": "0" * 64},
             {"--source-checkpoint": str(ARMS[1]["source"])},
+            {"--source-evidence": str(ARMS[1]["evidence"])},
         ]
         treatment = ARMS[0]
         for index, overrides in enumerate(negative_overrides):

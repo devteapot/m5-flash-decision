@@ -24,6 +24,7 @@ void write_new_secure(const std::string& path, const std::vector<uint8_t>& bytes
         throw std::runtime_error("output parent is not mode 0700");
     const int fd = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0600);
     if (fd < 0) throw std::runtime_error("output already exists or cannot be created");
+    bool fd_open = true;
     size_t offset = 0;
     try {
         while (offset < bytes.size()) {
@@ -32,15 +33,18 @@ void write_new_secure(const std::string& path, const std::vector<uint8_t>& bytes
             else if (count < 0 && errno == EINTR) continue;
             else throw std::runtime_error("short output write");
         }
-        if (close(fd) != 0) throw std::runtime_error("output close failed");
+        const int close_result = close(fd);
+        fd_open = false;
+        if (close_result != 0) throw std::runtime_error("output close failed");
+        struct stat info {};
+        if (lstat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode) ||
+            (info.st_mode & 0777) != 0600 || static_cast<size_t>(info.st_size) != bytes.size())
+            throw std::runtime_error("output mode/size mismatch");
     } catch (...) {
-        close(fd);
+        if (fd_open) close(fd);
+        unlink(path.c_str());
         throw;
     }
-    struct stat info {};
-    if (lstat(path.c_str(), &info) != 0 || !S_ISREG(info.st_mode) ||
-        (info.st_mode & 0777) != 0600 || static_cast<size_t>(info.st_size) != bytes.size())
-        throw std::runtime_error("output mode/size mismatch");
 }
 
 }  // namespace
@@ -60,7 +64,7 @@ int main(int argc, char** argv) {
         cfg.native_bwd_splitk = 0;
         cfg.n_layers = std::stoi(argv[4]);
         cfg.d_ff = std::stoi(argv[5]);
-        cfg.compute_dtype = ComputeDtype::BF16;
+        cfg.compute_dtype = ComputeDtype::FP32;
         cfg.a1_pool = 1;
         const auto layout = param_init::compute_layout(cfg);
         std::vector<float> values;

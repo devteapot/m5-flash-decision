@@ -28,7 +28,7 @@ Summary summarize(const MetaInfo& meta, int d_model, int n_heads, int n_layers, 
     cfg.native_bwd_splitk = 0;
     cfg.n_layers = n_layers;
     cfg.d_ff = d_ff;
-    cfg.compute_dtype = ComputeDtype::BF16;
+    cfg.compute_dtype = ComputeDtype::FP32;
     cfg.a1_pool = 1;
     const auto layout = param_init::compute_layout(cfg);
     const auto v1 = checkpoint_context_from_config(cfg, layout.num_params);

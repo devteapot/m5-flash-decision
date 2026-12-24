@@ -51,13 +51,24 @@ void require_private_parent(const std::string& path) {
     if ((st.st_mode & 0777) != 0700) fail("parent mode is not 0700: " + parent);
 }
 
+void require_evidence_parent(const std::string& path) {
+    const std::string parent = parent_path(path);
+    if (parent != "/home/carlid/dev/m5-rig/logs")
+        fail("evidence parent must be the shared m5-rig logs directory: " + parent);
+    struct stat st {};
+    if (::lstat(parent.c_str(), &st) != 0) fail("cannot lstat evidence parent " + parent);
+    if (!S_ISDIR(st.st_mode) || S_ISLNK(st.st_mode)) fail("evidence parent is not a real directory: " + parent);
+    if ((st.st_mode & 0777) != 0755) fail("evidence parent mode is not 0755: " + parent);
+}
+
 struct InputBytes {
     std::vector<uint8_t> bytes;
 };
 
-InputBytes read_secure(const std::string& path, size_t max_bytes) {
+InputBytes read_secure(const std::string& path, size_t max_bytes, bool shared_evidence = false) {
     require_absolute_file_path(path, "input");
-    require_private_parent(path);
+    if (shared_evidence) require_evidence_parent(path);
+    else require_private_parent(path);
     struct stat before {};
     if (::lstat(path.c_str(), &before) != 0) fail("cannot lstat input " + path);
     if (!S_ISREG(before.st_mode) || S_ISLNK(before.st_mode)) fail("input is not a regular non-symlink: " + path);
@@ -177,7 +188,7 @@ std::string json_quote(const std::string& value) {
 
 std::map<std::string, std::string> parse_args(int argc, char** argv) {
     static const std::set<std::string> allowed = {
-        "--source-checkpoint", "--source-meta", "--source-vocab", "--target-data-dir",
+        "--source-checkpoint", "--source-evidence", "--source-meta", "--source-vocab", "--target-data-dir",
         "--output", "--report", "--expected-source-name", "--expected-source-step",
         "--expected-source-global-step", "--expected-source-checkpoint-sha256",
         "--expected-source-evidence-sha256",
@@ -373,7 +384,7 @@ int main(int argc, char** argv) {
     std::vector<CreatedFile> created;
     try {
         const auto args = parse_args(argc, argv);
-        for (const auto& key : {"--source-checkpoint", "--source-meta", "--source-vocab",
+        for (const auto& key : {"--source-checkpoint", "--source-evidence", "--source-meta", "--source-vocab",
                                 "--output", "--report"})
             require_absolute_file_path(args.at(key), key);
         require_absolute_file_path(args.at("--target-data-dir") + "/meta.json", "target data dir");
@@ -408,12 +419,15 @@ int main(int argc, char** argv) {
         require_absent_output(args.at("--report"));
 
         const auto source_bytes = read_secure(args.at("--source-checkpoint"), 64 * 1024 * 1024).bytes;
+        const auto source_evidence_bytes = read_secure(args.at("--source-evidence"), 4 * 1024 * 1024, true).bytes;
         const auto source_meta_bytes = read_secure(args.at("--source-meta"), 4 * 1024 * 1024).bytes;
         const auto source_vocab_bytes = read_secure(args.at("--source-vocab"), 16 * 1024 * 1024).bytes;
         const auto target_meta_bytes = read_secure(target_dir + "/meta.json", 4 * 1024 * 1024).bytes;
         const auto target_vocab_bytes = read_secure(target_dir + "/vocab.json", 16 * 1024 * 1024).bytes;
 
         const std::string source_sha = option_roles_detail::sha256_hex(source_bytes);
+        const std::string source_evidence_sha = option_roles_detail::sha256_hex(source_evidence_bytes);
+        require_exact_pin(source_evidence_sha, source_pin.evidence_sha256, "actual source evidence");
         const std::string source_meta_sha = option_roles_detail::sha256_hex(source_meta_bytes);
         const std::string target_meta_sha = option_roles_detail::sha256_hex(target_meta_bytes);
         require_exact_pin(source_sha, source_pin.sha256, "actual source checkpoint");
@@ -453,7 +467,7 @@ int main(int argc, char** argv) {
         target_config.native_bwd_splitk = 0;
         target_config.n_layers = source_pin.n_layers;
         target_config.d_ff = source_pin.d_ff;
-        target_config.compute_dtype = ComputeDtype::BF16;
+        target_config.compute_dtype = ComputeDtype::FP32;
         target_config.a1_pool = 1;
         if (target_config.vocab_size != 16384 || target_config.max_seq_len != 1024 ||
             target_config.k_max != 8 || target_config.pad_id != 0 || meta.unk_id != 1 ||
@@ -575,6 +589,7 @@ int main(int argc, char** argv) {
         created.push_back(write_secure(args.at("--report"), report_bytes));
 
         if (read_secure(args.at("--source-checkpoint"), 64 * 1024 * 1024).bytes != source_bytes ||
+            read_secure(args.at("--source-evidence"), 4 * 1024 * 1024, true).bytes != source_evidence_bytes ||
             read_secure(args.at("--source-meta"), 4 * 1024 * 1024).bytes != source_meta_bytes ||
             read_secure(args.at("--source-vocab"), 16 * 1024 * 1024).bytes != source_vocab_bytes ||
             read_secure(target_dir + "/meta.json", 4 * 1024 * 1024).bytes != target_meta_bytes ||

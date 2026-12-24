@@ -89,6 +89,8 @@ The smoke writes its final `checkpoint.bin` in its worktree. Each full job write
 
 Start OD only after strict synthetic training collection passes for T and C-best. Run at most four eval-only jobs. Each arm gets common 2311/T1024 and overt 42/T2304. Use final step-4000 checkpoints and the unmodified official scorer. C-step gets no initial OD job under this cap.
 
+Phase cardinality is explicit: common has 2311 feasible rows; overt has 42 rows comprising 39 over-T rows plus 3 padding controls duplicated from common. Common+overt therefore emits 2353 phase predictions covering 2350 unique OD rows, not full-2352 coverage. The remaining two role-guard rows require rga/rgb, which this prereg does not authorize.
+
 Report phase-specific aggregates only. This prereg does not authorize rga/rgb jobs, a full-2352 merge, or a full-coverage claim. Request independent lead rescore. Later phases need separate lead authorization, a fresh cap check, and a prereg amendment. Never use OD for training or prompts. Never modify `score.py` or publish raw OD or external rows.
 
 ## Stop conditions and deliverables
@@ -97,6 +99,6 @@ Stop on any source, init, data, hash, mode, layout, identity, cursor, OD, duplic
 
 Deliver normal source and test changes, the clean HEAD, literal argv and data manifests, job IDs, one-time strict collection reports, billing reconciliation, aggregate metrics, and the control limitations above. CPU evidence stays in `private/pod-arch-d256-stage2-20261224T2308Z` with directory mode 0700 and file mode 0600.
 
-The independent transfer verifier passes all three arms and 10 negative tests. Its report SHA-256 is `c2036141c040c87964f088d49c256777ceaa867b6f5632b14dfd3e91fb24c0b5`. The project regression summary passes 16 suites. Its SHA-256 is `a677e08c4221ff72aa4c4bd4b80d37dd69ad84c33d152b7abc04aa62664d9d33`. The summary is `private/pod-arch-d256-stage2-20261224T2308Z/logs/regressions/summary.json`.
+The independent transfer verifier passes all three arms and 11 negative tests after review follow-up: the driver reads and re-reads actual evidence bytes, adapter-side configs match the FP32 training prereg, and the param-init dump removes partial outputs on failure. Its report is `private/pod-arch-d256-stage2-20261224T2308Z/logs/transfer-verify-review-fixes-20261224T2356Z.json`, SHA-256 `a79be7126f7f8d4b7f8f575e650c0bedc699c0fc8a0d0e858db1361553b4474d`. The project regression summary passes 16 suites. The summary is `private/pod-arch-d256-stage2-20261224T2308Z/logs/regressions/summary.json`; its current SHA-256 is recorded in `head-pin.json`.
 
 After commit, record the clean full HEAD and tree in `private/pod-arch-d256-stage2-20261224T2308Z/head-pin.json` before preflight. This document does not embed its own commit hash.
