@@ -76,15 +76,89 @@ def usage_pct(rig_budget: Path) -> int:
     return value
 
 
-def read_call_usage(call_dir: Path) -> dict:
-    """Use export usage as authoritative, including for failed calls."""
+def read_call_export(call_dir: Path) -> dict:
+    """Use export accounting as authoritative, including for failed calls."""
     path = call_dir / "export" / "export.json"
     if not path.is_file():
         raise RuntimeError(f"missing token usage export for {call_dir.name}: {path}")
     try:
-        return common.read_export_usage(path)
+        return common.read_export_accounting(path)
     except ValueError as exc:
         raise RuntimeError(f"invalid token usage export for {call_dir.name}: {exc}") from exc
+
+
+def read_call_usage(call_dir: Path) -> dict:
+    return read_call_export(call_dir)["usage"]
+
+
+def report_int(report: dict, key: str, call_id: str) -> int:
+    value = report.get(key)
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise RuntimeError(f"invalid {key} in {call_id} report")
+    return value
+
+
+def validate_report_export(report: dict, export: dict, call_id: str) -> None:
+    returncode = report_int(report, "returncode", call_id)
+    if returncode != export["exit_code"]:
+        raise RuntimeError(f"report/export exit mismatch for {call_id}")
+    clean = export["exit_code"] == 0 and export["outcome"] == "finished" and export["steps"] == 1
+    if report.get("status") == "completed" and not clean:
+        raise RuntimeError(f"report/export status mismatch for {call_id}")
+    if report.get("call_id") not in (None, call_id):
+        raise RuntimeError(f"report call_id mismatch for {call_id}")
+
+
+def validate_call_rows(report: dict, call_dir: Path, export_usage: dict,
+                       plan: list[dict] | None, seen_row_ids: set[str]) -> tuple[int, int, list[dict]]:
+    call_id = call_dir.name
+    plan_start = report_int(report, "plan_start_index", call_id)
+    plan_count = report_int(report, "plan_count", call_id)
+    rows_total = report_int(report, "rows_total", call_id)
+    rows_accepted = report_int(report, "rows_accepted", call_id)
+    rows_rejected = report_int(report, "rows_rejected", call_id)
+    if plan_count == 0 or rows_total != rows_accepted + rows_rejected:
+        raise RuntimeError(f"report row/plan count mismatch for {call_id}")
+    if report.get("status") == "completed" and rows_total != plan_count:
+        raise RuntimeError(f"completed report row count mismatch for {call_id}")
+    if plan is not None:
+        if plan_start + plan_count > len(plan):
+            raise RuntimeError(f"report plan range mismatch for {call_id}")
+        if report.get("plan_start") not in (None, plan[plan_start]["row_id"]):
+            raise RuntimeError(f"report plan_start mismatch for {call_id}")
+    rows_path = call_dir / "accepted.jsonl"
+    if rows_path.exists():
+        rows = common.load_jsonl(rows_path)
+    elif rows_accepted:
+        raise RuntimeError(f"missing accepted rows for {call_id}")
+    else:
+        rows = []
+    if len(rows) != rows_accepted:
+        raise RuntimeError(f"accepted row count mismatch for {call_id}")
+    plan_indices = {row["row_id"]: index for index, row in enumerate(plan or [])}
+    previous_plan_index = -1
+    for row in rows:
+        row_id = row.get("row_id")
+        if not isinstance(row_id, str) or not row_id or row_id in seen_row_ids:
+            raise RuntimeError(f"duplicate or invalid accepted row_id for {call_id}")
+        planned = None
+        if plan is not None:
+            planned_index = plan_indices.get(row_id)
+            if (planned_index is None or not plan_start <= planned_index < plan_start + plan_count
+                    or planned_index <= previous_plan_index):
+                raise RuntimeError(f"accepted row plan range/order mismatch for {call_id}")
+            planned = plan[planned_index]
+            previous_plan_index = planned_index
+        errors = common.validate_row(row, planned, final=True)
+        if errors:
+            raise RuntimeError(f"invalid accepted row in {call_id}: {','.join(errors)}")
+        provenance = row["provenance"]
+        if provenance.get("call_id") != call_id:
+            raise RuntimeError(f"accepted row call_id mismatch for {call_id}")
+        if provenance.get("call_total_tokens") != export_usage["total_tokens"]:
+            raise RuntimeError(f"accepted row token provenance mismatch for {call_id}")
+        seen_row_ids.add(row_id)
+    return plan_start, plan_count, rows
 
 
 def usage_totals(reports: list[dict]) -> dict:
@@ -139,6 +213,18 @@ def validate_usage_caps(pause_pct: int, hard_pct: int) -> None:
         raise ValueError("require 0 < usage-pause-pct < hard-usage-pct <= 60")
 
 
+def load_dedup_rows(paths: list[Path]) -> list[dict]:
+    rows: list[dict] = []
+    for path in paths:
+        if path is None or not path.is_file():
+            raise RuntimeError(f"dedup reference JSONL is missing: {path}")
+        loaded = common.load_jsonl(path)
+        if not loaded:
+            raise RuntimeError(f"dedup reference JSONL is empty: {path}")
+        rows.extend(loaded)
+    return rows
+
+
 def load_regression_rows(path: Path | None) -> list[dict]:
     if path is None or not path.is_file():
         raise RuntimeError(f"regression JSONL is missing: {path}")
@@ -148,10 +234,11 @@ def load_regression_rows(path: Path | None) -> list[dict]:
     return rows
 
 
-def load_completed(root: Path) -> tuple[list[dict], list[dict], int, int, int]:
+def load_completed(root: Path, plan: list[dict] | None = None) -> tuple[list[dict], list[dict], int, int, int]:
     """Rebuild state from exports; fail closed on incomplete calls or usage."""
     accepted: list[dict] = []
     reports: list[dict] = []
+    seen_row_ids: set[str] = set()
     next_plan = 0
     total_tokens = 0
     max_call = 0
@@ -164,7 +251,6 @@ def load_completed(root: Path) -> tuple[list[dict], list[dict], int, int, int]:
             raise RuntimeError(f"unrecognized call directory: {call_dir.name}")
         max_call = max(max_call, int(match.group(1)))
         report_path = call_dir / "report.json"
-        rows_path = call_dir / "accepted.jsonl"
         if not report_path.is_file():
             raise RuntimeError(
                 f"incomplete call {call_dir.name}: missing report.json; usage needs explicit disposition"
@@ -175,12 +261,33 @@ def load_completed(root: Path) -> tuple[list[dict], list[dict], int, int, int]:
             raise RuntimeError(f"invalid report for {call_dir.name}: {exc}") from exc
         if not isinstance(report, dict) or report.get("status") not in ("completed", "rejected"):
             raise RuntimeError(f"incomplete call {call_dir.name}: invalid report status")
-        report["usage"] = read_call_usage(call_dir)
+        export = read_call_export(call_dir)
+        validate_report_export(report, export, call_dir.name)
+        export_usage = export["usage"]
+        reported_usage = report.get("usage")
+        if reported_usage is None or reported_usage == {}:
+            report["accounting_recovered_from_export"] = True
+        else:
+            try:
+                normalized_reported = common.normalize_usage(reported_usage)
+            except ValueError as exc:
+                raise RuntimeError(f"invalid report usage for {call_dir.name}: {exc}") from exc
+            mismatches = [
+                key for key in ("input_tokens", "output_tokens", "total_tokens")
+                if normalized_reported[key] != export_usage[key]
+            ]
+            if mismatches:
+                raise RuntimeError(
+                    f"report/export usage mismatch for {call_dir.name}: {','.join(mismatches)}"
+                )
+        report["usage"] = export_usage
+        plan_start, plan_count, rows = validate_call_rows(
+            report, call_dir, export_usage, plan, seen_row_ids
+        )
         reports.append(report)
-        next_plan = max(next_plan, int(report["plan_start_index"] + report["plan_count"]))
-        total_tokens += report["usage"]["total_tokens"]
-        if rows_path.exists():
-            accepted.extend(common.load_jsonl(rows_path))
+        next_plan = max(next_plan, plan_start + plan_count)
+        total_tokens += export_usage["total_tokens"]
+        accepted.extend(rows)
     return accepted, reports, max_call + 1, next_plan, total_tokens
 
 
@@ -275,7 +382,11 @@ def run_call(args, call_id: str, plan: list[dict]) -> tuple[list[dict], dict]:
         set(args.dedup_index.stem_shingles),
     )
     try:
-        report["usage"] = common.read_export_usage(export_dir / "export.json")
+        accounting = common.read_export_accounting(export_dir / "export.json")
+        report["usage"] = accounting["usage"]
+        report["export_exit_code"] = accounting["exit_code"]
+        report["export_outcome"] = accounting["outcome"]
+        report["export_steps"] = accounting["steps"]
     except ValueError as exc:
         report["accounting_error"] = f"{type(exc).__name__}: {exc}"[:500]
     try:
@@ -323,6 +434,21 @@ def run_call(args, call_id: str, plan: list[dict]) -> tuple[list[dict], dict]:
         accepted = []
         (args.dedup_index.stems, args.dedup_index.option_sets,
          args.dedup_index.stem_shingles) = dedup_snapshot
+    if "accounting_error" not in report:
+        try:
+            validate_report_export(report, {
+                "exit_code": report["export_exit_code"],
+                "outcome": report["export_outcome"],
+                "steps": report["export_steps"],
+            }, call_id)
+        except RuntimeError as exc:
+            report["accounting_error"] = str(exc)[:500]
+            report["error"] = str(exc)[:500]
+            report["status"] = "rejected"
+            reasons["accounting_mismatch"] += 1
+            accepted = []
+            (args.dedup_index.stems, args.dedup_index.option_sets,
+             args.dedup_index.stem_shingles) = dedup_snapshot
     report["rows_accepted"] = len(accepted)
     report["rows_rejected"] = report["rows_total"] - len(accepted)
     report["rejection_reasons"] = dict(reasons)
@@ -371,19 +497,14 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(str(exc))
     args.out.mkdir(parents=True, mode=0o700, exist_ok=True)
     (args.out / "calls").mkdir(mode=0o700, exist_ok=True)
-    accepted, reports, next_call, next_plan, total_tokens = load_completed(args.out)
+    plan = common.make_plan(args.batch_size * args.max_calls, args.seed)
+    accepted, reports, next_call, next_plan, total_tokens = load_completed(args.out, plan)
     totals = usage_totals(reports)
     input_tokens = totals["input_tokens"]
     output_tokens = totals["output_tokens"]
     reserve_tokens = call_reserve(reports, args.per_call_max_tokens, args.per_call_reserve_tokens)
-    if len(accepted) >= args.target_rows:
-        print(json.dumps({"status": "complete", "rows": len(accepted), "calls": len(reports)}))
-        return 0
-    dedup_rows = []
     dedup_paths = args.dedup_against or [DEFAULT_PRIOR, DEFAULT_SCALA01]
-    for path in dedup_paths:
-        if path.exists():
-            dedup_rows.extend(common.load_jsonl(path))
+    dedup_rows = load_dedup_rows(dedup_paths)
     dedup_rows.extend(accepted)
     args.dedup_index = common.DedupIndex(dedup_rows)
     od_rows = common.load_jsonl(args.od_jsonl)
@@ -392,7 +513,6 @@ def main(argv: list[str] | None = None) -> int:
         raise RuntimeError("OD index positive control did not trigger every channel")
     regression_rows = load_regression_rows(args.regression_jsonl)
     regressions = [screen_regression(regression_rows, args.od_index, "scale01")]
-    plan = common.make_plan(args.batch_size * args.max_calls, args.seed)
     initial_usage = usage_pct(args.rig_budget)
     progress = {
         "status": "running", "accepted_rows": len(accepted), "completed_calls": len(reports),
@@ -403,9 +523,34 @@ def main(argv: list[str] | None = None) -> int:
         "per_call_reserve_tokens": reserve_tokens,
         "cap_overshoot_tokens": max(0, total_tokens - args.max_total_tokens),
         "accounting_complete": True,
+        "recovered_usage_calls": [
+            report.get("call_id", "unknown") for report in reports
+            if report.get("accounting_recovered_from_export")
+        ],
         "initial_usage_pct": initial_usage, "od_index": args.od_index.aggregate(),
         "regressions": regressions, "updated_utc": common.utc_now(),
     }
+    complete = len(accepted) >= args.target_rows
+    # A complete resume needs no next-call reserve, but actual usage must fit the cap.
+    cap_pause = token_cap_pause(
+        total_tokens, args.max_total_tokens, 0 if complete else reserve_tokens
+    )
+    if cap_pause is not None:
+        progress.update(
+            status="paused_token_cap", cap_overshoot_tokens=cap_pause["cap_overshoot_tokens"],
+            per_call_reserve_tokens=reserve_tokens, updated_utc=common.utc_now(),
+        )
+        write_json(args.out / "progress.json", progress)
+        secure_tree(args.out)
+        print(json.dumps({**cap_pause, "accepted": len(accepted)}), flush=True)
+        return 4
+    if complete:
+        progress.update(status="complete", updated_utc=common.utc_now())
+        write_json(args.out / "progress.json", progress)
+        secure_tree(args.out)
+        print(json.dumps({"status": "complete", "rows": len(accepted),
+                          "calls": len(reports), "total_tokens": total_tokens}), flush=True)
+        return 0
     write_json(args.out / "progress.json", progress)
     secure_tree(args.out)
     print(json.dumps({"status": "ready", "accepted": len(accepted), "next_call": next_call,
@@ -438,6 +583,8 @@ def main(argv: list[str] | None = None) -> int:
         next_plan += len(call_plan)
         next_call += 1
         try:
+            if report.get("accounting_error"):
+                raise ValueError(str(report["accounting_error"]))
             call_usage = common.normalize_usage(report.get("usage"))
         except ValueError as exc:
             progress.update(

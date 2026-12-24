@@ -487,15 +487,32 @@ def normalize_usage(usage: dict) -> dict:
     return normalized
 
 
-def read_export_usage(path: str | Path) -> dict:
-    """Read usage even when the headless call failed or hit a turn limit."""
+def read_export_accounting(path: str | Path) -> dict:
+    """Read usage and exit metadata even when the headless call failed."""
     try:
         export = json.loads(Path(path).read_bytes())
     except (OSError, ValueError, UnicodeDecodeError) as exc:
-        raise ValueError(f"could not read headless export usage: {exc}") from exc
+        raise ValueError(f"could not read headless export accounting: {exc}") from exc
     if not isinstance(export, dict):
         raise ValueError("headless export is not an object")
-    return normalize_usage(export.get("usage"))
+    exit_code = export.get("exit_code")
+    outcome = export.get("outcome")
+    steps = export.get("steps")
+    if isinstance(exit_code, bool) or not isinstance(exit_code, int) or exit_code < 0:
+        raise ValueError("headless export has invalid exit_code")
+    if not isinstance(outcome, str) or not outcome:
+        raise ValueError("headless export has invalid outcome")
+    if isinstance(steps, bool) or not isinstance(steps, int) or steps < 0:
+        raise ValueError("headless export has invalid steps")
+    return {
+        "usage": normalize_usage(export.get("usage")),
+        "exit_code": exit_code, "outcome": outcome, "steps": steps,
+    }
+
+
+def read_export_usage(path: str | Path) -> dict:
+    """Read usage even when the headless call failed or hit a turn limit."""
+    return read_export_accounting(path)["usage"]
 
 
 def read_export(path: str | Path) -> dict:

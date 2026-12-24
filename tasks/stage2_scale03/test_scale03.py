@@ -253,6 +253,28 @@ class TokenAccountingTests(unittest.TestCase):
             self.assertIn("vibe exit 124", report["error"])
             self.assertNotIn("accounting_error", report)
 
+    def test_run_call_exit_mismatch_flags_accounting(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            args = argparse.Namespace(
+                out=root, vibe=Path("/fake/vibe"), per_call_max_tokens=24576,
+                time_limit=1, dedup_index=common.DedupIndex([]),
+            )
+
+            def fake_run(command, **kwargs):
+                write_export(root / "calls" / "call-0001", 4, 6,
+                             exit_code=3, outcome="turn_limit")
+                return subprocess.CompletedProcess(command, 0, stdout=b"", stderr=b"")
+
+            with mock.patch.object(generate.subprocess, "run", side_effect=fake_run):
+                accepted, report = generate.run_call(
+                    args, "call-0001", common.make_plan(1, seed=3)
+                )
+            self.assertEqual(accepted, [])
+            self.assertEqual(report["status"], "rejected")
+            self.assertIn("exit mismatch", report["accounting_error"])
+            self.assertFalse((root / "calls" / "call-0001" / "accepted.jsonl").exists())
+
     def test_missing_failed_call_usage_is_explicit(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -306,20 +328,23 @@ class TokenAccountingTests(unittest.TestCase):
                 generate.validate_token_caps(*values)
 
     def _run_main(self, root: Path, run_call: mock.Mock, *,
-                  cap: int = 900000, reserve: int = 65536) -> int:
+                  cap: int = 900000, reserve: int = 65536,
+                  target: int = 2, max_calls: int = 2) -> int:
         od = root / "od.jsonl"
         od.write_text("")
         regression = root / "regression.jsonl"
         regression.write_text('{"question_stem":"synthetic","options":[]}\n')
         dedup = root / "dedup.jsonl"
-        dedup.write_text("")
+        dedup.write_text(
+            '{"question_stem":"synthetic dedup reference","options":["first option","second option"]}\n'
+        )
         od_index = mock.Mock()
         od_index.positive_control.return_value = True
         od_index.aggregate.return_value = {}
         argv = [
             "--out", str(root), "--od-jsonl", str(od),
             "--regression-jsonl", str(regression), "--dedup-against", str(dedup),
-            "--target-rows", "2", "--batch-size", "1", "--max-calls", "2",
+            "--target-rows", str(target), "--batch-size", "1", "--max-calls", str(max_calls),
             "--max-total-tokens", str(cap), "--per-call-reserve-tokens", str(reserve),
         ]
         with (
@@ -333,6 +358,141 @@ class TokenAccountingTests(unittest.TestCase):
         ):
             return generate.main(argv)
 
+    def _write_complete_call(self, root: Path, input_tokens: int, output_tokens: int) -> None:
+        call = root / "calls" / "call-0001"
+        call.mkdir(parents=True)
+        plan = common.make_plan(1)[0]
+        total_tokens = input_tokens + output_tokens
+        row = common.finalize_row(
+            good_row(plan), plan, call_id="call-0001", model="test", total_tokens=total_tokens
+        )
+        (call / "accepted.jsonl").write_text(json.dumps(row) + "\n")
+        report = {
+            "call_id": "call-0001", "status": "completed", "returncode": 0,
+            "plan_start_index": 0, "plan_count": 1,
+            "rows_total": 1, "rows_accepted": 1, "rows_rejected": 0,
+            "usage": {
+                "input_tokens": input_tokens, "output_tokens": output_tokens,
+                "total_tokens": total_tokens,
+            },
+        }
+        (call / "report.json").write_text(json.dumps(report))
+        write_export(call, input_tokens, output_tokens)
+
+    def test_report_export_exit_mismatch_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self._write_complete_call(root, 4, 6)
+            export_path = root / "calls" / "call-0001" / "export" / "export.json"
+            export = json.loads(export_path.read_text())
+            export["exit_code"] = 3
+            export["outcome"] = "turn_limit"
+            export_path.write_text(json.dumps(export))
+            with self.assertRaisesRegex(RuntimeError, "exit mismatch"):
+                generate.load_completed(root, common.make_plan(1))
+
+    def test_report_export_status_mismatch_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self._write_complete_call(root, 4, 6)
+            call = root / "calls" / "call-0001"
+            report_path = call / "report.json"
+            report = json.loads(report_path.read_text())
+            report["returncode"] = 3
+            report_path.write_text(json.dumps(report))
+            export_path = call / "export" / "export.json"
+            export = json.loads(export_path.read_text())
+            export["exit_code"] = 3
+            export["outcome"] = "turn_limit"
+            export_path.write_text(json.dumps(export))
+            with self.assertRaisesRegex(RuntimeError, "status mismatch"):
+                generate.load_completed(root, common.make_plan(1))
+
+    def test_accepted_row_count_mismatch_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self._write_complete_call(root, 4, 6)
+            report_path = root / "calls" / "call-0001" / "report.json"
+            report = json.loads(report_path.read_text())
+            report["rows_accepted"] = 0
+            report["rows_rejected"] = 1
+            report_path.write_text(json.dumps(report))
+            with self.assertRaisesRegex(RuntimeError, "accepted row count mismatch"):
+                generate.load_completed(root, common.make_plan(1))
+
+    def test_accepted_rows_validate_against_noncontiguous_plan_ids(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            call = root / "calls" / "call-0001"
+            call.mkdir(parents=True)
+            plan = common.make_plan(3)
+            rows = [
+                common.finalize_row(good_row(plan[index], index), plan[index],
+                                    call_id="call-0001", model="test", total_tokens=10)
+                for index in (0, 2)
+            ]
+            (call / "accepted.jsonl").write_text(
+                "".join(json.dumps(row) + "\n" for row in rows)
+            )
+            report = {
+                "call_id": "call-0001", "status": "completed", "returncode": 0,
+                "plan_start": plan[0]["row_id"], "plan_start_index": 0, "plan_count": 3,
+                "rows_total": 3, "rows_accepted": 2, "rows_rejected": 1,
+                "usage": {"input_tokens": 4, "output_tokens": 6, "total_tokens": 10},
+            }
+            (call / "report.json").write_text(json.dumps(report))
+            write_export(call, 4, 6)
+            accepted, reports, next_call, next_plan, total = generate.load_completed(root, plan)
+            self.assertEqual([row["row_id"] for row in accepted],
+                             [plan[0]["row_id"], plan[2]["row_id"]])
+            self.assertEqual((next_call, next_plan, total), (2, 3, 10))
+
+    def test_accepted_row_plan_mismatch_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self._write_complete_call(root, 4, 6)
+            rows_path = root / "calls" / "call-0001" / "accepted.jsonl"
+            row = json.loads(rows_path.read_text())
+            row["domain"] = next(value for value in common.DOMAINS if value != row["domain"])
+            rows_path.write_text(json.dumps(row) + "\n")
+            with self.assertRaisesRegex(RuntimeError, "invalid accepted row"):
+                generate.load_completed(root, common.make_plan(1))
+
+    def test_accepted_row_token_provenance_mismatch_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self._write_complete_call(root, 4, 6)
+            rows_path = root / "calls" / "call-0001" / "accepted.jsonl"
+            row = json.loads(rows_path.read_text())
+            row["provenance"]["call_total_tokens"] = 999
+            rows_path.write_text(json.dumps(row) + "\n")
+            with self.assertRaisesRegex(RuntimeError, "token provenance mismatch"):
+                generate.load_completed(root, common.make_plan(1))
+
+    def test_main_complete_over_cap_resume_returns_cap_pause(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self._write_complete_call(root, 500000, 500000)
+            run_call = mock.Mock()
+            self.assertEqual(self._run_main(root, run_call, target=1, max_calls=1), 4)
+            run_call.assert_not_called()
+            progress = json.loads((root / "progress.json").read_text())
+            self.assertEqual(progress["status"], "paused_token_cap")
+            self.assertEqual(progress["accepted_rows"], 1)
+            self.assertEqual(progress["total_tokens"], 1000000)
+            self.assertEqual(progress["cap_overshoot_tokens"], 100000)
+
+    def test_main_complete_within_cap_resume_returns_zero(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            self._write_complete_call(root, 4, 6)
+            run_call = mock.Mock()
+            self.assertEqual(self._run_main(root, run_call, target=1, max_calls=1), 0)
+            run_call.assert_not_called()
+            progress = json.loads((root / "progress.json").read_text())
+            self.assertEqual(progress["status"], "complete")
+            self.assertEqual(progress["total_tokens"], 10)
+
     def test_main_recovers_export_total_and_launches_no_call_over_cap(self):
         with tempfile.TemporaryDirectory() as temporary:
             root = Path(temporary)
@@ -340,7 +500,8 @@ class TokenAccountingTests(unittest.TestCase):
             call.mkdir(parents=True)
             report = {
                 "call_id": "call-0001", "status": "rejected", "returncode": 3,
-                "plan_start_index": 0, "plan_count": 1, "usage": {},
+                "plan_start_index": 0, "plan_count": 1,
+                "rows_total": 0, "rows_accepted": 0, "rows_rejected": 0, "usage": {},
             }
             (call / "report.json").write_text(json.dumps(report))
             write_export(call, 300000, 618551, exit_code=3, outcome="turn_limit")
@@ -354,6 +515,7 @@ class TokenAccountingTests(unittest.TestCase):
             self.assertEqual(progress["output_tokens"], 618551)
             self.assertEqual(progress["cap_overshoot_tokens"], 18551)
             self.assertTrue(progress["accounting_complete"])
+            self.assertEqual(progress["recovered_usage_calls"], ["call-0001"])
 
     def test_main_post_call_actual_usage_pauses_with_overshoot(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -423,6 +585,19 @@ class GenerationGuardTests(unittest.TestCase):
             valid.write_text('{"question_stem":"synthetic","options":[]}\n')
             self.assertEqual(len(generate.load_regression_rows(valid)), 1)
 
+    def test_missing_or_empty_dedup_reference_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with self.assertRaises(RuntimeError):
+                generate.load_dedup_rows([root / "missing.jsonl"])
+            empty = root / "empty.jsonl"
+            empty.write_text("")
+            with self.assertRaises(RuntimeError):
+                generate.load_dedup_rows([empty])
+            valid = root / "valid.jsonl"
+            valid.write_text('{"question_stem":"synthetic","options":[]}\n')
+            self.assertEqual(len(generate.load_dedup_rows([valid])), 1)
+
     def test_hard_usage_cap_never_exceeds_sixty(self):
         generate.validate_usage_caps(58, 60)
         generate.validate_usage_caps(50, 55)
@@ -441,8 +616,10 @@ class ResumeTests(unittest.TestCase):
             rows = [common.finalize_row(good_row(p, i), p, call_id="call-0001", model="test", total_tokens=10)
                     for i, p in enumerate(plan)]
             (call / "accepted.jsonl").write_text("".join(json.dumps(row) + "\n" for row in rows))
-            report = {"status": "completed", "plan_start_index": 0, "plan_count": 2,
-                      "usage": {"total_tokens": 10}}
+            report = {"status": "completed", "returncode": 0,
+                      "plan_start_index": 0, "plan_count": 2,
+                      "rows_total": 2, "rows_accepted": 2, "rows_rejected": 0,
+                      "usage": {"input_tokens": 4, "output_tokens": 6, "total_tokens": 10}}
             (call / "report.json").write_text(json.dumps(report))
             write_export(call, 4, 6)
             accepted, reports, next_call, next_plan, total = generate.load_completed(root)
@@ -488,6 +665,42 @@ class ResumeTests(unittest.TestCase):
             }))
             with self.assertRaises(RuntimeError):
                 generate.load_completed(root)
+
+    def test_conflicting_report_export_usage_fails_closed_without_overwrite(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            call = root / "calls" / "call-0001"
+            call.mkdir(parents=True)
+            report = {
+                "status": "completed", "returncode": 0,
+                "plan_start_index": 0, "plan_count": 1,
+                "rows_total": 1, "rows_accepted": 0, "rows_rejected": 1,
+                "usage": {"input_tokens": 1, "output_tokens": 2, "total_tokens": 3},
+            }
+            report_path = call / "report.json"
+            report_text = json.dumps(report)
+            report_path.write_text(report_text)
+            write_export(call, 4, 6)
+            with self.assertRaisesRegex(RuntimeError, "usage mismatch"):
+                generate.load_completed(root)
+            self.assertEqual(report_path.read_text(), report_text)
+
+    def test_empty_report_usage_recovers_from_export_with_marker(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            call = root / "calls" / "call-0015"
+            call.mkdir(parents=True)
+            report = {"status": "rejected", "returncode": 3,
+                      "plan_start_index": 14, "plan_count": 64,
+                      "rows_total": 0, "rows_accepted": 0, "rows_rejected": 0, "usage": {}}
+            report_path = call / "report.json"
+            report_text = json.dumps(report)
+            report_path.write_text(report_text)
+            write_export(call, 8917, 16056, exit_code=3, outcome="turn_limit")
+            accepted, reports, next_call, next_plan, total = generate.load_completed(root)
+            self.assertEqual((accepted, next_call, next_plan, total), ([], 16, 78, 24973))
+            self.assertTrue(reports[0]["accounting_recovered_from_export"])
+            self.assertEqual(report_path.read_text(), report_text)
 
 
 class BinaryBuildTests(unittest.TestCase):
