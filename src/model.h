@@ -148,6 +148,8 @@ struct ModelConfig {
     int sep_id = -1;         // Gem4: state-boundary token id; required at init
     int decide_id = 0;       // v2: DECIDE token id (readout position)
     float brier_aux = 0.0f;  // v2: auxiliary Brier loss weight (0 = off)
+    float muon_lr = 0.00125f;  // runtime optimizer rate; NOT checkpoint-bound.
+                            // Default preserves the incumbent Muon constant.
     ComputeDtype compute_dtype = ComputeDtype::FP32;  // runtime GEMM precision;
                             // NOT checkpoint-bound; default preserves FP32 path
     int a1_pool = 0;        // O-arm runtime readout mode: 1 = A1 post-SEP option-line
@@ -267,7 +269,7 @@ public:
                             float* out_probs) = 0;
 
     virtual void zero_grad() = 0;
-    virtual void step(float lr) = 0;  // lr = AdamW lr; Muon constants internal (spec section 2)
+    virtual void step(float lr) = 0;  // AdamW lr; Muon uses runtime config.muon_lr
     virtual void save(const std::string& path) const = 0;
     virtual void load(const std::string& path) = 0;
     virtual std::string device_name() const = 0;

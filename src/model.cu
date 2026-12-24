@@ -38,9 +38,9 @@
 // summed on the host in fixed order. Repeated runs with the same seed and
 // step count are bit-identical (verify with --max-steps).
 //
-// Optimizer (unchanged constants from gridworld, spec section 2): Muon on the
-// 2D projection matrices (q/k/v/out, gate/up/down) with muon_lr 0.0025,
-// momentum 0.95, decoupled wd 0.5, 5 Newton-Schulz quintic steps; AdamW
+// Optimizer: Muon on the 2D projection matrices (q/k/v/out, gate/up/down)
+// with runtime config.muon_lr (default 0.00125), momentum 0.95, decoupled
+// wd 0.5, 5 Newton-Schulz quintic steps; AdamW
 // (lr from step(lr), betas 0.9/0.95, eps 1e-8, wd 0.1) on the token embedding,
 // all RMSNorm weights, and the readout head.
 //
@@ -2990,7 +2990,9 @@ public:
         int d = config.d_model, ff = config.d_ff, L = config.n_layers;
 
         // --- Muon on the 2D projection matrices (q/k/v/out, gate/up/down) ---
-        const float muon_lr = 0.00125f;
+        // Runtime-only rate: the default ModelConfig value is the incumbent
+        // 0.00125f, while train.cpp may schedule it without changing checkpoints.
+        const float muon_lr = config.muon_lr;
         const float muon_momentum = 0.95f;
         for (int l = 0; l < L; l++) {
             if (off_q_[l] >= 0) {  // Gem 4: scan layers have no q/k/v (-1)

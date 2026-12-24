@@ -43,6 +43,7 @@ import hashlib
 import importlib.util
 import io
 import json
+import re
 import shlex
 import shutil
 import struct
@@ -318,6 +319,35 @@ class TestHostTrainDriver(FixtureMixin, unittest.TestCase):
         self.assertRegex(out, r"val_nll:\s+[\d.]+")
         self.assertIn("saved checkpoint to", out)
         self.assertTrue(ckpt.exists())
+        self.assertNotIn("lr_schedule:", out)
+        self.assertNotIn("val_step ", out)
+        self.assertNotIn("loaded_best_checkpoint", out)
+
+    def test_schedule_and_best_checkpoint_restore(self):
+        best = self.root / "best.bin"
+        final = self.root / "final.bin"
+        r = self.run_driver("--time-budget", 60, "--max-steps", 4,
+                            "--batch-size", 1, "--seq-len", MAX_SEQ_LEN,
+                            "--strict-seq-len", "--seed", 42,
+                            "--eval-every", 2, "--eval-batches", 1,
+                            "--val-every", 2, "--val-batches", 1,
+                            "--best-output", best, "--output", final,
+                            "--lr-final", 0.00003,
+                            "--muon-lr-final", 0.000125, "--lr-warmup", 1)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        out = r.stdout
+        self.assertIn("lr_schedule:", out)
+        self.assertEqual(out.count("val_step "), 2)
+        self.assertIn("best_checkpoint step=2", out)
+        self.assertIn("loaded_best_checkpoint step=2", out)
+        self.assertIn("lr_step 4:", out)
+        self.assertIn("muon_lr=0.000125", out)
+        self.assertRegex(out, r"best_step:\s+2\b")
+        best_nll = float(re.search(r"best_val_nll:\s+([\d.]+)", out).group(1))
+        final_nll = float(re.search(r"val_nll:\s+([\d.]+)", out).group(1))
+        self.assertEqual(final_nll, best_nll)
+        self.assertTrue(best.is_file() and best.stat().st_size > 0)
+        self.assertTrue(final.is_file() and final.stat().st_size > 0)
 
     def test_batch_size_forwarding_is_real(self):
         r = self.run_driver("--time-budget", 60, "--max-steps", 2,
