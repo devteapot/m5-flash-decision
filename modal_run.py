@@ -312,6 +312,8 @@ def fetch_from_volume(volume_name: str, remote_path: str, local_path: str,
         dest_dir = os.path.dirname(os.path.abspath(local_path))
         os.makedirs(dest_dir, exist_ok=True)
         shutil.copyfile(src, local_path)
+        os.chmod(dest_dir, 0o700)
+        os.chmod(local_path, 0o600)
 
         with open(local_path, "rb") as f:
             data = f.read()
@@ -319,8 +321,13 @@ def fetch_from_volume(volume_name: str, remote_path: str, local_path: str,
         sha = hashlib.sha256(data).hexdigest()
 
         ok = True
+        mode = os.stat(local_path).st_mode & 0o777
         print(f"downloaded {remote_path} -> {local_path}")
-        print(f"local  size={size} sha256={sha}")
+        print(f"local  size={size} sha256={sha} mode={mode:04o}")
+        if mode != 0o600:
+            print(f"CHECKPOINT MODE MISMATCH: {mode:04o} != 0600",
+                  file=sys.stderr)
+            ok = False
         if meta:
             print(f"remote size={meta.get('size')} sha256={meta.get('sha256')}"
                   f" (sidecar meta.json, run_tag={meta.get('run_tag')})")

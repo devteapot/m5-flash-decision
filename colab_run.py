@@ -176,6 +176,8 @@ def download_checkpoint(auth, session, local_path):
             timeout=600,
         )
         if dl.returncode == 0:
+            os.chmod(os.path.dirname(os.path.abspath(local_path)), 0o700)
+            os.chmod(local_path, 0o600)
             print(dl.stdout.strip())
             return
         print(f"download attempt {attempt} failed: {dl.stderr.strip()}",
@@ -194,8 +196,13 @@ def verify_checkpoint(local_path, expect_size, expect_sha256):
         return False
     size = len(data)
     sha = hashlib.sha256(data).hexdigest()
-    print(f"local  size={size} sha256={sha}")
+    mode = os.stat(local_path).st_mode & 0o777
+    print(f"local  size={size} sha256={sha} mode={mode:04o}")
     print(f"remote size={expect_size} sha256={expect_sha256}")
+    if mode != 0o600:
+        print(f"CHECKPOINT VERIFY FAILED: mode {mode:04o} != 0600",
+              file=sys.stderr)
+        return False
     if size == expect_size and sha == expect_sha256:
         print("VERIFY OK: checkpoint bytes match the remote report")
         return True
