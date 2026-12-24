@@ -189,18 +189,18 @@ float random_float(float low, float high) {
     return low + (high - low) * unit;
 }
 
-dim3 parallel_grid(int B, int d) {
+dim3 parallel_grid(int B, int d, int block_threads = kParallelBlockThreads) {
     return dim3(static_cast<unsigned>(B),
-                static_cast<unsigned>((d + kParallelBlockThreads - 1) /
-                                      kParallelBlockThreads));
+                static_cast<unsigned>((d + block_threads - 1) / block_threads));
 }
 
 void launch_forward(bool parallel, const float* x, const float* Dpre,
                     const float* b, const float* c, const float* A,
                     const float* D, float* y, float* hsave,
-                    const int32_t* lens, int B, int T, int d) {
+                    const int32_t* lens, int B, int T, int d,
+                    int block_threads = kParallelBlockThreads) {
     if (parallel) {
-        ssm_scan_kernel<<<parallel_grid(B, d), kParallelBlockThreads>>>(
+        ssm_scan_kernel<<<parallel_grid(B, d, block_threads), block_threads>>>(
             x, Dpre, b, c, A, D, y, hsave, lens, B, T, d);
     } else {
         reference_ssm_scan_kernel<<<B, 128>>>(
@@ -214,9 +214,10 @@ void launch_backward(bool parallel, const float* x, const float* Dpre,
                      const float* D, const float* d_y, const float* hsave,
                      const int32_t* lens, float* d_x, float* d_dpre,
                      float* d_b, float* d_c, float* d_Ap, float* d_Dp,
-                     int B, int T, int d) {
+                     int B, int T, int d,
+                     int block_threads = kParallelBlockThreads) {
     if (parallel) {
-        ssm_scan_backward_kernel<<<parallel_grid(B, d), kParallelBlockThreads>>>(
+        ssm_scan_backward_kernel<<<parallel_grid(B, d, block_threads), block_threads>>>(
             x, Dpre, b, c, A, D, d_y, hsave, lens, d_x, d_dpre, d_b, d_c,
             d_Ap, d_Dp, B, T, d);
     } else {
@@ -342,21 +343,28 @@ void run_case(int B, int T, int d, const std::vector<int32_t>& lens,
                 B, T, d, (d + kParallelBlockThreads - 1) / kParallelBlockThreads);
 
     if (benchmark) {
-        benchmark_pair("forward B" + std::to_string(B) + " T" +
-                       std::to_string(T) + " d" + std::to_string(d),
-            [&] { launch_forward(false, dx, dDpre, db, dc, dA, dD, y_ref,
-                                 h_ref, dlens, B, T, d); },
-            [&] { launch_forward(true, dx, dDpre, db, dc, dA, dD, y_parallel,
-                                 h_parallel, dlens, B, T, d); }, 20);
-        benchmark_pair("backward B" + std::to_string(B) + " T" +
-                       std::to_string(T) + " d" + std::to_string(d),
-            [&] { launch_backward(false, dx, dDpre, db, dc, dA, dD, ddy, h_ref,
-                                  dlens, dx_ref, ddpre_ref, db_ref, dc_ref,
-                                  dAp_ref, dDp_ref, B, T, d); },
-            [&] { launch_backward(true, dx, dDpre, db, dc, dA, dD, ddy, h_ref,
-                                  dlens, dx_parallel, ddpre_parallel, db_parallel,
-                                  dc_parallel, dAp_parallel, dDp_parallel,
-                                  B, T, d); }, 10);
+        for (int block_threads : {32, 64, 128, 256}) {
+            const std::string shape = "B" + std::to_string(B) + " T" +
+                std::to_string(T) + " d" + std::to_string(d) + " block" +
+                std::to_string(block_threads);
+            benchmark_pair("forward " + shape,
+                [&] { launch_forward(false, dx, dDpre, db, dc, dA, dD, y_ref,
+                                     h_ref, dlens, B, T, d); },
+                [&, block_threads] {
+                    launch_forward(true, dx, dDpre, db, dc, dA, dD, y_parallel,
+                                   h_parallel, dlens, B, T, d, block_threads);
+                }, 20);
+            benchmark_pair("backward " + shape,
+                [&] { launch_backward(false, dx, dDpre, db, dc, dA, dD, ddy, h_ref,
+                                      dlens, dx_ref, ddpre_ref, db_ref, dc_ref,
+                                      dAp_ref, dDp_ref, B, T, d); },
+                [&, block_threads] {
+                    launch_backward(true, dx, dDpre, db, dc, dA, dD, ddy, h_ref,
+                                    dlens, dx_parallel, ddpre_parallel, db_parallel,
+                                    dc_parallel, dAp_parallel, dDp_parallel,
+                                    B, T, d, block_threads);
+                }, 10);
+        }
     }
 }
 
