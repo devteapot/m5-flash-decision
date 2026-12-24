@@ -334,6 +334,48 @@ class RawLMColabRunTest(unittest.TestCase):
         self.assertIn("legacy-stdout-error", stderr.getvalue())
         self.assertIn("legacy-stderr-error", stderr.getvalue())
 
+    def test_rendered_runner_executes_assembly_with_string_size(self):
+        with tempfile.TemporaryDirectory() as root_name:
+            root = Path(root_name)
+            payload = b"abcdef"
+            first = root / "payload.part000"
+            second = root / "payload.part001"
+            first.write_bytes(payload[:3])
+            second.write_bytes(payload[3:])
+            assembler = root / "rawlm_assemble.py"
+            assembler_bytes = Path(real.__file__).with_name("rawlm_assemble.py").read_bytes()
+            assembler.write_bytes(assembler_bytes)
+            tarball = root / "assembled.tar.gz"
+            upload = {
+                "parts": [str(first), str(second)],
+                "size": len(payload),
+                "sha256": hashlib.sha256(payload).hexdigest(),
+                "assembler": {"remote": str(assembler), "bytes": len(assembler_bytes),
+                              "sha256": hashlib.sha256(assembler_bytes).hexdigest()},
+            }
+            runner_src = (
+                "import hashlib, os, shutil, subprocess, sys, tarfile\n"
+                f"WORKDIR={str(root / 'work')!r}\n"
+                f"TARBALL={str(tarball)!r}\n"
+                "RUN_CMD='true'\n"
+                "WANT_CHECKPOINT=False\n"
+                "# 1. Extract the repo\n"
+            )
+            rendered = real.render_chunked_runner(runner_src, upload)
+            self.assertIn("assembler_argv = [str(arg) for arg in", rendered)
+            # Execute the exact generated assembly path, stopping only before extraction/build.
+            assembly_only = rendered.replace("# 1. Extract the repo", "sys.exit(0)", 1)
+            script = root / "assembly_only.py"
+            script.write_text(assembly_only, encoding="utf-8")
+            result = subprocess.run([sys.executable, str(script)], text=True,
+                                    capture_output=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(tarball.read_bytes(), payload)
+            self.assertFalse(first.exists() or second.exists() or assembler.exists())
+            self.assertIn("REMOTE_TARBALL_ASSEMBLY_PASS chunks=2 bytes=6", result.stdout)
+            self.assertIn("REMOTE_TARBALL_PART_CLEANUP_PASS chunks=2", result.stdout)
+            self.assertIn("REMOTE_ASSEMBLER_CLEANUP_PASS", result.stdout)
+
     def test_chunk_evidence_markers_fail_closed(self):
         records = [
             {"remote": "/content/payload.part000", "bytes": 3, "sha256": "a" * 64},

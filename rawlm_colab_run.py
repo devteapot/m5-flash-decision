@@ -719,9 +719,11 @@ with open(ASSEMBLER, "rb") as handle:
     assembler_bytes = handle.read()
 if hashlib.sha256(assembler_bytes).hexdigest() != {assembler["sha256"]!r}:
     raise RuntimeError("assembler SHA-256 mismatch")
-subprocess.run([sys.executable, ASSEMBLER, "--output", TARBALL,
-                "--sha256", {upload["sha256"]!r}, "--size", {upload["size"]!r},
-                "--parts", *{upload["parts"]!r}], check=True)
+assembler_argv = [str(arg) for arg in [
+    sys.executable, ASSEMBLER, "--output", TARBALL,
+    "--sha256", {upload["sha256"]!r}, "--size", {upload["size"]!r},
+    "--parts", *{upload["parts"]!r}]]
+subprocess.run(assembler_argv, check=True)
 os.remove(ASSEMBLER)
 print("REMOTE_ASSEMBLER_CLEANUP_PASS", flush=True)
 '''
