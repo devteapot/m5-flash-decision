@@ -60,6 +60,62 @@ class RawLMColabRunTest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         real.validate_run_profile(drifted)
 
+    def test_capture4096_profile_and_checkpoint_schedule(self):
+        with tempfile.TemporaryDirectory() as root:
+            args = self.valid_args(root)
+            args.run_profile = "capture4096"
+            args.run_tag = "capture4096-test"
+            for name, value in real.RUN_PROFILES["capture4096"].items():
+                setattr(args, name, value)
+            real.validate_run_profile(args)
+            expected = real.expected_checkpoint_steps(args)
+            self.assertEqual(len(expected), 10)
+            self.assertEqual(expected["checkpoint-step00000512.bin"], 512)
+            self.assertEqual(expected["checkpoint-step00004096.bin"], 4096)
+            self.assertEqual(expected["checkpoint.bin"], 4096)
+            self.assertIsNone(expected["checkpoint-best.bin"])
+            command = real.build_run_command(args)
+            self.assertIn("--max-steps 4096 --max-rows 4096", command)
+            self.assertIn("--val-rows 256 --eval-every 512 --eval-batches 256", command)
+            self.assertIn("--log-every 64 --save-every 512", command)
+            self.assertIn("ctest --test-dir build-rawlm", command)
+            self.assertIn("rawlm_checkpoint_manifest.py", command)
+            drifted = copy.copy(args)
+            drifted.seed = 45
+            with self.assertRaises(ValueError):
+                real.validate_run_profile(drifted)
+            drifted = copy.copy(args)
+            drifted.unique_checkpoints = False
+            with self.assertRaises(ValueError):
+                real.validate_run_profile(drifted)
+
+    def test_capture4096_pool_timeout_override(self):
+        with tempfile.TemporaryDirectory() as root:
+            checkpoint = Path(root) / "unique" / "checkpoint.bin"
+            extra = f"""
+                --rawlm --exec-timeout 2400 --upload-chunk-mib 32 --run-profile capture4096
+                --run-tag capture4096-pool-test --rawlm-pack /tmp/pack --rawlm-vocab /tmp/vocab.json
+                --checkpoint-out {checkpoint} --self-test --measure-vram --validate-pack
+                --rawlm-skip-test --batch-size 1 --seq-len 1024 --d-model 128
+                --n-heads 4 --n-layers 4 --d-ff 512 --lr 0.0003 --seed 44
+                --max-steps 4096 --max-rows 4096 --val-rows 256
+                --eval-every 512 --eval-batches 256 --log-every 64 --save-every 512
+                --unique-checkpoints --vram-cap-mb 14000
+            """.split()
+            pool = ["--gpu", "T4", "--session", "pool-test",
+                    "--exec-timeout", "3600.0", "--time-budget", "1800.0"]
+            parser = real.build_parser()
+            args = parser.parse_args(pool + extra)
+            self.assertEqual(args.exec_timeout, 2400.0)
+            real.validate_run_profile(args)
+            without_override = list(extra)
+            index = without_override.index("--exec-timeout")
+            del without_override[index:index + 2]
+            drifted = parser.parse_args(pool + without_override)
+            self.assertEqual(drifted.exec_timeout, 3600.0)
+            with self.assertRaisesRegex(ValueError, "exec-timeout 2400.0"):
+                real.validate_run_profile(drifted)
+
     def test_checkpoint_names_targets_and_oexcl_parent(self):
         with tempfile.TemporaryDirectory() as root:
             args = self.valid_args(root)
@@ -625,6 +681,23 @@ class RawLMColabRunTest(unittest.TestCase):
                 cwd=extracted, text=True, capture_output=True, check=False)
             self.assertNotEqual(corrupted.returncode, 0)
             self.assertIn("identity mismatch", corrupted.stderr)
+
+    def test_repeat_deltas_shorter_run_uses_shared_prefix(self):
+        import rawlm_modal_volume as volume
+        current = [
+            "step: 1 train_lm_nll: 10 predicted_positions: 100 elapsed_sec: 1",
+            "step: 512 train_lm_nll: 9.75 predicted_positions: 200 elapsed_sec: 2",
+        ]
+        reference_lines = current + [
+            "step: 1024 train_lm_nll: 9.5 predicted_positions: 300 elapsed_sec: 3",
+        ]
+        references = {"ref": (16384, volume._training_step_records(reference_lines))}
+        args = SimpleNamespace(max_steps=512)
+        with contextlib.redirect_stdout(io.StringIO()):
+            summaries = real.report_repeat_deltas(current, args, references)
+        self.assertEqual(summaries["ref"]["shared_steps"], 2)
+        self.assertEqual(summaries["ref"]["max_step"], 1)
+        self.assertAlmostEqual(summaries["ref"]["max_abs_dnll"], 0.0)
 
     def test_repeat_deltas_and_position_mismatch(self):
         import rawlm_modal_volume as volume

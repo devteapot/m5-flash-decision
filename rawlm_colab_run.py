@@ -42,6 +42,34 @@ CHECKPOINT_HEADER = struct.Struct("<8sI11iQQQ")
 CHECKPOINT_NUM_PARAMS = 5241472
 CHECKPOINT_BYTES = CHECKPOINT_HEADER.size + CHECKPOINT_NUM_PARAMS * 4
 RUN_PROFILES = {
+    "capture4096": {
+        "gpu": "T4",
+        "time_budget": 1800.0,
+        "exec_timeout": 2400.0,
+        "upload_chunk_mib": 32,
+        "batch_size": 1,
+        "seq_len": 1024,
+        "d_model": 128,
+        "n_heads": 4,
+        "n_layers": 4,
+        "d_ff": 512,
+        "lr": 3e-4,
+        "seed": 44,
+        "max_steps": 4096,
+        "max_rows": 4096,
+        "val_rows": 256,
+        "eval_every": 512,
+        "eval_batches": 256,
+        "log_every": 64,
+        "save_every": 512,
+        "allow_truncate": False,
+        "validate_pack": True,
+        "self_test": True,
+        "rawlm_skip_test": True,
+        "measure_vram": True,
+        "vram_cap_mb": 14000.0,
+        "unique_checkpoints": True,
+    },
     "scale65536": {
         "gpu": "T4",
         "time_budget": 3600.0,
@@ -221,7 +249,7 @@ def validate_inputs(args):
     if args.upload_chunk_mib < 0 or args.upload_chunk_mib > 48:
         raise ValueError("--upload-chunk-mib must be between 0 and 48")
     if args.upload_chunk_mib and args.run_profile not in RUN_PROFILES:
-        raise ValueError("--upload-chunk-mib requires the scale65536 Colab profile")
+        raise ValueError("--upload-chunk-mib requires a pinned Colab profile")
     if args.vram_cap_mb <= 0:
         raise ValueError("--vram-cap-mb must be positive")
     if args.output != "checkpoint.bin":
@@ -561,7 +589,10 @@ def report_repeat_deltas(lines, args, references=None):
         if job == "173c86bf":
             print("REPEAT_REFERENCE_NOTE job=173c86bf local_legacy_gate=FAIL_PRESERVED "
                   "remote_coverage=PASS deltas=descriptive", flush=True)
-        shared = sorted(set([1] + list(range(512, reference_steps + 1, 512))))
+        comparison_steps = reference_steps
+        if args is not None and getattr(args, "max_steps", None) is not None:
+            comparison_steps = min(comparison_steps, args.max_steps)
+        shared = sorted(set([1] + list(range(512, comparison_steps + 1, 512))))
         deltas = {}
         for step in shared:
             if step not in current or step not in reference:
