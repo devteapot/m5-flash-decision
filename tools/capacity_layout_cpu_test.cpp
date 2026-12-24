@@ -143,6 +143,31 @@ int main() {
             bf16_context, bf16_fill.data(), bf16_fill.size() * sizeof(float));
         check(encoded_fp32 == encoded_bf16,
               tag + ": FP32/BF16 encoded checkpoints differ");
+
+        // IC-18 runtime-capacity controls: init_batch changes reservation only,
+        // not parameter layout, host initialization, identity, or FP32 bytes.
+        ModelConfig infer_cfg = cfg;
+        check(infer_cfg.init_batch == 32,
+              tag + ": incumbent init_batch default changed");
+        infer_cfg.init_batch = 1;
+        const param_init::Layout infer_lay = param_init::compute_layout(infer_cfg);
+        check(layout_equal(lay, infer_lay),
+              tag + ": init_batch parameter layouts differ");
+        std::vector<float> infer_fill;
+        param_init::fill_host_params(infer_cfg, infer_lay, /*seed=*/42, infer_fill);
+        check(infer_fill.size() == a.size() &&
+                  std::memcmp(a.data(), infer_fill.data(),
+                              a.size() * sizeof(float)) == 0,
+              tag + ": init_batch seed-42 host fills differ");
+        const auto infer_context = checkpoint_context_from_config(infer_cfg,
+                                                                  lay.num_params);
+        check(option_roles_detail::checkpoint_identity_sha256(fp32_context) ==
+                  option_roles_detail::checkpoint_identity_sha256(infer_context),
+              tag + ": init_batch checkpoint identities differ");
+        const auto encoded_infer = option_roles_detail::encode_checkpoint(
+            infer_context, infer_fill.data(), infer_fill.size() * sizeof(float));
+        check(encoded_fp32 == encoded_infer,
+              tag + ": init_batch encoded checkpoints differ");
         const size_t checkpoint_bytes = encoded_fp32.size();
         check(checkpoint_bytes == 92 + a.size() * sizeof(float),
               tag + ": checkpoint header/payload size mismatch");

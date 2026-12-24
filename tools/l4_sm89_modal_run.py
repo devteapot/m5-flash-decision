@@ -172,9 +172,9 @@ def run_experiment(files_blob: bytes) -> int:
     HOLD_SAMPLES = 3
     HOLD_INTERVAL = 0.20
     HOLD_SETTLE = 0.20
-    # Four score buffers at B=32, H=4, T=2304, FP32; other allocations
-    # and CUDA context are additional. This is a sanity floor, not a peak estimate.
-    MIN_POST_INIT_MIB = 4 * 32 * 4 * 2304 * 2304 * 4 / (1024 * 1024)
+    # Four score buffers at infer init_batch=1, H=4, T=2304, FP32; other
+    # allocations and CUDA context are additional. Sanity floor, not a peak estimate.
+    MIN_POST_INIT_MIB = 4 * 1 * 4 * 2304 * 2304 * 4 / (1024 * 1024)
 
     def record_sample(value, hold=False):
         with sample_lock:

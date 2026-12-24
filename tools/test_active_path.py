@@ -151,6 +151,32 @@ class ActivePathTest(unittest.TestCase):
                        "action_names", "loss_action", "num_tokens_action"):
             self.assertNotIn(legacy, src)
 
+    def test_infer_initial_batch_capacity_contract(self):
+        """Source-level capacity contract; device allocation needs a GPU probe."""
+        model_h = (REPO / "src" / "model.h").read_text()
+        infer = (REPO / "src" / "infer.cpp").read_text()
+        model = (REPO / "src" / "model.cu").read_text()
+        train = (REPO / "src" / "train.cpp").read_text()
+        self.assertIn("int init_batch = 32;", model_h)
+        self.assertIn("cfg.init_batch = 1;", infer)
+        self.assertIn("max_B_ = cfg.init_batch;", model)
+        self.assertNotIn("max_B_ = 32;", model)
+        self.assertNotIn("init_batch", train)
+        self.assertIn('std::printf("init_batch: %d\\n", cfg.init_batch);', infer)
+        self.assertIn('if (B < 1 || T < 1) fail("batch/sequence capacity must be positive");',
+                      model)
+        self.assertIn("max_B_ = std::max(max_B_, B);", model)
+        self.assertIn("max_T_ = std::max(max_T_, T);", model)
+        old_bytes = 4 * 32 * 8 * 2304 * 2304 * 4
+        new_bytes = 4 * 1 * 8 * 2304 * 2304 * 4
+        self.assertEqual(old_bytes, 21743271936)
+        self.assertEqual(old_bytes / (1024 ** 3), 20.25)
+        self.assertEqual(new_bytes, 679477248)
+        self.assertEqual(new_bytes / (1024 ** 2), 648.0)
+        self.assertEqual(old_bytes, 32 * new_bytes)
+        h4_floor_mib = 4 * 1 * 4 * 2304 * 2304 * 4 / (1024 * 1024)
+        self.assertEqual(h4_floor_mib, 324.0)
+
     def test_cmake_builds_train_and_infer_cuda_only(self):
         cmake = (REPO / "CMakeLists.txt").read_text()
         self.assertIn("add_executable(train", cmake)

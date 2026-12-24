@@ -141,9 +141,9 @@ stop = threading.Event()
 HOLD_SAMPLES = 3
 HOLD_INTERVAL = 0.20
 HOLD_SETTLE = 0.20
-# At this pinned HEAD, d_scores_, d_probs_, d_g_probs_, and d_g_scores_
-# each allocate B*H*T*T FP32 elements with B=32, H=4, T=2304.
-MIN_POST_INIT_MIB = 4 * 32 * 4 * 2304 * 2304 * 4 / (1024 * 1024)
+# At this pinned HEAD, infer requests init_batch=1. The four score buffers
+# each allocate B*H*T*T FP32 elements with B=1, H=4, T=2304.
+MIN_POST_INIT_MIB = 4 * 1 * 4 * 2304 * 2304 * 4 / (1024 * 1024)
 
 def record_sample(value, hold=False):
     with sample_lock:

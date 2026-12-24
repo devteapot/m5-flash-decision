@@ -180,6 +180,11 @@ struct ModelConfig {
     int role_row_fallback = 0;
     std::string role_row_split;  // infer split name; checked against the allowlist
 
+    // Initial device capacity, not a kernel batch size. Training keeps the
+    // incumbent 32 and grows on demand; the batch-1 infer driver opts into 1.
+    // Runtime-only: deliberately absent from checkpoint identity and layout.
+    int init_batch = 32;
+
     int d_head() const { return d_model / n_heads; }
 
     // Parameter count comes from param_init::compute_layout in model init:

@@ -232,6 +232,9 @@ int main(int argc, char** argv) {
     cfg.role_row_fallback = args.role_row_fallback ? 1 : 0;
     cfg.role_row_split = args.split;
     cfg.a1_pool = args.a1_pool ? 1 : 0;
+    // The eval loop below is strictly batch-1; do not reserve training's
+    // batch-32 attention-score buffers during model initialization.
+    cfg.init_batch = 1;
 
     Model* model = create_model();  // exits cleanly if no CUDA device is present
     model->init(cfg, args.seed);
@@ -242,6 +245,7 @@ int main(int argc, char** argv) {
                 "params=%d device=%s a1_pool=%d\n",
                 cfg.d_model, cfg.n_heads, cfg.n_layers, cfg.d_ff, cfg.k_max,
                 model->num_params, model->device_name().c_str(), cfg.a1_pool);
+    std::printf("init_batch: %d\n", cfg.init_batch);
     try {
         model->load(args.checkpoint);
         std::printf("loaded checkpoint: %s\n", args.checkpoint.c_str());

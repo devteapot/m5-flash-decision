@@ -1,5 +1,7 @@
 # L4 sm_89 T2304 inference probe run card
 
+> **Current allocation pin (IC-18, 2026-12-24):** `infer` now requests `init_batch=1`; training retains the default 32. New H4/T2304 probes use the 324 MiB four-score-buffer floor (H8/T2304: 648 MiB). The B32/10368 MiB requirements below are historical evidence for the old pinned HEAD only and must not be applied to new binaries.
+
 Status: CPU preparation and preflight are complete. The first Modal L4 run exited 0 but its four point samples missed a credible allocation high-water mark, so its VRAM result is inconclusive. The runner now requires a held post-init measurement and a source-derived allocation floor; the exact-SHA re-probe is pending.
 
 ## Scope and claim boundary
@@ -24,7 +26,7 @@ The timing marker includes process startup, model initialization, checkpoint loa
 | Checkpoint identity | `384bad87dc64c5369e323718e16f5d7aa74a34bb1b313936cdfdecab8a937e69` |
 | Token layout | uint16 little-endian `[N,2304]`, right PAD, final valid token `[DECIDE]` |
 
-The current model initializes its capacity with `max_B_=32` and `max_T_=cfg.max_seq_len`. The probe measures that actual binary behavior. It does not modify the model to make the allocation look smaller. At this pinned HEAD, `d_scores_`, `d_probs_`, `d_g_probs_`, and `d_g_scores_` each allocate `32 * 4 * 2304 * 2304` FP32 elements: 2592 MiB each and 10368 MiB for those four buffers alone. The held delta from the pre-infer baseline must meet that 10368 MiB sanity floor; other allocations and CUDA context are additional. Baseline GPU usage above 512 MiB rejects the run as non-dedicated. A lower held delta is rejected as incompatible evidence, not reported as a PASS.
+At the historical pinned HEAD for this run card, the model initialized its capacity with `max_B_=32` and `max_T_=cfg.max_seq_len`. The old probe measured that actual binary behavior. At that HEAD, `d_scores_`, `d_probs_`, `d_g_probs_`, and `d_g_scores_` each allocated `32 * 4 * 2304 * 2304` FP32 elements: 2592 MiB each and 10368 MiB for those four buffers alone. The held delta from the pre-infer baseline had to meet that 10368 MiB sanity floor; other allocations and CUDA context were additional. Baseline GPU usage above 512 MiB rejected the run as non-dedicated, and a lower held delta was rejected as incompatible evidence. These measurements are retained as history; IC-18 supersedes the allocation pin for new infer binaries as described above.
 
 ## CPU artifacts
 
@@ -73,7 +75,7 @@ Verified at 2026-12-23T01:50Z on the preparation tree:
 - The real Arm2 synthetic pack preflight passed with `N=16`, `token_shape=16 x 2304`, `len_min=36`, `len_max=2304`, and zero over-T, missing-`[DECIDE]`, bad-token, and bad-padding counts.
 - The generated carrier SHA-256 is `94d76dc0f930a76c6484fd34a55c63167323a581cfe4b79badff27370ba78837`. The synthetic manifest SHA-256 is `c5b3f8fd7cac03ed053a9f5cfe0404380abc25cc3bd895ab1492b3b5a37c7546`.
 - The runner dry-run completed with `data_policy: synthetic-allocation-stress` and `DRY-RUN: CPU preflight PASS; no session created, nothing submitted`.
-- After the allocation-hold fix, `python3 tools/test_l4_sm89.py` passed 22 tests and `python3 tools/test_l4_sm89_modal.py` passed 9. Fake-remote coverage verifies three actual stopped infer states while the external timeout root remains running, backstop kill including runner death mid-hold, low-baseline enforcement, exact remote identity markers, and rejection of a held 1500 MiB reading (1496 MiB delta) below the 10368 MiB source floor. An AST parity test covers the critical helpers shared by both remote templates.
+- After the allocation-hold fix at the historical B32 pin, `python3 tools/test_l4_sm89.py` passed 22 tests and `python3 tools/test_l4_sm89_modal.py` passed 9. Fake-remote coverage verified three actual stopped infer states while the external timeout root remained running, backstop kill including runner death mid-hold, low-baseline enforcement, exact remote identity markers, and rejection of a held 1500 MiB reading (1496 MiB delta) below the 10368 MiB source floor. An AST parity test covered the critical helpers shared by both remote templates. The current IC-18 fixture instead rejects a 300 MiB reading below the 324 MiB floor.
 
 ## GPU execution gate
 
@@ -94,7 +96,7 @@ The remote runner applies all of these gates:
 1. Require exactly one visible NVIDIA L4 with compute capability 8.9. Record the name, capability, and total memory. Never substitute a T4.
 2. Build only the `infer` target with `-DCMAKE_CUDA_ARCHITECTURES=89`. Do not build or run the training binary.
 3. Start the `nvidia-smi` sampler after the build and require a baseline no higher than 512 MiB. Launch infer under an external `timeout -k 30` backstop in a new session. Line-buffer it with `stdbuf`; at the post-`model:` initialization marker, signal only infer descendant PIDs with SIGSTOP (never the timeout root), verify every descendant is stopped through `/proc`, and take three serialized memory samples before SIGCONT. The external backstop remains alive if the runner dies. A missing marker, incomplete hold, or hold error fails closed.
-4. Require remote metadata and model markers for T=2304, V=16374, K=8, 3016576 parameters, and the exact vocab and role pins. `--strict-seq-len` remains mandatory. Require the held delta from baseline to meet the 10368 MiB four-score-buffer floor.
+4. Require remote metadata and model markers for T=2304, V=16374, K=8, 3016576 parameters, and the exact vocab and role pins. `--strict-seq-len` remains mandatory. For historical pre-IC-18 reproductions only, require the 10368 MiB floor. For current IC-18 binaries, require the 324 MiB H4/T2304 floor (or recompute the four-buffer `B*H*T*T` formula for other shapes) and record the pin; never mix floors across HEADs.
 5. Record `allocation_hold`, `allocation_floor_mb`, `infer_wall_seconds`, `infer_hold_seconds`, `infer_timed_seconds_excluding_hold`, `infer_e2e_ms_per_example`, `nvidia_smi_baseline_mb`, `nvidia_smi_peak_mb`, `nvidia_smi_delta_mb`, sample count, and error count. Per-example timing uses the hold-excluded interval.
 6. Keep per-example predictions and detailed error diagnostics in the remote `infer-full-private.log`. Return only aggregate markers, status lines, and a generic failure notice to the submitting seat.
 

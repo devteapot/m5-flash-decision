@@ -372,3 +372,30 @@ No other discrepancy in the reviewer targeted check. No ruling change.
   identity and layout. `infer.cpp` and `model_config_from_meta` leave the dtype
   at FP32. A training protocol must set train and eval dtypes explicitly;
   checkpoint metadata does not record that choice.
+
+## IC-18: batch-1 infer initial capacity (2026-12-24)
+
+- `ModelConfig::init_batch` controls only initial device reservation. Its
+  default is 32, preserving incumbent training behavior and on-demand growth.
+  `infer.cpp` sets it to 1 because its eval loop is already strictly batch-1;
+  `model.cu` initializes `max_B_` from this runtime field and retains the existing
+  positive-capacity and growth checks. Infer logs `init_batch` for probe identity.
+  No kernel batch semantics change.
+- The field is absent from checkpoint identity and parameter layout. Host tests
+  prove identical seed-42 initialization, checkpoint identity, and encoded FP32
+  bytes between the default and infer values. Training and validation sharing
+  one model instance are unchanged.
+- At H=8/T=2304, the four attention-score buffers drop from 20.25 GiB at B=32
+  to 648 MiB at B=1. The L4 H=4/T=2304 sanity floor changes correspondingly from
+  10368 MiB to 324 MiB; runner formulas and fake-remote rejection fixtures are
+  updated in the same change. Historical run-card evidence keeps its old pin and
+  is explicitly marked as such.
+- Local regression evidence: 36 active-path tests; 87 capacity-layout checks
+  across five configs with ASan+UBSan; 22 L4 runner tests; 10 Modal-runner tests;
+  163 OD-adapter tests (8 skipped); and 106 OD-perf tests. Source contracts also
+  pin nonpositive-capacity rejection, growth guards, and the `init_batch` marker.
+  Sibling suites pass K16 layout (15 checks) and train-path (22 checks) with
+  ASan+UBSan, plus seven Gem4 tests including full `model.cu` Clang host syntax
+  and 622 CPU checks (with the runner's disclosed non-ASan fallback). A separate
+  GPU probe is required for device-allocation evidence; no device-growth, GPU,
+  or promotion claim is made by these host results.

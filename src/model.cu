@@ -2087,8 +2087,8 @@ public:
         CUDA_CHECK(cudaMemset(d_m_, 0, num_params * sizeof(float)));
         CUDA_CHECK(cudaMemset(d_v_, 0, num_params * sizeof(float)));
 
-        // Initial capacity: batch 32 x max_seq_len (grows on demand).
-        max_B_ = 32;
+        // Runtime initial capacity (training default 32, infer 1); grows on demand.
+        max_B_ = cfg.init_batch;
         max_T_ = T;
         validate_capacity(max_B_, max_T_);
         max_bt_ = max_B_ * max_T_;

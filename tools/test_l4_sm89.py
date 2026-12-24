@@ -231,12 +231,12 @@ case "$*" in
       if [ "$state" != "T" ] && [ "$state" != "t" ]; then
         echo 1500
       elif [ "$L4_FAKE_LOW_VRAM" = "1" ]; then
-        echo 1500
+        echo 300
       else
         echo 16000
       fi
     elif [ "$L4_FAKE_LOW_VRAM" = "1" ]; then
-      echo 1500
+      echo 300
     else
       echo 16000
     fi
@@ -308,7 +308,7 @@ sleep "${L4_FAKE_FINAL_SLEEP:-0.2}"
                 self.assertIn(infer_state, ("T", "t"))
                 self.assertNotIn(timeout_state, ("T", "t"),
                                  "external timeout backstop was stopped")
-            self.assertIn("allocation_floor_mb: 10368.0", result.stdout)
+            self.assertIn("allocation_floor_mb: 324.0", result.stdout)
             self.assertIn("nvidia_smi_baseline_mb: 4.0", result.stdout)
             self.assertIn("nvidia_smi_peak_mb: 16000.0", result.stdout)
             self.assertIn("nvidia_smi_delta_mb: 15996.0", result.stdout)
@@ -329,8 +329,8 @@ sleep "${L4_FAKE_FINAL_SLEEP:-0.2}"
         with tempfile.TemporaryDirectory() as temp:
             result, _ = self.run_remote(Path(temp), {"L4_FAKE_LOW_VRAM": "1"})
             self.assertEqual(result.returncode, 3, result.stdout + result.stderr)
-            self.assertIn("samples=3 errors=0 peak_mb=1500.0", result.stdout)
-            self.assertIn("allocation_floor_mb: 10368.0", result.stdout)
+            self.assertIn("samples=3 errors=0 peak_mb=300.0", result.stdout)
+            self.assertIn("allocation_floor_mb: 324.0", result.stdout)
             self.assertIn("below the source allocation floor", result.stderr)
 
     def test_remote_rejects_high_baseline_before_infer(self):
