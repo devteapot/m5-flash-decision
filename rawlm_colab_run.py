@@ -622,14 +622,15 @@ def validate_strict_run(result, args, references=None, upload=None):
     if references is None:
         references = load_reference_logs()
     lines = result.stdout.splitlines()
-    if upload is not None:
-        validate_chunked_upload_log(lines, upload)
     lines.append(f"REMOTE_EXIT_CODE={result.returncode}")
     expected_train, expected_val = volume.expected_run_positions(args)
     volume.validate_run_log(lines, args, expected_train, expected_val)
     records, expected_steps = validate_checkpoint_manifest(lines, args)
-    report_eval_trend(lines)
+    # Preserve verified checkpoints before transport, trend, or repeat gates can fail.
     download_strict_checkpoints(args, records, expected_steps)
+    if upload is not None:
+        validate_chunked_upload_log(result.stdout.splitlines(), upload)
+    report_eval_trend(lines)
     # Position mismatches fail only after verified artifacts are preserved.
     summaries = report_repeat_deltas(lines, args, references)
     print(f"RAWLM_STRICT_RUN_VERIFY_PASS profile={args.run_profile} run_tag={args.run_tag} "
@@ -723,7 +724,18 @@ assembler_argv = [str(arg) for arg in [
     sys.executable, ASSEMBLER, "--output", TARBALL,
     "--sha256", {upload["sha256"]!r}, "--size", {upload["size"]!r},
     "--parts", *{upload["parts"]!r}]]
-subprocess.run(assembler_argv, check=True)
+assembler_result = subprocess.run(
+    assembler_argv, capture_output=True, text=True, errors="replace")
+print("REMOTE_ASSEMBLER_STDOUT_BEGIN", flush=True)
+print(assembler_result.stdout, flush=True)
+print("REMOTE_ASSEMBLER_STDOUT_END", flush=True)
+if assembler_result.stderr:
+    print("REMOTE_ASSEMBLER_STDERR_BEGIN", flush=True)
+    print(assembler_result.stderr, flush=True)
+    print("REMOTE_ASSEMBLER_STDERR_END", flush=True)
+if assembler_result.returncode != 0:
+    raise RuntimeError(
+        f"assembler failed rc={{assembler_result.returncode}}; both streams captured")
 os.remove(ASSEMBLER)
 print("REMOTE_ASSEMBLER_CLEANUP_PASS", flush=True)
 '''

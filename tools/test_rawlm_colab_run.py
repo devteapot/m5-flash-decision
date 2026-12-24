@@ -363,6 +363,8 @@ class RawLMColabRunTest(unittest.TestCase):
             )
             rendered = real.render_chunked_runner(runner_src, upload)
             self.assertIn("assembler_argv = [str(arg) for arg in", rendered)
+            self.assertIn("capture_output=True", rendered)
+            self.assertIn("REMOTE_ASSEMBLER_STDOUT_BEGIN", rendered)
             # Execute the exact generated assembly path, stopping only before extraction/build.
             assembly_only = rendered.replace("# 1. Extract the repo", "sys.exit(0)", 1)
             script = root / "assembly_only.py"
@@ -375,6 +377,50 @@ class RawLMColabRunTest(unittest.TestCase):
             self.assertIn("REMOTE_TARBALL_ASSEMBLY_PASS chunks=2 bytes=6", result.stdout)
             self.assertIn("REMOTE_TARBALL_PART_CLEANUP_PASS chunks=2", result.stdout)
             self.assertIn("REMOTE_ASSEMBLER_CLEANUP_PASS", result.stdout)
+            self.assertIn("REMOTE_ASSEMBLER_STDOUT_BEGIN", result.stdout)
+            self.assertIn("REMOTE_ASSEMBLER_STDOUT_END", result.stdout)
+            self.assertEqual(result.stdout.count("REMOTE_TARBALL_ASSEMBLY_PASS"), 1)
+            self.assertEqual(result.stdout.count("REMOTE_TARBALL_PART_CLEANUP_PASS"), 1)
+
+    def test_rendered_runner_captures_failed_assembler_streams(self):
+        with tempfile.TemporaryDirectory() as root_name:
+            root = Path(root_name)
+            part = root / "payload.part000"
+            part.write_bytes(b"abc")
+            assembler = root / "assembler.py"
+            assembler_bytes = (b"import sys\n"
+                               b"print('assembler-out-marker')\n"
+                               b"print('assembler-err-marker', file=sys.stderr)\n"
+                               b"sys.exit(7)\n")
+            assembler.write_bytes(assembler_bytes)
+            tarball = root / "assembled.tar.gz"
+            upload = {
+                "parts": [str(part)], "size": 3, "sha256": "a" * 64,
+                "assembler": {"remote": str(assembler), "bytes": len(assembler_bytes),
+                              "sha256": hashlib.sha256(assembler_bytes).hexdigest()},
+            }
+            runner_src = (
+                "import hashlib, os, shutil, subprocess, sys, tarfile\n"
+                f"WORKDIR={str(root / 'work')!r}\n"
+                f"TARBALL={str(tarball)!r}\n"
+                "RUN_CMD='true'\nWANT_CHECKPOINT=False\n"
+                "# 1. Extract the repo\n"
+            )
+            rendered = real.render_chunked_runner(runner_src, upload)
+            assembly_only = rendered.replace("# 1. Extract the repo", "sys.exit(0)", 1)
+            script = root / "assembly_only.py"
+            script.write_text(assembly_only, encoding="utf-8")
+            result = subprocess.run([sys.executable, str(script)], text=True,
+                                    capture_output=True, check=False)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("REMOTE_ASSEMBLER_STDOUT_BEGIN", result.stdout)
+            self.assertIn("assembler-out-marker", result.stdout)
+            self.assertIn("REMOTE_ASSEMBLER_STDERR_BEGIN", result.stdout)
+            self.assertIn("assembler-err-marker", result.stdout)
+            self.assertIn("both streams captured", result.stderr)
+            self.assertNotIn("REMOTE_ASSEMBLER_CLEANUP_PASS", result.stdout)
+            self.assertTrue(assembler.exists() and part.exists())
+            self.assertFalse(tarball.exists())
 
     def test_chunk_evidence_markers_fail_closed(self):
         records = [
@@ -438,6 +484,37 @@ class RawLMColabRunTest(unittest.TestCase):
                  contextlib.redirect_stdout(io.StringIO()):
                 real.validate_strict_run(result, args, {"ref": (1, {})}, upload)
             download.assert_called_once()
+
+    def test_checkpoint_download_precedes_marker_failure(self):
+        import rawlm_modal_volume as volume
+        with tempfile.TemporaryDirectory() as root:
+            args = self.valid_args(root)
+            result = SimpleNamespace(stdout="remote", returncode=0)
+            events = []
+            records = {"checkpoint.bin": (real.CHECKPOINT_BYTES, "0" * 64)}
+            steps = {"checkpoint.bin": 65536}
+            def manifest(_lines, _args):
+                events.append("manifest")
+                return records, steps
+            def download(_args, _records, _steps):
+                events.append("download")
+            def marker_failure(_lines, _upload):
+                events.append("marker")
+                raise RuntimeError("marker gate failed")
+            with patch.object(volume, "expected_run_positions", return_value=(1, 1)), \
+                 patch.object(volume, "validate_run_log",
+                              side_effect=lambda *_args: events.append("runlog")), \
+                 patch.object(real, "validate_checkpoint_manifest", side_effect=manifest), \
+                 patch.object(real, "download_strict_checkpoints", side_effect=download), \
+                 patch.object(real, "validate_chunked_upload_log", side_effect=marker_failure), \
+                 patch.object(real, "report_eval_trend",
+                              side_effect=lambda *_args: events.append("trend")), \
+                 patch.object(real, "report_repeat_deltas",
+                              side_effect=lambda *_args: events.append("repeat")), \
+                 contextlib.redirect_stdout(io.StringIO):
+                with self.assertRaisesRegex(RuntimeError, "marker gate failed"):
+                    real.validate_strict_run(result, args, {"ref": (1, {})}, object())
+            self.assertEqual(events, ["runlog", "manifest", "download", "marker"])
 
     def test_exec_timeout_is_caught_and_returns_failure(self):
         import rawlm_modal_volume as volume
