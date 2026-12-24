@@ -50,6 +50,9 @@ struct Args {
     int log_every = 1;
     int save_every = 0;
     bool unique_checkpoints = false;
+    int early_stop_patience = 0;  // 0 preserves the incumbent fixed-schedule run
+    double init_best_val_nll = -1.0;
+    bool init_best_val_nll_set = false;
     bool allow_truncate = false;
     bool validate_pack = false;
     bool self_test = false;
@@ -139,6 +142,12 @@ Args parse_args(int argc, char** argv) {
         else if (arg == "--log-every") args.log_every = parse_int(next_value(argc, argv, i), "log every");
         else if (arg == "--save-every") args.save_every = parse_int(next_value(argc, argv, i), "save every");
         else if (arg == "--unique-checkpoints") args.unique_checkpoints = true;
+        else if (arg == "--early-stop-patience") {
+            args.early_stop_patience = parse_int(next_value(argc, argv, i), "early-stop patience");
+        } else if (arg == "--init-best-val-nll") {
+            args.init_best_val_nll = parse_double(next_value(argc, argv, i), "init best val NLL");
+            args.init_best_val_nll_set = true;
+        }
         else if (arg == "--allow-truncate") args.allow_truncate = true;
         else if (arg == "--validate-pack") args.validate_pack = true;
         else if (arg == "--self-test") args.self_test = true;
@@ -152,7 +161,7 @@ Args parse_args(int argc, char** argv) {
         args.n_heads <= 0 || args.n_layers <= 0 || args.d_ff <= 0 ||
         !std::isfinite(args.lr) || args.lr <= 0.0f || args.max_steps < 0 ||
         args.eval_every < 0 || args.eval_batches <= 0 || args.log_every <= 0 ||
-        args.save_every < 0)
+        args.save_every < 0 || args.early_stop_patience < 0)
         fail("invalid numeric argument");
     if (!std::isfinite(args.lr_final) ||
         (args.lr_final < 0.0f && args.lr_final != -1.0f) ||
@@ -173,6 +182,32 @@ Args parse_args(int argc, char** argv) {
         fail("no-pack probe modes do not take --unique-checkpoints");
     if (no_pack && (args.start_row != 0 || args.init_global_step_set || args.lr_final >= 0.0f))
         fail("no-pack probe modes do not take continuation or LR schedule options");
+    if (no_pack && (args.early_stop_patience != 0 || args.init_best_val_nll_set))
+        fail("no-pack probe modes do not take early-stopping options");
+    if (args.init_best_val_nll_set && args.init_best_val_nll <= 0.0)
+        fail("--init-best-val-nll must be finite and positive");
+    const bool early_stop = args.early_stop_patience > 0;
+    if (!early_stop && args.init_best_val_nll_set)
+        fail("--init-best-val-nll requires --early-stop-patience > 0");
+    if (early_stop) {
+        if (args.max_steps <= 0 || args.eval_every <= 0 ||
+            args.max_steps % args.eval_every != 0)
+            fail("early stopping requires positive max/eval steps and an exact eval divisor");
+        const int eval_count = args.max_steps / args.eval_every;
+        if (args.early_stop_patience > eval_count)
+            fail("early-stop patience exceeds the scheduled eval count");
+        if (!args.unique_checkpoints)
+            fail("early stopping requires --unique-checkpoints");
+        if (args.init_from.empty()) {
+            if (args.init_best_val_nll_set)
+                fail("from-scratch early stopping does not take --init-best-val-nll");
+        } else {
+            if (!args.init_best_val_nll_set)
+                fail("early-stop continuation requires --init-best-val-nll");
+            if (!args.init_global_step_set)
+                fail("early-stop continuation requires --init-global-step");
+        }
+    }
     if (args.init_global_step_set && (args.init_from.empty() || args.start_row == 0))
         fail("--init-global-step requires --init-from and --start-row > 0");
     return args;
@@ -189,6 +224,14 @@ bool continuation_cursor_matches(uint64_t init_global_step, uint64_t init_local_
         return false;
     const uint64_t expected = global_step * batch;
     return expected <= std::numeric_limits<size_t>::max() && uint64_t(cursor) == expected;
+}
+
+uint64_t continuation_global_step(uint64_t init_global_step, uint64_t local_step,
+                                   bool init_global_step_set) {
+    if (!init_global_step_set) return local_step;
+    if (local_step > std::numeric_limits<uint64_t>::max() - init_global_step)
+        fail("global step overflow");
+    return init_global_step + local_step;
 }
 
 // Keep this zero-warmup cosine identical to src/train.cpp scheduled_lr.
@@ -572,6 +615,55 @@ int run_training(const Args& args) {
                   << " warmup=0 max_steps=" << args.max_steps << std::endl;
     }
 
+    const bool early_stop = args.early_stop_patience > 0;
+    const std::string best_path = args.unique_checkpoints
+        ? rawlm::checkpoint_best_path(args.output) : std::string();
+    double best_val_nll = early_stop && args.init_best_val_nll_set
+        ? args.init_best_val_nll : std::numeric_limits<double>::infinity();
+    uint64_t best_step = 0;  // New-run local step; zero denotes the init origin.
+    bool best_from_init = early_stop && args.init_best_val_nll_set;
+    int consecutive_non_improving = 0;
+    std::string stop_reason;
+    auto global_for_local = [&](uint64_t local_step) {
+        return continuation_global_step(init_global_step, local_step,
+                                        args.init_global_step_set);
+    };
+    auto best_header_step = [&]() {
+        return best_from_init ? saved_step : best_step;
+    };
+    auto best_global_step = [&]() {
+        return best_from_init ? init_global_step : global_for_local(best_step);
+    };
+    auto print_best_marker = [&](const std::string& marker) {
+        std::cout << std::setprecision(10) << marker << best_path
+                  << " origin: " << (best_from_init ? "init" : "run")
+                  << " new_local_step: " << best_step
+                  << " header_step: " << best_header_step()
+                  << " global_step: " << best_global_step()
+                  << " val_lm_nll: " << best_val_nll << std::endl;
+    };
+    auto emit_stop = [&](const std::string& reason, int stop_step) {
+        if (!stop_reason.empty()) fail("multiple early-stop reasons");
+        stop_reason = reason;
+        std::cout << std::setprecision(10) << "early_stop: reason=" << stop_reason
+                  << " step: " << stop_step
+                  << " global_step: " << global_for_local(uint64_t(stop_step))
+                  << " consecutive_non_improving: " << consecutive_non_improving
+                  << " best_origin: " << (best_from_init ? "init" : "run")
+                  << " best_new_local_step: " << best_step
+                  << " best_header_step: " << best_header_step()
+                  << " best_global_step: " << best_global_step()
+                  << " best_val_lm_nll: " << best_val_nll << std::endl;
+    };
+    if (early_stop && best_from_init) {
+        // Preserve the known best init when no later eval is strictly better.
+        // Its header remains in the producing run's local-step coordinates.
+        save_checkpoint(best_path, pack.config, layout, params, saved_step);
+        std::cout << std::setprecision(10) << "init_best_val_nll: "
+                  << best_val_nll << std::endl;
+        print_best_marker("best_checkpoint_init: ");
+    }
+
     const auto started = std::chrono::steady_clock::now();
     size_t cursor = args.start_row;
     int step = 0;
@@ -579,26 +671,55 @@ int run_training(const Args& args) {
     uint64_t train_positions = 0;
     LossResult final_val;
     bool have_val = false;
-    double best_val_nll = std::numeric_limits<double>::infinity();
-    uint64_t best_step = 0;
-    const std::string best_path = args.unique_checkpoints
-        ? rawlm::checkpoint_best_path(args.output) : std::string();
     auto run_eval = [&](int eval_step, bool periodic) {
         final_val = evaluate(model, pack.val, args.batch_size, args.seq_len,
                              args.allow_truncate, args.eval_batches);
         have_val = true;
-        if (periodic) {
-            std::cout << std::setprecision(10) << "eval_step: " << eval_step
-                      << " val_lm_nll: " << final_val.val_lm_nll << std::endl;
+        if (!early_stop) {
+            // Incumbent behavior, including the final nonperiodic eval, stays intact.
+            if (periodic) {
+                std::cout << std::setprecision(10) << "eval_step: " << eval_step
+                          << " val_lm_nll: " << final_val.val_lm_nll << std::endl;
+            }
+            if (args.unique_checkpoints && final_val.val_lm_nll < best_val_nll) {
+                best_val_nll = final_val.val_lm_nll;
+                best_step = uint64_t(eval_step);
+                save_checkpoint(best_path, pack.config, layout, model.params(), best_step);
+                std::cout << std::setprecision(10) << "best_checkpoint: " << best_path
+                          << " step: " << best_step
+                          << " val_lm_nll: " << best_val_nll << std::endl;
+            }
+            return false;
         }
-        if (args.unique_checkpoints && final_val.val_lm_nll < best_val_nll) {
+        if (!std::isfinite(final_val.val_lm_nll)) fail("nonfinite early-stop validation result");
+        if (!periodic) return false;  // Time-cap evidence must not change the best state.
+        std::cout << std::setprecision(10) << "eval_step: " << eval_step
+                  << " val_lm_nll: " << final_val.val_lm_nll << std::endl;
+        const double previous_best = best_val_nll;
+        const bool improved = final_val.val_lm_nll < previous_best;
+        if (improved) {
             best_val_nll = final_val.val_lm_nll;
             best_step = uint64_t(eval_step);
+            best_from_init = false;
             save_checkpoint(best_path, pack.config, layout, model.params(), best_step);
-            std::cout << std::setprecision(10) << "best_checkpoint: " << best_path
-                      << " step: " << best_step
-                      << " val_lm_nll: " << best_val_nll << std::endl;
+            print_best_marker("best_checkpoint: ");
+            consecutive_non_improving = 0;
+        } else {
+            // Exact ties do not improve and do not replace the best checkpoint.
+            ++consecutive_non_improving;
         }
+        std::cout << std::setprecision(10) << "early_stop_eval: step: " << eval_step
+                  << " global_step: " << global_for_local(uint64_t(eval_step))
+                  << " val_lm_nll: " << final_val.val_lm_nll
+                  << " previous_best_val_lm_nll: " << previous_best
+                  << " best_val_lm_nll: " << best_val_nll
+                  << " consecutive_non_improving: " << consecutive_non_improving
+                  << " improved: " << (improved ? 1 : 0) << std::endl;
+        if (consecutive_non_improving >= args.early_stop_patience) {
+            emit_stop("patience", eval_step);
+            return true;
+        }
+        return false;
     };
     while (args.max_steps == 0 || step < args.max_steps) {
         const double elapsed = std::chrono::duration<double>(
@@ -650,24 +771,35 @@ int run_training(const Args& args) {
                 std::cout << "periodic_checkpoint: " << path
                           << " step: " << step << std::endl;
         }
-        if (args.eval_every > 0 && step % args.eval_every == 0)
-            run_eval(step, true);
+        if (args.eval_every > 0 && step % args.eval_every == 0) {
+            const bool stop_now = run_eval(step, true);
+            if (stop_now) break;
+            if (early_stop && step == args.max_steps) {
+                emit_stop("max_steps", step);
+                break;
+            }
+        }
     }
+    if (early_stop && stop_reason.empty()) emit_stop("time_budget", step);
     if (args.init_global_step_set) {
         if (!continuation_cursor_matches(init_global_step, saved_step, uint64_t(step),
                                          args.batch_size, cursor))
             fail("final cursor must equal (init_global_step + local_step) * batch-size");
         std::cout << "cursor_end: " << cursor << std::endl;
-        std::cout << "global_step_end: " << init_global_step + uint64_t(step) << std::endl;
+        std::cout << "global_step_end: " << global_for_local(uint64_t(step)) << std::endl;
     }
-    if (args.eval_batches >= 0)
+    if (args.eval_batches >= 0 && (!early_stop || stop_reason == "time_budget"))
         run_eval(step, false);
     save_checkpoint(args.output, pack.config, layout, model.params(), uint64_t(step));
     if (args.unique_checkpoints) {
         if (!have_val || !std::isfinite(best_val_nll))
             fail("unique-checkpoint run produced no finite best validation result");
-        std::cout << std::setprecision(10) << "best_checkpoint_final: " << best_path
-                  << " step: " << best_step << " val_lm_nll: " << best_val_nll << "\n";
+        if (early_stop) {
+            print_best_marker("best_checkpoint_final: ");
+        } else {
+            std::cout << std::setprecision(10) << "best_checkpoint_final: " << best_path
+                      << " step: " << best_step << " val_lm_nll: " << best_val_nll << "\n";
+        }
     }
     const double train_nll = train_positions ? train_ce / double(train_positions) : 0.0;
     std::cout << std::setprecision(10) << "num_steps: " << step << "\n"
@@ -679,6 +811,12 @@ int run_training(const Args& args) {
                   << "val_predicted_positions: " << final_val.predicted_positions << "\n";
     }
     std::cout << "checkpoint: " << args.output << "\n";
+    if (early_stop) {
+        std::cout << std::setprecision(10) << "final_checkpoint: " << args.output
+                  << " header_step: " << step
+                  << " global_step: " << global_for_local(uint64_t(step))
+                  << " val_lm_nll: " << final_val.val_lm_nll << std::endl;
+    }
     if (args.measure_vram) {
         const double peak = sampler.finish();
         if (peak <= 0.0) fail("VRAM sampler produced no valid nvidia-smi samples");

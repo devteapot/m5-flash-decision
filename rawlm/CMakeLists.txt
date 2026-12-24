@@ -30,6 +30,13 @@ target_link_libraries(rawlm_train_args_tests PRIVATE rawlm_data rawlm_reference 
 target_compile_options(rawlm_train_args_tests PRIVATE -Wall -Wextra -Werror)
 add_test(NAME rawlm_train_args_tests COMMAND rawlm_train_args_tests)
 
+# Production-loop tests use a tiny pack and a link-time CudaModel stub. They
+# prove actual train/optimizer/eval call counts without initializing CUDA.
+add_executable(rawlm_early_stop_tests rawlm_early_stop_tests.cpp)
+target_link_libraries(rawlm_early_stop_tests PRIVATE rawlm_data rawlm_reference Threads::Threads)
+target_compile_options(rawlm_early_stop_tests PRIVATE -Wall -Wextra -Werror)
+add_test(NAME rawlm_early_stop_tests COMMAND rawlm_early_stop_tests)
+
 if(RAWLM_CPU_ONLY)
     return()
 endif()

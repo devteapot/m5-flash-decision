@@ -227,6 +227,8 @@ def validate_smoke_args(args):
         raise ValueError(f"unsupported Modal Raw-LM profile: {profile}")
     if getattr(args, "unique_checkpoints", False):
         raise ValueError("legacy Modal profiles do not support --unique-checkpoints")
+    if common.has_early_stop_options(args):
+        raise ValueError("legacy Modal profiles do not support early-stopping options")
     if (getattr(args, "lr_final", -1.0) != -1.0 or getattr(args, "start_row", 0) != 0
             or getattr(args, "init_global_step", 0) != 0):
         raise ValueError("legacy Modal profiles do not support continuation options")
@@ -390,8 +392,15 @@ def _read_lengths(pack, split, rows):
     return struct.unpack(f"<{rows}i", data)
 
 
-def expected_run_positions(args):
+def expected_run_positions(args, actual_steps=None):
     """Compute coverage independently from lengths and the explicit cursor."""
+    steps = args.max_steps if actual_steps is None else actual_steps
+    if isinstance(steps, bool) or not isinstance(steps, int) \
+            or steps < 0 or steps > args.max_steps:
+        raise ValueError(f"invalid actual step count: {steps!r}")
+    if actual_steps is not None and not common.is_early_stop(args) \
+            and steps != args.max_steps:
+        raise ValueError("partial actual-step override requires early stopping")
     train = _read_lengths(args.rawlm_pack, "train", args.max_rows)
     val = _read_lengths(args.rawlm_pack, "val", args.val_rows)
     row_count = len(train)
@@ -402,13 +411,14 @@ def expected_run_positions(args):
     if start_row > 0:
         if args.max_steps <= 0:
             raise ValueError("start-row continuation requires max-steps > 0")
-        end_row = start_row + args.max_steps * args.batch_size
+        end_row = start_row + steps * args.batch_size
         if end_row > row_count:
             raise ValueError("start-row continuation would wrap the row-limited train split")
-        if common.is_continuation_profile(args) and end_row != row_count:
+        if common.is_continuation_profile(args) and actual_steps is None \
+                and end_row != row_count:
             raise ValueError("continuation must consume the remaining rows exactly once")
         cursor = start_row
-        for _step in range(args.max_steps):
+        for _step in range(steps):
             for offset in range(args.batch_size):
                 length = train[cursor + offset]
                 if length >= 2:
@@ -417,7 +427,7 @@ def expected_run_positions(args):
     else:
         # Incumbent from-scratch profiles retain their original wrap semantics.
         cursor = 0
-        for _step in range(args.max_steps):
+        for _step in range(steps):
             for offset in range(args.batch_size):
                 length = train[(cursor + offset) % row_count]
                 if length >= 2:
@@ -431,12 +441,19 @@ def _float32(value):
     return struct.unpack("<f", struct.pack("<f", float(value)))[0]
 
 
-def expected_continuation_lr_markers(args):
+def expected_continuation_lr_markers(args, actual_steps=None):
     """Independently render the pinned trainer's float32 LR audit markers."""
+    steps = args.max_steps if actual_steps is None else actual_steps
+    if isinstance(steps, bool) or not isinstance(steps, int) \
+            or steps < 0 or steps > args.max_steps:
+        raise ValueError(f"invalid actual step count: {steps!r}")
+    if actual_steps is not None and not common.is_early_stop(args) \
+            and steps != args.max_steps:
+        raise ValueError("partial actual-step override requires early stopping")
     initial = _float32(args.lr)
     final = _float32(args.lr_final)
     log_steps = sorted(set([1] + list(range(
-        args.log_every, args.max_steps + 1, args.log_every))))
+        args.log_every, steps + 1, args.log_every))))
     markers = []
     for logged_step in log_steps:
         step = logged_step - 1
@@ -459,7 +476,8 @@ def expected_continuation_lr_markers(args):
     return schedule, markers
 
 
-def validate_run_log(lines, args, expected_train_positions, expected_val_positions):
+def validate_run_log(lines, args, expected_train_positions, expected_val_positions,
+                     early_details=None):
     """Reject partial, wrong-coverage, or otherwise invalid success logs."""
     def integer(name):
         text = _colon_marker(lines, name)
@@ -478,6 +496,15 @@ def validate_run_log(lines, args, expected_train_positions, expected_val_positio
             raise RuntimeError(f"nonfinite marker {name}")
         return value
 
+    if common.is_early_stop(args):
+        if early_details is None:
+            early_details = common.early_stop_log_details(lines, args)
+        actual_steps = early_details["actual_steps"]
+    else:
+        if early_details is not None:
+            raise RuntimeError("legacy run received early-stop details")
+        actual_steps = args.max_steps
+
     if common.is_continuation_profile(args):
         init_spec = common.continuation_init_spec(args)
         expected_init = (f"init: warm-start checkpoint={common.CONTINUATION_REMOTE_INIT} "
@@ -489,8 +516,8 @@ def validate_run_log(lines, args, expected_train_positions, expected_val_positio
             expected_markers = (
                 ("init_global_step:", f"init_global_step: {init_spec['global_step']}"),
                 ("init_local_step:", f"init_local_step: {init_spec['local_step']}"),
-                ("cursor_end:", f"cursor_end: {args.start_row + args.max_steps * args.batch_size}"),
-                ("global_step_end:", f"global_step_end: {init_spec['global_step'] + args.max_steps}"),
+                ("cursor_end:", f"cursor_end: {args.start_row + actual_steps * args.batch_size}"),
+                ("global_step_end:", f"global_step_end: {init_spec['global_step'] + actual_steps}"),
             )
             for prefix, expected in expected_markers:
                 markers = [line for line in lines if line.startswith(prefix)]
@@ -505,16 +532,16 @@ def validate_run_log(lines, args, expected_train_positions, expected_val_positio
     match = re.fullmatch(r"train_rows=(\d+) val_rows=(\d+) train_tokens=(\d+)", data)
     if not match or int(match[1]) != args.max_rows or int(match[2]) != args.val_rows:
         raise RuntimeError(f"run data rows do not match {args.run_profile}: {data!r}")
-    if integer("num_steps") != args.max_steps:
-        raise RuntimeError(f"incomplete run: expected {args.max_steps} steps")
+    if integer("num_steps") != actual_steps:
+        raise RuntimeError(f"incomplete run: expected {actual_steps} steps")
 
     expected_log_steps = sorted(set([1] + list(range(
-        args.log_every, args.max_steps + 1, args.log_every))))
+        args.log_every, actual_steps + 1, args.log_every))))
     if common.is_continuation_profile(args):
         cursor_markers = [line for line in lines if line.startswith("cursor_start:")]
         if cursor_markers != [f"cursor_start: {args.start_row}"]:
             raise RuntimeError("run did not report the exact pinned continuation cursor")
-        schedule, expected_lr_markers = expected_continuation_lr_markers(args)
+        schedule, expected_lr_markers = expected_continuation_lr_markers(args, actual_steps)
         schedule_markers = [line for line in lines if line.startswith("lr_schedule:")]
         if schedule_markers != [schedule]:
             raise RuntimeError("run LR schedule header does not match the pinned profile")
@@ -542,7 +569,7 @@ def validate_run_log(lines, args, expected_train_positions, expected_val_positio
     if any(later <= earlier for earlier, later in zip(elapsed_values, elapsed_values[1:])):
         raise RuntimeError("step elapsed_sec is not strictly increasing")
 
-    expected_evals = list(range(args.eval_every, args.max_steps + 1, args.eval_every)) \
+    expected_evals = list(range(args.eval_every, actual_steps + 1, args.eval_every)) \
         if args.eval_every > 0 else []
     actual_evals = []
     for line in lines:
@@ -565,9 +592,13 @@ def validate_run_log(lines, args, expected_train_positions, expected_val_positio
         raise RuntimeError("invalid VRAM evidence")
     if _marker(lines, "REMOTE_EXIT_CODE") != "0":
         raise RuntimeError("remote exit marker is not zero")
-    print(f"RUN_LOG_VERIFY_PASS profile={args.run_profile} steps={args.max_steps} "
-          f"train_positions={expected_train_positions} val_positions={expected_val_positions} "
-          f"evals={len(actual_evals)}", flush=True)
+    marker = (f"RUN_LOG_VERIFY_PASS profile={args.run_profile} steps={actual_steps} "
+              f"train_positions={expected_train_positions} val_positions={expected_val_positions} "
+              f"evals={len(actual_evals)}")
+    if early_details is not None:
+        marker += (f" max_steps={args.max_steps} "
+                   f"stop_reason={early_details['stop_reason']}")
+    print(marker, flush=True)
 
 
 def _training_step_records(lines):

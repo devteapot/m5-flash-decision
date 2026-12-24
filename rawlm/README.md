@@ -41,3 +41,11 @@ python3 /home/carlid/dev/m5-flash-decision/pool/pool.py submit \
 The pack files are little-endian uint16 tokens, uint64 token-index offsets, int32 lengths, and uint8 flags. The loader mmaps the files and checks row offsets, lengths, special IDs, and article boundaries when `--validate-pack` is present. `--allow-truncate` is explicit and is not needed for the accepted T=1024 rows.
 
 The trainer writes `checkpoint.bin` remotely. `--checkpoint-out` downloads it before the session stops. `--init-from` loads that format for a later warm start. OpenDecisions evaluation remains a separate eval-only path through the unmodified `score.py`.
+
+## Default-off early stopping
+
+`--early-stop-patience N` enables validation-monitored stopping only when `N` is positive. Early stopping requires `--unique-checkpoints`, a positive `--max-steps`, a positive `--eval-every` that divides `--max-steps` exactly, and a patience no greater than the scheduled eval count. A continuation also requires `--init-global-step` and its known positive `--init-best-val-nll`. The default `N=0` preserves the existing training and final-eval behavior.
+
+The init NLL is the initial best for a continuation. Only a strictly lower eval NLL replaces the best checkpoint and resets patience. A tie or a higher NLL increments the consecutive non-improving count. The trainer stops after the triggering eval, before another batch or optimizer update. It stops at `--max-steps` when patience does not trigger first.
+
+The best and final checkpoints have separate paths. If no eval beats the init, `checkpoint-best.bin` remains byte-identical to the init and retains its producing-run header step. Otherwise, the best header step is the improving new-run local step. The final header step is the actual stop step. Global markers use `init_global_step + new_local_step`; an init-origin best uses the init global step directly. Only `checkpoint-best.bin` is eligible as a future init.

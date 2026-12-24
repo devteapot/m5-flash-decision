@@ -158,6 +158,87 @@ void test_continuation_cursor_global_local() {
     reject([&probe]() { (void)parse(probe); }, "no-pack global cursor rejection");
 }
 
+void test_early_stop_parser_boundaries_and_overflow() {
+    const Args defaults = parse(real_args());
+    check(defaults.early_stop_patience == 0, "early stopping is default-off");
+    check(!defaults.init_best_val_nll_set && defaults.init_best_val_nll == -1.0,
+          "init-best baseline is default-off");
+
+    for (const int patience : {1, 2}) {
+        auto values = real_args();
+        values.insert(values.end(), {"--max-steps", "8", "--eval-every", "2",
+            "--unique-checkpoints", "--early-stop-patience", std::to_string(patience)});
+        const Args args = parse(values);
+        check(args.early_stop_patience == patience, "valid patience 1/2");
+    }
+
+    const std::vector<std::vector<std::string>> invalid = {
+        {"--max-steps", "8", "--eval-every", "2", "--unique-checkpoints",
+         "--early-stop-patience", "-1"},
+        {"--max-steps", "8", "--eval-every", "2", "--unique-checkpoints",
+         "--early-stop-patience", "5"},
+        {"--max-steps", "0", "--eval-every", "2", "--unique-checkpoints",
+         "--early-stop-patience", "2"},
+        {"--max-steps", "8", "--eval-every", "0", "--unique-checkpoints",
+         "--early-stop-patience", "2"},
+        {"--max-steps", "7", "--eval-every", "2", "--unique-checkpoints",
+         "--early-stop-patience", "2"},
+        {"--max-steps", "8", "--eval-every", "16", "--unique-checkpoints",
+         "--early-stop-patience", "2"},
+        {"--max-steps", "8", "--eval-every", "2", "--early-stop-patience", "2"},
+        {"--max-steps", "8", "--eval-every", "2", "--unique-checkpoints",
+         "--init-best-val-nll", "4.5"},
+        {"--max-steps", "8", "--eval-every", "2", "--unique-checkpoints",
+         "--early-stop-patience", "2", "--init-best-val-nll", "0"},
+        {"--max-steps", "8", "--eval-every", "2", "--unique-checkpoints",
+         "--early-stop-patience", "2", "--init-best-val-nll", "nan"},
+        {"--max-steps", "8", "--eval-every", "2", "--unique-checkpoints",
+         "--early-stop-patience", "999999999999999999999"},
+    };
+    for (const auto& extra : invalid) {
+        auto values = real_args();
+        values.insert(values.end(), extra.begin(), extra.end());
+        reject([&values]() { (void)parse(values); }, "invalid early-stop parser boundary");
+    }
+
+    auto continuation = real_args();
+    continuation.insert(continuation.end(), {"--init-from", "init.bin",
+        "--max-steps", "8", "--max-rows", "16", "--start-row", "8",
+        "--init-global-step", "8", "--eval-every", "2", "--unique-checkpoints",
+        "--early-stop-patience", "2", "--init-best-val-nll", "4.5"});
+    const Args valid_continuation = parse(continuation);
+    check(valid_continuation.init_best_val_nll_set &&
+          valid_continuation.init_best_val_nll == 4.5,
+          "continuation init-best baseline parses");
+    for (const std::string omitted : {"--init-best-val-nll", "--init-global-step"}) {
+        auto values = real_args();
+        values.insert(values.end(), {"--init-from", "init.bin", "--max-steps", "8",
+            "--max-rows", "16", "--start-row", "8", "--init-global-step", "8",
+            "--eval-every", "2", "--unique-checkpoints", "--early-stop-patience", "2",
+            "--init-best-val-nll", "4.5"});
+        if (omitted == "--init-best-val-nll") {
+            values.erase(values.end() - 2, values.end());
+        } else {
+            const auto it = std::find(values.begin(), values.end(), omitted);
+            values.erase(it, it + 2);
+        }
+        reject([&values]() { (void)parse(values); },
+               "continuation early-stop required option");
+    }
+
+    check(continuation_global_step(141312, 12288, true) == 153600,
+          "B-best global cursor arithmetic");
+    check(continuation_global_step(0, 12288, false) == 12288,
+          "from-scratch global cursor arithmetic");
+    reject([]() { (void)continuation_global_step(
+               std::numeric_limits<uint64_t>::max(), 1, true); },
+           "global-step overflow rejected");
+    auto overflow = real_args();
+    overflow.insert(overflow.end(), {"--init-from", "init.bin", "--start-row", "1",
+        "--init-global-step", "18446744073709551616"});
+    reject([&overflow]() { (void)parse(overflow); }, "init-global parse overflow rejected");
+}
+
 void test_zero_warmup_cosine_values() {
     const float initial = 3e-4f;
     const float final = 3e-5f;
@@ -187,6 +268,7 @@ int main() {
     test_parser_defaults_and_continuation();
     test_parser_rejects_invalid_schedule_and_cursor();
     test_continuation_cursor_global_local();
+    test_early_stop_parser_boundaries_and_overflow();
     test_zero_warmup_cosine_values();
     std::cout << "rawlm trainer parser/schedule CPU tests PASS\n";
     return 0;

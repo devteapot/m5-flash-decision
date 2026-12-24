@@ -17,6 +17,7 @@ import tarfile
 import tempfile
 
 import colab_run as base
+import rawlm_early_stop as early_log
 
 SOURCE_FILES = [
     "rawlm/CMakeLists.txt",
@@ -31,6 +32,7 @@ SOURCE_FILES = [
     "rawlm/rawlm_train.cpp",
     "rawlm/rawlm_cpu_tests.cpp",
     "rawlm/rawlm_train_args_tests.cpp",
+    "rawlm/rawlm_early_stop_tests.cpp",
     "rawlm_assemble.py",
     "rawlm_verify_inputs.py",
     "rawlm_checkpoint_manifest.py",
@@ -63,8 +65,20 @@ DECAY_SCALE_INIT_LOCAL_STEP = 8192
 DECAY_SCALE_INIT_GLOBAL_STEP = 131072
 DECAY_SCALE_INIT_SEED = 44
 DECAY_SCALE_INIT_NUM_PARAMS = 5241472
+B_BEST_PROFILE = "bbest141312-constant12288-es2"
+B_BEST_INIT_FROM = ("/home/carlid/dev/m5-rig/artifacts/"
+                    "pod-oov-stage1-best131072-constant16384-20261224T165100Z/"
+                    "checkpoint-best.bin")
+B_BEST_INIT_SHA256 = "1a185d572cf33cad6713ff4a5a90887b2b91215f6fb4f797fbe2036d3b7fb47f"
+B_BEST_INIT_BYTES = 20965968
+B_BEST_INIT_LOCAL_STEP = 10240
+B_BEST_INIT_GLOBAL_STEP = 141312
+B_BEST_INIT_SEED = 44
+B_BEST_INIT_NUM_PARAMS = 5241472
+B_BEST_INIT_VAL_NLL = 4.678250118
+B_BEST_FORBIDDEN_FINAL_SHA256 = "5eb894bb23c8c2672d2f86fd8fb80ad2dd20e188bffb8bad9f00ac6a10057f46"
 CONTINUATION_PROFILES = frozenset(("best122880-fixed8192", "best122880-decay8192",
-                                   *CHAINED_INIT_PROFILES))
+                                   *CHAINED_INIT_PROFILES, B_BEST_PROFILE))
 CONTINUATION_RUN_ARGS = {
     "gpu": "T4",
     "time_budget": 1800.0,
@@ -212,6 +226,20 @@ RUN_PROFILES = {
         "lr": 0.00003,
         "lr_final": -1.0,
     },
+    B_BEST_PROFILE: {
+        **CONTINUATION_RUN_ARGS,
+        "time_budget": 3600.0,
+        "exec_timeout": 5400.0,
+        "max_steps": 12288,
+        "max_rows": 153600,
+        "start_row": B_BEST_INIT_GLOBAL_STEP,
+        "init_global_step": B_BEST_INIT_GLOBAL_STEP,
+        "init_from": B_BEST_INIT_FROM,
+        "lr": 0.00003,
+        "lr_final": -1.0,
+        "early_stop_patience": 2,
+        "init_best_val_nll": B_BEST_INIT_VAL_NLL,
+    },
 }
 REFERENCE_LOGS = {
     "32bf9032": (16384, "0e4fc2a2e82eb3fc9ea1946fb59f52c578b536bdd6cdf401efa628a836f869f0"),
@@ -257,6 +285,8 @@ def build_parser():
     parser.add_argument("--log-every", type=int, default=1)
     parser.add_argument("--save-every", type=int, default=0)
     parser.add_argument("--unique-checkpoints", action="store_true")
+    parser.add_argument("--early-stop-patience", type=int, default=0)
+    parser.add_argument("--init-best-val-nll", type=float, default=-1.0)
     parser.add_argument("--allow-truncate", action="store_true")
     parser.add_argument("--validate-pack", action="store_true")
     parser.add_argument("--self-test", action="store_true")
@@ -294,8 +324,28 @@ def is_continuation_profile(args):
     return getattr(args, "run_profile", None) in CONTINUATION_PROFILES
 
 
+def is_early_stop(args):
+    return getattr(args, "early_stop_patience", 0) > 0
+
+
+def has_early_stop_options(args):
+    return (getattr(args, "early_stop_patience", 0) != 0
+            or getattr(args, "init_best_val_nll", -1.0) != -1.0)
+
+
 def continuation_init_spec(args):
     """Return the pinned local checkpoint step and its global row cursor."""
+    if getattr(args, "run_profile", None) == B_BEST_PROFILE:
+        return {
+            "init_from": B_BEST_INIT_FROM,
+            "sha256": B_BEST_INIT_SHA256,
+            "bytes": B_BEST_INIT_BYTES,
+            "local_step": B_BEST_INIT_LOCAL_STEP,
+            "global_step": B_BEST_INIT_GLOBAL_STEP,
+            "seed": B_BEST_INIT_SEED,
+            "num_params": B_BEST_INIT_NUM_PARAMS,
+            "best_val_nll": B_BEST_INIT_VAL_NLL,
+        }
     if getattr(args, "run_profile", None) in CHAINED_INIT_PROFILES:
         return {
             "init_from": DECAY_SCALE_INIT_FROM,
@@ -317,6 +367,12 @@ def continuation_init_spec(args):
     }
 
 
+def early_stop_log_details(lines, args):
+    init_local = (continuation_init_spec(args)["local_step"]
+                  if is_continuation_profile(args) else None)
+    return early_log.validate_early_stop_log(lines, args, init_local_step=init_local)
+
+
 def validate_run_profile(args):
     """Fail locally on any drift from the predeclared Colab profile."""
     if args.run_profile is None or args.run_profile not in RUN_PROFILES:
@@ -326,10 +382,15 @@ def validate_run_profile(args):
         if actual != expected:
             flag = "--" + name.replace("_", "-")
             raise ValueError(f"{args.run_profile} requires {flag} {expected!r}; got {actual!r}")
+    if args.run_profile != B_BEST_PROFILE and has_early_stop_options(args):
+        raise ValueError(f"{args.run_profile} does not support early-stopping options")
     if not args.run_tag or not re.fullmatch(r"[A-Za-z0-9._-]+", args.run_tag) \
             or args.run_tag in (".", ".."):
         raise ValueError("a safe --run-tag is required for a pinned profile")
     if is_continuation_profile(args):
+        if args.run_profile == B_BEST_PROFILE \
+                and os.path.basename(args.init_from or "") != "checkpoint-best.bin":
+            raise ValueError("B-best init requires checkpoint-best.bin; final weights are forbidden")
         if args.init_from != continuation_init_spec(args)["init_from"]:
             raise ValueError(f"{args.run_profile} requires the pinned continuation init checkpoint")
     else:
@@ -344,25 +405,31 @@ def validate_run_profile(args):
         raise ValueError(f"{args.run_profile} requires checkpoint-out basename checkpoint.bin")
 
 
-def expected_checkpoint_steps(args):
+def expected_checkpoint_steps(args, actual_steps=None):
     """Return remote checkpoint name -> expected header step (best is parsed)."""
+    steps = args.max_steps if actual_steps is None else actual_steps
+    if isinstance(steps, bool) or not isinstance(steps, int) \
+            or steps < 0 or steps > args.max_steps:
+        raise RuntimeError(f"invalid actual step count: {steps!r}")
+    if actual_steps is not None and not is_early_stop(args) and steps != args.max_steps:
+        raise RuntimeError("partial actual-step override requires early stopping")
     expected = {}
     if args.unique_checkpoints:
         if args.save_every > 0:
-            for step in range(args.save_every, args.max_steps + 1, args.save_every):
+            for step in range(args.save_every, steps + 1, args.save_every):
                 expected[f"checkpoint-step{step:08d}.bin"] = step
         expected["checkpoint-best.bin"] = None
     if args.checkpoint_out:
-        expected["checkpoint.bin"] = args.max_steps
+        expected["checkpoint.bin"] = steps
     return expected
 
 
-def checkpoint_targets(args):
+def checkpoint_targets(args, actual_steps=None):
     parent = os.path.dirname(os.path.abspath(args.checkpoint_out))
     return {
         name: (os.path.abspath(args.checkpoint_out) if name == "checkpoint.bin"
                else os.path.join(parent, name))
-        for name in expected_checkpoint_steps(args)
+        for name in expected_checkpoint_steps(args, actual_steps)
     }
 
 
@@ -383,6 +450,9 @@ def validate_continuation_init(args):
         return None
     spec = continuation_init_spec(args)
     path = args.init_from
+    if args.run_profile == B_BEST_PROFILE \
+            and os.path.basename(path) != "checkpoint-best.bin":
+        raise ValueError("B-best init requires checkpoint-best.bin; final weights are forbidden")
     if path != spec["init_from"]:
         raise ValueError("continuation init-from must be the exact pinned absolute path")
     try:
@@ -419,6 +489,8 @@ def validate_continuation_init(args):
     size, sha = file_identity(path)
     if size != spec["bytes"] or sha != spec["sha256"]:
         raise ValueError("continuation init checkpoint SHA-256/size mismatch")
+    if args.run_profile == B_BEST_PROFILE and sha == B_BEST_FORBIDDEN_FINAL_SHA256:
+        raise ValueError("B-best init forbids the known final-weight checkpoint")
     init_global_step = args.init_global_step or step
     if (init_global_step != spec["global_step"] or init_global_step < step
             or args.start_row != init_global_step * args.batch_size):
@@ -458,6 +530,34 @@ def validate_inputs(args):
         raise ValueError("--init-global-step must be nonnegative")
     if init_global_step > 0 and (not args.init_from or start_row <= 0):
         raise ValueError("--init-global-step requires --init-from and --start-row > 0")
+    patience = getattr(args, "early_stop_patience", 0)
+    init_best_nll = getattr(args, "init_best_val_nll", -1.0)
+    if patience < 0:
+        raise ValueError("--early-stop-patience must be nonnegative")
+    if init_best_nll != -1.0 and (not math.isfinite(init_best_nll) or init_best_nll <= 0):
+        raise ValueError("--init-best-val-nll must be finite and positive")
+    early_stop = patience > 0
+    if not early_stop and init_best_nll != -1.0:
+        raise ValueError("--init-best-val-nll requires --early-stop-patience > 0")
+    if early_stop:
+        if args.max_steps <= 0 or args.eval_every <= 0 \
+                or args.max_steps % args.eval_every != 0:
+            raise ValueError("early stopping requires positive max/eval steps and an exact eval divisor")
+        if patience > args.max_steps // args.eval_every:
+            raise ValueError("early-stop patience exceeds the scheduled eval count")
+        if not args.unique_checkpoints:
+            raise ValueError("early stopping requires --unique-checkpoints")
+        if args.init_from:
+            if init_best_nll == -1.0:
+                raise ValueError("early-stop continuation requires --init-best-val-nll")
+            if init_global_step <= 0:
+                raise ValueError("early-stop continuation requires --init-global-step")
+        elif init_best_nll != -1.0:
+            raise ValueError("from-scratch early stopping does not take --init-best-val-nll")
+        uint64_max = (1 << 64) - 1
+        if init_global_step + args.max_steps > uint64_max \
+                or start_row + args.max_steps * args.batch_size > uint64_max:
+            raise ValueError("early-stop global/step cursor overflow")
     if start_row > 0:
         if args.max_steps <= 0:
             raise ValueError("--start-row continuation requires --max-steps > 0")
@@ -472,6 +572,8 @@ def validate_inputs(args):
         raise ValueError("no-pack probe modes take no data or checkpoint paths")
     if no_pack and args.unique_checkpoints:
         raise ValueError("no-pack probe modes do not take --unique-checkpoints")
+    if no_pack and has_early_stop_options(args):
+        raise ValueError("no-pack probe modes do not take early-stopping options")
     if no_pack and (getattr(args, "start_row", 0) != 0
                     or getattr(args, "init_global_step", 0) != 0
                     or getattr(args, "lr_final", -1.0) >= 0):
@@ -645,6 +747,10 @@ def build_run_command(args, data_path="rawlm_pack", vocab_path="rawlm_vocab.json
             command += f" --measure-vram --vram-cap-mb {args.vram_cap_mb}"
         if args.unique_checkpoints:
             command += " --unique-checkpoints"
+        if is_early_stop(args):
+            command += f" --early-stop-patience {args.early_stop_patience}"
+        if getattr(args, "init_best_val_nll", -1.0) != -1.0:
+            command += f" --init-best-val-nll {args.init_best_val_nll}"
         if args.run_profile in RUN_PROFILES:
             command = command.replace(
                 " && ./build-rawlm/rawlm_train",
@@ -680,6 +786,8 @@ def _remote_checkpoint_records(lines):
 
 
 def _best_checkpoint_result(lines, args):
+    if is_early_stop(args):
+        return early_stop_log_details(lines, args)["best"]["header_step"]
     periodic = []
     for line in lines:
         match = re.fullmatch(r"periodic_checkpoint: (\S+) step: (\d+)", line)
@@ -728,7 +836,9 @@ def _best_checkpoint_result(lines, args):
 
 def validate_checkpoint_manifest(lines, args):
     records = _remote_checkpoint_records(lines)
-    expected = expected_checkpoint_steps(args)
+    actual_steps = (early_stop_log_details(lines, args)["actual_steps"]
+                    if is_early_stop(args) else None)
+    expected = expected_checkpoint_steps(args, actual_steps)
     if set(records) != set(expected):
         raise RuntimeError(
             f"checkpoint file set mismatch: expected {sorted(expected)}, got {sorted(records)}")
@@ -786,7 +896,7 @@ def download_strict_checkpoints(args, records, expected_steps):
         os.unlink(temporary)
         print(f"CHECKPOINT_DOWNLOAD_PASS name={name} path={local} bytes={size} "
               f"sha256={sha} step={expected_steps[name]} mode=0600", flush=True)
-    if _mode(parent) != 0o700 or any(_mode(path) != 0o600 for path in targets.values()):
+    if _mode(parent) != 0o700 or any(_mode(targets[name]) != 0o600 for name in records):
         raise RuntimeError("checkpoint private mode verification failed")
     print(f"CHECKPOINTS_VERIFY_PASS files={len(records)} "
           f"bytes={sum(size for size, _sha in records.values())}", flush=True)
@@ -907,8 +1017,14 @@ def validate_strict_run(result, args, references=None, upload=None):
         references = load_reference_logs()
     lines = result.stdout.splitlines()
     lines.append(f"REMOTE_EXIT_CODE={result.returncode}")
-    expected_train, expected_val = volume.expected_run_positions(args)
-    volume.validate_run_log(lines, args, expected_train, expected_val)
+    early_details = early_stop_log_details(lines, args) if is_early_stop(args) else None
+    actual_steps = early_details["actual_steps"] if early_details is not None else None
+    if early_details is None:
+        expected_train, expected_val = volume.expected_run_positions(args)
+        volume.validate_run_log(lines, args, expected_train, expected_val)
+    else:
+        expected_train, expected_val = volume.expected_run_positions(args, actual_steps)
+        volume.validate_run_log(lines, args, expected_train, expected_val, early_details)
     records, expected_steps = validate_checkpoint_manifest(lines, args)
     # Preserve verified checkpoints before transport, trend, or repeat gates can fail.
     download_strict_checkpoints(args, records, expected_steps)
@@ -925,10 +1041,15 @@ def validate_strict_run(result, args, references=None, upload=None):
     else:
         # Position mismatches fail only after verified artifacts are preserved.
         summaries = report_repeat_deltas(lines, args, references)
-    print(f"RAWLM_STRICT_RUN_VERIFY_PASS profile={args.run_profile} run_tag={args.run_tag} "
-          f"steps={args.max_steps} train_positions={expected_train} "
-          f"val_positions={expected_val} checkpoints={len(records)} "
-          f"reference_jobs={len(summaries)}", flush=True)
+    actual_steps = early_details["actual_steps"] if early_details is not None else args.max_steps
+    marker = (f"RAWLM_STRICT_RUN_VERIFY_PASS profile={args.run_profile} run_tag={args.run_tag} "
+              f"steps={actual_steps} train_positions={expected_train} "
+              f"val_positions={expected_val} checkpoints={len(records)} "
+              f"reference_jobs={len(summaries)}")
+    if early_details is not None:
+        marker += (f" max_steps={args.max_steps} "
+                   f"stop_reason={early_details['stop_reason']}")
+    print(marker, flush=True)
 
 
 def file_identity(path):
