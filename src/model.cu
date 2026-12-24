@@ -1386,7 +1386,7 @@ __global__ void matmul_bf16_kernel(const float* A, const float* B, float* C,
 #if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 800
     // BF16 WMMA is sm_80+. CudaModel::init rejects this request before launch;
     // trap defensively if a bypassed caller ever launches the stub.
-    trap();
+    __trap();
 #else
     __shared__ __align__(16) __nv_bfloat16 As[BF16_WARPS_PER_BLOCK][TILE][TILE];
     __shared__ __align__(16) __nv_bfloat16 Bs[BF16_WARPS_PER_BLOCK][TILE][TILE];
