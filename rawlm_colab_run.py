@@ -30,12 +30,14 @@ SOURCE_FILES = [
     "rawlm/rawlm_model.cu",
     "rawlm/rawlm_train.cpp",
     "rawlm/rawlm_cpu_tests.cpp",
+    "rawlm_assemble.py",
     "rawlm_verify_inputs.py",
     "rawlm_checkpoint_manifest.py",
 ]
 PACK_SUFFIXES = ("tokens", "offsets", "lengths", "flags")
 SPLITS = ("train", "val", "test")
 DATASET_ROOT = "/mnt/ssd/m5-datasets"
+ASSEMBLER_REMOTE = "/content/rawlm_assemble.py"
 CHECKPOINT_HEADER = struct.Struct("<8sI11iQQQ")
 CHECKPOINT_NUM_PARAMS = 5241472
 CHECKPOINT_BYTES = CHECKPOINT_HEADER.size + CHECKPOINT_NUM_PARAMS * 4
@@ -44,6 +46,7 @@ RUN_PROFILES = {
         "gpu": "T4",
         "time_budget": 3600.0,
         "exec_timeout": 5400.0,
+        "upload_chunk_mib": 32,
         "batch_size": 1,
         "seq_len": 1024,
         "d_model": 128,
@@ -82,6 +85,7 @@ def build_parser():
     parser.add_argument("--session", default="m5-rawlm")
     parser.add_argument("--auth", default="adc")
     parser.add_argument("--exec-timeout", type=float, default=3600.0)
+    parser.add_argument("--upload-chunk-mib", type=int, default=0)
     parser.add_argument("--time-budget", type=float, default=None)
     parser.add_argument("--rawlm-pack", default=None)
     parser.add_argument("--rawlm-vocab", default=None)
@@ -214,6 +218,10 @@ def validate_inputs(args):
         raise ValueError("no-pack probe modes take no data or checkpoint paths")
     if no_pack and args.unique_checkpoints:
         raise ValueError("no-pack probe modes do not take --unique-checkpoints")
+    if args.upload_chunk_mib < 0 or args.upload_chunk_mib > 48:
+        raise ValueError("--upload-chunk-mib must be between 0 and 48")
+    if args.upload_chunk_mib and args.run_profile not in RUN_PROFILES:
+        raise ValueError("--upload-chunk-mib requires the scale65536 Colab profile")
     if args.vram_cap_mb <= 0:
         raise ValueError("--vram-cap-mb must be positive")
     if args.output != "checkpoint.bin":
@@ -579,11 +587,43 @@ def report_repeat_deltas(lines, args, references=None):
     return summaries
 
 
-def validate_strict_run(result, args, references=None):
+def validate_chunked_upload_log(lines, upload):
+    expected_local = [
+        f"RAWLM_UPLOAD_PASS label=chunk-{index:03d} bytes={record['bytes']} "
+        f"sha256={record['sha256']} remote={record['remote']}"
+        for index, record in enumerate(upload["part_records"])
+    ]
+    assembler = upload["assembler"]
+    expected_local.append(
+        f"RAWLM_UPLOAD_PASS label=assembler bytes={assembler['bytes']} "
+        f"sha256={assembler['sha256']} remote={assembler['remote']}")
+    expected_local.append(
+        f"RAWLM_CHUNKED_UPLOAD_PASS chunks={len(upload['parts'])} bytes={upload['size']} "
+        f"sha256={upload['sha256']} chunk_bytes={upload['chunk_bytes']}")
+    expected_remote = [
+        f"REMOTE_TARBALL_ASSEMBLY_PASS chunks={len(upload['parts'])} "
+        f"bytes={upload['size']} sha256={upload['sha256']}",
+        f"REMOTE_TARBALL_PART_CLEANUP_PASS chunks={len(upload['parts'])}",
+        "REMOTE_ASSEMBLER_CLEANUP_PASS",
+    ]
+    local_markers = upload.get("local_markers")
+    if not isinstance(local_markers, list):
+        raise RuntimeError("local upload marker record is missing")
+    for marker in expected_local:
+        if marker not in local_markers:
+            raise RuntimeError(f"missing chunk/assembly evidence marker: {marker}")
+    for marker in expected_remote:
+        if marker not in lines:
+            raise RuntimeError(f"missing chunk/assembly evidence marker: {marker}")
+
+
+def validate_strict_run(result, args, references=None, upload=None):
     import rawlm_modal_volume as volume
     if references is None:
         references = load_reference_logs()
     lines = result.stdout.splitlines()
+    if upload is not None:
+        validate_chunked_upload_log(lines, upload)
     lines.append(f"REMOTE_EXIT_CODE={result.returncode}")
     expected_train, expected_val = volume.expected_run_positions(args)
     volume.validate_run_log(lines, args, expected_train, expected_val)
@@ -596,6 +636,99 @@ def validate_strict_run(result, args, references=None):
           f"steps={args.max_steps} train_positions={expected_train} "
           f"val_positions={expected_val} checkpoints={len(records)} "
           f"reference_jobs={len(summaries)}", flush=True)
+
+
+def file_identity(path):
+    digest = hashlib.sha256()
+    size = 0
+    with open(path, "rb") as handle:
+        while True:
+            block = handle.read(8 * 1024 * 1024)
+            if not block:
+                break
+            size += len(block)
+            digest.update(block)
+    return size, digest.hexdigest()
+
+
+def _upload_small_file(args, local_path, remote_path, label):
+    size, sha = file_identity(local_path)
+    result = base.run_colab(
+        args.auth, ["upload", "-s", args.session, local_path, remote_path], timeout=600)
+    if result.returncode != 0:
+        print(f"RAWLM_UPLOAD_STDOUT label={label}\n{result.stdout}", flush=True)
+        print(f"RAWLM_UPLOAD_STDERR label={label}\n{result.stderr}",
+              file=sys.stderr, flush=True)
+        raise RuntimeError(f"upload failed label={label} rc={result.returncode}; both streams captured")
+    if result.stdout:
+        print(f"RAWLM_UPLOAD_STDOUT label={label}\n{result.stdout}", flush=True)
+    if result.stderr:
+        print(f"RAWLM_UPLOAD_STDERR label={label}\n{result.stderr}",
+              file=sys.stderr, flush=True)
+    marker = (f"RAWLM_UPLOAD_PASS label={label} bytes={size} sha256={sha} "
+              f"remote={remote_path}")
+    print(marker, flush=True)
+    return {"remote": remote_path, "bytes": size, "sha256": sha, "marker": marker}
+
+
+def upload_tarball_chunked(args, tarball_path):
+    chunk_bytes = args.upload_chunk_mib * 1024 * 1024
+    if not 0 < chunk_bytes <= 48 * 1024 * 1024:
+        raise ValueError("chunk size must be in (0, 48] MiB")
+    size, sha = file_identity(tarball_path)
+    if size <= 0:
+        raise ValueError("refusing to upload an empty tarball")
+    parts = []
+    part_records = []
+    local_markers = []
+    with open(tarball_path, "rb") as source:
+        index = 0
+        while True:
+            payload = source.read(chunk_bytes)
+            if not payload:
+                break
+            local = os.path.join(os.path.dirname(tarball_path), f"chunk-{index:03d}.bin")
+            with open(local, "xb") as handle:
+                handle.write(payload)
+            os.chmod(local, 0o600)
+            remote = f"{base.REMOTE_TARBALL}.part{index:03d}"
+            record = _upload_small_file(args, local, remote, f"chunk-{index:03d}")
+            os.remove(local)
+            parts.append(remote)
+            part_records.append(record)
+            local_markers.append(record["marker"])
+            index += 1
+    assembler_local = os.path.join(base.REPO_ROOT, "rawlm_assemble.py")
+    assembler = _upload_small_file(args, assembler_local, ASSEMBLER_REMOTE, "assembler")
+    local_markers.append(assembler["marker"])
+    summary = (f"RAWLM_CHUNKED_UPLOAD_PASS chunks={len(parts)} bytes={size} "
+               f"sha256={sha} chunk_bytes={chunk_bytes}")
+    print(summary, flush=True)
+    local_markers.append(summary)
+    return {"parts": parts, "part_records": part_records, "size": size, "sha256": sha,
+            "chunk_bytes": chunk_bytes, "assembler": assembler,
+            "local_markers": local_markers}
+
+
+def render_chunked_runner(runner_src, upload):
+    assembler = upload["assembler"]
+    assembly = f'''
+# Verify the small assembler, concatenate parts, and clean up before extraction.
+ASSEMBLER = {assembler["remote"]!r}
+with open(ASSEMBLER, "rb") as handle:
+    assembler_bytes = handle.read()
+if hashlib.sha256(assembler_bytes).hexdigest() != {assembler["sha256"]!r}:
+    raise RuntimeError("assembler SHA-256 mismatch")
+subprocess.run([sys.executable, ASSEMBLER, "--output", TARBALL,
+                "--sha256", {upload["sha256"]!r}, "--size", {upload["size"]!r},
+                "--parts", *{upload["parts"]!r}], check=True)
+os.remove(ASSEMBLER)
+print("REMOTE_ASSEMBLER_CLEANUP_PASS", flush=True)
+'''
+    marker = "# 1. Extract the repo"
+    if marker not in runner_src:
+        raise RuntimeError("runner extraction marker is missing")
+    return runner_src.replace(marker, assembly + marker, 1)
 
 
 def main(argv=None):
@@ -615,6 +748,7 @@ def main(argv=None):
     runner_path = os.path.join(tmpdir, "runner.py")
     entries = None
     references = None
+    upload = None
     rc = 1
     try:
         if args.run_profile in RUN_PROFILES:
@@ -630,12 +764,17 @@ def main(argv=None):
         count = make_tarball(tarball_path, args, entries)
         print(f"packed {count} Raw-LM files ({os.path.getsize(tarball_path) / 1024:.0f} KB)", flush=True)
         base.ensure_session(args.auth, args.session, args.gpu)
-        base.upload_tarball(args.auth, args.session, tarball_path)
+        if args.run_profile in RUN_PROFILES:
+            upload = upload_tarball_chunked(args, tarball_path)
+        else:
+            base.upload_tarball(args.auth, args.session, tarball_path)
         runner_src = base.RUNNER_TEMPLATE.format(
             workdir=base.REMOTE_WORKDIR,
             tarball=base.REMOTE_TARBALL,
             run_cmd=run_cmd,
         ).replace("__WANT_CHECKPOINT__", repr(bool(args.checkpoint_out)))
+        if upload is not None:
+            runner_src = render_chunked_runner(runner_src, upload)
         with open(runner_path, "w", encoding="utf-8") as handle:
             handle.write(runner_src)
         print(f"running Raw-LM on Colab session {args.session!r}", flush=True)
@@ -649,7 +788,7 @@ def main(argv=None):
             print(result.stderr, file=sys.stderr)
         rc = result.returncode
         if rc == 0 and args.run_profile is not None:
-            validate_strict_run(result, args, references)
+            validate_strict_run(result, args, references, upload)
         elif rc == 0 and args.checkpoint_out:
             size, sha = base.parse_remote_checkpoint(result.stdout)
             if size is None or sha is None:

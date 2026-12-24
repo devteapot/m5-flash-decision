@@ -22,7 +22,7 @@ class RawLMColabRunTest(unittest.TestCase):
     def valid_args(self, root):
         checkpoint = Path(root) / "unique" / "checkpoint.bin"
         return real.build_parser().parse_args(f"""
-            --rawlm --gpu T4 --time-budget 3600 --exec-timeout 5400 --run-profile scale65536
+            --rawlm --gpu T4 --time-budget 3600 --exec-timeout 5400 --upload-chunk-mib 32 --run-profile scale65536
             --run-tag test-s65536 --rawlm-pack /tmp/pack --rawlm-vocab /tmp/vocab.json
             --checkpoint-out {checkpoint} --self-test --measure-vram --validate-pack
             --rawlm-skip-test --batch-size 1 --seq-len 1024 --d-model 128
@@ -38,7 +38,7 @@ class RawLMColabRunTest(unittest.TestCase):
             real.validate_run_profile(args)
             for name, value in (
                 ("gpu", "L4"), ("time_budget", 1800.0), ("exec_timeout", 3600.0),
-                ("batch_size", 2),
+                ("upload_chunk_mib", 0), ("upload_chunk_mib", 48), ("batch_size", 2),
                 ("seq_len", 512), ("d_model", 64), ("n_heads", 2),
                 ("n_layers", 2), ("d_ff", 256), ("lr", 0.001), ("seed", 43),
                 ("max_steps", 32768), ("max_rows", 32768), ("val_rows", 1024),
@@ -215,6 +215,187 @@ class RawLMColabRunTest(unittest.TestCase):
                 self.assertEqual(path.read_bytes(), b"abc")
             with self.assertRaises(FileExistsError):
                 real.download_strict_checkpoints(args, records, expected)
+
+    def test_chunk_upload_boundaries_and_cleanup(self):
+        chunk = 32 * 1024 * 1024
+        with tempfile.TemporaryDirectory() as root:
+            args = self.valid_args(root)
+            for size in (1, chunk - 1, chunk, chunk + 1, 2 * chunk):
+                with self.subTest(size=size):
+                    expected = b"x" * size
+                    tarball = Path(root) / f"payload-{size}.bin"
+                    tarball.write_bytes(expected)
+                    calls = []
+                    def fake_upload(_auth, argv, timeout=120):
+                        calls.append((argv[4], Path(argv[3]).read_bytes()))
+                        return subprocess.CompletedProcess(
+                            argv, 0, stdout="stdout-marker\n", stderr="stderr-marker\n")
+                    stdout, stderr = io.StringIO(), io.StringIO()
+                    with patch.object(real.base, "run_colab", side_effect=fake_upload), \
+                         contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                        upload = real.upload_tarball_chunked(args, str(tarball))
+                    parts = [(remote, payload) for remote, payload in calls if ".part" in remote]
+                    self.assertEqual(len(parts), (size + chunk - 1) // chunk)
+                    self.assertTrue(all(len(payload) <= chunk for _remote, payload in parts))
+                    self.assertEqual(b"".join(payload for _remote, payload in parts), expected)
+                    self.assertEqual(upload["size"], size)
+                    self.assertEqual(upload["sha256"], hashlib.sha256(expected).hexdigest())
+                    self.assertEqual(calls[-1][0], real.ASSEMBLER_REMOTE)
+                    self.assertEqual(list(Path(root).glob("chunk-*.bin")), [])
+                    self.assertIn("stdout-marker", stdout.getvalue())
+                    self.assertIn("stderr-marker", stderr.getvalue())
+            empty = Path(root) / "empty.bin"
+            empty.write_bytes(b"")
+            with patch.object(real.base, "run_colab") as mocked:
+                with self.assertRaises(ValueError):
+                    real.upload_tarball_chunked(args, str(empty))
+                mocked.assert_not_called()
+            args.upload_chunk_mib = 49
+            with patch.object(real.base, "run_colab") as mocked:
+                with self.assertRaises(ValueError):
+                    real.upload_tarball_chunked(args, str(tarball))
+                mocked.assert_not_called()
+
+    def test_chunk_upload_failure_captures_streams_without_retry(self):
+        chunk = 32 * 1024 * 1024
+        with tempfile.TemporaryDirectory() as root:
+            args = self.valid_args(root)
+            tarball = Path(root) / "payload.bin"
+            tarball.write_bytes(b"x" * (chunk + 1))
+            calls = []
+            def fake_upload(_auth, argv, timeout=120):
+                calls.append(argv)
+                if len(calls) == 1:
+                    return subprocess.CompletedProcess(argv, 0, stdout="first-ok\n", stderr="")
+                return subprocess.CompletedProcess(
+                    argv, 1, stdout="visible-stdout-error\n", stderr="visible-stderr-error\n")
+            stdout, stderr = io.StringIO(), io.StringIO()
+            with patch.object(real.base, "run_colab", side_effect=fake_upload), \
+                 contextlib.redirect_stdout(stdout), contextlib.redirect_stderr(stderr):
+                with self.assertRaisesRegex(RuntimeError, "chunk-001"):
+                    real.upload_tarball_chunked(args, str(tarball))
+            self.assertEqual(len(calls), 2)
+            self.assertIn("visible-stdout-error", stdout.getvalue())
+            self.assertIn("visible-stderr-error", stderr.getvalue())
+
+    def test_remote_assembler_success_and_failure_boundaries(self):
+        script = Path(real.__file__).with_name("rawlm_assemble.py")
+        def invoke(root, parts, size, sha):
+            return subprocess.run(
+                [sys.executable, str(script), "--output", str(Path(root) / "assembled.bin"),
+                 "--size", str(size), "--sha256", sha, "--parts", *map(str, parts)],
+                text=True, capture_output=True, check=False)
+        with tempfile.TemporaryDirectory() as root:
+            first, second = Path(root) / "p0", Path(root) / "p1"
+            first.write_bytes(b"abc"); second.write_bytes(b"def")
+            expected = b"abcdef"
+            result = invoke(root, [first, second], len(expected), hashlib.sha256(expected).hexdigest())
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual((Path(root) / "assembled.bin").read_bytes(), expected)
+            self.assertFalse(first.exists() and second.exists())
+            self.assertIn("REMOTE_TARBALL_ASSEMBLY_PASS chunks=2", result.stdout)
+            self.assertIn("REMOTE_TARBALL_PART_CLEANUP_PASS chunks=2", result.stdout)
+        for mode in ("missing", "sha", "size"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as root:
+                first, second = Path(root) / "p0", Path(root) / "p1"
+                first.write_bytes(b"abc"); second.write_bytes(b"def")
+                expected = b"abcdef"
+                parts = [first, second]
+                size, sha = len(expected), hashlib.sha256(expected).hexdigest()
+                if mode == "missing":
+                    parts.append(Path(root) / "missing")
+                elif mode == "sha":
+                    sha = "0" * 64
+                else:
+                    size += 1
+                result = invoke(root, parts, size, sha)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertFalse((Path(root) / "assembled.bin").exists())
+                self.assertTrue(first.exists() and second.exists())
+                self.assertEqual(list(Path(root).glob("*.assembling-*")), [])
+
+    def test_runner_assembly_and_legacy_stream_capture(self):
+        upload = {"parts": ["/content/payload.part000"], "size": 3, "sha256": "a" * 64,
+                  "assembler": {"remote": real.ASSEMBLER_REMOTE, "bytes": 10, "sha256": "b" * 64}}
+        rendered = real.render_chunked_runner("before\n# 1. Extract the repo\nafter", upload)
+        compile(rendered, "<chunked-runner>", "exec")
+        self.assertLess(rendered.index("assembler SHA-256 mismatch"),
+                        rendered.index("subprocess.run"))
+        self.assertLess(rendered.index("os.remove(ASSEMBLER)"),
+                        rendered.index("# 1. Extract the repo"))
+        stderr = io.StringIO()
+        failure = subprocess.CompletedProcess(
+            ["upload"], 1, stdout="legacy-stdout-error\n", stderr="legacy-stderr-error\n")
+        with patch.object(real.base, "run_colab", return_value=failure) as mocked, \
+             contextlib.redirect_stderr(stderr):
+            with self.assertRaises(SystemExit):
+                real.base.upload_tarball("adc", "session", "/tmp/unused.tar.gz")
+        self.assertEqual(mocked.call_count, 2)
+        self.assertIn("legacy-stdout-error", stderr.getvalue())
+        self.assertIn("legacy-stderr-error", stderr.getvalue())
+
+    def test_chunk_evidence_markers_fail_closed(self):
+        records = [
+            {"remote": "/content/payload.part000", "bytes": 3, "sha256": "a" * 64},
+            {"remote": "/content/payload.part001", "bytes": 2, "sha256": "b" * 64},
+        ]
+        upload = {"parts": [r["remote"] for r in records], "part_records": records,
+                  "size": 5, "sha256": "c" * 64, "chunk_bytes": 32 * 1024 * 1024,
+                  "assembler": {"remote": real.ASSEMBLER_REMOTE, "bytes": 10, "sha256": "d" * 64}}
+        lines = [
+            "RAWLM_UPLOAD_PASS label=chunk-000 bytes=3 sha256=" + "a" * 64 + " remote=/content/payload.part000",
+            "RAWLM_UPLOAD_PASS label=chunk-001 bytes=2 sha256=" + "b" * 64 + " remote=/content/payload.part001",
+            "RAWLM_UPLOAD_PASS label=assembler bytes=10 sha256=" + "d" * 64 + " remote=" + real.ASSEMBLER_REMOTE,
+            "RAWLM_CHUNKED_UPLOAD_PASS chunks=2 bytes=5 sha256=" + "c" * 64 + " chunk_bytes=33554432",
+            "REMOTE_TARBALL_ASSEMBLY_PASS chunks=2 bytes=5 sha256=" + "c" * 64,
+            "REMOTE_TARBALL_PART_CLEANUP_PASS chunks=2",
+            "REMOTE_ASSEMBLER_CLEANUP_PASS",
+        ]
+        upload["local_markers"] = lines[:4]
+        remote_lines = lines[4:]
+        real.validate_chunked_upload_log(remote_lines, upload)
+        missing_local = copy.copy(upload)
+        missing_local["local_markers"] = lines[1:4]
+        with self.assertRaisesRegex(RuntimeError, "missing chunk/assembly evidence"):
+            real.validate_chunked_upload_log(remote_lines, missing_local)
+        for marker in (lines[-2], lines[-1]):
+            with self.subTest(marker=marker):
+                with self.assertRaisesRegex(RuntimeError, "missing chunk/assembly evidence"):
+                    real.validate_chunked_upload_log(
+                        [line for line in remote_lines if line != marker], upload)
+
+    def test_strict_run_separates_local_and_remote_marker_streams(self):
+        import rawlm_modal_volume as volume
+        with tempfile.TemporaryDirectory() as root:
+            args = self.valid_args(root)
+            remote = "/content/payload.part000"
+            record = {"remote": remote, "bytes": 3, "sha256": "a" * 64,
+                      "marker": "RAWLM_UPLOAD_PASS label=chunk-000 bytes=3 sha256=" + "a" * 64 + " remote=" + remote}
+            assembler_marker = ("RAWLM_UPLOAD_PASS label=assembler bytes=10 sha256=" + "d" * 64
+                                + " remote=" + real.ASSEMBLER_REMOTE)
+            summary = "RAWLM_CHUNKED_UPLOAD_PASS chunks=1 bytes=3 sha256=" + "c" * 64 + " chunk_bytes=33554432"
+            upload = {"parts": [remote], "part_records": [record], "size": 3, "sha256": "c" * 64,
+                      "chunk_bytes": 32 * 1024 * 1024,
+                      "assembler": {"remote": real.ASSEMBLER_REMOTE, "bytes": 10, "sha256": "d" * 64},
+                      "local_markers": [record["marker"], assembler_marker, summary]}
+            remote_lines = [
+                "REMOTE_TARBALL_ASSEMBLY_PASS chunks=1 bytes=3 sha256=" + "c" * 64,
+                "REMOTE_TARBALL_PART_CLEANUP_PASS chunks=1",
+                "REMOTE_ASSEMBLER_CLEANUP_PASS",
+            ]
+            result = SimpleNamespace(stdout="\n".join(remote_lines), returncode=0)
+            self.assertNotIn("RAWLM_UPLOAD_PASS", result.stdout)
+            with patch.object(volume, "expected_run_positions", return_value=(1, 1)), \
+                 patch.object(volume, "validate_run_log"), \
+                 patch.object(real, "validate_checkpoint_manifest",
+                              return_value=({"checkpoint.bin": (real.CHECKPOINT_BYTES, "0" * 64)},
+                                            {"checkpoint.bin": 65536})), \
+                 patch.object(real, "report_eval_trend"), \
+                 patch.object(real, "download_strict_checkpoints") as download, \
+                 patch.object(real, "report_repeat_deltas", return_value={"ref": {}}), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                real.validate_strict_run(result, args, {"ref": (1, {})}, upload)
+            download.assert_called_once()
 
     def test_exec_timeout_is_caught_and_returns_failure(self):
         import rawlm_modal_volume as volume

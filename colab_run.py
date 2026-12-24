@@ -143,7 +143,9 @@ def upload_tarball(auth, session, local_path):
         if up.returncode == 0:
             print(up.stdout.strip())
             return
-        print(f"upload attempt {attempt} failed: {up.stderr.strip()}",
+        print(f"upload attempt {attempt} failed stdout: {up.stdout.strip()}",
+              file=sys.stderr)
+        print(f"upload attempt {attempt} failed stderr: {up.stderr.strip()}",
               file=sys.stderr)
     sys.exit("error: failed to upload repo tarball to the Colab session")
 
