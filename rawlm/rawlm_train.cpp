@@ -36,9 +36,12 @@ struct Args {
     int n_layers = 4;
     int d_ff = 512;
     float lr = 3e-4f;
+    float lr_final = -1.0f;  // -1 = fixed LR; otherwise zero-warmup cosine decay
+    bool lr_final_set = false;  // explicit -1 still gets audit markers, not a schedule
     uint64_t seed = 44;
     int max_steps = 0;
     size_t max_rows = 0;
+    size_t start_row = 0;
     size_t val_rows = 0;
     int eval_every = 0;
     int eval_batches = 1;
@@ -81,6 +84,13 @@ uint64_t parse_u64(const std::string& text, const std::string& name) {
     return uint64_t(value);
 }
 
+size_t parse_start_row(const std::string& text) {
+    if (text.empty() || text[0] == '-') fail("invalid start row");
+    const uint64_t value = parse_u64(text, "start row");
+    if (value > std::numeric_limits<size_t>::max()) fail("start row is out of range");
+    return size_t(value);
+}
+
 double parse_double(const std::string& text, const std::string& name) {
     size_t used = 0;
     double value = 0.0;
@@ -109,9 +119,14 @@ Args parse_args(int argc, char** argv) {
         else if (arg == "--n-layers") args.n_layers = parse_int(next_value(argc, argv, i), "n_layers");
         else if (arg == "--d-ff") args.d_ff = parse_int(next_value(argc, argv, i), "d_ff");
         else if (arg == "--lr") args.lr = float(parse_double(next_value(argc, argv, i), "learning rate"));
+        else if (arg == "--lr-final") {
+            args.lr_final = float(parse_double(next_value(argc, argv, i), "final learning rate"));
+            args.lr_final_set = true;
+        }
         else if (arg == "--seed") args.seed = parse_u64(next_value(argc, argv, i), "seed");
         else if (arg == "--max-steps") args.max_steps = parse_int(next_value(argc, argv, i), "max steps");
         else if (arg == "--max-rows") args.max_rows = size_t(parse_u64(next_value(argc, argv, i), "max rows"));
+        else if (arg == "--start-row") args.start_row = parse_start_row(next_value(argc, argv, i));
         else if (arg == "--val-rows") args.val_rows = size_t(parse_u64(next_value(argc, argv, i), "val rows"));
         else if (arg == "--eval-every") args.eval_every = parse_int(next_value(argc, argv, i), "eval every");
         else if (arg == "--eval-batches") args.eval_batches = parse_int(next_value(argc, argv, i), "eval batches");
@@ -129,9 +144,16 @@ Args parse_args(int argc, char** argv) {
     }
     if (args.batch_size <= 0 || args.seq_len <= 0 || args.d_model <= 0 ||
         args.n_heads <= 0 || args.n_layers <= 0 || args.d_ff <= 0 ||
-        args.lr <= 0.0f || args.max_steps < 0 || args.eval_every < 0 ||
-        args.eval_batches <= 0 || args.log_every <= 0 || args.save_every < 0)
+        !std::isfinite(args.lr) || args.lr <= 0.0f || args.max_steps < 0 ||
+        args.eval_every < 0 || args.eval_batches <= 0 || args.log_every <= 0 ||
+        args.save_every < 0)
         fail("invalid numeric argument");
+    if (!std::isfinite(args.lr_final) ||
+        (args.lr_final < 0.0f && args.lr_final != -1.0f) ||
+        args.lr_final > args.lr)
+        fail("--lr-final must be -1 (fixed) or finite and between 0 and --lr");
+    if (args.lr_final >= 0.0f && args.max_steps <= 0)
+        fail("--lr-final schedule requires --max-steps > 0");
     if (args.vram_cap_mb <= 0.0) fail("VRAM cap must be positive");
     if (args.self_test_only && args.shape_probe_only)
         fail("--self-test-only and --shape-probe-only are mutually exclusive");
@@ -143,7 +165,33 @@ Args parse_args(int argc, char** argv) {
         fail("no-pack probe modes take no data, vocab, or init checkpoint");
     if (no_pack && args.unique_checkpoints)
         fail("no-pack probe modes do not take --unique-checkpoints");
+    if (no_pack && (args.start_row != 0 || args.lr_final >= 0.0f))
+        fail("no-pack probe modes do not take continuation or LR schedule options");
     return args;
+}
+
+// Keep this zero-warmup cosine identical to src/train.cpp scheduled_lr.
+// Step indices are zero-based; the last local optimizer step reaches final
+// exactly. The fixed-LR early return preserves the incumbent float bit-for-bit.
+float scheduled_lr(float initial, float final, int step, int max_steps,
+                   int warmup) {
+    if (final < 0.0f && warmup <= 0) return initial;
+    if (step == 0 && warmup == 0) return initial;
+    if (final >= 0.0f && step == max_steps - 1) return final;
+    if (step < warmup) {
+        const double factor = static_cast<double>(step + 1) / warmup;
+        return static_cast<float>(initial * factor);
+    }
+    const int decay_steps = max_steps - warmup;
+    const int decay_index = step - warmup;
+    const double progress = decay_steps <= 1 ? 1.0
+        : static_cast<double>(decay_index) / (decay_steps - 1);
+    const double final_ratio = final >= 0.0f
+        ? static_cast<double>(final) / initial : 1.0;
+    constexpr double kPi = 3.14159265358979323846;
+    const double envelope = 0.5 * (1.0 + std::cos(kPi * progress));
+    const double factor = final_ratio + (1.0 - final_ratio) * envelope;
+    return static_cast<float>(initial * factor);
 }
 
 Config config_from_args(const Args& args) {
@@ -444,6 +492,16 @@ int run_training(const Args& args) {
     pack.config.seed = args.seed;
     pack.config.seed_set = true;
     rawlm::validate_config(pack.config);
+    if (args.start_row >= pack.train.rows)
+        fail("--start-row must be smaller than the row-limited train split");
+    if (args.start_row > 0) {
+        if (args.max_steps <= 0)
+            fail("--start-row continuation requires --max-steps > 0");
+        const size_t remaining = pack.train.rows - args.start_row;
+        const size_t batch = size_t(args.batch_size);
+        if (size_t(args.max_steps) > remaining / batch)
+            fail("--start-row continuation would wrap the row-limited train split");
+    }
     if (!args.vocab.empty()) {
         std::ifstream vocab(args.vocab, std::ios::binary);
         if (!vocab) fail("cannot read vocab file " + args.vocab);
@@ -464,6 +522,8 @@ int run_training(const Args& args) {
         std::cout << "init: from-scratch seed=" << pack.config.seed << std::endl;
     } else {
         params = load_checkpoint(args.init_from, pack.config, layout, &saved_step);
+        if (args.start_row > 0 && saved_step != args.start_row)
+            fail("warm-start saved_step must equal --start-row for a continuation");
         std::cout << "init: warm-start checkpoint=" << args.init_from
                   << " saved_step=" << saved_step << std::endl;
     }
@@ -474,9 +534,17 @@ int run_training(const Args& args) {
               << " params=" << layout.num_params << std::endl;
     std::cout << "data: train_rows=" << pack.train.rows << " val_rows=" << pack.val.rows
               << " train_tokens=" << pack.train.token_count << std::endl;
+    if (args.start_row > 0)
+        std::cout << "cursor_start: " << args.start_row << std::endl;
+    const bool lr_schedule = args.lr_final >= 0.0f;
+    if (args.lr_final_set) {
+        std::cout << std::setprecision(9) << "lr_schedule: lr=" << args.lr
+                  << " lr_final=" << args.lr_final
+                  << " warmup=0 max_steps=" << args.max_steps << std::endl;
+    }
 
     const auto started = std::chrono::steady_clock::now();
-    size_t cursor = 0;
+    size_t cursor = args.start_row;
     int step = 0;
     double train_ce = 0.0;
     uint64_t train_positions = 0;
@@ -507,17 +575,32 @@ int run_training(const Args& args) {
         const double elapsed = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - started).count();
         if (elapsed >= args.time_budget) break;
+        // step is still the zero-based local schedule index here. The
+        // optimizer and all checkpoint/log markers retain their 1-based step.
+        float step_lr = args.lr;
+        if (lr_schedule)
+            step_lr = scheduled_lr(args.lr, args.lr_final, step, args.max_steps, 0);
         Batch batch = pack.train.make_batch(cursor, args.batch_size, args.seq_len,
-                                            args.allow_truncate, true);
+                                            args.allow_truncate, args.start_row == 0);
         model.set_batch(batch);
         model.forward();
         const LossResult loss = model.loss(true);
         model.backward();
         ++step;
-        model.adamw_step(args.lr, step);
+        if (lr_schedule) {
+            model.adamw_step(step_lr, step);
+        } else {
+            // Keep the incumbent fixed-LR call and float argument unchanged.
+            model.adamw_step(args.lr, step);
+        }
         train_ce += loss.cross_entropy_sum;
         train_positions += loss.predicted_positions;
-        cursor = (cursor + size_t(args.batch_size)) % pack.train.rows;
+        if (args.start_row == 0) {
+            cursor = (cursor + size_t(args.batch_size)) % pack.train.rows;
+        } else {
+            // The range check above proves this cannot wrap for a continuation.
+            cursor += size_t(args.batch_size);
+        }
         const double step_elapsed = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - started).count();
         if (step % args.log_every == 0 || step == 1) {
@@ -525,6 +608,10 @@ int run_training(const Args& args) {
                       << " train_lm_nll: " << loss.val_lm_nll
                       << " predicted_positions: " << loss.predicted_positions
                       << " elapsed_sec: " << step_elapsed << std::endl;
+            if (args.lr_final_set) {
+                std::cout << std::setprecision(9) << "lr_step " << step
+                          << ": lr=" << step_lr << std::endl;
+            }
         }
         if (args.save_every > 0 && step % args.save_every == 0) {
             const std::string path = args.unique_checkpoints

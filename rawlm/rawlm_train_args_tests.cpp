@@ -1,0 +1,139 @@
+// Host-only tests for the Raw-LM trainer argument parser and LR schedule.
+// The production driver is included so these tests exercise its actual parser
+// without requiring CUDA. CudaModel is stubbed only for linking; no training or
+// GPU method is called by this test.
+#define main rawlm_train_program_main
+#include "rawlm_train.cpp"
+#undef main
+
+#include <cmath>
+#include <cstdlib>
+#include <string>
+#include <vector>
+
+namespace rawlm {
+
+CudaModel::CudaModel(const Config& cfg, int max_batch, int max_seq_len)
+    : cfg_(cfg), max_batch_(max_batch), max_seq_len_(max_seq_len),
+      batch_(max_batch), seq_len_(max_seq_len) {
+    layout_ = compute_layout(cfg);
+}
+CudaModel::~CudaModel() = default;
+void CudaModel::init(const std::vector<float>&) {}
+void CudaModel::set_batch(const Batch&) {}
+void CudaModel::forward() {}
+LossResult CudaModel::loss(bool) { return LossResult(); }
+void CudaModel::backward() {}
+void CudaModel::adamw_step(float, int) {}
+std::vector<float> CudaModel::params() const { return {}; }
+std::vector<float> CudaModel::grads() const { return {}; }
+std::vector<float> CudaModel::logits() const { return {}; }
+
+}  // namespace rawlm
+
+namespace {
+
+void check(bool condition, const char* message) {
+    if (!condition) {
+        std::cerr << "rawlm trainer args test failed: " << message << std::endl;
+        std::abort();
+    }
+}
+
+Args parse(const std::vector<std::string>& values) {
+    std::vector<char*> argv;
+    argv.push_back(const_cast<char*>("rawlm_train"));
+    for (const std::string& value : values)
+        argv.push_back(const_cast<char*>(value.c_str()));
+    return parse_args(static_cast<int>(argv.size()), argv.data());
+}
+
+template <typename Function>
+void reject(Function&& function, const char* message) {
+    bool rejected = false;
+    try {
+        function();
+    } catch (const rawlm::Error&) {
+        rejected = true;
+    }
+    check(rejected, message);
+}
+
+std::vector<std::string> real_args() {
+    return {"--data", "pack", "--time-budget", "1800"};
+}
+
+void test_parser_defaults_and_continuation() {
+    const Args defaults = parse(real_args());
+    check(defaults.lr_final == -1.0f, "default lr-final");
+    check(!defaults.lr_final_set, "default lr-final marker state");
+    check(defaults.start_row == 0, "default start-row");
+
+    auto fixed_values = real_args();
+    fixed_values.insert(fixed_values.end(), {
+        "--max-steps", "8192", "--max-rows", "131072",
+        "--start-row", "122880", "--lr-final", "-1"});
+    const Args fixed = parse(fixed_values);
+    check(fixed.lr_final == -1.0f && fixed.lr_final_set, "explicit fixed LR");
+    check(fixed.start_row == 122880, "continuation start-row");
+
+    auto decay_values = real_args();
+    decay_values.insert(decay_values.end(), {
+        "--max-steps", "8192", "--lr-final", "0.00003"});
+    const Args decay = parse(decay_values);
+    check(decay.lr_final == 3e-5f, "decay LR parse");
+}
+
+void test_parser_rejects_invalid_schedule_and_cursor() {
+    for (const std::string value : {"0.0003001", "-0.5", "-2", "nan", "inf", "1e100"}) {
+        auto values = real_args();
+        values.insert(values.end(), {"--max-steps", "8192", "--lr-final", value});
+        reject([&values]() { (void)parse(values); }, "invalid lr-final");
+    }
+    auto no_cap = real_args();
+    no_cap.insert(no_cap.end(), {"--lr-final", "0.00003"});
+    reject([&no_cap]() { (void)parse(no_cap); }, "schedule without max-steps");
+    auto negative_row = real_args();
+    negative_row.insert(negative_row.end(), {"--start-row", "-1"});
+    reject([&negative_row]() { (void)parse(negative_row); }, "negative start-row");
+    const std::vector<std::string> probe_schedule = {
+        "--self-test-only", "--max-steps", "8192", "--lr-final", "0.00003"};
+    reject([&probe_schedule]() { (void)parse(probe_schedule); },
+           "no-pack schedule rejection");
+    const std::vector<std::string> probe_row = {
+        "--self-test-only", "--max-steps", "8192", "--start-row", "1"};
+    reject([&probe_row]() { (void)parse(probe_row); }, "no-pack start-row rejection");
+}
+
+void test_zero_warmup_cosine_values() {
+    const float initial = 3e-4f;
+    const float final = 3e-5f;
+    check(scheduled_lr(initial, -1.0f, 0, 8192, 0) == initial,
+          "fixed schedule is bit-identical");
+    check(scheduled_lr(initial, final, 0, 8192, 0) == initial,
+          "first schedule value");
+    check(scheduled_lr(initial, final, 8191, 8192, 0) == final,
+          "final schedule value");
+
+    const int intermediate_step = 4095;
+    const double progress = static_cast<double>(intermediate_step) / 8191.0;
+    const double ratio = static_cast<double>(final) / initial;
+    constexpr double pi = 3.14159265358979323846;
+    const double envelope = 0.5 * (1.0 + std::cos(pi * progress));
+    const float expected = static_cast<float>(initial * (ratio + (1.0 - ratio) * envelope));
+    const float intermediate = scheduled_lr(initial, final, intermediate_step, 8192, 0);
+    check(intermediate == expected, "intermediate cosine value");
+    check(intermediate > final && intermediate < initial, "intermediate bounds");
+    check(scheduled_lr(initial, final, 4096, 8192, 0) < intermediate,
+          "cosine decays after midpoint");
+}
+
+}  // namespace
+
+int main() {
+    test_parser_defaults_and_continuation();
+    test_parser_rejects_invalid_schedule_and_cursor();
+    test_zero_warmup_cosine_values();
+    std::cout << "rawlm trainer parser/schedule CPU tests PASS\n";
+    return 0;
+}

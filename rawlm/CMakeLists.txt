@@ -22,6 +22,14 @@ target_compile_options(rawlm_cpu_tests PRIVATE -Wall -Wextra -Werror)
 enable_testing()
 add_test(NAME rawlm_cpu_tests COMMAND rawlm_cpu_tests)
 
+# This host-only target includes the production parser/schedule driver with a
+# link-time CudaModel stub; it never initializes CUDA or runs GPU work.
+find_package(Threads REQUIRED)
+add_executable(rawlm_train_args_tests rawlm_train_args_tests.cpp)
+target_link_libraries(rawlm_train_args_tests PRIVATE rawlm_data rawlm_reference Threads::Threads)
+target_compile_options(rawlm_train_args_tests PRIVATE -Wall -Wextra -Werror)
+add_test(NAME rawlm_train_args_tests COMMAND rawlm_train_args_tests)
+
 if(RAWLM_CPU_ONLY)
     return()
 endif()
@@ -35,7 +43,6 @@ enable_language(CUDA)
 set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 find_package(CUDAToolkit REQUIRED)
-find_package(Threads REQUIRED)
 
 add_library(rawlm_model STATIC rawlm_model.cu)
 target_include_directories(rawlm_model PUBLIC ${CMAKE_CURRENT_SOURCE_DIR})

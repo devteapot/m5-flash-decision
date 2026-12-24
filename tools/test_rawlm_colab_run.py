@@ -32,6 +32,74 @@ class RawLMColabRunTest(unittest.TestCase):
             --save-every 4096 --unique-checkpoints --vram-cap-mb 14000
         """.split())
 
+    def continuation_args(self, root, profile="best122880-fixed8192"):
+        checkpoint = Path(root) / "unique" / "checkpoint.bin"
+        args = real.build_parser().parse_args([
+            "--rawlm", "--run-profile", profile, "--run-tag", "test-" + profile,
+            "--rawlm-pack", "/tmp/pack", "--rawlm-vocab", "/tmp/vocab.json",
+            "--checkpoint-out", str(checkpoint),
+        ])
+        for name, value in real.RUN_PROFILES[profile].items():
+            setattr(args, name, value)
+        return args
+
+    def make_init_fixture(self, root, args, *, magic=b"M5RAWLM1", seed=44,
+                          step=122880, num_params=2):
+        pack = Path(root) / "pack"
+        pack.mkdir(exist_ok=True)
+        meta = {"vocab_size": 16374, "max_seq_len": 1024,
+                "special_ids": {"pad_id": 0, "unk_id": 1, "bos_id": 2,
+                                "eos_id": 3, "rejected_decide_id": 4}}
+        (pack / "meta.json").write_text(json.dumps(meta), encoding="utf-8")
+        args.rawlm_pack = str(pack)
+        fields = (16374, 128, 4, 4, 512, 1024, 0, 1, 2, 3, 4)
+        header = real.CHECKPOINT_HEADER.pack(
+            magic, 1, *fields, seed, step, num_params)
+        path = Path(root) / "init.bin"
+        path.write_bytes(header + bytes(num_params * 4))
+        path.chmod(0o600)
+        args.init_from = str(path)
+        return path
+
+    def init_identity_patches(self, path, *, num_params=2):
+        payload = Path(path).read_bytes()
+        return patch.multiple(
+            real,
+            CONTINUATION_INIT_FROM=str(path),
+            CONTINUATION_INIT_BYTES=len(payload),
+            CONTINUATION_INIT_SHA256=hashlib.sha256(payload).hexdigest(),
+            CONTINUATION_INIT_NUM_PARAMS=num_params,
+        )
+
+    def continuation_log(self, args, init_line):
+        import rawlm_modal_volume as volume
+        schedule, lr_markers = volume.expected_continuation_lr_markers(args)
+        lines = [
+            init_line,
+            f"cursor_start: {args.start_row}",
+            f"data: train_rows={args.max_rows} val_rows={args.val_rows} train_tokens=1000",
+            schedule,
+        ]
+        log_steps = sorted(set([1] + list(range(
+            args.log_every, args.max_steps + 1, args.log_every))))
+        for index, step in enumerate(log_steps, 1):
+            lines.append(f"step: {step} train_lm_nll: 10.0 predicted_positions: 1 "
+                         f"elapsed_sec: {index * 0.01}")
+            lines.append(lr_markers[index - 1])
+        for step in range(args.eval_every, args.max_steps + 1, args.eval_every):
+            lines.append(f"eval_step: {step} val_lm_nll: 9.0")
+        lines.extend([
+            f"num_steps: {args.max_steps}",
+            "train_lm_nll: 8.5",
+            "train_predicted_positions: 123",
+            "val_lm_nll: 7.5",
+            "val_predicted_positions: 45",
+            "peak_vram_mb: 565",
+            "vram_samples: 30",
+            "REMOTE_EXIT_CODE=0",
+        ])
+        return lines
+
     def test_scale65536_profile_and_drift_rejection(self):
         with tempfile.TemporaryDirectory() as root:
             args = self.valid_args(root)
@@ -782,6 +850,355 @@ class RawLMColabRunTest(unittest.TestCase):
              patch("builtins.open", side_effect=fake_open):
             with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
                 real.load_reference_logs()
+
+
+    def test_continuation_profiles_render_and_legacy_default_unchanged(self):
+        with tempfile.TemporaryDirectory() as root:
+            legacy = self.valid_args(root)
+            legacy_command = real.build_run_command(legacy)
+            self.assertNotIn("--lr-final", legacy_command)
+            self.assertNotIn("--start-row", legacy_command)
+            for name, value in (("lr_final", 0.00003), ("start_row", 1)):
+                drifted = copy.copy(legacy)
+                setattr(drifted, name, value)
+                with self.assertRaises(ValueError):
+                    real.validate_run_profile(drifted)
+
+            commands = {}
+            for profile, final in (("best122880-fixed8192", -1.0),
+                                   ("best122880-decay8192", 0.00003)):
+                with self.subTest(profile=profile):
+                    args = self.continuation_args(root, profile)
+                    real.validate_run_profile(args)
+                    self.assertEqual(args.lr_final, final)
+                    self.assertEqual(args.start_row, 122880)
+                    self.assertEqual(args.max_steps, 8192)
+                    self.assertEqual(args.max_rows, 131072)
+                    command = real.build_run_command(args)
+                    commands[profile] = command
+                    self.assertIn(f"--lr-final {final}", command)
+                    self.assertIn("--start-row 122880", command)
+                    self.assertIn("--init-from init.bin", command)
+                    self.assertIn("--max-steps 8192 --max-rows 131072", command)
+                    expected = real.expected_checkpoint_steps(args)
+                    self.assertEqual(len(expected), 6)
+                    self.assertEqual(expected["checkpoint-step00002048.bin"], 2048)
+                    self.assertEqual(expected["checkpoint-step00008192.bin"], 8192)
+                    self.assertEqual(expected["checkpoint.bin"], 8192)
+                    for name, value in (("lr_final", 0.0002), ("start_row", 0),
+                                        ("init_from", None), ("max_steps", 8191)):
+                        drifted = copy.copy(args)
+                        setattr(drifted, name, value)
+                        with self.assertRaises(ValueError):
+                            real.validate_run_profile(drifted)
+            self.assertEqual(
+                commands["best122880-fixed8192"].replace(
+                    "--lr-final -1.0", "--lr-final 3e-05"),
+                commands["best122880-decay8192"])
+
+    def test_continuation_invalid_numeric_args_fail_locally(self):
+        with tempfile.TemporaryDirectory() as root:
+            base = self.continuation_args(root)
+            cases = [
+                ("lr_final", 0.001, None),
+                ("lr_final", -0.5, None),
+                ("lr_final", float("nan"), None),
+                ("lr_final", float("inf"), None),
+                ("lr_final", 0.00003, 0),
+                ("start_row", -1, None),
+                ("start_row", 131072, None),
+                ("start_row", 122880, 8193),
+            ]
+            for name, value, max_steps in cases:
+                with self.subTest(name=name, value=value, max_steps=max_steps):
+                    args = copy.copy(base)
+                    # Bypass profile drift checking so the numeric validator is
+                    # exercised directly before any pack/file access.
+                    args.run_profile = None
+                    setattr(args, name, value)
+                    if max_steps is not None:
+                        args.max_steps = max_steps
+                    with self.assertRaises(ValueError):
+                        real.validate_inputs(args)
+
+    def test_continuation_init_identity_mode_and_header_gates(self):
+        self.assertEqual(real.CONTINUATION_INIT_BYTES, 20965968)
+        self.assertEqual(real.CONTINUATION_INIT_SHA256,
+                         "5e189367b6292860dd0968ae496e5e90e73b8cbdf3e5329713fb9be526f3e93d")
+        self.assertEqual(real.CONTINUATION_INIT_STEP, 122880)
+        self.assertEqual(real.CONTINUATION_INIT_SEED, 44)
+        self.assertEqual(real.CONTINUATION_INIT_NUM_PARAMS, 5241472)
+        with tempfile.TemporaryDirectory() as root:
+            args = self.continuation_args(root)
+            path = self.make_init_fixture(root, args)
+            original = path.read_bytes()
+            with self.init_identity_patches(path):
+                real.validate_continuation_init(args)
+                path.chmod(0o644)
+                with self.assertRaisesRegex(ValueError, "mode"):
+                    real.validate_continuation_init(args)
+                path.chmod(0o600)
+                with patch.object(real, "CONTINUATION_INIT_SHA256", "0" * 64):
+                    with self.assertRaisesRegex(ValueError, "SHA-256"):
+                        real.validate_continuation_init(args)
+                with path.open("ab") as handle:
+                    handle.write(b"x")
+                with self.assertRaisesRegex(ValueError, "size"):
+                    real.validate_continuation_init(args)
+                path.write_bytes(original)
+                path.chmod(0o600)
+                args.init_from = str(Path(root) / "other.bin")
+                with self.assertRaisesRegex(ValueError, "exact pinned"):
+                    real.validate_continuation_init(args)
+                args.init_from = str(path)
+
+        for kwargs in ({"step": 122881}, {"seed": 45}, {"magic": b"BADMAGIC"}):
+            with self.subTest(kwargs=kwargs), tempfile.TemporaryDirectory() as root:
+                args = self.continuation_args(root)
+                path = self.make_init_fixture(root, args, **kwargs)
+                # Re-pin the bytes so the header check, rather than the SHA
+                # check, is the gate exercised by each case.
+                with self.init_identity_patches(path):
+                    with self.assertRaisesRegex(ValueError, "header"):
+                        real.validate_continuation_init(args)
+
+        with tempfile.TemporaryDirectory() as root:
+            args = self.continuation_args(root)
+            path = self.make_init_fixture(root, args, num_params=2)
+            with self.init_identity_patches(path, num_params=3):
+                with self.assertRaisesRegex(ValueError, "header"):
+                    real.validate_continuation_init(args)
+
+        with tempfile.TemporaryDirectory() as root:
+            args = self.continuation_args(root)
+            path = self.make_init_fixture(root, args)
+            link = Path(root) / "init-link.bin"
+            link.symlink_to(path)
+            args.init_from = str(link)
+            with self.init_identity_patches(link):
+                with self.assertRaisesRegex(ValueError, "regular"):
+                    real.validate_continuation_init(args)
+
+    def test_continuation_manifest_and_remote_init_tamper(self):
+        with tempfile.TemporaryDirectory() as root:
+            args = self.continuation_args(root)
+            init = self.make_init_fixture(root, args)
+            pack = Path(args.rawlm_pack)
+            files = [pack / "meta.json"]
+            for split in ("train", "val"):
+                for suffix in real.PACK_SUFFIXES:
+                    path = pack / f"{split}_{suffix}.bin"
+                    path.write_bytes(f"{split}-{suffix}".encode())
+                    path.chmod(0o600)
+                    files.append(path)
+            vocab = Path(root) / "vocab.json"
+            vocab.write_bytes(b"{}")
+            vocab.chmod(0o600)
+            args.rawlm_vocab = str(vocab)
+            files.append(vocab)
+            entries = []
+            for path in files:
+                payload = path.read_bytes()
+                entries.append({"local": str(path), "bytes": len(payload),
+                                "sha256": hashlib.sha256(payload).hexdigest()})
+            init_payload = init.read_bytes()
+            entries.append({"local": str(init), "bytes": len(init_payload),
+                            "sha256": hashlib.sha256(init_payload).hexdigest()})
+            with self.init_identity_patches(init):
+                tarball = Path(root) / "payload.tar.gz"
+                real.make_tarball(tarball, args, entries)
+                with tarfile.open(tarball) as archive:
+                    manifest = json.load(archive.extractfile("rawlm_input_manifest.json"))
+                    self.assertEqual(manifest["init.bin"], {
+                        "bytes": len(init_payload),
+                        "sha256": hashlib.sha256(init_payload).hexdigest(),
+                    })
+                    self.assertEqual(archive.getmember("init.bin").mode, 0o600)
+                    extracted = Path(root) / "extracted"
+                    extracted.mkdir()
+                    archive.extractall(extracted, filter="data")
+                script = extracted / "rawlm_verify_inputs.py"
+                result = subprocess.run(
+                    [sys.executable, str(script), "--manifest", "rawlm_input_manifest.json"],
+                    cwd=extracted, text=True, capture_output=True, check=False)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                self.assertIn("REMOTE_INPUT_VERIFY_PASS files=11", result.stdout)
+
+                with self.assertRaisesRegex(ValueError, "missing init.bin"):
+                    real.make_tarball(Path(root) / "missing-init.tar.gz", args, entries[:-1])
+
+                extracted_init = extracted / "init.bin"
+                extracted_init.write_bytes(b"tampered")
+                tampered = subprocess.run(
+                    [sys.executable, str(script), "--manifest", "rawlm_input_manifest.json"],
+                    cwd=extracted, text=True, capture_output=True, check=False)
+                self.assertNotEqual(tampered.returncode, 0)
+                self.assertIn("identity mismatch", tampered.stderr)
+
+                extracted_init.write_bytes(init_payload)
+                extracted_init.unlink()
+                missing = subprocess.run(
+                    [sys.executable, str(script), "--manifest", "rawlm_input_manifest.json"],
+                    cwd=extracted, text=True, capture_output=True, check=False)
+                self.assertNotEqual(missing.returncode, 0)
+
+                (extracted / "actual-init.bin").write_bytes(init_payload)
+                extracted_init.symlink_to("actual-init.bin")
+                symlinked = subprocess.run(
+                    [sys.executable, str(script), "--manifest", "rawlm_input_manifest.json"],
+                    cwd=extracted, text=True, capture_output=True, check=False)
+                self.assertNotEqual(symlinked.returncode, 0)
+                self.assertIn("unsafe extracted input", symlinked.stderr)
+                extracted_init.unlink()
+                (extracted / "actual-init.bin").unlink()
+
+                extracted_init.write_bytes(init_payload)
+                manifest["init.bin"]["sha256"] = "0" * 64
+                (extracted / "rawlm_input_manifest.json").write_text(
+                    json.dumps(manifest), encoding="utf-8")
+                bad_manifest = subprocess.run(
+                    [sys.executable, str(script), "--manifest", "rawlm_input_manifest.json"],
+                    cwd=extracted, text=True, capture_output=True, check=False)
+                self.assertNotEqual(bad_manifest.returncode, 0)
+
+    def test_continuation_expected_positions_and_wrap_rejection(self):
+        import rawlm_modal_volume as volume
+        train = [1023, 1022, 2, 1, 5, 6, 7, 8]
+        val = [1023, 8]
+        def lengths(_pack, split, _rows):
+            return train if split == "train" else val
+        args = SimpleNamespace(rawlm_pack="unused", max_rows=8, val_rows=2,
+                               max_steps=4, batch_size=1, start_row=4,
+                               run_profile="best122880-fixed8192")
+        with patch.object(volume, "_read_lengths", side_effect=lengths):
+            self.assertEqual(volume.expected_run_positions(args), (22, 1029))
+            wrap = copy.copy(args)
+            wrap.start_row = 5
+            with self.assertRaisesRegex(ValueError, "wrap"):
+                volume.expected_run_positions(wrap)
+            batch_wrap = copy.copy(args)
+            batch_wrap.max_steps = 3
+            batch_wrap.batch_size = 2
+            with self.assertRaisesRegex(ValueError, "wrap"):
+                volume.expected_run_positions(batch_wrap)
+            incomplete = copy.copy(args)
+            incomplete.max_steps = 3
+            with self.assertRaisesRegex(ValueError, "exactly once"):
+                volume.expected_run_positions(incomplete)
+            outside = copy.copy(args)
+            outside.start_row = 8
+            with self.assertRaisesRegex(ValueError, "outside"):
+                volume.expected_run_positions(outside)
+            legacy = copy.copy(args)
+            legacy.run_profile = "scale65536"
+            legacy.start_row = 0
+            legacy.max_steps = 5
+            self.assertEqual(volume.expected_run_positions(legacy), (2048, 1029))
+
+    def test_continuation_warm_start_log_and_from_scratch_rejection(self):
+        import rawlm_modal_volume as volume
+        with tempfile.TemporaryDirectory() as root:
+            args = self.continuation_args(root)
+            marker = "init: warm-start checkpoint=init.bin saved_step=122880"
+            lines = self.continuation_log(args, marker)
+            with contextlib.redirect_stdout(io.StringIO()):
+                volume.validate_run_log(lines, args, 123, 45)
+            for bad_marker in (
+                    f"init: from-scratch seed={args.seed}",
+                    "init: warm-start checkpoint=init.bin saved_step=122881",
+                    "init: warm-start checkpoint=other.bin saved_step=122880"):
+                with self.subTest(marker=bad_marker):
+                    bad = [bad_marker if line.startswith("init:") else line for line in lines]
+                    with self.assertRaisesRegex(RuntimeError, "warm-start"):
+                        volume.validate_run_log(bad, args, 123, 45)
+            duplicate = lines + [marker]
+            with self.assertRaisesRegex(RuntimeError, "warm-start"):
+                volume.validate_run_log(duplicate, args, 123, 45)
+
+            legacy = self.valid_args(root)
+            legacy_lines = self.continuation_log(legacy, marker)
+            with self.assertRaisesRegex(RuntimeError, "from-scratch"):
+                volume.validate_run_log(legacy_lines, legacy, 123, 45)
+
+    def test_continuation_lr_schedule_and_cursor_fail_closed(self):
+        import rawlm_modal_volume as volume
+        with tempfile.TemporaryDirectory() as root:
+            for profile in ("best122880-fixed8192", "best122880-decay8192"):
+                with self.subTest(profile=profile):
+                    args = self.continuation_args(root, profile)
+                    marker = "init: warm-start checkpoint=init.bin saved_step=122880"
+                    lines = self.continuation_log(args, marker)
+                    with contextlib.redirect_stdout(io.StringIO()):
+                        volume.validate_run_log(lines, args, 123, 45)
+
+                    bad_cursor = ["cursor_start: 122881" if line.startswith("cursor_start:")
+                                  else line for line in lines]
+                    with self.assertRaisesRegex(RuntimeError, "cursor"):
+                        volume.validate_run_log(bad_cursor, args, 123, 45)
+
+                    bad_schedule = ["lr_schedule: lr=0.000300000014 lr_final=-1 warmup=0 max_steps=8191"
+                                    if line.startswith("lr_schedule:") else line
+                                    for line in lines]
+                    with self.assertRaisesRegex(RuntimeError, "schedule header"):
+                        volume.validate_run_log(bad_schedule, args, 123, 45)
+
+                    missing_lr = [line for line in lines
+                                  if not line.startswith("lr_step 512:")]
+                    with self.assertRaisesRegex(RuntimeError, "float32 schedule"):
+                        volume.validate_run_log(missing_lr, args, 123, 45)
+
+                    bad_lr = list(lines)
+                    first = next(i for i, line in enumerate(bad_lr)
+                                 if line.startswith("lr_step 1:"))
+                    bad_lr[first] = "lr_step 1: lr=2.99999992e-05"
+                    with self.assertRaisesRegex(RuntimeError, "float32 schedule"):
+                        volume.validate_run_log(bad_lr, args, 123, 45)
+
+            decay = self.continuation_args(root, "best122880-decay8192")
+            schedule, markers = volume.expected_continuation_lr_markers(decay)
+            self.assertEqual(
+                schedule,
+                "lr_schedule: lr=0.000300000014 lr_final=2.99999992e-05 "
+                "warmup=0 max_steps=8192")
+            self.assertEqual(markers[0], "lr_step 1: lr=0.000300000014")
+            self.assertEqual(markers[8], "lr_step 4096: lr=0.000165025893")
+            self.assertEqual(markers[-1], "lr_step 8192: lr=2.99999992e-05")
+
+            fixed = self.continuation_args(root, "best122880-fixed8192")
+            _schedule, fixed_markers = volume.expected_continuation_lr_markers(fixed)
+            self.assertTrue(all(line.endswith("lr=0.000300000014")
+                                for line in fixed_markers))
+
+    def test_continuation_strict_skips_only_repeat_delta(self):
+        import rawlm_modal_volume as volume
+        with tempfile.TemporaryDirectory() as root:
+            args = self.continuation_args(root)
+            result = SimpleNamespace(stdout="remote", returncode=0)
+            records = {"checkpoint.bin": (real.CHECKPOINT_BYTES, "0" * 64)}
+            steps = {"checkpoint.bin": args.max_steps}
+            stdout = io.StringIO()
+            with patch.object(volume, "expected_run_positions", return_value=(1, 1)), \
+                 patch.object(volume, "validate_run_log") as runlog, \
+                 patch.object(real, "validate_checkpoint_manifest",
+                              return_value=(records, steps)) as manifest, \
+                 patch.object(real, "download_strict_checkpoints") as download, \
+                 patch.object(real, "report_eval_trend") as trend, \
+                 patch.object(real, "report_repeat_deltas") as repeat, \
+                 patch.object(real, "load_reference_logs") as load_references, \
+                 contextlib.redirect_stdout(stdout):
+                real.validate_strict_run(result, args)
+            runlog.assert_called_once()
+            manifest.assert_called_once()
+            download.assert_called_once()
+            trend.assert_called_once()
+            repeat.assert_not_called()
+            load_references.assert_not_called()
+            self.assertIn("REPEAT_COMPARE_SKIP", stdout.getvalue())
+            self.assertIn("reference_jobs=0", stdout.getvalue())
+            with patch.object(real, "load_reference_logs") as load_references, \
+                 contextlib.redirect_stdout(io.StringIO()):
+                self.assertEqual(real.report_repeat_deltas([], args), {})
+            load_references.assert_not_called()
 
 
 if __name__ == "__main__":

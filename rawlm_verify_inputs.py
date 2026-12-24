@@ -51,16 +51,22 @@ def main(argv=None):
         if not os.path.isdir(pack_root) or os.path.islink(pack_root):
             raise RuntimeError("rawlm_pack is missing or symlinked")
         actual.update(f"rawlm_pack/{name}" for name in os.listdir(pack_root))
+        # init.bin is required exactly when pinned by the manifest, and an
+        # unexpected extracted init is rejected for from-scratch archives too.
+        if "init.bin" in manifest or os.path.lexists(os.path.join(root, "init.bin")):
+            actual.add("init.bin")
         if set(manifest) != actual:
             raise RuntimeError("extracted input file set differs from the pinned local manifest")
         total = 0
         for relative in sorted(manifest):
             expected = manifest[relative]
-            if not re.fullmatch(r"rawlm_pack/[A-Za-z0-9._-]+|rawlm_vocab\.json", relative):
+            if not re.fullmatch(
+                    r"rawlm_pack/[A-Za-z0-9._-]+|rawlm_vocab\.json|init\.bin", relative):
                 raise RuntimeError(f"unsafe input path: {relative}")
-            path = os.path.realpath(os.path.join(root, relative))
+            candidate = os.path.join(root, relative)
+            path = os.path.realpath(candidate)
             if not path.startswith(root + os.sep) or not os.path.isfile(path) \
-                    or os.path.islink(path):
+                    or os.path.islink(candidate):
                 raise RuntimeError(f"unsafe extracted input: {relative}")
             size, sha = file_identity(path)
             if size != expected.get("bytes") or sha != expected.get("sha256") \

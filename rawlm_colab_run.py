@@ -30,6 +30,7 @@ SOURCE_FILES = [
     "rawlm/rawlm_model.cu",
     "rawlm/rawlm_train.cpp",
     "rawlm/rawlm_cpu_tests.cpp",
+    "rawlm/rawlm_train_args_tests.cpp",
     "rawlm_assemble.py",
     "rawlm_verify_inputs.py",
     "rawlm_checkpoint_manifest.py",
@@ -41,6 +42,46 @@ ASSEMBLER_REMOTE = "/content/rawlm_assemble.py"
 CHECKPOINT_HEADER = struct.Struct("<8sI11iQQQ")
 CHECKPOINT_NUM_PARAMS = 5241472
 CHECKPOINT_BYTES = CHECKPOINT_HEADER.size + CHECKPOINT_NUM_PARAMS * 4
+CONTINUATION_INIT_FROM = ("/home/carlid/dev/m5-rig/artifacts/"
+                          "pod-oov-stage1-131072-20261224T1255Z-wave1246-capture/"
+                          "checkpoint-step00122880.bin")
+CONTINUATION_INIT_SHA256 = "5e189367b6292860dd0968ae496e5e90e73b8cbdf3e5329713fb9be526f3e93d"
+CONTINUATION_INIT_BYTES = 20965968
+CONTINUATION_INIT_STEP = 122880
+CONTINUATION_INIT_SEED = 44
+CONTINUATION_INIT_NUM_PARAMS = 5241472
+CONTINUATION_REMOTE_INIT = "init.bin"
+CONTINUATION_PROFILES = frozenset(("best122880-fixed8192", "best122880-decay8192"))
+CONTINUATION_RUN_ARGS = {
+    "gpu": "T4",
+    "time_budget": 1800.0,
+    "exec_timeout": 2400.0,
+    "upload_chunk_mib": 32,
+    "batch_size": 1,
+    "seq_len": 1024,
+    "d_model": 128,
+    "n_heads": 4,
+    "n_layers": 4,
+    "d_ff": 512,
+    "lr": 3e-4,
+    "seed": 44,
+    "max_steps": 8192,
+    "max_rows": 131072,
+    "start_row": 122880,
+    "val_rows": 2048,
+    "eval_every": 2048,
+    "eval_batches": 2048,
+    "log_every": 512,
+    "save_every": 2048,
+    "unique_checkpoints": True,
+    "validate_pack": True,
+    "self_test": True,
+    "measure_vram": True,
+    "rawlm_skip_test": True,
+    "allow_truncate": False,
+    "vram_cap_mb": 14000.0,
+    "init_from": CONTINUATION_INIT_FROM,
+}
 RUN_PROFILES = {
     "capture4096": {
         "gpu": "T4",
@@ -126,6 +167,14 @@ RUN_PROFILES = {
         "vram_cap_mb": 14000.0,
         "unique_checkpoints": True,
     },
+    "best122880-fixed8192": {
+        **CONTINUATION_RUN_ARGS,
+        "lr_final": -1.0,
+    },
+    "best122880-decay8192": {
+        **CONTINUATION_RUN_ARGS,
+        "lr_final": 0.00003,
+    },
 }
 REFERENCE_LOGS = {
     "32bf9032": (16384, "0e4fc2a2e82eb3fc9ea1946fb59f52c578b536bdd6cdf401efa628a836f869f0"),
@@ -159,9 +208,11 @@ def build_parser():
     parser.add_argument("--n-layers", type=int, default=4)
     parser.add_argument("--d-ff", type=int, default=512)
     parser.add_argument("--lr", type=float, default=3e-4)
+    parser.add_argument("--lr-final", type=float, default=-1.0)
     parser.add_argument("--seed", type=int, default=44)
     parser.add_argument("--max-steps", type=int, default=0)
     parser.add_argument("--max-rows", type=int, default=0)
+    parser.add_argument("--start-row", type=int, default=0)
     parser.add_argument("--val-rows", type=int, default=0)
     parser.add_argument("--eval-every", type=int, default=0)
     parser.add_argument("--eval-batches", type=int, default=1)
@@ -201,6 +252,10 @@ def check_dataset_permissions(path, is_dir):
         parent = os.path.dirname(parent)
 
 
+def is_continuation_profile(args):
+    return getattr(args, "run_profile", None) in CONTINUATION_PROFILES
+
+
 def validate_run_profile(args):
     """Fail locally on any drift from the predeclared Colab profile."""
     if args.run_profile is None or args.run_profile not in RUN_PROFILES:
@@ -213,8 +268,14 @@ def validate_run_profile(args):
     if not args.run_tag or not re.fullmatch(r"[A-Za-z0-9._-]+", args.run_tag) \
             or args.run_tag in (".", ".."):
         raise ValueError("a safe --run-tag is required for a pinned profile")
-    if args.init_from:
-        raise ValueError(f"{args.run_profile} is from-scratch; --init-from is forbidden")
+    if is_continuation_profile(args):
+        if args.init_from != CONTINUATION_INIT_FROM:
+            raise ValueError(f"{args.run_profile} requires the pinned continuation init checkpoint")
+    else:
+        if args.init_from:
+            raise ValueError(f"{args.run_profile} is from-scratch; --init-from is forbidden")
+        if getattr(args, "lr_final", -1.0) != -1.0 or getattr(args, "start_row", 0) != 0:
+            raise ValueError(f"{args.run_profile} is from-scratch; continuation options are forbidden")
     if not args.checkpoint_out:
         raise ValueError(f"{args.run_profile} requires --checkpoint-out")
     if os.path.basename(args.checkpoint_out) != "checkpoint.bin":
@@ -254,6 +315,49 @@ def validate_checkpoint_targets(args):
             raise ValueError(f"checkpoint target already exists: {path}")
 
 
+def validate_continuation_init(args):
+    """Bind a continuation to one exact, private, header-checked checkpoint."""
+    if not is_continuation_profile(args):
+        return
+    path = args.init_from
+    if path != CONTINUATION_INIT_FROM:
+        raise ValueError("continuation init-from must be the exact pinned absolute path")
+    try:
+        info = os.lstat(path)
+    except OSError as error:
+        raise ValueError("continuation init checkpoint is missing") from error
+    if not stat.S_ISREG(info.st_mode):
+        raise ValueError("continuation init checkpoint must be a regular non-symlink file")
+    if stat.S_IMODE(info.st_mode) != 0o600:
+        raise ValueError("continuation init checkpoint mode must be 0600")
+    if info.st_size != CONTINUATION_INIT_BYTES:
+        raise ValueError(f"continuation init checkpoint size mismatch: {info.st_size}")
+    with open(path, "rb") as handle:
+        header = handle.read(CHECKPOINT_HEADER.size)
+    if len(header) != CHECKPOINT_HEADER.size:
+        raise ValueError("continuation init checkpoint header is short")
+    magic, version, *rest = CHECKPOINT_HEADER.unpack(header)
+    fields = tuple(rest[:11])
+    seed, step, num_params = rest[11:]
+    with open(os.path.join(args.rawlm_pack, "meta.json"), encoding="utf-8") as handle:
+        meta = json.load(handle)
+    special = meta["special_ids"]
+    expected_fields = (
+        int(meta["vocab_size"]), args.d_model, args.n_heads, args.n_layers,
+        args.d_ff, int(meta["max_seq_len"]), int(special["pad_id"]),
+        int(special["unk_id"]), int(special["bos_id"]), int(special["eos_id"]),
+        int(special["rejected_decide_id"]),
+    )
+    if magic != b"M5RAWLM1" or version != 1 or fields != expected_fields:
+        raise ValueError("continuation init checkpoint magic/architecture header mismatch")
+    if (seed != CONTINUATION_INIT_SEED or step != CONTINUATION_INIT_STEP
+            or num_params != CONTINUATION_INIT_NUM_PARAMS):
+        raise ValueError("continuation init checkpoint seed/step/parameter header mismatch")
+    size, sha = file_identity(path)
+    if size != CONTINUATION_INIT_BYTES or sha != CONTINUATION_INIT_SHA256:
+        raise ValueError("continuation init checkpoint SHA-256/size mismatch")
+
+
 def validate_inputs(args):
     no_pack = args.self_test_only or args.shape_probe_only
     validate_run_profile(args)
@@ -268,12 +372,35 @@ def validate_inputs(args):
         raise ValueError("Raw-LM training requires a GPU")
     if args.batch_size <= 0 or args.seq_len <= 0 or args.max_steps < 0:
         raise ValueError("invalid batch, sequence, or step argument")
+    lr = getattr(args, "lr", 3e-4)
+    lr_final = getattr(args, "lr_final", -1.0)
+    start_row = getattr(args, "start_row", 0)
+    if not math.isfinite(lr) or lr <= 0:
+        raise ValueError("--lr must be finite and positive")
+    if (not math.isfinite(lr_final) or (lr_final < 0 and lr_final != -1.0)
+            or lr_final > lr):
+        raise ValueError("--lr-final must be -1 or finite and between 0 and --lr")
+    if lr_final >= 0 and args.max_steps <= 0:
+        raise ValueError("--lr-final schedule requires --max-steps > 0")
+    if start_row < 0:
+        raise ValueError("--start-row must be nonnegative")
+    if start_row > 0:
+        if args.max_steps <= 0:
+            raise ValueError("--start-row continuation requires --max-steps > 0")
+        if args.max_rows > 0:
+            if start_row >= args.max_rows:
+                raise ValueError("--start-row must be smaller than --max-rows")
+            if args.max_steps > (args.max_rows - start_row) // args.batch_size:
+                raise ValueError("--start-row continuation would wrap the row-limited train split")
     if args.eval_batches <= 0:
         raise ValueError("--eval-batches must be positive; zero is rejected to prevent unbounded final eval")
     if no_pack and (args.rawlm_pack or args.rawlm_vocab or args.init_from or args.checkpoint_out):
         raise ValueError("no-pack probe modes take no data or checkpoint paths")
     if no_pack and args.unique_checkpoints:
         raise ValueError("no-pack probe modes do not take --unique-checkpoints")
+    if no_pack and (getattr(args, "start_row", 0) != 0
+                    or getattr(args, "lr_final", -1.0) >= 0):
+        raise ValueError("no-pack probe modes do not take continuation or LR schedule options")
     if args.upload_chunk_mib < 0 or args.upload_chunk_mib > 48:
         raise ValueError("--upload-chunk-mib must be between 0 and 48")
     if args.upload_chunk_mib and args.run_profile not in RUN_PROFILES:
@@ -324,10 +451,13 @@ def validate_inputs(args):
                     raise ValueError(f"pack file size mismatch: {path}")
         if args.init_from and not os.path.isfile(args.init_from):
             raise ValueError("init checkpoint is missing")
+        validate_continuation_init(args)
     validate_checkpoint_targets(args)
 
 
 def make_tarball(dest, args, entries=None):
+    if is_continuation_profile(args) and not (args.self_test_only or args.shape_probe_only):
+        validate_continuation_init(args)
     count = 0
     with tarfile.open(dest, "w:gz") as tar:
         for rel in SOURCE_FILES:
@@ -358,11 +488,19 @@ def make_tarball(dest, args, entries=None):
                 manifest = {}
                 for entry in entries:
                     local = os.path.abspath(entry["local"])
+                    is_init = (is_continuation_profile(args)
+                               and local == os.path.abspath(args.init_from))
                     relative = ("rawlm_vocab.json" if local == os.path.abspath(args.rawlm_vocab)
+                                else CONTINUATION_REMOTE_INIT if is_init
                                 else f"rawlm_pack/{os.path.basename(local)}")
+                    if is_init and (entry["bytes"] != CONTINUATION_INIT_BYTES
+                                    or entry["sha256"] != CONTINUATION_INIT_SHA256):
+                        raise ValueError("pinned init.bin manifest identity mismatch")
                     if relative in manifest:
                         raise ValueError(f"duplicate remote input path: {relative}")
                     manifest[relative] = {"bytes": entry["bytes"], "sha256": entry["sha256"]}
+                if is_continuation_profile(args) and CONTINUATION_REMOTE_INIT not in manifest:
+                    raise ValueError("continuation manifest is missing init.bin")
                 payload = json.dumps(manifest, sort_keys=True,
                                      separators=(",", ":")).encode("utf-8")
                 info = tarfile.TarInfo("rawlm_input_manifest.json")
@@ -413,6 +551,10 @@ def build_run_command(args, data_path="rawlm_pack", vocab_path="rawlm_vocab.json
         if args.self_test:
             command += " --self-test"
     else:
+        if is_continuation_profile(args) or getattr(args, "lr_final", -1.0) != -1.0:
+            command += f" --lr-final {args.lr_final}"
+        if is_continuation_profile(args) or getattr(args, "start_row", 0) != 0:
+            command += f" --start-row {args.start_row}"
         if args.init_from:
             command += " --init-from init.bin"
         if args.allow_truncate:
@@ -609,6 +751,10 @@ def load_reference_logs():
 def report_repeat_deltas(lines, args, references=None):
     """Print exact shared-step deltas; position mismatch is a hard failure."""
     import rawlm_modal_volume as volume
+    if is_continuation_profile(args):
+        print(f"REPEAT_COMPARE_SKIP profile={args.run_profile} "
+              "reason=warm-start-init-and-row-cursor local_steps_restart_at=0", flush=True)
+        return {}
     if references is None:
         references = load_reference_logs()
     current = volume._training_step_records(lines)
@@ -678,7 +824,8 @@ def validate_chunked_upload_log(lines, upload):
 
 def validate_strict_run(result, args, references=None, upload=None):
     import rawlm_modal_volume as volume
-    if references is None:
+    continuation = is_continuation_profile(args)
+    if references is None and not continuation:
         references = load_reference_logs()
     lines = result.stdout.splitlines()
     lines.append(f"REMOTE_EXIT_CODE={result.returncode}")
@@ -690,8 +837,16 @@ def validate_strict_run(result, args, references=None, upload=None):
     if upload is not None:
         validate_chunked_upload_log(result.stdout.splitlines(), upload)
     report_eval_trend(lines)
-    # Position mismatches fail only after verified artifacts are preserved.
-    summaries = report_repeat_deltas(lines, args, references)
+    # A warm start has a different init and data cursor, so local step numbers
+    # are not comparable to the from-scratch reference logs. Keep every other
+    # strict gate, but do not emit a misleading repeat-delta comparison.
+    if continuation:
+        print(f"REPEAT_COMPARE_SKIP profile={args.run_profile} "
+              "reason=warm-start-init-and-row-cursor local_steps_restart_at=0", flush=True)
+        summaries = {}
+    else:
+        # Position mismatches fail only after verified artifacts are preserved.
+        summaries = report_repeat_deltas(lines, args, references)
     print(f"RAWLM_STRICT_RUN_VERIFY_PASS profile={args.run_profile} run_tag={args.run_tag} "
           f"steps={args.max_steps} train_positions={expected_train} "
           f"val_positions={expected_val} checkpoints={len(records)} "
@@ -824,7 +979,7 @@ def main(argv=None):
     upload = None
     rc = 1
     try:
-        if args.run_profile in RUN_PROFILES:
+        if args.run_profile in RUN_PROFILES and not is_continuation_profile(args):
             references = load_reference_logs()
         if not (args.self_test_only or args.shape_probe_only):
             import rawlm_modal_volume as volume

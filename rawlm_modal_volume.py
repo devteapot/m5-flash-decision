@@ -227,6 +227,8 @@ def validate_smoke_args(args):
         raise ValueError(f"unsupported Modal Raw-LM profile: {profile}")
     if getattr(args, "unique_checkpoints", False):
         raise ValueError("legacy Modal profiles do not support --unique-checkpoints")
+    if getattr(args, "lr_final", -1.0) != -1.0 or getattr(args, "start_row", 0) != 0:
+        raise ValueError("legacy Modal profiles do not support continuation options")
     if profile in REUSE_VOLUME_PROFILES:
         if args.upload_pack:
             raise ValueError(f"{profile} reuses the existing volume; --upload-pack is forbidden")
@@ -298,6 +300,10 @@ def build_input_manifest(args):
     if meta["tokenizer_identity"]["vocab_sha256"] != ACCEPTED_VOCAB_SHA256:
         raise ValueError("accepted vocab identity mismatch in pack metadata")
     add(vocab, vocab_remote, expected_sha=ACCEPTED_VOCAB_SHA256)
+    if common.is_continuation_profile(args):
+        common.validate_continuation_init(args)
+        add(args.init_from, common.CONTINUATION_REMOTE_INIT,
+            common.CONTINUATION_INIT_BYTES, common.CONTINUATION_INIT_SHA256)
     return entries, pack_remote, vocab_remote
 
 
@@ -383,19 +389,72 @@ def _read_lengths(pack, split, rows):
 
 
 def expected_run_positions(args):
-    """Compute expected coverage independently from accepted row lengths."""
+    """Compute coverage independently from lengths and the explicit cursor."""
     train = _read_lengths(args.rawlm_pack, "train", args.max_rows)
     val = _read_lengths(args.rawlm_pack, "val", args.val_rows)
+    row_count = len(train)
+    start_row = getattr(args, "start_row", 0)
+    if start_row < 0 or start_row >= row_count:
+        raise ValueError("start-row is outside the row-limited train split")
     train_positions = 0
-    cursor = 0
-    for _step in range(args.max_steps):
-        for offset in range(args.batch_size):
-            length = train[(cursor + offset) % args.max_rows]
-            if length >= 2:
-                train_positions += length - 1
-        cursor = (cursor + args.batch_size) % args.max_rows
+    if start_row > 0:
+        if args.max_steps <= 0:
+            raise ValueError("start-row continuation requires max-steps > 0")
+        end_row = start_row + args.max_steps * args.batch_size
+        if end_row > row_count:
+            raise ValueError("start-row continuation would wrap the row-limited train split")
+        if common.is_continuation_profile(args) and end_row != row_count:
+            raise ValueError("continuation must consume the remaining rows exactly once")
+        cursor = start_row
+        for _step in range(args.max_steps):
+            for offset in range(args.batch_size):
+                length = train[cursor + offset]
+                if length >= 2:
+                    train_positions += length - 1
+            cursor += args.batch_size
+    else:
+        # Incumbent from-scratch profiles retain their original wrap semantics.
+        cursor = 0
+        for _step in range(args.max_steps):
+            for offset in range(args.batch_size):
+                length = train[(cursor + offset) % row_count]
+                if length >= 2:
+                    train_positions += length - 1
+            cursor = (cursor + args.batch_size) % row_count
     val_positions = sum(length - 1 for length in val if length >= 2)
     return train_positions, val_positions
+
+
+def _float32(value):
+    return struct.unpack("<f", struct.pack("<f", float(value)))[0]
+
+
+def expected_continuation_lr_markers(args):
+    """Independently render the pinned trainer's float32 LR audit markers."""
+    initial = _float32(args.lr)
+    final = _float32(args.lr_final)
+    log_steps = sorted(set([1] + list(range(
+        args.log_every, args.max_steps + 1, args.log_every))))
+    markers = []
+    for logged_step in log_steps:
+        step = logged_step - 1
+        if final < 0.0 or step == 0:
+            value = initial
+        elif step == args.max_steps - 1:
+            value = final
+        else:
+            decay_steps = args.max_steps
+            progress = (1.0 if decay_steps <= 1 else
+                        float(step) / float(decay_steps - 1))
+            final_ratio = final / initial
+            envelope = 0.5 * (1.0 + math.cos(3.14159265358979323846 * progress))
+            factor = final_ratio + (1.0 - final_ratio) * envelope
+            value = _float32(initial * factor)
+        markers.append(f"lr_step {logged_step}: lr={format(value, '.9g')}")
+    schedule = (f"lr_schedule: lr={format(initial, '.9g')} "
+                f"lr_final={format(final, '.9g')} warmup=0 "
+                f"max_steps={args.max_steps}")
+    return schedule, markers
 
 
 def validate_run_log(lines, args, expected_train_positions, expected_val_positions):
@@ -417,7 +476,13 @@ def validate_run_log(lines, args, expected_train_positions, expected_val_positio
             raise RuntimeError(f"nonfinite marker {name}")
         return value
 
-    if _colon_marker(lines, "init") != f"from-scratch seed={args.seed}":
+    if common.is_continuation_profile(args):
+        expected_init = (f"init: warm-start checkpoint={common.CONTINUATION_REMOTE_INIT} "
+                         f"saved_step={common.CONTINUATION_INIT_STEP}")
+        init_markers = [line for line in lines if line.startswith("init:")]
+        if init_markers != [expected_init]:
+            raise RuntimeError("run did not report the exact pinned warm-start initialization")
+    elif _colon_marker(lines, "init") != f"from-scratch seed={args.seed}":
         raise RuntimeError("run did not report the required from-scratch initialization")
     data = _colon_marker(lines, "data") or ""
     match = re.fullmatch(r"train_rows=(\d+) val_rows=(\d+) train_tokens=(\d+)", data)
@@ -428,6 +493,17 @@ def validate_run_log(lines, args, expected_train_positions, expected_val_positio
 
     expected_log_steps = sorted(set([1] + list(range(
         args.log_every, args.max_steps + 1, args.log_every))))
+    if common.is_continuation_profile(args):
+        cursor_markers = [line for line in lines if line.startswith("cursor_start:")]
+        if cursor_markers != [f"cursor_start: {args.start_row}"]:
+            raise RuntimeError("run did not report the exact pinned continuation cursor")
+        schedule, expected_lr_markers = expected_continuation_lr_markers(args)
+        schedule_markers = [line for line in lines if line.startswith("lr_schedule:")]
+        if schedule_markers != [schedule]:
+            raise RuntimeError("run LR schedule header does not match the pinned profile")
+        actual_lr_markers = [line for line in lines if line.startswith("lr_step ")]
+        if actual_lr_markers != expected_lr_markers:
+            raise RuntimeError("run LR step markers do not match the pinned float32 schedule")
     actual_log_steps = []
     elapsed_values = []
     for line in lines:
