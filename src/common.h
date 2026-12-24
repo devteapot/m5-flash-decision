@@ -7,6 +7,7 @@
 // int32 lengths/K/outcomes). impl-model must not change this file.
 
 #include <chrono>
+#include <cerrno>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -138,8 +139,17 @@ inline std::vector<float> read_float32s(const std::string& path) {
 inline void write_bytes(const std::string& path, const void* data, size_t size) {
     FILE* f = std::fopen(path.c_str(), "wb");
     if (!f) throw std::runtime_error("cannot write " + path);
-    std::fwrite(data, 1, size, f);
-    std::fclose(f);
+    if (size > 0 && std::fwrite(data, 1, size, f) != size) {
+        const int write_errno = errno;
+        std::fclose(f);  // Preserve the partial artifact for diagnosis; never retry.
+        const std::string detail = write_errno ? std::strerror(write_errno) : "short write";
+        throw std::runtime_error("cannot write " + path + ": " + detail);
+    }
+    if (std::fclose(f) != 0) {
+        const int close_errno = errno;
+        const std::string detail = close_errno ? std::strerror(close_errno) : "close failed";
+        throw std::runtime_error("cannot close " + path + ": " + detail);
+    }
 }
 
 // ---------------------------------------------------------------------------

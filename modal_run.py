@@ -33,6 +33,15 @@ Checkpoint transfer (ckpt/volume branch):
     files (the END marker was printed inside the chunk loop, so only the
     first 100 b64 chars = 75 bytes were ever decoded).
 
+Opt-in periodic checkpoints use --train-args "--save-at N,... --save-dir NAME"
+with --keep and a new absolute --periodic-out directory. Trainer markers are
+cross-checked against remote and downloaded size/SHA256 values. Valid subsets
+are preserved before an incomplete-set failure is returned. This is matched-step
+preservation after a completed training subprocess only; it does not provide
+container-hard-kill/preemption recovery or a new streaming checkpoint system.
+Periodic files never use latest/; the final restored-best checkpoint retains
+the independent pre-existing checkpoint.bin upload and download path.
+
 How it works: generates a small self-contained Modal app in a temp file.
 The app's local entrypoint reads the repo files from disk, gzip+pickles them,
 and ships them to a remote GPU function, which writes them to /root/work and
@@ -44,6 +53,7 @@ Requires: modal CLI authenticated (modal token set).
 
 import argparse
 import os
+import re
 import shlex
 import subprocess
 import sys
@@ -67,6 +77,61 @@ SEND_FILES = [
 
 DEFAULT_VOLUME = "m5-checkpoints"
 VOLUME_MOUNT = "/mnt/checkpoints"
+REMOTE_WORKDIR = "/root/work"
+
+
+def has_periodic_save_flags(train_args: str) -> bool:
+    return re.search(r"(?:^|\s)--save-(?:at|dir)(?=$|[\s=])", train_args) is not None
+
+
+def periodic_save_spec(train_args: str) -> list[dict]:
+    """Parse the opt-in trainer periodic-save contract without running it.
+
+    Avoid a new shlex failure path for legacy argv with no periodic flags.
+    Once either periodic flag is present, shell parsing and validation fail
+    closed so malformed opt-in argv cannot reach a remote run.
+    """
+    if not has_periodic_save_flags(train_args):
+        return []
+    tokens = shlex.split(train_args)
+    values = {}
+    for flag in ("--save-at", "--save-dir"):
+        indices = [index for index, token in enumerate(tokens)
+                   if token == flag or token.startswith(flag + "=")]
+        if len(indices) > 1:
+            raise ValueError(f"duplicate {flag}")
+        if not indices:
+            continue
+        index = indices[0]
+        token = tokens[index]
+        if token == flag:
+            if index + 1 >= len(tokens):
+                raise ValueError(f"missing {flag} value")
+            values[flag] = tokens[index + 1]
+        else:
+            values[flag] = token.split("=", 1)[1]
+    if not values:
+        return []
+    if set(values) != {"--save-at", "--save-dir"}:
+        raise ValueError("--save-at and --save-dir must be supplied together")
+    steps_text = values["--save-at"]
+    if not re.fullmatch(r"[0-9]+(?:,[0-9]+)*", steps_text):
+        raise ValueError("--save-at must be comma-separated decimal steps")
+    steps = [int(value) for value in steps_text.split(",")]
+    if any(step <= 0 for step in steps):
+        raise ValueError("--save-at steps must be positive")
+    if any(later <= earlier for earlier, later in zip(steps, steps[1:])):
+        raise ValueError("--save-at steps must be strictly increasing")
+    directory = values["--save-dir"]
+    if (not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]*", directory)
+            or directory in (".", "..", "data")):
+        raise ValueError(
+            "--save-dir must be one safe relative directory name starting with an alphanumeric")
+    return [{"step": step, "name": f"step{step}.bin",
+             "directory": directory,
+             "relative": f"{directory}/step{step}.bin"}
+            for step in steps]
+
 
 APP_TEMPLATE = r'''
 import os
@@ -90,6 +155,8 @@ WANT_CHECKPOINT = __WANT_CHECKPOINT__
 SAVE_TO_VOLUME = __SAVE_TO_VOLUME__
 RUN_TAG = __RUN_TAG__
 VOLUME_MOUNT = __VOLUME_MOUNT__
+REMOTE_WORKDIR = __REMOTE_WORKDIR__
+PERIODIC_FILES = __PERIODIC_FILES__
 
 
 @app.function(image=cuda_image, gpu=__GPU__, timeout=9000, cpu=8.0, memory=32768,
@@ -97,10 +164,16 @@ VOLUME_MOUNT = __VOLUME_MOUNT__
 def run_experiment(command: str, files_blob: bytes, want_checkpoint: bool,
                    save_to_volume: bool, run_tag: str) -> int:
     import gzip
+    import hashlib
+    import json
     import pickle
+    import re
+    import shutil
+    import stat
+    import time
 
     files = pickle.loads(gzip.decompress(files_blob))
-    workdir = "/root/work"
+    workdir = REMOTE_WORKDIR
     os.makedirs(workdir, exist_ok=True)
     for path, content in files.items():
         full = os.path.join(workdir, path)
@@ -112,18 +185,43 @@ def run_experiment(command: str, files_blob: bytes, want_checkpoint: bool,
     print(f"[modal] command: {command}", flush=True)
     subprocess.run(["nvidia-smi"], check=False)
 
-    # Inherit stdout/stderr so output streams live back to the local terminal.
-    result = subprocess.run(["bash", "-c", command], cwd=workdir)
-    print(f"[modal] remote exit code: {result.returncode}", flush=True)
+    # Periodic preservation needs the trainer's markers. Tee its combined
+    # output live while retaining an independent copy for validation. The
+    # default-off path retains the original inherited-stream subprocess call.
+    training_output = ""
+    if PERIODIC_FILES:
+        process = subprocess.Popen(
+            ["bash", "-c", command], cwd=workdir,
+            stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        captured = []
+        assert process.stdout is not None
+        for line in process.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            captured.append(line)
+        process.stdout.close()
+        training_returncode = process.wait()
+        training_output = "".join(captured)
+    else:
+        # Inherit stdout/stderr so default-off output streams live as before.
+        result = subprocess.run(["bash", "-c", command], cwd=workdir)
+        training_returncode = result.returncode
+    print(f"[modal] remote exit code: {training_returncode}", flush=True)
 
-    if save_to_volume:
+    preservation_failed = False
+
+    def copy_final_checkpoint():
+        """Keep the pre-existing final/best checkpoint upload independent."""
+        nonlocal preservation_failed
+        if not save_to_volume:
+            return
         ckpt = os.path.join(workdir, "checkpoint.bin")
-        if os.path.exists(ckpt):
-            import hashlib
-            import json
-            import shutil
-            import time
-
+        if not os.path.exists(ckpt):
+            print("CHECKPOINT_VOLUME_ERROR=checkpoint.bin not found in workdir",
+                  flush=True)
+            preservation_failed = True
+            return
+        try:
             with open(ckpt, "rb") as f:
                 data = f.read()
             size = len(data)
@@ -135,7 +233,8 @@ def run_experiment(command: str, files_blob: bytes, want_checkpoint: bool,
                 "command": command,
                 "finished_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
             }
-            # Write to a per-run directory and to latest/ (overwritten each run).
+            # The final restored-best checkpoint remains separate from all
+            # periodic artifacts. Only this final file is written to latest/.
             for sub in (run_tag, "latest"):
                 dest_dir = os.path.join(VOLUME_MOUNT, sub)
                 os.makedirs(dest_dir, exist_ok=True)
@@ -146,11 +245,179 @@ def run_experiment(command: str, files_blob: bytes, want_checkpoint: bool,
             print(f"CHECKPOINT_VOLUME_PATH={run_tag}/checkpoint.bin", flush=True)
             print(f"CHECKPOINT_VOLUME_SIZE={size}", flush=True)
             print(f"CHECKPOINT_VOLUME_SHA256={sha}", flush=True)
-        else:
-            print("CHECKPOINT_VOLUME_ERROR=checkpoint.bin not found in workdir",
-                  flush=True)
+        except Exception as error:
+            print(f"CHECKPOINT_VOLUME_ERROR={error}", flush=True)
+            preservation_failed = True
 
-    return result.returncode
+    def copy_periodic_checkpoints():
+        """Commit every valid marker-matching file, including valid subsets."""
+        nonlocal preservation_failed
+        if not PERIODIC_FILES:
+            return
+        if not save_to_volume:
+            print("PERIODIC_CHECKPOINT_VOLUME_ERROR=volume save disabled", flush=True)
+            preservation_failed = True
+            return
+
+        errors = []
+
+        def fail(message):
+            errors.append(str(message).replace("\n", " "))
+            print(f"PERIODIC_CHECKPOINT_VOLUME_ERROR={errors[-1]}", flush=True)
+
+        expected = {item["step"]: item for item in PERIODIC_FILES}
+        marker_pattern = re.compile(
+            r"periodic_checkpoint step=(\d+) path=(\S+) "
+            r"bytes=(\d+) sha256=([0-9a-f]{64})")
+        markers = {}
+        invalid_steps = set()
+        for raw_line in training_output.splitlines():
+            line = raw_line.strip()
+            if not (line == "periodic_checkpoint" or
+                    line.startswith("periodic_checkpoint ")):
+                continue
+            match = marker_pattern.fullmatch(line)
+            if not match:
+                fail(f"malformed trainer marker: {line}")
+                step_match = re.match(r"periodic_checkpoint step=(\d+)(?:\s|$)", line)
+                if step_match:
+                    step = int(step_match.group(1))
+                    if step in expected:
+                        invalid_steps.add(step)
+                        markers.pop(step, None)
+                continue
+            step_text, path, size_text, sha = match.groups()
+            step = int(step_text)
+            item = expected.get(step)
+            if item is None:
+                fail(f"extra trainer marker step={step}")
+                continue
+            if step in markers or step in invalid_steps:
+                invalid_steps.add(step)
+                markers.pop(step, None)
+                fail(f"duplicate trainer marker step={step}")
+                continue
+            if path != item["relative"]:
+                invalid_steps.add(step)
+                fail(f"wrong trainer path step={step} path={path}")
+                continue
+            markers[step] = {"step": step, "path": path,
+                             "bytes": int(size_text), "sha256": sha}
+        for step in sorted(expected):
+            if step not in markers and step not in invalid_steps:
+                fail(f"missing trainer marker step={step}")
+
+        directories = sorted({item["directory"] for item in PERIODIC_FILES})
+        if len(directories) != 1:
+            fail("periodic files must share one save directory")
+            preservation_failed = True
+            return
+        directory = directories[0]
+        source_dir = os.path.join(workdir, directory)
+        try:
+            info = os.lstat(source_dir)
+            if (not stat.S_ISDIR(info.st_mode) or
+                    stat.S_IMODE(info.st_mode) != 0o700):
+                raise RuntimeError("periodic save directory is missing, unsafe, or not mode 0700")
+            actual_names = set(os.listdir(source_dir))
+        except Exception as error:
+            fail(str(error))
+            preservation_failed = True
+            return
+        expected_names = {item["name"] for item in PERIODIC_FILES}
+        for name in sorted(actual_names - expected_names):
+            fail(f"extra periodic file: {directory}/{name}")
+
+        copied = []
+        for item in PERIODIC_FILES:
+            step = item["step"]
+            marker = markers.get(step)
+            if step in invalid_steps or marker is None:
+                continue
+            source = os.path.join(source_dir, item["name"])
+            try:
+                info = os.lstat(source)
+                if (not stat.S_ISREG(info.st_mode) or
+                        stat.S_IMODE(info.st_mode) != 0o600):
+                    raise RuntimeError(f"periodic source mode is not regular 0600: {source}")
+                with open(source, "rb") as handle:
+                    data = handle.read()
+                size = len(data)
+                sha = hashlib.sha256(data).hexdigest()
+                if size != marker["bytes"]:
+                    raise RuntimeError(
+                        f"trainer/remote size mismatch step={step}: "
+                        f"{marker['bytes']} != {size}")
+                if sha != marker["sha256"]:
+                    raise RuntimeError(f"trainer/remote SHA256 mismatch step={step}")
+
+                run_dir = os.path.join(VOLUME_MOUNT, run_tag)
+                dest_dir = os.path.join(run_dir, directory)
+                os.makedirs(dest_dir, exist_ok=True)
+                for private_dir in (run_dir, dest_dir):
+                    info = os.lstat(private_dir)
+                    if not stat.S_ISDIR(info.st_mode):
+                        raise RuntimeError(f"unsafe periodic volume directory: {private_dir}")
+                    os.chmod(private_dir, 0o700)
+                destination = os.path.join(dest_dir, item["name"])
+                if os.path.lexists(destination):
+                    raise RuntimeError(f"periodic volume target already exists: {destination}")
+                descriptor = os.open(
+                    destination, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+                with os.fdopen(descriptor, "wb") as handle:
+                    written = handle.write(data)
+                    if written != len(data):
+                        raise RuntimeError(f"short periodic volume write: {destination}")
+                os.chmod(destination, 0o600)
+                with open(destination, "rb") as handle:
+                    preserved = handle.read()
+                info = os.lstat(destination)
+                if (not stat.S_ISREG(info.st_mode) or
+                        stat.S_IMODE(info.st_mode) != 0o600 or
+                        len(preserved) != size or
+                        hashlib.sha256(preserved).hexdigest() != sha):
+                    raise RuntimeError(f"periodic volume readback mismatch: {destination}")
+                copied.append({"step": step,
+                               "path": f"{run_tag}/{item['relative']}",
+                               "bytes": size, "sha256": sha})
+            except Exception as error:
+                # Keep other valid artifacts eligible for preservation. No
+                # failed source or destination artifact is deleted or retried.
+                fail(str(error))
+
+        if copied:
+            try:
+                volume.commit()
+            except Exception as error:
+                fail(f"periodic volume commit failed: {error}")
+                copied = []
+        if copied:
+            total = sum(record["bytes"] for record in copied)
+            print(f"PERIODIC_CHECKPOINT_VOLUME_COMMIT files={len(copied)} "
+                  f"bytes={total}", flush=True)
+            for record in copied:
+                print(f"PERIODIC_CHECKPOINT_VOLUME step={record['step']} "
+                      f"path={record['path']} bytes={record['bytes']} "
+                      f"sha256={record['sha256']}", flush=True)
+        if errors:
+            preservation_failed = True
+        else:
+            total = sum(record["bytes"] for record in copied)
+            print(f"PERIODIC_CHECKPOINT_VOLUME_PASS files={len(copied)} "
+                  f"bytes={total}", flush=True)
+
+    # Final preservation is always attempted first and is never gated on a
+    # periodic error. Periodic preservation is independently attempted next.
+    copy_final_checkpoint()
+    try:
+        copy_periodic_checkpoints()
+    except Exception as error:
+        print(f"PERIODIC_CHECKPOINT_VOLUME_ERROR={error}", flush=True)
+        preservation_failed = True
+
+    if preservation_failed and training_returncode == 0:
+        return 2
+    return training_returncode
 
 
 @app.local_entrypoint()
@@ -265,7 +532,8 @@ def _find_downloaded_file(tmpdir: str, basename: str):
 
 
 def fetch_from_volume(volume_name: str, remote_path: str, local_path: str,
-                      expect_size: int = None, expect_sha256: str = None) -> bool:
+                      expect_size: int = None, expect_sha256: str = None,
+                      exclusive: bool = False) -> bool:
     """Download remote_path from a Modal Volume to local_path via the modal CLI.
 
     Verifies the downloaded file's size and sha256 against the sidecar
@@ -311,7 +579,13 @@ def fetch_from_volume(volume_name: str, remote_path: str, local_path: str,
 
         dest_dir = os.path.dirname(os.path.abspath(local_path))
         os.makedirs(dest_dir, exist_ok=True)
-        shutil.copyfile(src, local_path)
+        if exclusive:
+            descriptor = os.open(
+                local_path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+            with open(src, "rb") as source, os.fdopen(descriptor, "wb") as target:
+                shutil.copyfileobj(source, target)
+        else:
+            shutil.copyfile(src, local_path)
         os.chmod(dest_dir, 0o700)
         os.chmod(local_path, 0o600)
 
@@ -354,6 +628,268 @@ def fetch_from_volume(volume_name: str, remote_path: str, local_path: str,
         shutil.rmtree(meta_tmpdir, ignore_errors=True)
 
 
+def _periodic_trainer_plan(output: str, spec: list[dict]):
+    """Parse trainer markers without trusting their claimed file identity."""
+    expected = {item["step"]: item for item in spec}
+    pattern = re.compile(
+        r"periodic_checkpoint step=(\d+) path=(\S+) "
+        r"bytes=(\d+) sha256=([0-9a-f]{64})")
+    records = {}
+    invalid = set()
+    errors = []
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if not (line == "periodic_checkpoint" or
+                line.startswith("periodic_checkpoint ")):
+            continue
+        match = pattern.fullmatch(line)
+        if not match:
+            errors.append(f"malformed trainer marker: {line}")
+            step_match = re.match(r"periodic_checkpoint step=(\d+)(?:\s|$)", line)
+            if step_match:
+                step = int(step_match.group(1))
+                if step in expected:
+                    invalid.add(step)
+                    records.pop(step, None)
+            continue
+        step_text, path, size_text, sha = match.groups()
+        step = int(step_text)
+        item = expected.get(step)
+        if item is None:
+            errors.append(f"extra trainer marker step={step}")
+            continue
+        if step in records or step in invalid:
+            invalid.add(step)
+            records.pop(step, None)
+            errors.append(f"duplicate trainer marker step={step}")
+            continue
+        if path != item["relative"]:
+            invalid.add(step)
+            errors.append(f"wrong trainer path step={step} path={path}")
+            continue
+        size = int(size_text)
+        if size <= 0:
+            invalid.add(step)
+            errors.append(f"wrong trainer size step={step} bytes={size}")
+            continue
+        records[step] = {"step": step, "path": path,
+                         "bytes": size, "sha256": sha}
+    for item in spec:
+        step = item["step"]
+        if step not in records and step not in invalid:
+            errors.append(f"missing trainer marker step={step}")
+    return records, errors
+
+
+
+def periodic_preservation_plan(output: str, spec: list[dict], run_tag: str):
+    """Return locally downloadable records and all chain/consistency errors.
+
+    Valid records remain usable when another artifact is bad or the scheduled
+    set is incomplete. Callers must finish those downloads before failing.
+    """
+    if not spec:
+        return [], []
+    trainer, errors = _periodic_trainer_plan(output, spec)
+    expected = {item["step"]: item for item in spec}
+    pattern = re.compile(
+        r"PERIODIC_CHECKPOINT_VOLUME step=(\d+) path=(\S+) "
+        r"bytes=(\d+) sha256=([0-9a-f]{64})")
+    volume = {}
+    invalid = set()
+    pass_markers = []
+    commit_markers = []
+    for raw_line in output.splitlines():
+        line = raw_line.strip()
+        if line.startswith("PERIODIC_CHECKPOINT_VOLUME_ERROR"):
+            errors.append(line.split("=", 1)[1] if "=" in line else line)
+            continue
+        if line.startswith("PERIODIC_CHECKPOINT_VOLUME_PASS"):
+            pass_markers.append(line)
+            continue
+        if line.startswith("PERIODIC_CHECKPOINT_VOLUME_COMMIT"):
+            commit_markers.append(line)
+            continue
+        if not (line == "PERIODIC_CHECKPOINT_VOLUME" or
+                line.startswith("PERIODIC_CHECKPOINT_VOLUME ")):
+            continue
+        match = pattern.fullmatch(line)
+        if not match:
+            errors.append(f"malformed volume marker: {line}")
+            continue
+        step_text, path, size_text, sha = match.groups()
+        step = int(step_text)
+        item = expected.get(step)
+        if item is None:
+            errors.append(f"extra volume marker step={step}")
+            continue
+        if step in volume or step in invalid:
+            invalid.add(step)
+            volume.pop(step, None)
+            errors.append(f"duplicate volume marker step={step}")
+            continue
+        expected_path = f"{run_tag}/{item['relative']}"
+        if path != expected_path:
+            invalid.add(step)
+            errors.append(f"wrong volume path step={step} path={path}")
+            continue
+        size = int(size_text)
+        reported = trainer.get(step)
+        if reported is None:
+            invalid.add(step)
+            errors.append(f"volume marker lacks a valid trainer marker step={step}")
+            continue
+        if size <= 0 or size != reported["bytes"]:
+            invalid.add(step)
+            errors.append(f"trainer/volume size mismatch step={step}")
+            continue
+        if sha != reported["sha256"]:
+            invalid.add(step)
+            errors.append(f"trainer/volume SHA256 mismatch step={step}")
+            continue
+        volume[step] = {"step": step, "path": path,
+                        "bytes": size, "sha256": sha}
+
+    for item in spec:
+        step = item["step"]
+        if step in trainer and step not in volume and step not in invalid:
+            errors.append(f"missing volume marker step={step}")
+    records = [volume[item["step"]] for item in spec
+               if item["step"] in volume and item["step"] not in invalid]
+    total = sum(record["bytes"] for record in records)
+    expected_commit = (f"PERIODIC_CHECKPOINT_VOLUME_COMMIT files={len(records)} "
+                       f"bytes={total}")
+    if records:
+        if commit_markers != [expected_commit]:
+            errors.append("periodic remote COMMIT marker mismatch")
+    elif commit_markers:
+        errors.append("extra periodic remote COMMIT marker")
+
+    expected_pass = (f"PERIODIC_CHECKPOINT_VOLUME_PASS files={len(spec)} "
+                     f"bytes={total}")
+    if pass_markers:
+        if len(records) != len(spec) or pass_markers != [expected_pass]:
+            errors.append("periodic remote PASS marker mismatch")
+        if errors:
+            errors.append("periodic remote PASS accompanies failure markers")
+    elif not errors and len(records) == len(spec):
+        errors.append("missing periodic remote PASS marker")
+    return records, errors
+
+
+
+def periodic_volume_records(output: str, spec: list[dict], run_tag: str) -> list[dict]:
+    """Return records only for a complete, fully verified remote chain."""
+    records, errors = periodic_preservation_plan(output, spec, run_tag)
+    if errors:
+        raise RuntimeError("; ".join(dict.fromkeys(errors)))
+    if len(records) != len(spec):
+        raise RuntimeError("periodic remote marker count mismatch")
+    return records
+
+
+
+def _first_symlink_component(path: str):
+    absolute = os.path.abspath(path)
+    drive, tail = os.path.splitdrive(absolute)
+    current = drive + os.sep
+    for component in tail.split(os.sep):
+        if not component:
+            continue
+        current = os.path.join(current, component)
+        if os.path.islink(current):
+            return current
+    return None
+
+
+
+def resolve_periodic_output(path: str) -> str:
+    """Resolve a new output path while rejecting every symlink component."""
+    absolute = os.path.abspath(path)
+    link = _first_symlink_component(absolute)
+    if link:
+        raise ValueError(f"--periodic-out contains a symlink component: {link}")
+    normalized = os.path.realpath(absolute)
+    repo_root = os.path.realpath(REPO_ROOT)
+    try:
+        inside_repo = os.path.commonpath((repo_root, normalized)) == repo_root
+    except ValueError:
+        inside_repo = False
+    if inside_repo:
+        raise ValueError("--periodic-out must be outside the repository worktree")
+    # Check both the lexical and resolved paths; neither may already exist.
+    if os.path.lexists(absolute) or os.path.lexists(normalized):
+        raise ValueError("--periodic-out must not already exist")
+    return normalized
+
+
+
+def download_periodic_checkpoints(args, spec: list[dict], run_tag: str,
+                                  output: str) -> list[dict]:
+    """Download every valid record, then report any incomplete/failed chain."""
+    import hashlib
+    import stat
+
+    try:
+        output_dir = resolve_periodic_output(args.periodic_out)
+    except ValueError as error:
+        raise RuntimeError(str(error)) from error
+    records, errors = periodic_preservation_plan(output, spec, run_tag)
+    if not records:
+        detail = "; ".join(dict.fromkeys(errors)) or "no valid periodic markers"
+        raise RuntimeError(detail)
+    os.makedirs(output_dir, mode=0o700, exist_ok=False)
+    os.chmod(output_dir, 0o700)
+    by_step = {record["step"]: record for record in records}
+    completed = []
+    for item in spec:
+        record = by_step.get(item["step"])
+        if record is None:
+            continue
+        local_path = os.path.join(output_dir, item["name"])
+        try:
+            ok = fetch_from_volume(
+                args.volume, record["path"], local_path,
+                expect_size=record["bytes"], expect_sha256=record["sha256"],
+                exclusive=True)
+            if not ok:
+                raise RuntimeError("download verification failed")
+            info = os.lstat(local_path)
+            if not stat.S_ISREG(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o600:
+                raise RuntimeError("local mode is not regular 0600")
+            with open(local_path, "rb") as handle:
+                payload = handle.read()
+            size = len(payload)
+            sha = hashlib.sha256(payload).hexdigest()
+            if size != record["bytes"] or sha != record["sha256"]:
+                raise RuntimeError("local identity mismatch")
+        except Exception as error:
+            # Preserve partial downloads for diagnosis and continue with other
+            # valid artifacts; no retry or silent cleanup is permitted.
+            errors.append(f"{item['name']}: {error}")
+            continue
+        print(f"PERIODIC_CHECKPOINT_DOWNLOAD_PASS step={item['step']} "
+              f"path={local_path} bytes={size} sha256={sha} mode=0600", flush=True)
+        completed.append({**record, "local_path": local_path, "mode": "0600"})
+
+    info = os.lstat(output_dir)
+    if not stat.S_ISDIR(info.st_mode) or stat.S_IMODE(info.st_mode) != 0o700:
+        errors.append("periodic output directory mode mismatch")
+    actual_names = set(os.listdir(output_dir))
+    declared_names = {item["name"] for item in spec}
+    for name in sorted(actual_names - declared_names):
+        errors.append(f"extra periodic local file: {name}")
+    for record in completed:
+        name = os.path.basename(record["local_path"])
+        if name not in actual_names:
+            errors.append(f"missing periodic local file: {name}")
+    if errors:
+        raise RuntimeError(
+            "periodic checkpoint retrieval incomplete: " +
+            "; ".join(dict.fromkeys(errors)))
+    return completed
+
+
 def checkpoint_to_ship(args):
     """Local checkpoint file to ship to the remote, or None.
 
@@ -370,6 +906,9 @@ def checkpoint_to_ship(args):
 def render_app_source(args, command, run_tag, save_to_volume) -> str:
     """Render the self-contained Modal app source for this run."""
     ship = checkpoint_to_ship(args)
+    periodic_spec = getattr(args, "periodic_spec", None)
+    if periodic_spec is None:
+        periodic_spec = periodic_save_spec(args.train_args)
     return (APP_TEMPLATE
             .replace("__REPO_ROOT__", repr(REPO_ROOT))
             .replace("__COMMAND__", repr(command))
@@ -379,6 +918,8 @@ def render_app_source(args, command, run_tag, save_to_volume) -> str:
             .replace("__RUN_TAG__", repr(run_tag))
             .replace("__VOLUME_NAME__", repr(args.volume))
             .replace("__VOLUME_MOUNT__", repr(VOLUME_MOUNT))
+            .replace("__REMOTE_WORKDIR__", repr(REMOTE_WORKDIR))
+            .replace("__PERIODIC_FILES__", repr(periodic_spec))
             .replace("__SEND_FILES__", repr(SEND_FILES))
             .replace("__CHECKPOINT_FILE__", repr(ship)))
 
@@ -429,6 +970,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--eval-every", type=int, default=50, help="Print train metrics every N steps")
     parser.add_argument("--keep", action="store_true",
                         help="Download checkpoint.bin locally after the run (via Modal Volume)")
+    parser.add_argument("--periodic-out", default=None, metavar="LOCAL_DIR",
+                        help="Download declared periodic checkpoints to a new job-unique directory")
     parser.add_argument("--volume", default=DEFAULT_VOLUME,
                         help=f"Modal Volume for checkpoints (default {DEFAULT_VOLUME})")
     parser.add_argument("--no-volume-save", action="store_true",
@@ -461,9 +1004,15 @@ def validate_args(parser, args) -> None:
     if ssm_scan_test and args.keep:
         parser.error("--ssm-scan-test does not produce a checkpoint; --keep is invalid")
     compute_dtype = getattr(args, "compute_dtype", None)
+    try:
+        legacy_tokens = shlex.split(args.train_args)
+    except ValueError as error:
+        if has_periodic_save_flags(args.train_args):
+            parser.error(f"malformed periodic --train-args: {error}")
+        raise  # Preserve the pre-existing legacy no-periodic failure path.
     legacy_dtype = any(token == "--compute-dtype" or
                        token.startswith("--compute-dtype=")
-                       for token in shlex.split(args.train_args))
+                       for token in legacy_tokens)
     if args.infer and legacy_dtype:
         parser.error("infer dtype uses --compute-dtype, not --train-args")
     if compute_dtype and legacy_dtype:
@@ -484,6 +1033,36 @@ def validate_args(parser, args) -> None:
     if args.role_row_fallback and not args.infer:
         parser.error("--role-row-fallback is infer-only (od-review-2 ruling); "
                      "training runs hard-reject it")
+    try:
+        periodic_spec = periodic_save_spec(args.train_args)
+    except ValueError as error:
+        parser.error(str(error))
+    args.periodic_spec = periodic_spec
+    periodic_out = getattr(args, "periodic_out", None)
+    if periodic_spec:
+        if not training:
+            parser.error("periodic checkpoint saves require a training run")
+        if not periodic_out:
+            parser.error("--save-at and --save-dir require --periodic-out")
+        if args.max_steps <= 0:
+            parser.error("periodic checkpoint saves require --max-steps > 0")
+        if any(item["step"] > args.max_steps for item in periodic_spec):
+            parser.error("periodic checkpoint steps must be within --max-steps")
+    if periodic_out:
+        if not training:
+            parser.error("--periodic-out requires a training run")
+        if not periodic_spec:
+            parser.error("--periodic-out requires --save-at and --save-dir")
+        if not args.keep:
+            parser.error("--periodic-out requires --keep")
+        if args.no_volume_save:
+            parser.error("--periodic-out requires volume save")
+        if not os.path.isabs(periodic_out):
+            parser.error("--periodic-out must be an absolute job-unique path")
+        try:
+            args.periodic_out = resolve_periodic_output(periodic_out)
+        except ValueError as error:
+            parser.error(str(error))
 
 
 def main():
@@ -536,28 +1115,44 @@ def main():
         proc.wait()
         output = "".join(captured)
 
+        # Always attempt the normal final/best --keep download first. Neither
+        # path may prevent the other preservation attempt from running.
+        preservation_failed = False
         if args.keep:
-            vol_path = vol_size = vol_sha = None
-            for line in output.splitlines():
-                line = line.strip()
-                if line.startswith("CHECKPOINT_VOLUME_PATH="):
-                    vol_path = line.split("=", 1)[1]
-                elif line.startswith("CHECKPOINT_VOLUME_SIZE="):
-                    vol_size = int(line.split("=", 1)[1])
-                elif line.startswith("CHECKPOINT_VOLUME_SHA256="):
-                    vol_sha = line.split("=", 1)[1]
-            if vol_path:
+            try:
+                vol_path = vol_size = vol_sha = None
+                for line in output.splitlines():
+                    line = line.strip()
+                    if line.startswith("CHECKPOINT_VOLUME_PATH="):
+                        vol_path = line.split("=", 1)[1]
+                    elif line.startswith("CHECKPOINT_VOLUME_SIZE="):
+                        vol_size = int(line.split("=", 1)[1])
+                    elif line.startswith("CHECKPOINT_VOLUME_SHA256="):
+                        vol_sha = line.split("=", 1)[1]
+                if (not vol_path or vol_size is None or
+                        not vol_sha or not re.fullmatch(r"[0-9a-f]{64}", vol_sha)):
+                    raise RuntimeError("no complete CHECKPOINT_VOLUME marker set")
                 ckpt_path = os.path.join(REPO_ROOT, "checkpoint.bin")
                 ok = fetch_from_volume(args.volume, vol_path, ckpt_path,
                                        expect_size=vol_size, expect_sha256=vol_sha)
                 if not ok:
-                    print("warning: checkpoint downloaded but verification FAILED",
-                          file=sys.stderr)
-                    sys.exit(1)
-            else:
-                print("warning: --keep requested but no CHECKPOINT_VOLUME_PATH "
-                      "in run output (training may have failed)", file=sys.stderr)
+                    raise RuntimeError("checkpoint download verification failed")
+            except Exception as error:
+                preservation_failed = True
+                print(f"warning: final checkpoint retrieval FAILED: {error}",
+                      file=sys.stderr)
 
+        if getattr(args, "periodic_out", None):
+            try:
+                download_periodic_checkpoints(
+                    args, args.periodic_spec, run_tag, output)
+            except Exception as error:
+                preservation_failed = True
+                print(f"warning: periodic checkpoint retrieval FAILED: {error}",
+                      file=sys.stderr)
+
+        if preservation_failed and proc.returncode == 0:
+            sys.exit(1)
         sys.exit(proc.returncode)
     finally:
         os.unlink(app_file)

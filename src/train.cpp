@@ -30,12 +30,19 @@
 #include "model.h"
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string>
 #include <vector>
 #include <algorithm>
 #include <numeric>
 #include <cmath>
 #include <limits>
+#include <cerrno>
+#include <cctype>
+#include <stdexcept>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
 
 #ifndef MODEL_INTERFACE_JEV_V2
 #error "src/train.cpp requires the Jev-style model interface (MODEL_INTERFACE_JEV_V2). See docs/interface-changes.md for the required minimal model.h/model.cu changes."
@@ -66,6 +73,8 @@ struct TrainArgs {
     int val_every_steps = 0;  // 0 = no periodic validation (incumbent default)
     int val_batches = 0;  // periodic-val cap; independent of final eval_batches
     std::string best_output_path;  // empty = no best-checkpoint selection
+    std::vector<int> periodic_save_steps;  // empty = no periodic checkpoint saves
+    std::string periodic_save_dir;  // empty = no periodic checkpoint saves
     int d_model = 128;
     int n_heads = 4;
     int n_layers = 4;
@@ -93,7 +102,206 @@ struct TrainArgs {
     std::string init_from;
 };
 
+std::vector<int> parse_periodic_save_steps(const std::string& text) {
+    if (text.empty()) throw std::runtime_error("--save-at must not be empty");
+    std::vector<int> steps;
+    size_t begin = 0;
+    while (begin < text.size()) {
+        const size_t end = text.find(',', begin);
+        const std::string token = text.substr(begin,
+            end == std::string::npos ? std::string::npos : end - begin);
+        if (token.empty()) throw std::runtime_error("--save-at contains an empty step");
+        int value = 0;
+        for (const char c : token) {
+            if (c < '0' || c > '9')
+                throw std::runtime_error("--save-at steps must be decimal integers");
+            const int digit = c - '0';
+            if (value > (std::numeric_limits<int>::max() - digit) / 10)
+                throw std::runtime_error("--save-at step is too large");
+            value = value * 10 + digit;
+        }
+        if (value <= 0) throw std::runtime_error("--save-at steps must be positive");
+        if (!steps.empty() && value <= steps.back())
+            throw std::runtime_error("--save-at steps must be strictly increasing");
+        steps.push_back(value);
+        if (end == std::string::npos) break;
+        begin = end + 1;
+        if (begin == text.size())
+            throw std::runtime_error("--save-at contains a trailing comma");
+    }
+    return steps;
+}
+
+bool valid_periodic_save_dir(const std::string& path) {
+    if (path.empty() || path == "." || path == ".." || path == "data" ||
+        path.front() == '/' || path.back() == '/' ||
+        !std::isalnum(static_cast<unsigned char>(path.front())))
+        return false;
+    for (const unsigned char c : path) {
+        if (!std::isalnum(c) && c != '.' && c != '_' && c != '-') return false;
+    }
+    return true;
+}
+
+std::string periodic_checkpoint_path(const TrainArgs& args, int step) {
+    return args.periodic_save_dir + "/step" + std::to_string(step) + ".bin";
+}
+
+bool should_periodic_save(const TrainArgs& args, int step) {
+    return std::find(args.periodic_save_steps.begin(),
+                     args.periodic_save_steps.end(), step) !=
+           args.periodic_save_steps.end();
+}
+
+std::filesystem::path normalized_checkpoint_path(const std::string& path) {
+    if (path.empty()) return {};
+    return std::filesystem::absolute(std::filesystem::path(path)).lexically_normal();
+}
+
+void validate_periodic_save_args(const TrainArgs& args) {
+    const bool has_steps = !args.periodic_save_steps.empty();
+    const bool has_dir = !args.periodic_save_dir.empty();
+    if (has_steps != has_dir)
+        throw std::runtime_error("--save-at and --save-dir must be supplied together");
+    if (!has_steps) return;
+    if (args.max_steps <= 0)
+        throw std::runtime_error("--save-at requires --max-steps > 0");
+    if (!valid_periodic_save_dir(args.periodic_save_dir))
+        throw std::runtime_error("--save-dir must be one safe relative directory name");
+    for (const int step : args.periodic_save_steps) {
+        if (step <= 0 || step > args.max_steps)
+            throw std::runtime_error("--save-at steps must be within --max-steps");
+        const std::filesystem::path path =
+            normalized_checkpoint_path(periodic_checkpoint_path(args, step));
+        if (path == normalized_checkpoint_path(args.output_path) ||
+            path == normalized_checkpoint_path(args.best_output_path) ||
+            path == normalized_checkpoint_path(args.init_from))
+            throw std::runtime_error("periodic checkpoint path collides with another checkpoint");
+    }
+}
+
+void ensure_private_directory(const std::string& path) {
+    struct stat info {};
+    if (lstat(path.c_str(), &info) == 0) {
+        if (!S_ISDIR(info.st_mode) || (info.st_mode & 0777) != 0700)
+            throw std::runtime_error("periodic save directory must be a real mode-0700 directory");
+        return;
+    }
+    if (errno != ENOENT)
+        throw std::runtime_error("cannot inspect periodic save directory: " + path);
+    if (mkdir(path.c_str(), 0700) != 0)
+        throw std::runtime_error("cannot create periodic save directory: " + path);
+    if (lstat(path.c_str(), &info) != 0 || !S_ISDIR(info.st_mode) ||
+        (info.st_mode & 0777) != 0700)
+        throw std::runtime_error("periodic save directory mode verification failed");
+}
+
+struct PeriodicSaveRecord {
+    int step;
+    std::string path;
+    size_t bytes;
+    std::string sha256;
+};
+
+std::vector<int> missed_periodic_save_steps(const TrainArgs& args, int completed_steps) {
+    std::vector<int> missed;
+    for (const int step : args.periodic_save_steps) {
+        if (step > completed_steps) missed.push_back(step);
+    }
+    return missed;
+}
+
+std::vector<uint8_t> read_periodic_checkpoint_bytes(
+        const std::string& path,
+        const option_roles_detail::CheckpointContext& context) {
+    const size_t expected_payload =
+        option_roles_detail::checked_checkpoint_payload_size(context.num_params);
+    constexpr size_t header_bytes = 92;  // magic + fingerprint length + identity + counts
+    const size_t expected_bytes = option_roles_detail::checked_add_size(
+        header_bytes, expected_payload, "periodic checkpoint");
+    int descriptor;
+    do {
+        descriptor = open(path.c_str(), O_RDONLY | O_NOFOLLOW);
+    } while (descriptor < 0 && errno == EINTR);
+    if (descriptor < 0)
+        throw std::runtime_error("cannot open periodic checkpoint readback: " + path);
+    try {
+        auto validate_descriptor = [&]() {
+            struct stat info {};
+            if (fstat(descriptor, &info) != 0 || !S_ISREG(info.st_mode) ||
+                (info.st_mode & 0777) != 0600)
+                throw std::runtime_error("periodic checkpoint readback mode is not regular 0600");
+            if (info.st_size < 0 ||
+                static_cast<unsigned long long>(info.st_size) !=
+                    static_cast<unsigned long long>(expected_bytes))
+                throw std::runtime_error("periodic checkpoint readback byte count mismatch");
+        };
+        validate_descriptor();
+        std::vector<uint8_t> bytes(expected_bytes);
+        size_t offset = 0;
+        while (offset < bytes.size()) {
+            const size_t chunk = std::min(bytes.size() - offset, static_cast<size_t>(1 << 20));
+            const ssize_t count = read(descriptor, bytes.data() + offset, chunk);
+            if (count > 0) {
+                offset += static_cast<size_t>(count);
+            } else if (count == 0) {
+                throw std::runtime_error("periodic checkpoint readback was short");
+            } else if (errno != EINTR) {
+                throw std::runtime_error("periodic checkpoint readback read failed");
+            }
+        }
+        validate_descriptor();
+        if (close(descriptor) != 0) {
+            descriptor = -1;
+            throw std::runtime_error("periodic checkpoint readback close failed");
+        }
+        descriptor = -1;
+        const auto payload = option_roles_detail::decode_checkpoint(bytes, context);
+        if (payload.size != expected_payload || bytes.size() != expected_bytes)
+            throw std::runtime_error("periodic checkpoint header/payload mismatch");
+        return bytes;
+    } catch (...) {
+        if (descriptor >= 0) close(descriptor);
+        throw;
+    }
+}
+
+template <typename SaveFunction>
+PeriodicSaveRecord save_periodic_checkpoint(
+        const TrainArgs& args, int step, SaveFunction&& save,
+        const option_roles_detail::CheckpointContext& context) {
+    if (!should_periodic_save(args, step))
+        throw std::runtime_error("periodic checkpoint called for an unscheduled step");
+    const std::string path = periodic_checkpoint_path(args, step);
+    ensure_private_directory(args.periodic_save_dir);
+    int descriptor;
+    do {
+        descriptor = open(path.c_str(), O_WRONLY | O_CREAT | O_EXCL, 0600);
+    } while (descriptor < 0 && errno == EINTR);
+    if (descriptor < 0)
+        throw std::runtime_error("periodic checkpoint already exists or cannot be created: " + path);
+    if (close(descriptor) != 0)
+        throw std::runtime_error("cannot close periodic checkpoint reservation: " + path);
+    try {
+        save(path);
+    } catch (const std::exception& error) {
+        throw std::runtime_error("periodic checkpoint save failed for " + path +
+                                 ": " + error.what());
+    }
+    std::vector<uint8_t> bytes;
+    try {
+        bytes = read_periodic_checkpoint_bytes(path, context);
+    } catch (const std::exception& error) {
+        throw std::runtime_error("periodic checkpoint readback failed for " + path +
+                                 ": " + error.what());
+    }
+    return PeriodicSaveRecord{step, path, bytes.size(),
+                              option_roles_detail::sha256_hex(bytes)};
+}
+
 void parse_args(int argc, char** argv, TrainArgs& args) {
+    bool periodic_save_at_seen = false;
+    bool periodic_save_dir_seen = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -119,6 +327,20 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         else if (a == "--val-every") args.val_every_steps = std::stoi(next());
         else if (a == "--val-batches") args.val_batches = std::stoi(next());
         else if (a == "--best-output") args.best_output_path = next();
+        else if (a == "--save-at" || a.rfind("--save-at=", 0) == 0) {
+            if (periodic_save_at_seen)
+                throw std::runtime_error("duplicate --save-at");
+            periodic_save_at_seen = true;
+            args.periodic_save_steps = parse_periodic_save_steps(
+                a == "--save-at" ? next() : a.substr(std::string("--save-at=").size()));
+        }
+        else if (a == "--save-dir" || a.rfind("--save-dir=", 0) == 0) {
+            if (periodic_save_dir_seen)
+                throw std::runtime_error("duplicate --save-dir");
+            periodic_save_dir_seen = true;
+            args.periodic_save_dir =
+                a == "--save-dir" ? next() : a.substr(std::string("--save-dir=").size());
+        }
         else if (a == "--d-model") args.d_model = std::stoi(next());
         else if (a == "--n-heads") args.n_heads = std::stoi(next());
         else if (a == "--n-layers") args.n_layers = std::stoi(next());
@@ -176,6 +398,7 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
     if (!args.best_output_path.empty() && args.max_steps > 0 &&
         args.val_every_steps > args.max_steps)
         throw std::runtime_error("--best-output requires --val-every <= --max-steps");
+    validate_periodic_save_args(args);
 }
 
 // Cosine decay with optional linear warmup. The early return is intentional:
@@ -457,6 +680,14 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "arg error: %s\n", e.what());
         return 1;
     }
+    if (!args.periodic_save_steps.empty()) {
+        try {
+            ensure_private_directory(args.periodic_save_dir);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "periodic save directory error: %s\n", e.what());
+            return 1;
+        }
+    }
 
     Timer total_timer;
 
@@ -645,6 +876,22 @@ int main(int argc, char** argv) {
         total_examples += r.num_examples > 0 ? r.num_examples : B;
         step_idx++;
 
+        if (!args.periodic_save_steps.empty() && should_periodic_save(args, step_idx)) {
+            try {
+                const PeriodicSaveRecord record = save_periodic_checkpoint(
+                    args, step_idx, [&](const std::string& path) { model->save(path); },
+                    checkpoint_context_from_config(cfg, model->num_params));
+                std::printf("periodic_checkpoint step=%d path=%s bytes=%zu sha256=%s\n",
+                            record.step, record.path.c_str(), record.bytes,
+                            record.sha256.c_str());
+            } catch (const std::exception& error) {
+                std::fprintf(stderr, "periodic checkpoint save error: %s\n", error.what());
+                delete model;
+                return 1;
+            }
+            std::fflush(stdout);
+        }
+
         if (args.eval_every_steps > 0 && step_idx % args.eval_every_steps == 0) {
             if (lr_schedule) {
                 std::printf("lr_step %d: lr=%.9g muon_lr=%.9g\n",
@@ -679,6 +926,15 @@ int main(int argc, char** argv) {
             }
             std::fflush(stdout);
         }
+    }
+
+    const std::vector<int> missed_saves = missed_periodic_save_steps(args, step_idx);
+    int final_exit_code = missed_saves.empty() ? 0 : 1;
+    for (const int missed_step : missed_saves) {
+        std::fprintf(stderr,
+                     "periodic checkpoint missed-step error: scheduled step %d "
+                     "was not reached after %d completed steps\n",
+                     missed_step, step_idx);
     }
 
     double training_seconds = train_timer.elapsed();
@@ -753,6 +1009,7 @@ int main(int argc, char** argv) {
         std::printf("saved checkpoint to %s\n", args.output_path.c_str());
     } catch (const std::exception& e) {
         std::fprintf(stderr, "save error: %s\n", e.what());
+        final_exit_code = 1;
     }
 
     double total_seconds = total_timer.elapsed();
@@ -802,5 +1059,5 @@ int main(int argc, char** argv) {
     std::printf("brier_aux:        %.4f\n", args.brier_aux);
 
     delete model;
-    return 0;
+    return final_exit_code;
 }
