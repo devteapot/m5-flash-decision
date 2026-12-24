@@ -119,16 +119,20 @@ D256_BEST36864_LOWLR_INIT_GLOBAL_STEP = 36864
 D256_BEST36864_LOWLR_INIT_SEED = 44
 D256_BEST36864_LOWLR_INIT_NUM_PARAMS = 12580096
 D256_BEST36864_LOWLR_INIT_VAL_NLL = 4.607869035
+D256_BEST36864_LR1E5_PROFILE = "d256-best36864-lr1e5"
 D256_PROFILES = frozenset((*SCALE_D256_L4_PROFILES, D256_LOWLR_PROFILE,
                            D256_BEST28672_LOWLR_PROFILE,
-                           D256_BEST36864_LOWLR_PROFILE))
+                           D256_BEST36864_LOWLR_PROFILE,
+                           D256_BEST36864_LR1E5_PROFILE))
 CONTINUATION_PROFILES = frozenset(("best122880-fixed8192", "best122880-decay8192",
                                    *CHAINED_INIT_PROFILES, B_BEST_PROFILE,
                                    D256_LOWLR_PROFILE, D256_BEST28672_LOWLR_PROFILE,
-                                   D256_BEST36864_LOWLR_PROFILE))
+                                   D256_BEST36864_LOWLR_PROFILE,
+                                   D256_BEST36864_LR1E5_PROFILE))
 EARLY_STOP_PROFILES = frozenset((B_BEST_PROFILE, D256_LOWLR_PROFILE,
                                  D256_BEST28672_LOWLR_PROFILE,
                                  D256_BEST36864_LOWLR_PROFILE,
+                                 D256_BEST36864_LR1E5_PROFILE,
                                  *SCALE_D256_L4_PROFILES))
 # The pinned D128 from-scratch reference logs are not comparable to a different
 # architecture, and an early stop truncates the shared step prefix, so the
@@ -367,6 +371,11 @@ RUN_PROFILES[D256_BEST36864_LOWLR_PROFILE] = {
     "init_from": D256_BEST36864_LOWLR_INIT_FROM,
     "init_best_val_nll": D256_BEST36864_LOWLR_INIT_VAL_NLL,
 }
+RUN_PROFILES[D256_BEST36864_LR1E5_PROFILE] = {
+    **RUN_PROFILES[D256_BEST36864_LOWLR_PROFILE],
+    "lr": 0.00001,
+    "save_every": 0,
+}
 REFERENCE_LOGS = {
     "32bf9032": (16384, "0e4fc2a2e82eb3fc9ea1946fb59f52c578b536bdd6cdf401efa628a836f869f0"),
     "173c86bf": (32768, "140d5e84cffecd0a81e92547652f05e87ad1c0ea66e90e123e4077ea0af52e2a"),
@@ -478,6 +487,17 @@ def expected_checkpoint_bytes(args):
 
 def continuation_init_spec(args):
     """Return the pinned local checkpoint step and its global row cursor."""
+    if getattr(args, "run_profile", None) == D256_BEST36864_LR1E5_PROFILE:
+        return {
+            "init_from": D256_BEST36864_LOWLR_INIT_FROM,
+            "sha256": D256_BEST36864_LOWLR_INIT_SHA256,
+            "bytes": D256_BEST36864_LOWLR_INIT_BYTES,
+            "local_step": D256_BEST36864_LOWLR_INIT_LOCAL_STEP,
+            "global_step": D256_BEST36864_LOWLR_INIT_GLOBAL_STEP,
+            "seed": D256_BEST36864_LOWLR_INIT_SEED,
+            "num_params": D256_BEST36864_LOWLR_INIT_NUM_PARAMS,
+            "best_val_nll": D256_BEST36864_LOWLR_INIT_VAL_NLL,
+        }
     if getattr(args, "run_profile", None) == D256_BEST36864_LOWLR_PROFILE:
         return {
             "init_from": D256_BEST36864_LOWLR_INIT_FROM,
