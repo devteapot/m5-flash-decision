@@ -108,13 +108,27 @@ D256_BEST28672_LOWLR_INIT_GLOBAL_STEP = 28672
 D256_BEST28672_LOWLR_INIT_SEED = 44
 D256_BEST28672_LOWLR_INIT_NUM_PARAMS = 12580096
 D256_BEST28672_LOWLR_INIT_VAL_NLL = 4.658967375
+D256_BEST36864_LOWLR_PROFILE = "d256-best36864-lowlr8192"
+D256_BEST36864_LOWLR_INIT_FROM = (
+    "/home/carlid/dev/m5-rig/artifacts/"
+    "pod-oov-stage1-d256-best28672-lowlr8192-20261224T2138Z/checkpoint-best.bin")
+D256_BEST36864_LOWLR_INIT_SHA256 = "df6504dfd5fc78d8236d8c94a63b77b66e9e51fd82449ef9a96712d64d1cbce9"
+D256_BEST36864_LOWLR_INIT_BYTES = 50320464
+D256_BEST36864_LOWLR_INIT_LOCAL_STEP = 8192
+D256_BEST36864_LOWLR_INIT_GLOBAL_STEP = 36864
+D256_BEST36864_LOWLR_INIT_SEED = 44
+D256_BEST36864_LOWLR_INIT_NUM_PARAMS = 12580096
+D256_BEST36864_LOWLR_INIT_VAL_NLL = 4.607869035
 D256_PROFILES = frozenset((*SCALE_D256_L4_PROFILES, D256_LOWLR_PROFILE,
-                           D256_BEST28672_LOWLR_PROFILE))
+                           D256_BEST28672_LOWLR_PROFILE,
+                           D256_BEST36864_LOWLR_PROFILE))
 CONTINUATION_PROFILES = frozenset(("best122880-fixed8192", "best122880-decay8192",
                                    *CHAINED_INIT_PROFILES, B_BEST_PROFILE,
-                                   D256_LOWLR_PROFILE, D256_BEST28672_LOWLR_PROFILE))
+                                   D256_LOWLR_PROFILE, D256_BEST28672_LOWLR_PROFILE,
+                                   D256_BEST36864_LOWLR_PROFILE))
 EARLY_STOP_PROFILES = frozenset((B_BEST_PROFILE, D256_LOWLR_PROFILE,
                                  D256_BEST28672_LOWLR_PROFILE,
+                                 D256_BEST36864_LOWLR_PROFILE,
                                  *SCALE_D256_L4_PROFILES))
 # The pinned D128 from-scratch reference logs are not comparable to a different
 # architecture, and an early stop truncates the shared step prefix, so the
@@ -342,6 +356,17 @@ RUN_PROFILES[D256_BEST28672_LOWLR_PROFILE] = {
     "init_from": D256_BEST28672_LOWLR_INIT_FROM,
     "init_best_val_nll": D256_BEST28672_LOWLR_INIT_VAL_NLL,
 }
+# Local optimizer/checkpoint steps restart at zero. The external cursor stays
+# global: global_step = 36864 + local_step and row = 36864 + local_step.
+RUN_PROFILES[D256_BEST36864_LOWLR_PROFILE] = {
+    **RUN_PROFILES[D256_BEST28672_LOWLR_PROFILE],
+    "max_rows": (D256_BEST36864_LOWLR_INIT_GLOBAL_STEP
+                 + RUN_PROFILES[D256_BEST28672_LOWLR_PROFILE]["max_steps"]),
+    "start_row": D256_BEST36864_LOWLR_INIT_GLOBAL_STEP,
+    "init_global_step": D256_BEST36864_LOWLR_INIT_GLOBAL_STEP,
+    "init_from": D256_BEST36864_LOWLR_INIT_FROM,
+    "init_best_val_nll": D256_BEST36864_LOWLR_INIT_VAL_NLL,
+}
 REFERENCE_LOGS = {
     "32bf9032": (16384, "0e4fc2a2e82eb3fc9ea1946fb59f52c578b536bdd6cdf401efa628a836f869f0"),
     "173c86bf": (32768, "140d5e84cffecd0a81e92547652f05e87ad1c0ea66e90e123e4077ea0af52e2a"),
@@ -453,6 +478,17 @@ def expected_checkpoint_bytes(args):
 
 def continuation_init_spec(args):
     """Return the pinned local checkpoint step and its global row cursor."""
+    if getattr(args, "run_profile", None) == D256_BEST36864_LOWLR_PROFILE:
+        return {
+            "init_from": D256_BEST36864_LOWLR_INIT_FROM,
+            "sha256": D256_BEST36864_LOWLR_INIT_SHA256,
+            "bytes": D256_BEST36864_LOWLR_INIT_BYTES,
+            "local_step": D256_BEST36864_LOWLR_INIT_LOCAL_STEP,
+            "global_step": D256_BEST36864_LOWLR_INIT_GLOBAL_STEP,
+            "seed": D256_BEST36864_LOWLR_INIT_SEED,
+            "num_params": D256_BEST36864_LOWLR_INIT_NUM_PARAMS,
+            "best_val_nll": D256_BEST36864_LOWLR_INIT_VAL_NLL,
+        }
     if getattr(args, "run_profile", None) == D256_BEST28672_LOWLR_PROFILE:
         return {
             "init_from": D256_BEST28672_LOWLR_INIT_FROM,
