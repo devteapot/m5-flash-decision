@@ -78,6 +78,9 @@ B_BEST_INIT_NUM_PARAMS = 5241472
 B_BEST_INIT_VAL_NLL = 4.678250118
 B_BEST_FORBIDDEN_FINAL_SHA256 = "5eb894bb23c8c2672d2f86fd8fb80ad2dd20e188bffb8bad9f00ac6a10057f46"
 SCALE_D256_L4_PROFILE = "scale-d256-l4"
+SCALE_D256_L4_LONG_PROFILE = "scale-d256-l4-32768"
+SCALE_D256_L4_PROFILES = frozenset((SCALE_D256_L4_PROFILE,
+                                    SCALE_D256_L4_LONG_PROFILE))
 # From-scratch FP32 T1024 D256 H8 L4 F1024 on the accepted V16374 pack:
 # 2*V*D (token embedding + head) + L*(2*D + 4*D*D + 3*D*F) (per-layer LN,
 # Q/K/V/O, gate/up/down) + D (final LN) = 12580096 parameters.
@@ -85,11 +88,11 @@ SCALE_D256_L4_NUM_PARAMS = 12580096
 SCALE_D256_L4_CHECKPOINT_BYTES = CHECKPOINT_HEADER.size + SCALE_D256_L4_NUM_PARAMS * 4
 CONTINUATION_PROFILES = frozenset(("best122880-fixed8192", "best122880-decay8192",
                                    *CHAINED_INIT_PROFILES, B_BEST_PROFILE))
-EARLY_STOP_PROFILES = frozenset((B_BEST_PROFILE, SCALE_D256_L4_PROFILE))
+EARLY_STOP_PROFILES = frozenset((B_BEST_PROFILE, *SCALE_D256_L4_PROFILES))
 # The pinned D128 from-scratch reference logs are not comparable to a different
 # architecture, and an early stop truncates the shared step prefix, so the
 # repeat-delta gate is skipped for these profiles only.
-REPEAT_COMPARE_SKIP_PROFILES = frozenset((SCALE_D256_L4_PROFILE,))
+REPEAT_COMPARE_SKIP_PROFILES = SCALE_D256_L4_PROFILES
 CONTINUATION_RUN_ARGS = {
     "gpu": "T4",
     "time_budget": 1800.0,
@@ -282,6 +285,12 @@ RUN_PROFILES = {
         "vram_cap_mb": 14000.0,
     },
 }
+# Double the verified D256 schedule from scratch; all other gates stay pinned.
+RUN_PROFILES[SCALE_D256_L4_LONG_PROFILE] = {
+    **RUN_PROFILES[SCALE_D256_L4_PROFILE],
+    "max_steps": 32768,
+    "max_rows": 32768,
+}
 REFERENCE_LOGS = {
     "32bf9032": (16384, "0e4fc2a2e82eb3fc9ea1946fb59f52c578b536bdd6cdf401efa628a836f869f0"),
     "173c86bf": (32768, "140d5e84cffecd0a81e92547652f05e87ad1c0ea66e90e123e4077ea0af52e2a"),
@@ -382,7 +391,7 @@ def skips_repeat_compare(args):
 
 def expected_checkpoint_num_params(args):
     """Pinned checkpoint header parameter count for the profile architecture."""
-    if getattr(args, "run_profile", None) == SCALE_D256_L4_PROFILE:
+    if getattr(args, "run_profile", None) in SCALE_D256_L4_PROFILES:
         return SCALE_D256_L4_NUM_PARAMS
     return CHECKPOINT_NUM_PARAMS
 
