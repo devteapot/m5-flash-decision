@@ -766,6 +766,17 @@ int main() {
         self.assertIn("--time-budget 7200", cmd)
         self.assertIn("--max-steps 38400", cmd)
 
+    def test_runner_cuda_architecture_matches_gpu(self):
+        for mod, builder in ((self.modal, "build_command"),
+                             (self.colab, "build_run_command")):
+            for gpu, arch in (("T4", "75"), ("L4", "89"),
+                              ("A100", "80"), ("H100", "90")):
+                with self.subTest(runner=mod.__name__, gpu=gpu):
+                    args = mod.build_parser().parse_args(
+                        ["--gpu", gpu, "--build-only"])
+                    cmd = getattr(mod, builder)(args)
+                    self.assertIn(f"-DCMAKE_CUDA_ARCHITECTURES={arch}", cmd)
+
     def test_modal_nonpositive_budget_rejected(self):
         p = self.modal.build_parser()
         for bad in ("0", "-5"):

@@ -206,7 +206,9 @@ def infer_checkpoint(args):
 
 
 def build_command(args) -> str:
-    build = ("cmake -B build -S . -DCMAKE_BUILD_TYPE=Release "
+    arch = {"T4": "75", "L4": "89", "A100": "80", "H100": "90"}.get(args.gpu.upper())
+    arch_arg = f" -DCMAKE_CUDA_ARCHITECTURES={arch}" if arch else ""
+    build = (f"cmake -B build -S . -DCMAKE_BUILD_TYPE=Release{arch_arg} "
              "&& cmake --build build -j8")
     if args.build_only:
         return build

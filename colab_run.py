@@ -370,7 +370,9 @@ def validate_args(parser, args) -> None:
 
 def build_run_command(args) -> str:
     """Build (+ train/infer) command executed on the VM (cwd = REMOTE_WORKDIR)."""
-    build_cmd = ("cmake -B build -S . -DCMAKE_BUILD_TYPE=Release && "
+    arch = {"T4": "75", "L4": "89", "A100": "80", "H100": "90"}.get(args.gpu.upper())
+    arch_arg = f" -DCMAKE_CUDA_ARCHITECTURES={arch}" if arch else ""
+    build_cmd = (f"cmake -B build -S . -DCMAKE_BUILD_TYPE=Release{arch_arg} && "
                  "cmake --build build -j$(nproc)")
     if args.build_only:
         return build_cmd
