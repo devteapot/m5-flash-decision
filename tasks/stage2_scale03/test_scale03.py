@@ -13,6 +13,7 @@ import common
 import build_data
 import eval_data
 import generate
+import merge_eval
 
 
 def good_row(plan: dict, index: int = 0) -> dict:
@@ -154,6 +155,28 @@ class ScreeningTests(unittest.TestCase):
         self.assertIn("stem_shingle", index.match(variant))
 
 
+class GenerationGuardTests(unittest.TestCase):
+    def test_missing_or_empty_regression_jsonl_fails_closed(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            with self.assertRaises(RuntimeError):
+                generate.load_regression_rows(root / "missing.jsonl")
+            empty = root / "empty.jsonl"
+            empty.write_text("")
+            with self.assertRaises(RuntimeError):
+                generate.load_regression_rows(empty)
+            valid = root / "valid.jsonl"
+            valid.write_text('{"question_stem":"synthetic","options":[]}\n')
+            self.assertEqual(len(generate.load_regression_rows(valid)), 1)
+
+    def test_hard_usage_cap_never_exceeds_sixty(self):
+        generate.validate_usage_caps(58, 60)
+        generate.validate_usage_caps(50, 55)
+        for pause, hard in ((58, 61), (60, 60), (0, 60), (59, 50)):
+            with self.assertRaises(ValueError):
+                generate.validate_usage_caps(pause, hard)
+
+
 class ResumeTests(unittest.TestCase):
     def test_completed_call_resume_and_atomic_progress(self):
         with tempfile.TemporaryDirectory() as temporary:
@@ -215,6 +238,48 @@ class BinaryBuildTests(unittest.TestCase):
             self.assertEqual(meta["num_examples"], 10)
             self.assertEqual(meta["num_train"], 8)
             build_data.fmt.validate_metadata(meta, build_data.fmt.load_vocab_json(out / "vocab.json"))
+
+
+class MergeTests(unittest.TestCase):
+    def write_phase(self, root: Path, name: str, ids: list[str], offset: float = 0.0) -> Path:
+        phase = root / name
+        phase.mkdir()
+        predictions = [{"id": row_id, "probs": [0.6 + offset, 0.4 - offset]} for row_id in ids]
+        positions = [{"id": row_id, "position_probs": [0.6 + offset, 0.4 - offset]} for row_id in ids]
+        (phase / "predictions.jsonl").write_text("".join(json.dumps(row) + "\n" for row in predictions))
+        (phase / "position_probs.jsonl").write_text("".join(json.dumps(row) + "\n" for row in positions))
+        return phase
+
+    def write_items(self, root: Path, name: str, ids: list[str]) -> Path:
+        path = root / name
+        path.write_text("".join(json.dumps({"id": row_id}) + "\n" for row_id in ids))
+        return path
+
+    def test_merge_and_control_tamper_rejection(self):
+        with tempfile.TemporaryDirectory() as temporary:
+            root = Path(temporary)
+            baseline_items = self.write_items(root, "baseline.jsonl", ["a", "b", "c"])
+            overt_items = self.write_items(root, "overt.jsonl", ["a", "d"])
+            rga_items = self.write_items(root, "rga.jsonl", ["e"])
+            rgb_items = self.write_items(root, "rgb.jsonl", ["f"])
+            baseline = self.write_phase(root, "baseline", ["a", "b", "c"])
+            overt = self.write_phase(root, "overt", ["a", "d"])
+            rga = self.write_phase(root, "rga", ["e"])
+            rgb = self.write_phase(root, "rgb", ["f"])
+            plan = {"overt": {"index_role": ["control_choice", "over_t"]}}
+            source = [{"id": row_id} for row_id in ("a", "b", "c", "d", "e", "f")]
+            expected = {"baseline": 3, "overt": 2, "controls": 1, "over_t": 1,
+                        "recovered": 3, "total": 6}
+            result = merge_eval.merge_phase_data(
+                source, baseline_items, overt_items, rga_items, rgb_items, plan,
+                baseline, overt, rga, rgb, expected=expected)
+            self.assertEqual(set(result["merged"]), {row["id"] for row in source})
+            self.assertEqual(result["control_max_diff"], 0.0)
+            tampered = self.write_phase(root, "tampered", ["a", "d"], offset=0.1)
+            with self.assertRaises(ValueError):
+                merge_eval.merge_phase_data(
+                    source, baseline_items, overt_items, rga_items, rgb_items, plan,
+                    baseline, tampered, rga, rgb, expected=expected)
 
 
 class EvalItemTests(unittest.TestCase):

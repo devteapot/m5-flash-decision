@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import re
+import shlex
 import struct
 import subprocess
 import sys
@@ -82,10 +83,12 @@ def reconstruct_items(source: Path, probs: Path, out: Path) -> dict:
     return {"rows": len(selected), "bytes": len(data), "sha256": hashlib.sha256(data).hexdigest()}
 
 
-def verify_eval_data(worktree: Path, items_path: Path, train_meta_path: Path) -> dict:
+def verify_eval_data(worktree: Path, items_path: Path, train_meta_path: Path,
+                     split: str = "odreal") -> dict:
     items = common.load_jsonl(items_path)
     data = worktree / "data"
-    expected_files = {"meta.json", "vocab.json", "odreal_tokens.bin", "odreal_len.bin", "odreal_k.bin"}
+    expected_files = {"meta.json", "vocab.json", f"{split}_tokens.bin",
+                      f"{split}_len.bin", f"{split}_k.bin"}
     actual_files = {path.name for path in data.iterdir() if path.is_file()}
     if actual_files != expected_files or any(path.is_dir() for path in data.iterdir()):
         raise ValueError("eval data must contain exactly five flat eval-only files")
@@ -110,9 +113,9 @@ def verify_eval_data(worktree: Path, items_path: Path, train_meta_path: Path) ->
     if meta.get("num_examples") != len(items):
         raise ValueError("eval meta/item cardinality mismatch")
     import numpy as np
-    ks = np.fromfile(data / "odreal_k.bin", dtype="<i4")
-    lens = np.fromfile(data / "odreal_len.bin", dtype="<i4")
-    tokens = np.fromfile(data / "odreal_tokens.bin", dtype="<u2")
+    ks = np.fromfile(data / f"{split}_k.bin", dtype="<i4")
+    lens = np.fromfile(data / f"{split}_len.bin", dtype="<i4")
+    tokens = np.fromfile(data / f"{split}_tokens.bin", dtype="<u2")
     if not (len(ks) == len(lens) == len(items)) or len(tokens) != len(items) * meta["max_seq_len"]:
         raise ValueError("eval binary cardinality mismatch")
     tokens = tokens.reshape(len(items), meta["max_seq_len"])
@@ -133,7 +136,7 @@ def verify_eval_data(worktree: Path, items_path: Path, train_meta_path: Path) ->
         raise ValueError("checkpoint/data identity mismatch")
     num_params = struct.unpack_from("<Q", header, 76)[0]
     return {
-        "items": len(items), "max_seq_len": meta["max_seq_len"],
+        "items": len(items), "split": split, "max_seq_len": meta["max_seq_len"],
         "vocab_sha256": vocab_sha, "role_image_sha256": role_sha,
         "checkpoint_identity_sha256": identity, "num_params": num_params,
         "data_mode": oct(data.stat().st_mode & 0o777),
@@ -163,7 +166,23 @@ def collect(args) -> dict:
     if (Path(done.get("worktree", "")).resolve() != worktree
             or not done_commit or not head.startswith(done_commit)):
         raise ValueError("eval job worktree/commit mismatch")
-    identity = verify_eval_data(worktree, args.items, args.train_meta)
+    identity = verify_eval_data(worktree, args.items, args.train_meta, args.split)
+    extra = shlex.split(done.get("extra") or "")
+    for flag in ("--infer", "--eval-only", "--strict-seq-len", "--a1-pool"):
+        if flag not in extra:
+            raise ValueError(f"missing required eval flag: {flag}")
+    def option(flag: str) -> str | None:
+        return extra[extra.index(flag) + 1] if flag in extra else None
+    expected_options = {
+        "--split": args.split, "--seq-len": str(identity["max_seq_len"]),
+        "--num-examples": "0", "--checkpoint": "checkpoint.bin",
+    }
+    for flag, expected in expected_options.items():
+        if option(flag) != expected:
+            raise ValueError(f"eval option mismatch: {flag}")
+    require_fallback = getattr(args, "require_role_fallback", False)
+    if ("--role-row-fallback" in extra) != require_fallback:
+        raise ValueError("role-row-fallback flag does not match phase scope")
     log_path = Path(done["log"])
     log = log_path.read_text(errors="replace")
     for marker in ("eval_only_mode: predictions_only", "infer_metrics: predictions_only (no target/outcome files)",
@@ -177,6 +196,13 @@ def collect(args) -> dict:
     params = {int(value) for value in re.findall(r"\bparams=(\d+)\b", log)}
     if params != {identity["num_params"]}:
         raise ValueError("checkpoint/log parameter-count mismatch")
+    pool_diagnostics = []
+    if require_fallback:
+        if f"role_row_fallback: on split={args.split}" not in log:
+            raise ValueError("role fallback was not active on the isolated split")
+        pool_diagnostics = re.findall(r"model diagnostic: eval_pool_ok=(\d+)/(\d+)", log)
+        if not pool_diagnostics or any(int(ok) != int(total) for ok, total in pool_diagnostics):
+            raise ValueError("missing or incomplete role-row pool diagnostic")
     if sha(args.source) != OFFICIAL_SOURCE_SHA256 or sha(args.score) != OFFICIAL_SCORER_SHA256:
         raise ValueError("official OD source or unmodified score.py identity mismatch")
 
@@ -209,7 +235,8 @@ def collect(args) -> dict:
     report = {
         "schema": "scale03-plain-od-eval-v1", "status": "PASS", "aggregate_only": True,
         "raw_rows_ids_or_predictions_in_report": False,
-        "arm": args.arm, "job": args.job, "commit": head,
+        "arm": args.arm, "job": args.job, "commit": head, "split": args.split,
+        "pool_diagnostics": pool_diagnostics,
         "provider": done["provider"], "gpu": done["gpu"], "worker": done.get("worker"),
         "coverage": {"items": 2352, "predicted": len(items), "missing": 2352 - len(items)},
         "full_file_primary": full_score, "items_score": subset_score,
@@ -239,6 +266,8 @@ def main(argv: list[str] | None = None) -> int:
     collect_parser.add_argument("--aggregate-out", type=Path, required=True)
     collect_parser.add_argument("--source", type=Path, default=DEFAULT_SOURCE)
     collect_parser.add_argument("--score", type=Path, default=DEFAULT_SCORE)
+    collect_parser.add_argument("--split", default="odreal")
+    collect_parser.add_argument("--require-role-fallback", action="store_true")
     args = parser.parse_args(argv)
     os.umask(0o077)
     try:

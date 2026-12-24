@@ -76,6 +76,20 @@ def usage_pct(rig_budget: Path) -> int:
     return value
 
 
+def validate_usage_caps(pause_pct: int, hard_pct: int) -> None:
+    if not 0 < pause_pct < hard_pct <= 60:
+        raise ValueError("require 0 < usage-pause-pct < hard-usage-pct <= 60")
+
+
+def load_regression_rows(path: Path | None) -> list[dict]:
+    if path is None or not path.is_file():
+        raise RuntimeError(f"regression JSONL is missing: {path}")
+    rows = common.load_jsonl(path)
+    if not rows:
+        raise RuntimeError(f"regression JSONL is empty: {path}")
+    return rows
+
+
 def load_completed(root: Path) -> tuple[list[dict], list[dict], int, int, int]:
     """Rebuild resumable state from completed per-call reports and rows."""
     accepted: list[dict] = []
@@ -274,8 +288,10 @@ def main(argv: list[str] | None = None) -> int:
     os.umask(0o077)
     if not (1 <= args.batch_size <= 64 and 1 <= args.target_rows <= args.batch_size * args.max_calls):
         parser.error("require 1<=batch-size<=64 and 1<=target-rows<=batch-size*max-calls")
-    if not (0 < args.usage_pause_pct < args.hard_usage_pct <= 100):
-        parser.error("require 0 < usage-pause-pct < hard-usage-pct <= 100")
+    try:
+        validate_usage_caps(args.usage_pause_pct, args.hard_usage_pct)
+    except ValueError as exc:
+        parser.error(str(exc))
     args.out.mkdir(parents=True, mode=0o700, exist_ok=True)
     (args.out / "calls").mkdir(mode=0o700, exist_ok=True)
     accepted, reports, next_call, next_plan, total_tokens = load_completed(args.out)
@@ -306,9 +322,8 @@ def main(argv: list[str] | None = None) -> int:
     args.od_index = common.ODIndex(od_rows)
     if not args.od_index.positive_control(od_rows):
         raise RuntimeError("OD index positive control did not trigger every channel")
-    regressions = []
-    if args.regression_jsonl and args.regression_jsonl.exists():
-        regressions.append(screen_regression(common.load_jsonl(args.regression_jsonl), args.od_index, "scale01"))
+    regression_rows = load_regression_rows(args.regression_jsonl)
+    regressions = [screen_regression(regression_rows, args.od_index, "scale01")]
     plan = common.make_plan(args.batch_size * args.max_calls, args.seed)
     initial_usage = usage_pct(args.rig_budget)
     progress = {
