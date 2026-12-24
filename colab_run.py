@@ -61,6 +61,7 @@ FILE_PATHS = [
     "src/model.cu",
     "src/train.cpp",
     "src/infer.cpp",
+    "tools/ssm_scan_parallel_test.cu",
 ]
 
 

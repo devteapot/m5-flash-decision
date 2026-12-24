@@ -41,3 +41,12 @@ target_include_directories(train PRIVATE src)
 add_executable(infer src/infer.cpp)
 target_link_libraries(infer PRIVATE model_impl)
 target_include_directories(infer PRIVATE src)
+
+# Explicit same-process CUDA A/B test; normal train/infer builds exclude it.
+add_executable(ssm_scan_parallel_test EXCLUDE_FROM_ALL
+    tools/ssm_scan_parallel_test.cu)
+target_link_libraries(ssm_scan_parallel_test PRIVATE model_impl)
+set_target_properties(ssm_scan_parallel_test PROPERTIES
+    CUDA_SEPARABLE_COMPILATION ON)
+target_compile_options(ssm_scan_parallel_test PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)

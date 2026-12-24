@@ -7,6 +7,7 @@ Usage:
         # canonical training run (an explicit --time-budget is REQUIRED for
         # training; there is no silent default)
     python3 modal_run.py --build-only         # just verify the build (no budget needed)
+    python3 modal_run.py --gpu L4 --ssm-scan-test  # same-process CUDA A/B test
     python3 modal_run.py --gpu H100 --time-budget 7200 --max-steps 38400
     python3 modal_run.py --infer --num-examples 16   # v2 inference (no budget needed)
     python3 modal_run.py --time-budget 7200 --max-steps 38400 --keep
@@ -16,8 +17,8 @@ Usage:
     python3 modal_run.py --fetch-checkpoint ./ckpt.bin --remote-path RUN_TAG/checkpoint.bin
 
 The canonical training protocol is --time-budget 7200 --max-steps 38400 with
-paired --seed values. --build-only, --infer and --fetch-checkpoint do not
-require a budget.
+paired --seed values. --build-only, --ssm-scan-test, --infer and
+--fetch-checkpoint do not require a budget.
 
 Checkpoint transfer (ckpt/volume branch):
     Every training run writes checkpoint.bin into the Modal Volume
@@ -61,6 +62,7 @@ SEND_FILES = [
     "src/model.cu",
     "src/train.cpp",
     "src/infer.cpp",
+    "tools/ssm_scan_parallel_test.cu",
 ]
 
 DEFAULT_VOLUME = "m5-checkpoints"
@@ -213,6 +215,9 @@ def build_command(args) -> str:
     dtype_arg = f"--compute-dtype {compute_dtype}" if compute_dtype else ""
     build = (f"cmake -B build -S . -DCMAKE_BUILD_TYPE=Release{arch_arg} "
              "&& cmake --build build -j8")
+    if getattr(args, "ssm_scan_test", False):
+        return (build + " --target ssm_scan_parallel_test"
+                " && ./build/ssm_scan_parallel_test")
     if args.build_only:
         return build
     if args.infer:
@@ -375,6 +380,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Run m5-flash-decision on Modal GPU")
     parser.add_argument("--gpu", default="T4", help="GPU type (T4, L4, A100, H100)")
     parser.add_argument("--build-only", action="store_true", help="Only build, don't train")
+    parser.add_argument("--ssm-scan-test", action="store_true",
+                        help="Build and run the same-process SSM scan CUDA A/B test")
     parser.add_argument("--infer", action="store_true", help="Run v2 inference instead of training")
     parser.add_argument("--time-budget", type=float, default=None,
                         help="Training time budget in seconds. REQUIRED for training "
@@ -439,8 +446,13 @@ def validate_args(parser, args) -> None:
     """Reject accidental bare training submissions.
 
     Training runs require an explicit --time-budget (no silent default);
-    --build-only, --infer and --fetch-checkpoint do not need one.
+    --build-only, --ssm-scan-test, --infer and --fetch-checkpoint do not need one.
     """
+    ssm_scan_test = getattr(args, "ssm_scan_test", False)
+    if ssm_scan_test and (args.build_only or args.infer or args.fetch_checkpoint):
+        parser.error("--ssm-scan-test is mutually exclusive with other run modes")
+    if ssm_scan_test and args.keep:
+        parser.error("--ssm-scan-test does not produce a checkpoint; --keep is invalid")
     compute_dtype = getattr(args, "compute_dtype", None)
     legacy_dtype = any(token == "--compute-dtype" or
                        token.startswith("--compute-dtype=")
@@ -449,11 +461,13 @@ def validate_args(parser, args) -> None:
         parser.error("infer dtype uses --compute-dtype, not --train-args")
     if compute_dtype and legacy_dtype:
         parser.error("dtype specified twice; use only --compute-dtype or --train-args")
-    training = not args.build_only and not args.infer and not args.fetch_checkpoint
+    training = (not args.build_only and not ssm_scan_test and not args.infer
+                and not args.fetch_checkpoint)
     if training and args.time_budget is None:
         parser.error("--time-budget is required for training runs "
                      "(canonical: --time-budget 7200 --max-steps 38400); "
-                     "--build-only, --infer and --fetch-checkpoint do not need one")
+                     "--build-only, --ssm-scan-test, --infer and "
+                     "--fetch-checkpoint do not need one")
     if args.time_budget is not None and args.time_budget <= 0:
         parser.error("--time-budget must be > 0")
     if args.num_examples < 0:
@@ -481,8 +495,8 @@ def main():
     import uuid
     run_tag = (time.strftime("%Y%m%d-%H%M%S", time.gmtime())
                + "-" + uuid.uuid4().hex[:6])
-    save_to_volume = (not args.build_only) and (not args.infer) \
-        and (not args.no_volume_save)
+    save_to_volume = ((not args.build_only) and (not args.ssm_scan_test)
+                      and (not args.infer) and (not args.no_volume_save))
 
     app_source = render_app_source(args, command, run_tag, save_to_volume)
 

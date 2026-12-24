@@ -187,6 +187,21 @@ class ActivePathTest(unittest.TestCase):
                        "num_tokens_action", "num_correct_action"):
             self.assertNotIn(legacy, src)
 
+    def test_ssm_scan_channel_parallel_launch_contract(self):
+        src = (REPO / "src" / "model.cu").read_text()
+        self.assertIn("inline constexpr int kSsmScanBlockThreads = 32;", src)
+        self.assertIn("ssm_scan_launch_grid(B, d)", src)
+        for signature in ("__global__ void ssm_scan_kernel(",
+                          "__global__ void ssm_scan_backward_kernel("):
+            body = cpp_function(src, signature)
+            self.assertIn("blockIdx.y * blockDim.x + threadIdx.x", body)
+            self.assertIn("if (ex >= B || i >= d) return;", body)
+            self.assertNotIn("i += blockDim.x", body)
+        self.assertIn("ssm_scan_kernel<<<ssm_scan_launch_grid(B, d)", src)
+        self.assertIn("ssm_scan_backward_kernel<<<ssm_scan_launch_grid(B, d)", src)
+        self.assertNotIn("ssm_scan_kernel<<<B, 128>>>", src)
+        self.assertNotIn("ssm_scan_backward_kernel<<<B, 128>>>", src)
+
     @unittest.skipUnless(shutil.which("g++"), "g++ not available")
     def test_train_parse_args_behavioral(self):
         """Compile a harness that includes src/train.cpp (main renamed) with a
@@ -713,7 +728,7 @@ int main() {
             self.assertNotIn("src/model_cpu.cpp", files)
             for needed in ("CMakeLists.txt", "src/model.cu", "src/train.cpp",
                            "src/infer.cpp", "src/common.h", "src/option_roles.h",
-                           "src/model.h"):
+                           "src/model.h", "tools/ssm_scan_parallel_test.cu"):
                 self.assertIn(needed, files)
 
     def test_send_lists_cover_local_includes(self):
@@ -777,10 +792,29 @@ int main() {
 
     def test_modal_build_only_infer_fetch_need_no_budget(self):
         p = self.modal.build_parser()
-        for argv in (["--build-only"], ["--infer"],
+        for argv in (["--build-only"], ["--ssm-scan-test"], ["--infer"],
                      ["--fetch-checkpoint", str(self.tmp / "ck.bin")]):
             args = p.parse_args(argv)
             self.modal.validate_args(p, args)  # must not raise
+
+    def test_modal_ssm_scan_test_command_and_mode_isolation(self):
+        p = self.modal.build_parser()
+        args = p.parse_args(["--gpu", "L4", "--ssm-scan-test"])
+        self.modal.validate_args(p, args)
+        cmd = self.modal.build_command(args)
+        self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=89", cmd)
+        self.assertIn("--target ssm_scan_parallel_test", cmd)
+        self.assertIn("./build/ssm_scan_parallel_test", cmd)
+        self.assertNotIn("./build/train", cmd)
+        self.assertNotIn("./build/infer", cmd)
+        src = self.modal.render_app_source(args, cmd, "testtag", False)
+        compile(src, "generated_modal_ssm_test.py", "exec")
+        self.assertEqual(self.rendered_ckpt_rel(src), "ckpt_rel = None")
+        for argv in (["--ssm-scan-test", "--infer"],
+                     ["--ssm-scan-test", "--build-only"],
+                     ["--ssm-scan-test", "--keep"]):
+            args = p.parse_args(argv)
+            self.expect_rejected(self.modal.validate_args, p, args)
 
     def test_modal_canonical_training_args_pass(self):
         p = self.modal.build_parser()

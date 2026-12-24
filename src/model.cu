@@ -368,9 +368,20 @@ __device__ __forceinline__ float ssm_softplus(float x) {
     return fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x)));
 }
 
-// Forward scan. block: 128 threads (channel i = threadIdx.x, strided if
-// d > 128; init guards d <= 4096). grid: B blocks (one per example).
-// x/Dpre/b/c/y/hsave are [B*T, d] token-major; A/D are [d].
+// One warp owns a tile of independent channel recurrences. grid.x is the
+// example and grid.y covers ceil(d / 32) channel tiles, so batch-1 scans are
+// not confined to one SM. Each channel keeps its original ascending-time
+// recurrence and operation order; scheduling tiles on different SMs therefore
+// preserves the incumbent's per-element numerics.
+inline constexpr int kSsmScanBlockThreads = 32;
+
+inline dim3 ssm_scan_launch_grid(int B, int d) {
+    return dim3(static_cast<unsigned>(B),
+                static_cast<unsigned>((d + kSsmScanBlockThreads - 1) /
+                                      kSsmScanBlockThreads));
+}
+
+// Forward scan. x/Dpre/b/c/y/hsave are [B*T, d] token-major; A/D are [d].
 // hsave may be nullptr (eval mode) — per-layer h save for the backward.
 __global__ void ssm_scan_kernel(const float* x, const float* Dpre,
                                 const float* b, const float* c,
@@ -378,22 +389,21 @@ __global__ void ssm_scan_kernel(const float* x, const float* Dpre,
                                 float* hsave, const int32_t* lens,
                                 int B, int T, int d) {
     int ex = blockIdx.x;   // example index (avoids colliding with coeff b)
-    if (ex >= B) return;
+    int i = blockIdx.y * blockDim.x + threadIdx.x;
+    if (ex >= B || i >= d) return;
     int len = lens[ex];
-    for (int i = threadIdx.x; i < d; i += blockDim.x) {
-        float h = 0.0f;
-        float Ai = A[i], Di = D[i];
-        for (int t = 0; t < len; t++) {
-            int idx = (ex * T + t) * d + i;
-            float s = ssm_softplus(Dpre[idx]);
-            float a = expf(s * Ai);
-            float xi = x[idx];
-            h = a * h + b[idx] * xi;
-            y[idx] = c[idx] * h + Di * xi;
-            if (hsave) hsave[idx] = h;
-        }
-        for (int t = len; t < T; t++) y[(ex * T + t) * d + i] = 0.0f;
+    float h = 0.0f;
+    float Ai = A[i], Di = D[i];
+    for (int t = 0; t < len; t++) {
+        int idx = (ex * T + t) * d + i;
+        float s = ssm_softplus(Dpre[idx]);
+        float a = expf(s * Ai);
+        float xi = x[idx];
+        h = a * h + b[idx] * xi;
+        y[idx] = c[idx] * h + Di * xi;
+        if (hsave) hsave[idx] = h;
     }
+    for (int t = len; t < T; t++) y[(ex * T + t) * d + i] = 0.0f;
 }
 
 // Backward scan (reverse fixed order, per-thread channel chain).
@@ -425,39 +435,38 @@ __global__ void ssm_scan_backward_kernel(const float* x, const float* Dpre,
                                          float* d_Ap, float* d_Dp,
                                          int B, int T, int d) {
     int ex = blockIdx.x;   // example index (avoids colliding with coeff b)
-    if (ex >= B) return;
+    int i = blockIdx.y * blockDim.x + threadIdx.x;
+    if (ex >= B || i >= d) return;
     int len = lens[ex];
-    for (int i = threadIdx.x; i < d; i += blockDim.x) {
-        float Ai = A[i], Di = D[i];
-        float carry = 0.0f, accA = 0.0f, accD = 0.0f;
-        for (int t = len - 1; t >= 0; t--) {
-            int idx = (ex * T + t) * d + i;
-            float dpre = Dpre[idx];
-            float s = ssm_softplus(dpre);
-            float a = expf(s * Ai);
-            float h_t = hsave[idx];
-            float h_prev = (t > 0) ? hsave[idx - d] : 0.0f;
-            float dy = d_y[idx];
-            float xi = x[idx];
-            float g = dy * c[idx] + carry;
-            float d_a = g * h_prev;
-            d_b[idx] = g * xi;
-            d_c[idx] = dy * h_t;
-            d_x[idx] = g * b[idx] + dy * Di;
-            accD += dy * xi;
-            // d_dpre = d_a * (da/ds) * (ds/ddpre) = d_a * (a*Ai) * sigmoid(dpre)
-            d_dpre[idx] = d_a * (a * Ai) / (1.0f + expf(-dpre));
-            accA += d_a * s * a;
-            carry = g * a;
-        }
-        for (int t = len; t < T; t++) {
-            int idx = (ex * T + t) * d + i;
-            d_x[idx] = 0.0f; d_dpre[idx] = 0.0f;
-            d_b[idx] = 0.0f; d_c[idx] = 0.0f;
-        }
-        d_Ap[ex * d + i] = accA;  // per-example partial; unique writer per slot (race-free)
-        d_Dp[ex * d + i] = accD;
+    float Ai = A[i], Di = D[i];
+    float carry = 0.0f, accA = 0.0f, accD = 0.0f;
+    for (int t = len - 1; t >= 0; t--) {
+        int idx = (ex * T + t) * d + i;
+        float dpre = Dpre[idx];
+        float s = ssm_softplus(dpre);
+        float a = expf(s * Ai);
+        float h_t = hsave[idx];
+        float h_prev = (t > 0) ? hsave[idx - d] : 0.0f;
+        float dy = d_y[idx];
+        float xi = x[idx];
+        float g = dy * c[idx] + carry;
+        float d_a = g * h_prev;
+        d_b[idx] = g * xi;
+        d_c[idx] = dy * h_t;
+        d_x[idx] = g * b[idx] + dy * Di;
+        accD += dy * xi;
+        // d_dpre = d_a * (da/ds) * (ds/ddpre) = d_a * (a*Ai) * sigmoid(dpre)
+        d_dpre[idx] = d_a * (a * Ai) / (1.0f + expf(-dpre));
+        accA += d_a * s * a;
+        carry = g * a;
     }
+    for (int t = len; t < T; t++) {
+        int idx = (ex * T + t) * d + i;
+        d_x[idx] = 0.0f; d_dpre[idx] = 0.0f;
+        d_b[idx] = 0.0f; d_c[idx] = 0.0f;
+    }
+    d_Ap[ex * d + i] = accA;  // per-example partial; unique writer per slot (race-free)
+    d_Dp[ex * d + i] = accD;
 }
 
 // Deterministic fixed-order reduce of per-example SSM A/D grad partials into
@@ -2476,7 +2485,9 @@ public:
                                                             d_ssm_b_, bt, SSM_R, d, grid_coeff, block_matmul, use_bf16_);
                 launch_matmul_forward(d_ssm_z_, d_params_ + off_ssm_Uc_,
                                                             d_ssm_c_, bt, SSM_R, d, grid_coeff, block_matmul, use_bf16_);
-                ssm_scan_kernel<<<B, 128>>>(d_ln1_, d_ssm_dpre_, d_ssm_b_, d_ssm_c_,
+                ssm_scan_kernel<<<ssm_scan_launch_grid(B, d),
+                                  kSsmScanBlockThreads>>>(
+                                            d_ln1_, d_ssm_dpre_, d_ssm_b_, d_ssm_c_,
                                             d_params_ + off_ssm_A_[l],
                                             d_params_ + off_ssm_D_[l],
                                             d_attn_out_,
@@ -2726,7 +2737,8 @@ public:
                                                             d_ssm_b_, bt, SSM_R, d, grid_coeff, block_matmul, use_bf16_);
                 launch_matmul_forward(d_ssm_z_, d_params_ + off_ssm_Uc_,
                                                             d_ssm_c_, bt, SSM_R, d, grid_coeff, block_matmul, use_bf16_);
-                ssm_scan_backward_kernel<<<B, 128>>>(
+                ssm_scan_backward_kernel<<<ssm_scan_launch_grid(B, d),
+                                           kSsmScanBlockThreads>>>(
                     d_saved_ln1_[l], d_ssm_dpre_, d_ssm_b_, d_ssm_c_,
                     d_params_ + off_ssm_A_[l], d_params_ + off_ssm_D_[l],
                     d_g_attn_out_, d_ssm_h_[l], d_lens_,
