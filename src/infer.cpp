@@ -125,6 +125,8 @@ int load_example(const Dataset& d, int idx, int T, uint16_t pad_id,
 }  // namespace
 
 int main(int argc, char** argv) {
+    // Keep each row atomic when a runner merges stderr into stdout.
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
     InferArgs args;
     try {
         parse_args(argc, argv, args);
