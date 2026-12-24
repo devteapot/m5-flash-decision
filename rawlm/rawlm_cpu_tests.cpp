@@ -86,6 +86,27 @@ void test_layout_and_init() {
     CHECK(a != c);
 }
 
+// The pinned scale-d256-l4 Colab profile shape: from-scratch FP32 T1024
+// D256 H8 L4 F1024 on the accepted V16374 pack.  This guards the parameter
+// count and checkpoint byte size pinned in rawlm_colab_run.py.
+void test_scale_d256_l4_layout() {
+    Config cfg;
+    cfg.d_model = 256;
+    cfg.n_heads = 8;
+    cfg.n_layers = 4;
+    cfg.d_ff = 1024;
+    const Layout layout = compute_layout(cfg);
+    CHECK(layout.num_params == 12580096);
+    CHECK(attention_elements(1, 1024, 8) == 8388608);
+    const auto params = initialize_host(cfg);
+    CHECK(params.size() == layout.num_params);
+    for (float x : params) CHECK(std::isfinite(x));
+    cfg.d_model = 128;  // The incumbent D128 shape is unchanged.
+    cfg.n_heads = 4;
+    cfg.d_ff = 512;
+    CHECK(compute_layout(cfg).num_params == 5241472);
+}
+
 void test_pack_and_batches() {
     char path[] = "/tmp/rawlm-data-test-XXXXXX";
     CHECK(mkdtemp(path) != nullptr);
@@ -191,6 +212,7 @@ void test_checkpoint_paths() {
 
 int main() {
     test_layout_and_init();
+    test_scale_d256_l4_layout();
     test_pack_and_batches();
     test_reference_loss_and_causality();
     test_checkpoint_paths();

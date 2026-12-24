@@ -173,6 +173,242 @@ class RawLMColabRunTest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         real.validate_run_profile(drifted)
 
+    def scale_d256_l4_args(self, root):
+        """The exact directive EXTRA plus the pool-provided launch fields."""
+        pool = ["--gpu", "T4", "--session", "pool-test",
+                "--exec-timeout", "9000.0", "--time-budget", "7200.0"]
+        extra = """
+            --rawlm --exec-timeout 9000 --upload-chunk-mib 32 --run-profile scale-d256-l4
+            --run-tag scale-d256-l4-20261224T1915Z
+            --rawlm-pack /mnt/ssd/m5-datasets/pod-oov-rawlm-pack-real-final-20261223
+            --rawlm-vocab /mnt/ssd/m5-datasets/pod-oov-s1-standard-20261223/candidate-amend2048-20261223/vocab.json
+            --checkpoint-out /home/carlid/dev/m5-rig/artifacts/pod-oov-stage1-scale-d256-l4-20261224T1915Z/checkpoint.bin
+            --self-test --measure-vram --validate-pack --rawlm-skip-test
+            --batch-size 1 --seq-len 1024 --d-model 256 --n-heads 8 --n-layers 4 --d-ff 1024
+            --lr 0.0003 --lr-final -1.0 --seed 44 --max-steps 16384 --max-rows 16384
+            --val-rows 2048 --eval-every 2048 --eval-batches 2048 --log-every 512
+            --save-every 2048 --unique-checkpoints --early-stop-patience 2 --vram-cap-mb 14000
+        """.split()
+        return real.build_parser().parse_args(pool + extra)
+
+    def test_scale_d256_l4_profile_schedule_and_drift_rejection(self):
+        with tempfile.TemporaryDirectory() as root:
+            args = self.scale_d256_l4_args(root)
+            real.validate_run_profile(args)
+            self.assertEqual(real.RUN_PROFILES["scale-d256-l4"], {
+                "gpu": "T4", "time_budget": 7200.0, "exec_timeout": 9000.0,
+                "upload_chunk_mib": 32, "batch_size": 1, "seq_len": 1024,
+                "d_model": 256, "n_heads": 8, "n_layers": 4, "d_ff": 1024,
+                "lr": 3e-4, "lr_final": -1.0, "seed": 44, "max_steps": 16384,
+                "max_rows": 16384, "val_rows": 2048, "eval_every": 2048,
+                "eval_batches": 2048, "log_every": 512, "save_every": 2048,
+                "unique_checkpoints": True, "early_stop_patience": 2,
+                "allow_truncate": False, "validate_pack": True, "self_test": True,
+                "rawlm_skip_test": True, "measure_vram": True,
+                "vram_cap_mb": 14000.0,
+            })
+            # Parameter count and checkpoint bytes, recomputed independently
+            # from the rawlm_common.h compute_layout formula on V16374.
+            vocab, d_model, n_layers, d_ff = 16374, 256, 4, 1024
+            per_layer = 2 * d_model + 4 * d_model * d_model + 3 * d_model * d_ff
+            num_params = 2 * vocab * d_model + n_layers * per_layer + d_model
+            self.assertEqual(num_params, 12580096)
+            self.assertEqual(real.SCALE_D256_L4_NUM_PARAMS, num_params)
+            self.assertEqual(real.SCALE_D256_L4_CHECKPOINT_BYTES,
+                             real.CHECKPOINT_HEADER.size + num_params * 4)
+            self.assertEqual(real.SCALE_D256_L4_CHECKPOINT_BYTES, 50320464)
+            self.assertEqual(real.expected_checkpoint_num_params(args), num_params)
+            self.assertEqual(real.expected_checkpoint_bytes(args), 50320464)
+            # The incumbent D128 default is unchanged.
+            legacy = self.valid_args(root)
+            self.assertEqual(real.expected_checkpoint_num_params(legacy),
+                             real.CHECKPOINT_NUM_PARAMS)
+            self.assertEqual(real.CHECKPOINT_NUM_PARAMS, 5241472)
+            self.assertEqual(real.expected_checkpoint_bytes(legacy), real.CHECKPOINT_BYTES)
+            self.assertEqual(real.CHECKPOINT_BYTES, 20965968)
+            expected = real.expected_checkpoint_steps(args)
+            self.assertEqual(len(expected), 10)
+            self.assertEqual(expected["checkpoint-step00002048.bin"], 2048)
+            self.assertEqual(expected["checkpoint-step00016384.bin"], 16384)
+            self.assertEqual(expected["checkpoint.bin"], 16384)
+            self.assertIsNone(expected["checkpoint-best.bin"])
+            stopped = real.expected_checkpoint_steps(args, 10240)
+            self.assertEqual(len(stopped), 7)
+            self.assertEqual(stopped["checkpoint-step00010240.bin"], 10240)
+            self.assertEqual(stopped["checkpoint.bin"], 10240)
+            command = real.build_run_command(args)
+            self.assertIn("--seq-len 1024 --d-model 256", command)
+            self.assertIn("--n-heads 8 --n-layers 4", command)
+            self.assertIn("--d-ff 1024 --lr 0.0003 --seed 44", command)
+            self.assertIn("--max-steps 16384 --max-rows 16384", command)
+            self.assertIn("--val-rows 2048 --eval-every 2048 --eval-batches 2048", command)
+            self.assertIn("--log-every 512 --save-every 2048", command)
+            self.assertIn("--unique-checkpoints", command)
+            self.assertIn("--early-stop-patience 2", command)
+            self.assertIn("--measure-vram --vram-cap-mb 14000.0", command)
+            self.assertIn("--time-budget 7200.0", command)
+            self.assertIn("ctest --test-dir build-rawlm", command)
+            self.assertIn("rawlm_verify_inputs.py", command)
+            self.assertIn("rawlm_checkpoint_manifest.py --directory . --require-best", command)
+            self.assertNotIn("--init-from", command)
+            self.assertNotIn("--start-row", command)
+            self.assertNotIn("--lr-final", command)
+            self.assertNotIn("--init-best-val-nll", command)
+            for name, value in (
+                ("gpu", "L4"), ("time_budget", 3600.0), ("exec_timeout", 5400.0),
+                ("upload_chunk_mib", 0), ("upload_chunk_mib", 48), ("batch_size", 2),
+                ("seq_len", 512), ("d_model", 128), ("n_heads", 4),
+                ("n_layers", 2), ("d_ff", 512), ("lr", 0.001), ("lr_final", 0.00003),
+                ("seed", 43), ("max_steps", 8192), ("max_rows", 8192),
+                ("val_rows", 1024), ("eval_every", 4096), ("eval_batches", 1024),
+                ("log_every", 256), ("save_every", 4096), ("save_every", 0),
+                ("unique_checkpoints", False), ("early_stop_patience", 0),
+                ("early_stop_patience", 1), ("early_stop_patience", 3),
+                ("allow_truncate", True), ("validate_pack", False),
+                ("self_test", False), ("measure_vram", False),
+                ("rawlm_skip_test", False), ("vram_cap_mb", 8000.0),
+                ("run_tag", None), ("run_tag", "../bad"),
+                ("init_from", "/tmp/init.bin"), ("start_row", 1),
+                ("init_global_step", 1), ("checkpoint_out", None),
+            ):
+                with self.subTest(name=name, value=value):
+                    drifted = copy.copy(args)
+                    setattr(drifted, name, value)
+                    with self.assertRaises(ValueError):
+                        real.validate_run_profile(drifted)
+            drifted = copy.copy(args)
+            drifted.checkpoint_out = str(Path(root) / "unique" / "other.bin")
+            with self.assertRaises(ValueError):
+                real.validate_run_profile(drifted)
+
+    def test_scale_d256_l4_checkpoint_header_and_manifest_gates(self):
+        with tempfile.TemporaryDirectory() as root:
+            args = self.scale_d256_l4_args(root)
+            pack = Path(root) / "pack"
+            pack.mkdir()
+            meta = {"vocab_size": 16374, "max_seq_len": 1024,
+                    "special_ids": {"pad_id": 0, "unk_id": 1, "bos_id": 2,
+                                    "eos_id": 3, "rejected_decide_id": 4}}
+            (pack / "meta.json").write_text(json.dumps(meta))
+            args.rawlm_pack = str(pack)
+            args.checkpoint_out = str(Path(root) / "unique" / "checkpoint.bin")
+            path = Path(root) / "checkpoint.bin"
+            fields = (16374, 256, 8, 4, 1024, 1024, 0, 1, 2, 3, 4)
+            header = real.CHECKPOINT_HEADER.pack(
+                b"M5RAWLM1", 1, *fields, 44, 16384, real.SCALE_D256_L4_NUM_PARAMS)
+            with path.open("wb") as handle:
+                handle.write(header)
+                handle.truncate(real.SCALE_D256_L4_CHECKPOINT_BYTES)
+            real.verify_checkpoint_header(path, args, 16384)
+            with self.assertRaises(RuntimeError):
+                real.verify_checkpoint_header(path, args, 10240)
+            bad_params = Path(root) / "bad-params.bin"
+            bad_params.write_bytes(real.CHECKPOINT_HEADER.pack(
+                b"M5RAWLM1", 1, *fields, 44, 16384, real.CHECKPOINT_NUM_PARAMS))
+            with bad_params.open("ab") as handle:
+                handle.truncate(real.SCALE_D256_L4_CHECKPOINT_BYTES)
+            with self.assertRaisesRegex(RuntimeError, "parameter mismatch"):
+                real.verify_checkpoint_header(bad_params, args, 16384)
+            bad_shape = Path(root) / "bad-shape.bin"
+            bad_shape.write_bytes(real.CHECKPOINT_HEADER.pack(
+                b"M5RAWLM1", 1, 16374, 128, 4, 4, 512, 1024, 0, 1, 2, 3, 4,
+                44, 16384, real.SCALE_D256_L4_NUM_PARAMS))
+            with bad_shape.open("ab") as handle:
+                handle.truncate(real.SCALE_D256_L4_CHECKPOINT_BYTES)
+            with self.assertRaisesRegex(RuntimeError, "header mismatch"):
+                real.verify_checkpoint_header(bad_shape, args, 16384)
+            short = Path(root) / "short.bin"
+            short.write_bytes(header)
+            with self.assertRaises(RuntimeError):
+                real.verify_checkpoint_header(short, args, 16384)
+            wrong_size = Path(root) / "wrong-size.bin"
+            wrong_size.write_bytes(header)
+            with wrong_size.open("ab") as handle:
+                handle.truncate(real.CHECKPOINT_BYTES)
+            with self.assertRaisesRegex(RuntimeError, "payload size mismatch"):
+                real.verify_checkpoint_header(wrong_size, args, 16384)
+            # The remote manifest size gate uses the D256 checkpoint bytes.
+            details = {"actual_steps": 16384, "stop_reason": "max_steps",
+                       "best": {"header_step": 16384}}
+            names = sorted(real.expected_checkpoint_steps(args, 16384))
+            self.assertEqual(len(names), 10)
+
+            def manifest_lines(size):
+                lines = []
+                for name in names:
+                    sha = hashlib.sha256(name.encode()).hexdigest()
+                    lines.append(f"RAWLM_CHECKPOINT_REMOTE name={name} "
+                                 f"bytes={size} sha256={sha}")
+                lines.append(f"RAWLM_CHECKPOINT_MANIFEST_PASS files={len(names)} "
+                             f"bytes={len(names) * size}")
+                return lines
+
+            with patch.object(real, "early_stop_log_details", return_value=details):
+                records, steps = real.validate_checkpoint_manifest(
+                    manifest_lines(real.SCALE_D256_L4_CHECKPOINT_BYTES), args)
+                self.assertEqual(set(records), set(names))
+                self.assertEqual(steps["checkpoint-best.bin"], 16384)
+                with self.assertRaisesRegex(RuntimeError, "unexpected checkpoint size"):
+                    real.validate_checkpoint_manifest(
+                        manifest_lines(real.CHECKPOINT_BYTES), args)
+
+    def test_scale_d256_l4_early_stop_and_repeat_compare_gates(self):
+        import rawlm_modal_volume as volume
+        with tempfile.TemporaryDirectory() as root:
+            args = self.scale_d256_l4_args(root)
+            args.checkpoint_out = str(Path(root) / "unique" / "checkpoint.bin")
+            self.assertTrue(real.skips_repeat_compare(args))
+            self.assertFalse(real.skips_repeat_compare(self.valid_args(root)))
+            self.assertTrue(real.skips_repeat_compare(
+                self.continuation_args(root)))
+            # Existing profiles keep their early-stop rejection.
+            legacy = self.valid_args(root)
+            legacy.early_stop_patience = 2
+            with self.assertRaisesRegex(ValueError, "early-stopping"):
+                real.validate_run_profile(legacy)
+            real.validate_run_profile(self.continuation_args(root, real.B_BEST_PROFILE))
+            # From-scratch early stopping still forbids an init-best baseline.
+            drifted = copy.copy(args)
+            drifted.init_best_val_nll = 4.5
+            with self.assertRaisesRegex(ValueError, "from-scratch early stopping"):
+                real.validate_inputs(drifted)
+            # The repeat-delta gate is skipped without loading reference logs.
+            stdout = io.StringIO()
+            with patch.object(real, "load_reference_logs") as load_references, \
+                    contextlib.redirect_stdout(stdout):
+                self.assertEqual(real.report_repeat_deltas([], args), {})
+            load_references.assert_not_called()
+            self.assertIn("REPEAT_COMPARE_SKIP profile=scale-d256-l4", stdout.getvalue())
+            self.assertIn("architecture-not-reference-comparable", stdout.getvalue())
+            # Strict run validation skips only the repeat-delta comparison.
+            result = SimpleNamespace(stdout="remote", returncode=0)
+            records = {"checkpoint.bin": (real.SCALE_D256_L4_CHECKPOINT_BYTES, "0" * 64)}
+            steps = {"checkpoint.bin": args.max_steps}
+            details = {"actual_steps": args.max_steps, "stop_reason": "max_steps",
+                       "best": {"header_step": args.max_steps}}
+            stdout = io.StringIO()
+            with patch.object(volume, "expected_run_positions", return_value=(1, 1)), \
+                 patch.object(volume, "validate_run_log") as runlog, \
+                 patch.object(real, "early_stop_log_details", return_value=details), \
+                 patch.object(real, "validate_checkpoint_manifest",
+                              return_value=(records, steps)) as manifest, \
+                 patch.object(real, "download_strict_checkpoints") as download, \
+                 patch.object(real, "report_eval_trend") as trend, \
+                 patch.object(real, "report_repeat_deltas") as repeat, \
+                 patch.object(real, "load_reference_logs") as load_references, \
+                 contextlib.redirect_stdout(stdout):
+                real.validate_strict_run(result, args)
+            runlog.assert_called_once()
+            manifest.assert_called_once()
+            download.assert_called_once()
+            trend.assert_called_once()
+            repeat.assert_not_called()
+            load_references.assert_not_called()
+            self.assertIn("REPEAT_COMPARE_SKIP profile=scale-d256-l4", stdout.getvalue())
+            self.assertIn("reference_jobs=0", stdout.getvalue())
+            self.assertIn("RAWLM_STRICT_RUN_VERIFY_PASS profile=scale-d256-l4",
+                          stdout.getvalue())
+
     def test_capture4096_profile_and_checkpoint_schedule(self):
         with tempfile.TemporaryDirectory() as root:
             args = self.valid_args(root)

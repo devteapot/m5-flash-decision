@@ -77,8 +77,19 @@ B_BEST_INIT_SEED = 44
 B_BEST_INIT_NUM_PARAMS = 5241472
 B_BEST_INIT_VAL_NLL = 4.678250118
 B_BEST_FORBIDDEN_FINAL_SHA256 = "5eb894bb23c8c2672d2f86fd8fb80ad2dd20e188bffb8bad9f00ac6a10057f46"
+SCALE_D256_L4_PROFILE = "scale-d256-l4"
+# From-scratch FP32 T1024 D256 H8 L4 F1024 on the accepted V16374 pack:
+# 2*V*D (token embedding + head) + L*(2*D + 4*D*D + 3*D*F) (per-layer LN,
+# Q/K/V/O, gate/up/down) + D (final LN) = 12580096 parameters.
+SCALE_D256_L4_NUM_PARAMS = 12580096
+SCALE_D256_L4_CHECKPOINT_BYTES = CHECKPOINT_HEADER.size + SCALE_D256_L4_NUM_PARAMS * 4
 CONTINUATION_PROFILES = frozenset(("best122880-fixed8192", "best122880-decay8192",
                                    *CHAINED_INIT_PROFILES, B_BEST_PROFILE))
+EARLY_STOP_PROFILES = frozenset((B_BEST_PROFILE, SCALE_D256_L4_PROFILE))
+# The pinned D128 from-scratch reference logs are not comparable to a different
+# architecture, and an early stop truncates the shared step prefix, so the
+# repeat-delta gate is skipped for these profiles only.
+REPEAT_COMPARE_SKIP_PROFILES = frozenset((SCALE_D256_L4_PROFILE,))
 CONTINUATION_RUN_ARGS = {
     "gpu": "T4",
     "time_budget": 1800.0,
@@ -240,6 +251,36 @@ RUN_PROFILES = {
         "early_stop_patience": 2,
         "init_best_val_nll": B_BEST_INIT_VAL_NLL,
     },
+    SCALE_D256_L4_PROFILE: {
+        "gpu": "T4",
+        "time_budget": 7200.0,
+        "exec_timeout": 9000.0,
+        "upload_chunk_mib": 32,
+        "batch_size": 1,
+        "seq_len": 1024,
+        "d_model": 256,
+        "n_heads": 8,
+        "n_layers": 4,
+        "d_ff": 1024,
+        "lr": 3e-4,
+        "lr_final": -1.0,
+        "seed": 44,
+        "max_steps": 16384,
+        "max_rows": 16384,
+        "val_rows": 2048,
+        "eval_every": 2048,
+        "eval_batches": 2048,
+        "log_every": 512,
+        "save_every": 2048,
+        "unique_checkpoints": True,
+        "early_stop_patience": 2,
+        "allow_truncate": False,
+        "validate_pack": True,
+        "self_test": True,
+        "rawlm_skip_test": True,
+        "measure_vram": True,
+        "vram_cap_mb": 14000.0,
+    },
 }
 REFERENCE_LOGS = {
     "32bf9032": (16384, "0e4fc2a2e82eb3fc9ea1946fb59f52c578b536bdd6cdf401efa628a836f869f0"),
@@ -333,6 +374,23 @@ def has_early_stop_options(args):
             or getattr(args, "init_best_val_nll", -1.0) != -1.0)
 
 
+def skips_repeat_compare(args):
+    """Reference-log deltas only apply to the pinned D128 from-scratch shape."""
+    return (is_continuation_profile(args)
+            or getattr(args, "run_profile", None) in REPEAT_COMPARE_SKIP_PROFILES)
+
+
+def expected_checkpoint_num_params(args):
+    """Pinned checkpoint header parameter count for the profile architecture."""
+    if getattr(args, "run_profile", None) == SCALE_D256_L4_PROFILE:
+        return SCALE_D256_L4_NUM_PARAMS
+    return CHECKPOINT_NUM_PARAMS
+
+
+def expected_checkpoint_bytes(args):
+    return CHECKPOINT_HEADER.size + expected_checkpoint_num_params(args) * 4
+
+
 def continuation_init_spec(args):
     """Return the pinned local checkpoint step and its global row cursor."""
     if getattr(args, "run_profile", None) == B_BEST_PROFILE:
@@ -382,7 +440,7 @@ def validate_run_profile(args):
         if actual != expected:
             flag = "--" + name.replace("_", "-")
             raise ValueError(f"{args.run_profile} requires {flag} {expected!r}; got {actual!r}")
-    if args.run_profile != B_BEST_PROFILE and has_early_stop_options(args):
+    if args.run_profile not in EARLY_STOP_PROFILES and has_early_stop_options(args):
         raise ValueError(f"{args.run_profile} does not support early-stopping options")
     if not args.run_tag or not re.fullmatch(r"[A-Za-z0-9._-]+", args.run_tag) \
             or args.run_tag in (".", ".."):
@@ -843,7 +901,7 @@ def validate_checkpoint_manifest(lines, args):
         raise RuntimeError(
             f"checkpoint file set mismatch: expected {sorted(expected)}, got {sorted(records)}")
     for name, (size, _sha) in records.items():
-        if size != CHECKPOINT_BYTES:
+        if size != expected_checkpoint_bytes(args):
             raise RuntimeError(f"unexpected checkpoint size for {name}: {size}")
     best_step = _best_checkpoint_result(lines, args)
     expected["checkpoint-best.bin"] = best_step
@@ -869,9 +927,10 @@ def verify_checkpoint_header(path, args, expected_step):
     )
     if magic != b"M5RAWLM1" or version != 1 or tuple(fields) != expected_fields:
         raise RuntimeError(f"checkpoint architecture/header mismatch: {path}")
-    if seed != args.seed or step != expected_step or num_params != CHECKPOINT_NUM_PARAMS:
+    if seed != args.seed or step != expected_step \
+            or num_params != expected_checkpoint_num_params(args):
         raise RuntimeError(f"checkpoint seed/step/parameter mismatch: {path}")
-    if os.path.getsize(path) != CHECKPOINT_BYTES:
+    if os.path.getsize(path) != expected_checkpoint_bytes(args):
         raise RuntimeError(f"checkpoint payload size mismatch: {path}")
 
 
@@ -943,6 +1002,11 @@ def report_repeat_deltas(lines, args, references=None):
         print(f"REPEAT_COMPARE_SKIP profile={args.run_profile} "
               "reason=warm-start-init-and-row-cursor local_steps_restart_at=0", flush=True)
         return {}
+    if getattr(args, "run_profile", None) in REPEAT_COMPARE_SKIP_PROFILES:
+        print(f"REPEAT_COMPARE_SKIP profile={args.run_profile} "
+              "reason=architecture-not-reference-comparable "
+              "reference_shape=D128-H4-L4-F512", flush=True)
+        return {}
     if references is None:
         references = load_reference_logs()
     current = volume._training_step_records(lines)
@@ -1013,7 +1077,7 @@ def validate_chunked_upload_log(lines, upload):
 def validate_strict_run(result, args, references=None, upload=None):
     import rawlm_modal_volume as volume
     continuation = is_continuation_profile(args)
-    if references is None and not continuation:
+    if references is None and not skips_repeat_compare(args):
         references = load_reference_logs()
     lines = result.stdout.splitlines()
     lines.append(f"REMOTE_EXIT_CODE={result.returncode}")
@@ -1032,11 +1096,18 @@ def validate_strict_run(result, args, references=None, upload=None):
         validate_chunked_upload_log(result.stdout.splitlines(), upload)
     report_eval_trend(lines)
     # A warm start has a different init and data cursor, so local step numbers
-    # are not comparable to the from-scratch reference logs. Keep every other
-    # strict gate, but do not emit a misleading repeat-delta comparison.
-    if continuation:
-        print(f"REPEAT_COMPARE_SKIP profile={args.run_profile} "
-              "reason=warm-start-init-and-row-cursor local_steps_restart_at=0", flush=True)
+    # are not comparable to the from-scratch reference logs. A different
+    # architecture is likewise not comparable, and its early stop truncates
+    # the shared step prefix. Keep every other strict gate, but do not emit a
+    # misleading repeat-delta comparison.
+    if skips_repeat_compare(args):
+        if continuation:
+            print(f"REPEAT_COMPARE_SKIP profile={args.run_profile} "
+                  "reason=warm-start-init-and-row-cursor local_steps_restart_at=0", flush=True)
+        else:
+            print(f"REPEAT_COMPARE_SKIP profile={args.run_profile} "
+                  "reason=architecture-not-reference-comparable "
+                  "reference_shape=D128-H4-L4-F512", flush=True)
         summaries = {}
     else:
         # Position mismatches fail only after verified artifacts are preserved.
@@ -1178,7 +1249,7 @@ def main(argv=None):
     upload = None
     rc = 1
     try:
-        if args.run_profile in RUN_PROFILES and not is_continuation_profile(args):
+        if args.run_profile in RUN_PROFILES and not skips_repeat_compare(args):
             references = load_reference_logs()
         if not (args.self_test_only or args.shape_probe_only):
             import rawlm_modal_volume as volume
