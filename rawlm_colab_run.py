@@ -81,6 +81,9 @@ SCALE_D256_L4_PROFILE = "scale-d256-l4"
 SCALE_D256_L4_LONG_PROFILE = "scale-d256-l4-32768"
 SCALE_D256_L4_PROFILES = frozenset((SCALE_D256_L4_PROFILE,
                                     SCALE_D256_L4_LONG_PROFILE))
+SCALE_D256_DEEP_PROFILE = "scale-d256-l8f341-32768"
+SCALE_D256_FROM_SCRATCH_PROFILES = frozenset((
+    *SCALE_D256_L4_PROFILES, SCALE_D256_DEEP_PROFILE))
 # From-scratch FP32 T1024 D256 H8 L4 F1024 on the accepted V16374 pack:
 # 2*V*D (token embedding + head) + L*(2*D + 4*D*D + 3*D*F) (per-layer LN,
 # Q/K/V/O, gate/up/down) + D (final LN) = 12580096 parameters.
@@ -120,7 +123,7 @@ D256_BEST36864_LOWLR_INIT_SEED = 44
 D256_BEST36864_LOWLR_INIT_NUM_PARAMS = 12580096
 D256_BEST36864_LOWLR_INIT_VAL_NLL = 4.607869035
 D256_BEST36864_LR1E5_PROFILE = "d256-best36864-lr1e5"
-D256_PROFILES = frozenset((*SCALE_D256_L4_PROFILES, D256_LOWLR_PROFILE,
+D256_PROFILES = frozenset((*SCALE_D256_FROM_SCRATCH_PROFILES, D256_LOWLR_PROFILE,
                            D256_BEST28672_LOWLR_PROFILE,
                            D256_BEST36864_LOWLR_PROFILE,
                            D256_BEST36864_LR1E5_PROFILE))
@@ -133,11 +136,11 @@ EARLY_STOP_PROFILES = frozenset((B_BEST_PROFILE, D256_LOWLR_PROFILE,
                                  D256_BEST28672_LOWLR_PROFILE,
                                  D256_BEST36864_LOWLR_PROFILE,
                                  D256_BEST36864_LR1E5_PROFILE,
-                                 *SCALE_D256_L4_PROFILES))
+                                 *SCALE_D256_FROM_SCRATCH_PROFILES))
 # The pinned D128 from-scratch reference logs are not comparable to a different
 # architecture, and an early stop truncates the shared step prefix, so the
 # repeat-delta gate is skipped for these profiles only.
-REPEAT_COMPARE_SKIP_PROFILES = SCALE_D256_L4_PROFILES
+REPEAT_COMPARE_SKIP_PROFILES = SCALE_D256_FROM_SCRATCH_PROFILES
 CONTINUATION_RUN_ARGS = {
     "gpu": "T4",
     "time_budget": 1800.0,
@@ -335,6 +338,14 @@ RUN_PROFILES[SCALE_D256_L4_LONG_PROFILE] = {
     **RUN_PROFILES[SCALE_D256_L4_PROFILE],
     "max_steps": 32768,
     "max_rows": 32768,
+}
+# Parameter-matched depth arm from the completed pod-arch D256 A/B: L8/F341,
+# L4/F1024, and L2/F2390 each have 12,580,096 parameters. Keep only best+final.
+RUN_PROFILES[SCALE_D256_DEEP_PROFILE] = {
+    **RUN_PROFILES[SCALE_D256_L4_LONG_PROFILE],
+    "n_layers": 8,
+    "d_ff": 341,
+    "save_every": 0,
 }
 # Low-LR continuation from the verified D256 best checkpoint with fresh AdamW state.
 RUN_PROFILES[D256_LOWLR_PROFILE] = {
