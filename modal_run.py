@@ -487,6 +487,10 @@ def validate_args(parser, args) -> None:
 
 
 def main():
+    if "--rawlm" in sys.argv[1:]:
+        from rawlm_modal_run import main as rawlm_main
+        sys.exit(rawlm_main(sys.argv[1:]))
+
     parser = build_parser()
     args = parser.parse_args()
     validate_args(parser, args)

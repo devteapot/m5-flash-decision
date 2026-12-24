@@ -430,6 +430,10 @@ def build_run_command(args) -> str:
 
 
 def main():
+    if "--rawlm" in sys.argv[1:]:
+        from rawlm_colab_run import main as rawlm_main
+        sys.exit(rawlm_main(sys.argv[1:]))
+
     parser = build_parser()
     args = parser.parse_args()
     validate_args(parser, args)
