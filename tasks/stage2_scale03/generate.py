@@ -28,7 +28,7 @@ DEFAULT_SCALA01 = Path("/mnt/ssd/m5-datasets/synth-stage2-scale01-20261223/froze
 DEFAULT_PRIOR = Path("/mnt/ssd/m5-datasets/synth-stage2-scale01-20261223/prior-accepted-rows.jsonl")
 SYSTEM_PROMPT = """You are a synthetic data generator. Invent fictional everyday and professional decision scenarios for model training. Output ONLY one valid JSON array, with no markdown, commentary, or extra fields.
 
-Each array element must have exactly these fields: row_id, domain, reasoning_type, structure, question_stem, options, soft_labels, difficulty. Follow the supplied row plan exactly, including row order, row_id, category assignments, option count, and calibration target.
+Each array element must have exactly these eight fields and no others: row_id, domain, reasoning_type, structure, question_stem, options, soft_labels, difficulty. Follow the supplied row plan exactly, including row order, row_id, category assignments, option count, and calibration target. Never output option_count, calibration, metadata, or any other extra key. The calibration target is expressed only through soft_labels; do not copy it into the row.
 
 High-level structural patterns only: multi_constraint_choice balances competing constraints; causal_consequence reasons about likely consequences; commonsense_selection uses everyday causal knowledge; pairwise_preference compares responses with calibrated preference; intent_classification selects among plausible intents; calibrated_attribute makes a binary judgment under uncertainty; numeric_tradeoff compares costs, benefits, and risks.
 
@@ -76,6 +76,64 @@ def usage_pct(rig_budget: Path) -> int:
     return value
 
 
+def read_call_usage(call_dir: Path) -> dict:
+    """Use export usage as authoritative, including for failed calls."""
+    path = call_dir / "export" / "export.json"
+    if not path.is_file():
+        raise RuntimeError(f"missing token usage export for {call_dir.name}: {path}")
+    try:
+        return common.read_export_usage(path)
+    except ValueError as exc:
+        raise RuntimeError(f"invalid token usage export for {call_dir.name}: {exc}") from exc
+
+
+def usage_totals(reports: list[dict]) -> dict:
+    totals = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+    for report in reports:
+        try:
+            usage = common.normalize_usage(report.get("usage"))
+        except ValueError as exc:
+            raise RuntimeError(f"invalid usage for {report.get('call_id', 'unknown')}: {exc}") from exc
+        for key in totals:
+            totals[key] += usage[key]
+    return totals
+
+
+def call_reserve(reports: list[dict], per_call_max: int, configured: int) -> int:
+    """Reserve observed input+output; excess over the cap pauses for explicit disposition."""
+    max_input = 0
+    max_output = per_call_max
+    for report in reports:
+        try:
+            usage = common.normalize_usage(report.get("usage"))
+        except ValueError as exc:
+            raise RuntimeError(f"invalid usage for {report.get('call_id', 'unknown')}: {exc}") from exc
+        max_input = max(max_input, usage["input_tokens"])
+        max_output = max(max_output, usage["output_tokens"])
+    return max(configured, max_input + max_output)
+
+
+def validate_token_caps(max_total: int, per_call_max: int, reserve: int) -> None:
+    if not 0 < per_call_max <= reserve <= max_total:
+        raise ValueError(
+            "require 0 < per-call-max-tokens <= per-call-reserve-tokens <= max-total-tokens"
+        )
+
+
+def token_cap_pause(total_tokens: int, max_total: int, reserve: int) -> dict | None:
+    """Return cap evidence when actual usage or the next full reserve crosses the cap."""
+    if total_tokens < max_total and total_tokens + reserve <= max_total:
+        return None
+    return {
+        "status": "paused_token_cap",
+        "total_tokens": total_tokens,
+        "max_total_tokens": max_total,
+        "reserve_tokens": reserve,
+        "cap_overshoot_tokens": max(0, total_tokens - max_total),
+        "cap_headroom_tokens": max(0, max_total - total_tokens),
+    }
+
+
 def validate_usage_caps(pause_pct: int, hard_pct: int) -> None:
     if not 0 < pause_pct < hard_pct <= 60:
         raise ValueError("require 0 < usage-pause-pct < hard-usage-pct <= 60")
@@ -91,7 +149,7 @@ def load_regression_rows(path: Path | None) -> list[dict]:
 
 
 def load_completed(root: Path) -> tuple[list[dict], list[dict], int, int, int]:
-    """Rebuild resumable state from completed per-call reports and rows."""
+    """Rebuild state from exports; fail closed on incomplete calls or usage."""
     accepted: list[dict] = []
     reports: list[dict] = []
     next_plan = 0
@@ -103,18 +161,24 @@ def load_completed(root: Path) -> tuple[list[dict], list[dict], int, int, int]:
     for call_dir in sorted(calls_dir.glob("call-*")):
         match = re.fullmatch(r"call-(\d{4})", call_dir.name)
         if not match:
-            continue
+            raise RuntimeError(f"unrecognized call directory: {call_dir.name}")
         max_call = max(max_call, int(match.group(1)))
         report_path = call_dir / "report.json"
         rows_path = call_dir / "accepted.jsonl"
-        if not report_path.exists():
-            continue
-        report = json.loads(report_path.read_text())
-        if report.get("status") not in ("completed", "rejected"):
-            continue
+        if not report_path.is_file():
+            raise RuntimeError(
+                f"incomplete call {call_dir.name}: missing report.json; usage needs explicit disposition"
+            )
+        try:
+            report = json.loads(report_path.read_text())
+        except (OSError, ValueError) as exc:
+            raise RuntimeError(f"invalid report for {call_dir.name}: {exc}") from exc
+        if not isinstance(report, dict) or report.get("status") not in ("completed", "rejected"):
+            raise RuntimeError(f"incomplete call {call_dir.name}: invalid report status")
+        report["usage"] = read_call_usage(call_dir)
         reports.append(report)
         next_plan = max(next_plan, int(report["plan_start_index"] + report["plan_count"]))
-        total_tokens += int(report.get("usage", {}).get("total_tokens", 0))
+        total_tokens += report["usage"]["total_tokens"]
         if rows_path.exists():
             accepted.extend(common.load_jsonl(rows_path))
     return accepted, reports, max_call + 1, next_plan, total_tokens
@@ -149,7 +213,7 @@ def screen_regression(rows: list[dict], index: common.ODIndex, label: str) -> di
 def make_prompt(plan: list[dict]) -> str:
     return (
         f"Generate exactly {len(plan)} rows in the order below. Return only the JSON array.\n"
-        "The plan fields option_count and calibration are instructions, not output fields.\n"
+        "The plan fields option_count and calibration are instructions, not output fields. Do not copy either key into any output row; express calibration only through soft_labels.\n"
         "ROW PLAN:\n" + json.dumps(plan, ensure_ascii=False, separators=(",", ":")) + "\n"
     )
 
@@ -211,10 +275,17 @@ def run_call(args, call_id: str, plan: list[dict]) -> tuple[list[dict], dict]:
         set(args.dedup_index.stem_shingles),
     )
     try:
+        report["usage"] = common.read_export_usage(export_dir / "export.json")
+    except ValueError as exc:
+        report["accounting_error"] = f"{type(exc).__name__}: {exc}"[:500]
+    try:
+        if "accounting_error" in report:
+            raise ValueError("token usage unavailable; failing closed")
         if returncode != 0:
             raise ValueError(f"vibe exit {returncode}")
         export_info = common.read_export(export_dir / "export.json")
-        report["usage"] = export_info["usage"]
+        if export_info["usage"] != report["usage"]:
+            raise ValueError("headless export usage changed during validation")
         report["model"] = export_info["model"]
         report["vibe_version"] = export_info["vibe_version"]
         rows = common.extract_answer(stdout)
@@ -280,7 +351,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--usage-pause-pct", type=int, default=58)
     parser.add_argument("--hard-usage-pct", type=int, default=60)
     parser.add_argument("--max-total-tokens", type=int, default=900000)
-    parser.add_argument("--per-call-max-tokens", type=int, default=24576)
+    parser.add_argument("--per-call-max-tokens", type=int, default=24576,
+                        help="output token limit requested from vibe; actual export usage is authoritative")
+    parser.add_argument("--per-call-reserve-tokens", type=int, default=65536,
+                        help="minimum input+output reserve; observed call maxima can increase it")
     parser.add_argument("--time-limit", type=int, default=300)
     parser.add_argument("--vibe", type=Path, default=Path("/home/carlid/.local/bin/vibe"))
     parser.add_argument("--rig-budget", type=Path, default=Path("/home/carlid/dev/m5-rig/rig-budget"))
@@ -290,27 +364,21 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("require 1<=batch-size<=64 and 1<=target-rows<=batch-size*max-calls")
     try:
         validate_usage_caps(args.usage_pause_pct, args.hard_usage_pct)
+        validate_token_caps(
+            args.max_total_tokens, args.per_call_max_tokens, args.per_call_reserve_tokens
+        )
     except ValueError as exc:
         parser.error(str(exc))
     args.out.mkdir(parents=True, mode=0o700, exist_ok=True)
     (args.out / "calls").mkdir(mode=0o700, exist_ok=True)
     accepted, reports, next_call, next_plan, total_tokens = load_completed(args.out)
+    totals = usage_totals(reports)
+    input_tokens = totals["input_tokens"]
+    output_tokens = totals["output_tokens"]
+    reserve_tokens = call_reserve(reports, args.per_call_max_tokens, args.per_call_reserve_tokens)
     if len(accepted) >= args.target_rows:
         print(json.dumps({"status": "complete", "rows": len(accepted), "calls": len(reports)}))
         return 0
-    for call_dir in sorted((args.out / "calls").glob("call-*")):
-        report_path = call_dir / "report.json"
-        valid = False
-        if report_path.exists():
-            try:
-                valid = json.loads(report_path.read_text()).get("status") in ("completed", "rejected")
-            except (ValueError, OSError):
-                valid = False
-        if not valid:
-            archive_root = args.out / "interrupted"
-            archive_root.mkdir(mode=0o700, exist_ok=True)
-            archive = archive_root / f"{call_dir.name}-{time.time_ns()}"
-            os.rename(call_dir, archive)
     dedup_rows = []
     dedup_paths = args.dedup_against or [DEFAULT_PRIOR, DEFAULT_SCALA01]
     for path in dedup_paths:
@@ -328,7 +396,13 @@ def main(argv: list[str] | None = None) -> int:
     initial_usage = usage_pct(args.rig_budget)
     progress = {
         "status": "running", "accepted_rows": len(accepted), "completed_calls": len(reports),
-        "next_call": next_call, "next_plan_index": next_plan, "total_tokens": total_tokens,
+        "next_call": next_call, "next_plan_index": next_plan,
+        "input_tokens": input_tokens, "output_tokens": output_tokens, "total_tokens": total_tokens,
+        "max_total_tokens": args.max_total_tokens,
+        "configured_per_call_reserve_tokens": args.per_call_reserve_tokens,
+        "per_call_reserve_tokens": reserve_tokens,
+        "cap_overshoot_tokens": max(0, total_tokens - args.max_total_tokens),
+        "accounting_complete": True,
         "initial_usage_pct": initial_usage, "od_index": args.od_index.aggregate(),
         "regressions": regressions, "updated_utc": common.utc_now(),
     }
@@ -345,31 +419,71 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps({"status": "paused_usage", "usage_pct": current_usage,
                               "accepted": len(accepted)}), flush=True)
             return 3
-        if total_tokens + args.per_call_max_tokens > args.max_total_tokens:
-            progress.update(status="paused_token_cap", total_tokens=total_tokens, updated_utc=common.utc_now())
+        cap_pause = token_cap_pause(
+            total_tokens, args.max_total_tokens, reserve_tokens
+        )
+        if cap_pause is not None:
+            progress.update(
+                status="paused_token_cap", input_tokens=input_tokens, output_tokens=output_tokens,
+                total_tokens=total_tokens, cap_overshoot_tokens=cap_pause["cap_overshoot_tokens"],
+                per_call_reserve_tokens=reserve_tokens, updated_utc=common.utc_now(),
+            )
             write_json(args.out / "progress.json", progress)
-            print(json.dumps({"status": "paused_token_cap", "accepted": len(accepted)}), flush=True)
+            print(json.dumps({**cap_pause, "accepted": len(accepted)}), flush=True)
             return 4
         call_id = f"call-{next_call:04d}"
         call_plan = plan[next_plan:next_plan + args.batch_size]
         new_rows, report = run_call(args, call_id, call_plan)
-        accepted.extend(new_rows)
         reports.append(report)
         next_plan += len(call_plan)
         next_call += 1
-        total_tokens += int(report.get("usage", {}).get("total_tokens", 0))
+        try:
+            call_usage = common.normalize_usage(report.get("usage"))
+        except ValueError as exc:
+            progress.update(
+                status="paused_accounting", accepted_rows=len(accepted), completed_calls=len(reports),
+                next_call=next_call, next_plan_index=next_plan,
+                input_tokens=input_tokens, output_tokens=output_tokens,
+                total_tokens=None, known_total_tokens=total_tokens,
+                accounting_complete=False, accounting_error=str(exc)[:500],
+                cap_overshoot_tokens=None, last_call=report, updated_utc=common.utc_now(),
+            )
+            write_json(args.out / "progress.json", progress)
+            secure_tree(args.out)
+            print(json.dumps({"status": "paused_accounting", "accepted": len(accepted),
+                              "call_id": call_id, "error": str(exc)[:500]}), flush=True)
+            return 6
+        accepted.extend(new_rows)
+        input_tokens += call_usage["input_tokens"]
+        output_tokens += call_usage["output_tokens"]
+        total_tokens += call_usage["total_tokens"]
+        reserve_tokens = call_reserve(reports, args.per_call_max_tokens, args.per_call_reserve_tokens)
+        output_overage_tokens = max(0, call_usage["output_tokens"] - args.per_call_max_tokens)
         rebuild_accumulated(args.out, accepted)
         current_usage = usage_pct(args.rig_budget)
+        cap_pause = token_cap_pause(
+            total_tokens, args.max_total_tokens, reserve_tokens
+        )
         progress.update(
-            status="running", accepted_rows=len(accepted), completed_calls=len(reports),
-            next_call=next_call, next_plan_index=next_plan, total_tokens=total_tokens,
+            status="paused_token_cap" if cap_pause else "running",
+            accepted_rows=len(accepted), completed_calls=len(reports),
+            next_call=next_call, next_plan_index=next_plan,
+            input_tokens=input_tokens, output_tokens=output_tokens, total_tokens=total_tokens,
+            accounting_complete=True,
+            cap_overshoot_tokens=max(0, total_tokens - args.max_total_tokens),
+            per_call_reserve_tokens=reserve_tokens,
+            last_call_output_overage_tokens=output_overage_tokens,
             usage_pct=current_usage, last_call=report, updated_utc=common.utc_now(),
         )
         write_json(args.out / "progress.json", progress)
         secure_tree(args.out)
         print(json.dumps({"status": "call", "call_id": call_id, "accepted": len(accepted),
                           "call_accepted": len(new_rows), "call_rejected": report["rows_rejected"],
+                          "input_tokens": input_tokens, "output_tokens": output_tokens,
                           "total_tokens": total_tokens, "usage_pct": current_usage}), flush=True)
+        if cap_pause is not None:
+            print(json.dumps({**cap_pause, "accepted": len(accepted)}), flush=True)
+            return 4
         if current_usage >= args.hard_usage_pct:
             progress.update(status="paused_hard_cap", updated_utc=common.utc_now())
             write_json(args.out / "progress.json", progress)
@@ -381,7 +495,10 @@ def main(argv: list[str] | None = None) -> int:
     complete = len(accepted) >= args.target_rows
     progress.update(status="complete" if complete else "exhausted", accepted_rows=len(accepted),
                     completed_calls=len(reports), next_call=next_call, next_plan_index=next_plan,
-                    total_tokens=total_tokens, updated_utc=common.utc_now())
+                    input_tokens=input_tokens, output_tokens=output_tokens, total_tokens=total_tokens,
+                    accounting_complete=True,
+                    cap_overshoot_tokens=max(0, total_tokens - args.max_total_tokens),
+                    per_call_reserve_tokens=reserve_tokens, updated_utc=common.utc_now())
     write_json(args.out / "progress.json", progress)
     secure_tree(args.out)
     print(json.dumps({"status": progress["status"], "accepted": len(accepted),

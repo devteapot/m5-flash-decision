@@ -472,6 +472,32 @@ def extract_answer(stdout: bytes) -> list[dict]:
     return rows
 
 
+def normalize_usage(usage: dict) -> dict:
+    """Validate and normalize actual input+output usage from a headless export."""
+    if not isinstance(usage, dict):
+        raise ValueError("headless export has invalid token usage")
+    normalized = dict(usage)
+    for key in ("input_tokens", "output_tokens", "total_tokens"):
+        value = usage.get(key)
+        if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+            raise ValueError(f"headless export has invalid {key}")
+        normalized[key] = value
+    if normalized["total_tokens"] != normalized["input_tokens"] + normalized["output_tokens"]:
+        raise ValueError("headless export token usage does not equal input plus output")
+    return normalized
+
+
+def read_export_usage(path: str | Path) -> dict:
+    """Read usage even when the headless call failed or hit a turn limit."""
+    try:
+        export = json.loads(Path(path).read_bytes())
+    except (OSError, ValueError, UnicodeDecodeError) as exc:
+        raise ValueError(f"could not read headless export usage: {exc}") from exc
+    if not isinstance(export, dict):
+        raise ValueError("headless export is not an object")
+    return normalize_usage(export.get("usage"))
+
+
 def read_export(path: str | Path) -> dict:
     raw = Path(path).read_bytes()
     export = json.loads(raw)
@@ -479,9 +505,7 @@ def read_export(path: str | Path) -> dict:
         raise ValueError("headless export did not finish cleanly in one step")
     if b"tool_call" in raw:
         raise ValueError("headless export contains tool-call evidence")
-    usage = export.get("usage") or {}
-    if not isinstance(usage.get("total_tokens"), int) or usage["total_tokens"] < 0:
-        raise ValueError("headless export has invalid token usage")
+    usage = normalize_usage(export.get("usage"))
     config = export.get("config") or {}
     return {
         "usage": usage,
