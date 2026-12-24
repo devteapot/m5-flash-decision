@@ -75,6 +75,8 @@ struct TrainArgs {
     std::string best_output_path;  // empty = no best-checkpoint selection
     std::vector<int> periodic_save_steps;  // empty = no periodic checkpoint saves
     std::string periodic_save_dir;  // empty = no periodic checkpoint saves
+    int early_stop_patience = 0;  // 0 = incumbent loop; >0 enables opt-in stop rule
+    int early_stop_min_step = 0;  // required positive validation step when enabled
     int d_model = 128;
     int n_heads = 4;
     int n_layers = 4;
@@ -153,6 +155,23 @@ bool should_periodic_save(const TrainArgs& args, int step) {
            args.periodic_save_steps.end();
 }
 
+bool early_stop_enabled(const TrainArgs& args) {
+    return args.early_stop_patience != 0 || args.early_stop_min_step != 0;
+}
+
+int next_nonimprove_streak(bool improved, int current) {
+    return improved ? 0 : current + 1;
+}
+
+std::string early_stop_reason(const TrainArgs& args, int step, int streak) {
+    if (!early_stop_enabled(args)) return "";
+    // Reaching max-steps has priority so the recorded reason is unambiguous.
+    if (step == args.max_steps) return "max_steps";
+    if (step >= args.early_stop_min_step && streak >= args.early_stop_patience)
+        return "patience";
+    return "";
+}
+
 std::filesystem::path normalized_checkpoint_path(const std::string& path) {
     if (path.empty()) return {};
     return std::filesystem::absolute(std::filesystem::path(path)).lexically_normal();
@@ -178,6 +197,38 @@ void validate_periodic_save_args(const TrainArgs& args) {
             path == normalized_checkpoint_path(args.init_from))
             throw std::runtime_error("periodic checkpoint path collides with another checkpoint");
     }
+}
+
+void validate_early_stop_args(const TrainArgs& args) {
+    if (args.early_stop_patience < 0 || args.early_stop_min_step < 0)
+        throw std::runtime_error("early-stop patience/min-step must be >= 0");
+    if (!early_stop_enabled(args)) return;
+    if (args.early_stop_patience <= 0 || args.early_stop_min_step <= 0)
+        throw std::runtime_error("--early-stop-patience and --early-stop-min-step must be supplied together and > 0");
+    if (args.max_steps <= 0)
+        throw std::runtime_error("early stopping requires --max-steps > 0");
+    if (args.val_every_steps <= 0)
+        throw std::runtime_error("early stopping requires --val-every > 0");
+    if (args.best_output_path.empty())
+        throw std::runtime_error("early stopping requires --best-output");
+    if (args.early_stop_min_step > args.max_steps)
+        throw std::runtime_error("early-stop min-step must be <= --max-steps");
+    if (args.early_stop_min_step % args.val_every_steps != 0 ||
+        args.max_steps % args.val_every_steps != 0)
+        throw std::runtime_error("early-stop min/max steps must be validation steps");
+    if (args.early_stop_patience > args.max_steps / args.val_every_steps)
+        throw std::runtime_error("early-stop patience exceeds the validation count");
+    const auto has_step = [&](int step) {
+        return std::find(args.periodic_save_steps.begin(),
+                         args.periodic_save_steps.end(), step) !=
+               args.periodic_save_steps.end();
+    };
+    if (!has_step(args.early_stop_min_step) || !has_step(args.max_steps))
+        throw std::runtime_error("early stopping requires periodic saves at min-step and max-steps");
+    if (!args.init_from.empty() &&
+        normalized_checkpoint_path(args.best_output_path) ==
+            normalized_checkpoint_path(args.init_from))
+        throw std::runtime_error("early-stop best output must differ from --init-from");
 }
 
 void ensure_private_directory(const std::string& path) {
@@ -206,7 +257,9 @@ struct PeriodicSaveRecord {
 std::vector<int> missed_periodic_save_steps(const TrainArgs& args, int completed_steps) {
     std::vector<int> missed;
     for (const int step : args.periodic_save_steps) {
-        if (step > completed_steps) missed.push_back(step);
+        // A valid opt-in early stop intentionally leaves later saves unreachable.
+        // Abnormal early-stop exits are rejected before this function is called.
+        if (step > completed_steps && !early_stop_enabled(args)) missed.push_back(step);
     }
     return missed;
 }
@@ -302,6 +355,8 @@ PeriodicSaveRecord save_periodic_checkpoint(
 void parse_args(int argc, char** argv, TrainArgs& args) {
     bool periodic_save_at_seen = false;
     bool periodic_save_dir_seen = false;
+    bool early_stop_patience_seen = false;
+    bool early_stop_min_step_seen = false;
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         auto next = [&]() -> std::string {
@@ -340,6 +395,18 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
             periodic_save_dir_seen = true;
             args.periodic_save_dir =
                 a == "--save-dir" ? next() : a.substr(std::string("--save-dir=").size());
+        }
+        else if (a == "--early-stop-patience") {
+            if (early_stop_patience_seen)
+                throw std::runtime_error("duplicate --early-stop-patience");
+            early_stop_patience_seen = true;
+            args.early_stop_patience = std::stoi(next());
+        }
+        else if (a == "--early-stop-min-step") {
+            if (early_stop_min_step_seen)
+                throw std::runtime_error("duplicate --early-stop-min-step");
+            early_stop_min_step_seen = true;
+            args.early_stop_min_step = std::stoi(next());
         }
         else if (a == "--d-model") args.d_model = std::stoi(next());
         else if (a == "--n-heads") args.n_heads = std::stoi(next());
@@ -399,6 +466,7 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         args.val_every_steps > args.max_steps)
         throw std::runtime_error("--best-output requires --val-every <= --max-steps");
     validate_periodic_save_args(args);
+    validate_early_stop_args(args);
 }
 
 // Cosine decay with optional linear warmup. The early return is intentional:
@@ -834,6 +902,9 @@ int main(int argc, char** argv) {
     long total_examples = 0;
     double best_val_nll = std::numeric_limits<double>::infinity();
     int best_step = 0;
+    bool have_best_checkpoint = false;
+    int nonimprove_streak = 0;
+    std::string stop_reason;
     const bool lr_schedule = args.lr_warmup > 0 || args.lr_final >= 0.0f ||
                              args.muon_lr_final >= 0.0f;
 
@@ -843,6 +914,52 @@ int main(int argc, char** argv) {
                     "muon_lr_final=%.9g warmup=%d max_steps=%d\n",
                     args.lr, args.lr_final, args.muon_lr, args.muon_lr_final,
                     args.lr_warmup, args.max_steps);
+    }
+
+    if (early_stop_enabled(args)) {
+        // Step 0 is the init endpoint and initial best, not a patience validation.
+        MetricsAccum initial = evaluate(model, val_data, B, T, k_max, pad_id,
+                                        args.val_batches);
+        const double initial_count = initial.count > 0 ? initial.count : 1.0;
+        const double initial_nll = initial.nll / initial_count;
+        const double initial_acc = initial.correct / initial_count;
+        if (!std::isfinite(initial_nll) || !std::isfinite(initial_acc)) {
+            std::fprintf(stderr, "early-stop init validation produced non-finite metrics\n");
+            delete model;
+            return 1;
+        }
+        std::printf("val_step 0 (%.1fs): val_nll=%.6f val_acc=%.6f val_examples=%ld\n",
+                    train_timer.elapsed(), initial_nll, initial_acc, initial.count);
+        best_val_nll = initial_nll;
+        best_step = 0;
+        try {
+            if (!args.init_from.empty()) {
+                // Preserve the exact reviewed init bytes as the step-0 best artifact.
+                const std::vector<uint8_t> bytes = read_bytes(args.init_from);
+                write_bytes(args.best_output_path, bytes.data(), bytes.size());
+                if (chmod(args.best_output_path.c_str(), 0600) != 0)
+                    throw std::runtime_error("cannot set step-0 best mode 0600");
+                struct stat info {};
+                if (lstat(args.best_output_path.c_str(), &info) != 0 ||
+                    !S_ISREG(info.st_mode) || (info.st_mode & 0777) != 0600)
+                    throw std::runtime_error("step-0 best is not regular mode 0600");
+                if (read_bytes(args.best_output_path) != bytes)
+                    throw std::runtime_error("step-0 best readback differs from init");
+            } else {
+                model->save(args.best_output_path);
+            }
+        } catch (const std::exception& error) {
+            std::fprintf(stderr, "early-stop init checkpoint error: %s\n", error.what());
+            delete model;
+            return 1;
+        }
+        have_best_checkpoint = true;
+        std::printf("best_checkpoint step=0 val_nll=%.6f path=%s\n",
+                    best_val_nll, args.best_output_path.c_str());
+        std::printf("early_stop_state step=0 val_nll=%.6f best_step=0 "
+                    "best_val_nll=%.6f nonimprove_streak=0\n",
+                    initial_nll, best_val_nll);
+        std::fflush(stdout);
     }
 
     // Time budget always applies; --max-steps > 0 additionally caps the step
@@ -908,10 +1025,18 @@ int main(int argc, char** argv) {
             const double count = periodic.count > 0 ? periodic.count : 1.0;
             const double periodic_nll = periodic.nll / count;
             const double periodic_acc = periodic.correct / count;
+            if (early_stop_enabled(args) &&
+                (!std::isfinite(periodic_nll) || !std::isfinite(periodic_acc))) {
+                std::fprintf(stderr, "early-stop validation produced non-finite metrics at step %d\n",
+                             step_idx);
+                delete model;
+                return 1;
+            }
             std::printf("val_step %d (%.1fs): val_nll=%.6f val_acc=%.6f "
                         "val_examples=%ld\n", step_idx, train_timer.elapsed(),
                         periodic_nll, periodic_acc, periodic.count);
-            if (!args.best_output_path.empty() && periodic_nll < best_val_nll) {
+            const bool improved = periodic_nll < best_val_nll;
+            if (!args.best_output_path.empty() && improved) {
                 try {
                     model->save(args.best_output_path);
                 } catch (const std::exception& e) {
@@ -921,11 +1046,36 @@ int main(int argc, char** argv) {
                 }
                 best_val_nll = periodic_nll;
                 best_step = step_idx;
+                have_best_checkpoint = true;
                 std::printf("best_checkpoint step=%d val_nll=%.6f path=%s\n",
                             best_step, best_val_nll, args.best_output_path.c_str());
             }
+            if (early_stop_enabled(args)) {
+                nonimprove_streak = next_nonimprove_streak(improved, nonimprove_streak);
+                std::printf("early_stop_state step=%d val_nll=%.6f best_step=%d "
+                            "best_val_nll=%.6f nonimprove_streak=%d\n",
+                            step_idx, periodic_nll, best_step, best_val_nll,
+                            nonimprove_streak);
+                stop_reason = early_stop_reason(args, step_idx, nonimprove_streak);
+                if (!stop_reason.empty()) {
+                    std::printf("early_stop: reason=%s step=%d best_step=%d "
+                                "best_val_nll=%.6f nonimprove_streak=%d\n",
+                                stop_reason.c_str(), step_idx, best_step,
+                                best_val_nll, nonimprove_streak);
+                    std::fflush(stdout);
+                    break;  // before another optimizer update or training batch
+                }
+            }
             std::fflush(stdout);
         }
+    }
+
+    if (early_stop_enabled(args) && stop_reason.empty()) {
+        std::fprintf(stderr,
+                     "early stop error: no patience/max_steps stop after %d completed steps\n",
+                     step_idx);
+        delete model;
+        return 1;
     }
 
     const std::vector<int> missed_saves = missed_periodic_save_steps(args, step_idx);
@@ -941,7 +1091,7 @@ int main(int argc, char** argv) {
 
     // Restore the selected parameters before any final metric or checkpoint.
     if (!args.best_output_path.empty()) {
-        if (best_step <= 0) {
+        if (!have_best_checkpoint) {
             std::fprintf(stderr, "best checkpoint error: no periodic validation ran\n");
             delete model;
             return 1;
@@ -1034,6 +1184,10 @@ int main(int argc, char** argv) {
     std::printf("total_seconds:    %.1f\n", total_seconds);
     std::printf("peak_vram_mb:     %.1f\n", peak_mb);
     std::printf("num_steps:        %d\n", step_idx);
+    if (early_stop_enabled(args)) {
+        std::printf("stop_reason:      %s\n", stop_reason.c_str());
+        std::printf("nonimprove_streak: %d\n", nonimprove_streak);
+    }
     if (!args.best_output_path.empty()) {
         std::printf("best_step:        %d\n", best_step);
         std::printf("best_val_nll:     %.6f\n", best_val_nll);

@@ -133,6 +133,47 @@ def periodic_save_spec(train_args: str) -> list[dict]:
             for step in steps]
 
 
+def has_early_stop_flags(train_args: str) -> bool:
+    return re.search(r"(?:^|\s)--early-stop-(?:patience|min-step)(?=$|[\s=])",
+                     train_args) is not None
+
+
+def early_stop_spec(train_args: str) -> dict | None:
+    """Parse the default-off trainer early-stop contract, failing closed."""
+    if not has_early_stop_flags(train_args):
+        return None
+    tokens = shlex.split(train_args)
+    values = {}
+    for flag in ("--early-stop-patience", "--early-stop-min-step", "--val-every"):
+        indices = [index for index, token in enumerate(tokens)
+                   if token == flag or token.startswith(flag + "=")]
+        if len(indices) > 1:
+            raise ValueError(f"duplicate {flag}")
+        if not indices:
+            continue
+        index = indices[0]
+        token = tokens[index]
+        if token == flag:
+            if index + 1 >= len(tokens):
+                raise ValueError(f"missing {flag} value")
+            values[flag] = tokens[index + 1]
+        else:
+            values[flag] = token.split("=", 1)[1]
+    if set(values) != {"--early-stop-patience", "--early-stop-min-step", "--val-every"}:
+        raise ValueError("early stopping requires patience, min-step, and val-every")
+    parsed = {}
+    for flag, key in (("--early-stop-patience", "patience"),
+                      ("--early-stop-min-step", "min_step"),
+                      ("--val-every", "val_every")):
+        text = values[flag]
+        if not re.fullmatch(r"[0-9]+", text):
+            raise ValueError(f"{flag} must be a decimal integer")
+        parsed[key] = int(text)
+        if parsed[key] <= 0:
+            raise ValueError(f"{flag} must be > 0 for early stopping")
+    return parsed
+
+
 APP_TEMPLATE = r'''
 import os
 import subprocess
@@ -157,6 +198,8 @@ RUN_TAG = __RUN_TAG__
 VOLUME_MOUNT = __VOLUME_MOUNT__
 REMOTE_WORKDIR = __REMOTE_WORKDIR__
 PERIODIC_FILES = __PERIODIC_FILES__
+EARLY_STOP_SPEC = __EARLY_STOP_SPEC__
+MAX_STEPS = __MAX_STEPS__
 
 
 @app.function(image=cuda_image, gpu=__GPU__, timeout=9000, cpu=8.0, memory=32768,
@@ -166,6 +209,7 @@ def run_experiment(command: str, files_blob: bytes, want_checkpoint: bool,
     import gzip
     import hashlib
     import json
+    import math
     import pickle
     import re
     import shutil
@@ -249,10 +293,54 @@ def run_experiment(command: str, files_blob: bytes, want_checkpoint: bool,
             print(f"CHECKPOINT_VOLUME_ERROR={error}", flush=True)
             preservation_failed = True
 
+    def required_periodic_files():
+        """Return saves required by the authenticated actual stop step."""
+        if not EARLY_STOP_SPEC:
+            return PERIODIC_FILES
+        pattern = re.compile(
+            r"early_stop: reason=(patience|max_steps) step=(\d+) "
+            r"best_step=(\d+) best_val_nll=(\S+) nonimprove_streak=(\d+)")
+        lines = [line.strip() for line in training_output.splitlines()
+                 if line.strip().startswith("early_stop:")]
+        matches = [pattern.fullmatch(line) for line in lines]
+        if len(lines) != 1 or matches[0] is None:
+            raise RuntimeError("early-stop requires exactly one valid stop marker")
+        reason, step_text, best_step_text, best_nll_text, streak_text = matches[0].groups()
+        stop_step = int(step_text)
+        best_step = int(best_step_text)
+        streak = int(streak_text)
+        best_nll = float(best_nll_text)
+        if best_step < 0 or streak < 0 or not math.isfinite(best_nll):
+            raise RuntimeError("early-stop marker has invalid best/streak state")
+        num_steps = re.findall(r"^num_steps:\s+(\d+)\s*$", training_output, re.M)
+        if len(num_steps) != 1 or int(num_steps[0]) != stop_step:
+            raise RuntimeError("early-stop/num_steps marker mismatch")
+        minimum = EARLY_STOP_SPEC["min_step"]
+        val_every = EARLY_STOP_SPEC["val_every"]
+        if (stop_step < minimum or stop_step > MAX_STEPS or
+                stop_step % val_every != 0):
+            raise RuntimeError("early-stop step is outside the validated schedule")
+        if reason == "max_steps":
+            if stop_step != MAX_STEPS:
+                raise RuntimeError("max_steps stop marker has the wrong step")
+        else:
+            if not (minimum <= stop_step < MAX_STEPS):
+                raise RuntimeError("patience stop marker has the wrong step")
+            if streak < EARLY_STOP_SPEC["patience"]:
+                raise RuntimeError("patience stop marker has an insufficient streak")
+        required = [item for item in PERIODIC_FILES if item["step"] <= stop_step]
+        if not any(item["step"] == minimum for item in required):
+            raise RuntimeError("early-stop minimum periodic save is not declared")
+        if stop_step == MAX_STEPS and not any(
+                item["step"] == MAX_STEPS for item in required):
+            raise RuntimeError("max-steps periodic save is not declared")
+        return required
+
     def copy_periodic_checkpoints():
         """Commit every valid marker-matching file, including valid subsets."""
         nonlocal preservation_failed
-        if not PERIODIC_FILES:
+        periodic_files = required_periodic_files()
+        if not periodic_files:
             return
         if not save_to_volume:
             print("PERIODIC_CHECKPOINT_VOLUME_ERROR=volume save disabled", flush=True)
@@ -265,7 +353,7 @@ def run_experiment(command: str, files_blob: bytes, want_checkpoint: bool,
             errors.append(str(message).replace("\n", " "))
             print(f"PERIODIC_CHECKPOINT_VOLUME_ERROR={errors[-1]}", flush=True)
 
-        expected = {item["step"]: item for item in PERIODIC_FILES}
+        expected = {item["step"]: item for item in periodic_files}
         marker_pattern = re.compile(
             r"periodic_checkpoint step=(\d+) path=(\S+) "
             r"bytes=(\d+) sha256=([0-9a-f]{64})")
@@ -307,7 +395,7 @@ def run_experiment(command: str, files_blob: bytes, want_checkpoint: bool,
             if step not in markers and step not in invalid_steps:
                 fail(f"missing trainer marker step={step}")
 
-        directories = sorted({item["directory"] for item in PERIODIC_FILES})
+        directories = sorted({item["directory"] for item in periodic_files})
         if len(directories) != 1:
             fail("periodic files must share one save directory")
             preservation_failed = True
@@ -324,12 +412,12 @@ def run_experiment(command: str, files_blob: bytes, want_checkpoint: bool,
             fail(str(error))
             preservation_failed = True
             return
-        expected_names = {item["name"] for item in PERIODIC_FILES}
+        expected_names = {item["name"] for item in periodic_files}
         for name in sorted(actual_names - expected_names):
             fail(f"extra periodic file: {directory}/{name}")
 
         copied = []
-        for item in PERIODIC_FILES:
+        for item in periodic_files:
             step = item["step"]
             marker = markers.get(step)
             if step in invalid_steps or marker is None:
@@ -628,6 +716,52 @@ def fetch_from_volume(volume_name: str, remote_path: str, local_path: str,
         shutil.rmtree(meta_tmpdir, ignore_errors=True)
 
 
+def periodic_spec_for_output(output: str, spec: list[dict],
+                             early_stop: dict | None) -> list[dict]:
+    """Filter scheduled saves to the authenticated actual early-stop step."""
+    if not early_stop:
+        return spec
+    pattern = re.compile(
+        r"early_stop: reason=(patience|max_steps) step=(\d+) "
+        r"best_step=(\d+) best_val_nll=(\S+) nonimprove_streak=(\d+)")
+    lines = [line.strip() for line in output.splitlines()
+             if line.strip().startswith("early_stop:")]
+    matches = [pattern.fullmatch(line) for line in lines]
+    if len(lines) != 1 or matches[0] is None:
+        raise RuntimeError("early-stop requires exactly one valid stop marker")
+    reason, step_text, best_step_text, best_nll_text, streak_text = matches[0].groups()
+    stop_step = int(step_text)
+    best_step = int(best_step_text)
+    streak = int(streak_text)
+    import math
+    if best_step < 0 or streak < 0 or not math.isfinite(float(best_nll_text)):
+        raise RuntimeError("early-stop marker has invalid best/streak state")
+    num_steps = re.findall(r"^num_steps:\s+(\d+)\s*$", output, re.M)
+    if len(num_steps) != 1 or int(num_steps[0]) != stop_step:
+        raise RuntimeError("early-stop/num_steps marker mismatch")
+    minimum = early_stop["min_step"]
+    maximum = early_stop["max_steps"]
+    val_every = early_stop["val_every"]
+    if (stop_step < minimum or stop_step > maximum or
+            stop_step % val_every != 0):
+        raise RuntimeError("early-stop step is outside the validated schedule")
+    if reason == "max_steps":
+        if stop_step != maximum:
+            raise RuntimeError("max_steps stop marker has the wrong step")
+    else:
+        if not (minimum <= stop_step < maximum):
+            raise RuntimeError("patience stop marker has the wrong step")
+        if streak < early_stop["patience"]:
+            raise RuntimeError("patience stop marker has an insufficient streak")
+    required = [item for item in spec if item["step"] <= stop_step]
+    if not any(item["step"] == minimum for item in required):
+        raise RuntimeError("early-stop minimum periodic save is not declared")
+    if stop_step == maximum and not any(item["step"] == maximum for item in required):
+        raise RuntimeError("max-steps periodic save is not declared")
+    return required
+
+
+
 def _periodic_trainer_plan(output: str, spec: list[dict]):
     """Parse trainer markers without trusting their claimed file identity."""
     expected = {item["step"]: item for item in spec}
@@ -682,12 +816,14 @@ def _periodic_trainer_plan(output: str, spec: list[dict]):
 
 
 
-def periodic_preservation_plan(output: str, spec: list[dict], run_tag: str):
+def periodic_preservation_plan(output: str, spec: list[dict], run_tag: str,
+                               early_stop: dict | None = None):
     """Return locally downloadable records and all chain/consistency errors.
 
     Valid records remain usable when another artifact is bad or the scheduled
     set is incomplete. Callers must finish those downloads before failing.
     """
+    spec = periodic_spec_for_output(output, spec, early_stop)
     if not spec:
         return [], []
     trainer, errors = _periodic_trainer_plan(output, spec)
@@ -778,8 +914,10 @@ def periodic_preservation_plan(output: str, spec: list[dict], run_tag: str):
 
 
 
-def periodic_volume_records(output: str, spec: list[dict], run_tag: str) -> list[dict]:
+def periodic_volume_records(output: str, spec: list[dict], run_tag: str,
+                            early_stop: dict | None = None) -> list[dict]:
     """Return records only for a complete, fully verified remote chain."""
+    spec = periodic_spec_for_output(output, spec, early_stop)
     records, errors = periodic_preservation_plan(output, spec, run_tag)
     if errors:
         raise RuntimeError("; ".join(dict.fromkeys(errors)))
@@ -834,6 +972,8 @@ def download_periodic_checkpoints(args, spec: list[dict], run_tag: str,
         output_dir = resolve_periodic_output(args.periodic_out)
     except ValueError as error:
         raise RuntimeError(str(error)) from error
+    spec = periodic_spec_for_output(
+        output, spec, getattr(args, "early_stop_spec", None))
     records, errors = periodic_preservation_plan(output, spec, run_tag)
     if not records:
         detail = "; ".join(dict.fromkeys(errors)) or "no valid periodic markers"
@@ -909,6 +1049,9 @@ def render_app_source(args, command, run_tag, save_to_volume) -> str:
     periodic_spec = getattr(args, "periodic_spec", None)
     if periodic_spec is None:
         periodic_spec = periodic_save_spec(args.train_args)
+    early_stop = getattr(args, "early_stop_spec", None)
+    if early_stop is None:
+        early_stop = early_stop_spec(args.train_args)
     return (APP_TEMPLATE
             .replace("__REPO_ROOT__", repr(REPO_ROOT))
             .replace("__COMMAND__", repr(command))
@@ -920,6 +1063,8 @@ def render_app_source(args, command, run_tag, save_to_volume) -> str:
             .replace("__VOLUME_MOUNT__", repr(VOLUME_MOUNT))
             .replace("__REMOTE_WORKDIR__", repr(REMOTE_WORKDIR))
             .replace("__PERIODIC_FILES__", repr(periodic_spec))
+            .replace("__EARLY_STOP_SPEC__", repr(early_stop))
+            .replace("__MAX_STEPS__", repr(int(args.max_steps)))
             .replace("__SEND_FILES__", repr(SEND_FILES))
             .replace("__CHECKPOINT_FILE__", repr(ship)))
 
@@ -1007,8 +1152,8 @@ def validate_args(parser, args) -> None:
     try:
         legacy_tokens = shlex.split(args.train_args)
     except ValueError as error:
-        if has_periodic_save_flags(args.train_args):
-            parser.error(f"malformed periodic --train-args: {error}")
+        if has_periodic_save_flags(args.train_args) or has_early_stop_flags(args.train_args):
+            parser.error(f"malformed periodic/early-stop --train-args: {error}")
         raise  # Preserve the pre-existing legacy no-periodic failure path.
     legacy_dtype = any(token == "--compute-dtype" or
                        token.startswith("--compute-dtype=")
@@ -1038,6 +1183,34 @@ def validate_args(parser, args) -> None:
     except ValueError as error:
         parser.error(str(error))
     args.periodic_spec = periodic_spec
+    try:
+        early_stop = early_stop_spec(args.train_args)
+    except ValueError as error:
+        parser.error(str(error))
+    args.early_stop_spec = early_stop
+    if early_stop:
+        if not training:
+            parser.error("early stopping requires a training run")
+        if not periodic_spec:
+            parser.error("early stopping requires --save-at and --save-dir")
+        maximum = args.max_steps
+        minimum = early_stop["min_step"]
+        val_every = early_stop["val_every"]
+        if maximum <= 0:
+            parser.error("early stopping requires --max-steps > 0")
+        if minimum > maximum:
+            parser.error("early-stop min-step must be <= --max-steps")
+        if minimum % val_every or maximum % val_every:
+            parser.error("early-stop min/max steps must be validation steps")
+        steps = {item["step"] for item in periodic_spec}
+        if minimum not in steps or maximum not in steps:
+            parser.error("early stopping requires periodic saves at min-step and max-steps")
+        if early_stop["patience"] > maximum // val_every:
+            parser.error("early-stop patience exceeds the validation count")
+        if not any(token == "--best-output" or token.startswith("--best-output=")
+                   for token in legacy_tokens):
+            parser.error("early stopping requires --best-output")
+        early_stop["max_steps"] = maximum
     periodic_out = getattr(args, "periodic_out", None)
     if periodic_spec:
         if not training:
