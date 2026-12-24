@@ -3,13 +3,15 @@
 --init-from warm-start wiring on a synthetic arm-1 fixture (host-only, no
 CUDA). Builds the fixture data dir (vocab.json + meta.json + train/val
 binaries) through the arm1_build helpers and the real format.py metadata
-contract, then runs the real train.cpp main (FakeModel backend) through four
+contract, then runs the real train.cpp main (FakeModel backend) through six
 scenarios:
 
   1. default (no --init-from)          -> exit 0, no load (unchanged path)
-  2. --init-from <matching identity>   -> exit 0, production decode runs
-  3. --init-from <wrong identity>      -> exit 1 (fail closed)
-  4. --init-from <missing file>        -> exit 1 (fail closed)
+  2. --init-from <matching V2 identity> -> exit 0, production decode runs
+  3. --init-from <wrong role>          -> exit 1 (fail closed)
+  4. --init-from <wrong layout>        -> exit 1 (fail closed)
+  5. --init-from <legacy V1>           -> exit 1 (fail closed)
+  6. --init-from <missing file>        -> exit 1 (fail closed)
 """
 from __future__ import annotations
 
@@ -86,16 +88,25 @@ def build_fixture(root: Path):
     (data / "meta.json").write_bytes(
         json.dumps(meta, indent=2, ensure_ascii=False).encode("utf-8") + b"\n")
 
-    num_params = tw.compute_num_params(len(arm_vocab), D_MODEL, N_LAYERS,
-                                       D_FF, K_MAX)
+    layout = tw.compute_layout(len(arm_vocab), D_MODEL, N_LAYERS, D_FF, K_MAX)
+    num_params = layout["num_params"]
+    layout_sha = tw.layout_sha256(layout)
     payload = [((i * 5) % 11) - 5 + 0.5 for i in range(num_params)]
     good = tw.encode_checkpoint_py(arm_roles["role_image_sha256"], vocab_sha,
-                                   num_params, payload)
+                                   num_params, payload, layout_sha=layout_sha)
     good_path = root / "init_good.bin"
     good_path.write_bytes(good)
-    wrong = tw.encode_checkpoint_py("ab" * 32, vocab_sha, num_params, payload)
+    wrong = tw.encode_checkpoint_py("ab" * 32, vocab_sha, num_params, payload,
+                                    layout_sha=layout_sha)
     wrong_path = root / "init_wrong.bin"
     wrong_path.write_bytes(wrong)
+    legacy = tw.encode_checkpoint_py_v1(
+        arm_roles["role_image_sha256"], vocab_sha, num_params, payload)
+    (root / "init_legacy_v1.bin").write_bytes(legacy)
+    wrong_layout = tw.encode_checkpoint_py(
+        arm_roles["role_image_sha256"], vocab_sha, num_params, payload,
+        layout_sha="cd" * 32)
+    (root / "init_wrong_layout.bin").write_bytes(wrong_layout)
     return data, good_path, wrong_path, num_params
 
 
@@ -148,6 +159,11 @@ class TestInitFromWiring(unittest.TestCase):
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertIn(f"init_from: {good}", run.stdout)
             self.assertIn("init_from_identity:", run.stdout)
+            self.assertIn("checkpoint_identity_version: 2", run.stdout)
+            self.assertIn("checkpoint_layout_payload_version: "
+                          "m5-host-parameter-layout-v1", run.stdout)
+            self.assertIn("checkpoint_layout_sha256:", run.stdout)
+            self.assertEqual(good.read_bytes()[:8], tw.MAGIC_V2)
             self.assertIn("FAKE_MODEL_LOAD identity_checked "
                           f"bytes={num_params * 4}", run.stdout)
             # load happens before any training step
@@ -158,6 +174,26 @@ class TestInitFromWiring(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             data, _good, wrong, _np = build_fixture(Path(tmp))
             run = self._run_train(data, "--init-from", str(wrong))
+            self.assertEqual(run.returncode, 1)
+            self.assertIn("init-from load error", run.stderr)
+            self.assertNotIn("FAKE_TRAIN_BATCH", run.stdout)
+
+    def test_init_from_wrong_layout_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data, _good, _wrong, _np = build_fixture(root)
+            run = self._run_train(data, "--init-from",
+                                  str(root / "init_wrong_layout.bin"))
+            self.assertEqual(run.returncode, 1)
+            self.assertIn("init-from load error", run.stderr)
+            self.assertNotIn("FAKE_TRAIN_BATCH", run.stdout)
+
+    def test_init_from_legacy_v1_fails_closed(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            data, _good, _wrong, _np = build_fixture(root)
+            run = self._run_train(data, "--init-from",
+                                  str(root / "init_legacy_v1.bin"))
             self.assertEqual(run.returncode, 1)
             self.assertIn("init-from load error", run.stderr)
             self.assertNotIn("FAKE_TRAIN_BATCH", run.stdout)

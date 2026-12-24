@@ -1837,6 +1837,7 @@ public:
     // off_ssm_D_ are -1 sentinels on full-attention layers)
     int off_ssm_wdown_ = 0, off_ssm_Ud_ = 0, off_ssm_Ub_ = 0, off_ssm_Uc_ = 0;
     std::vector<int> off_ssm_A_, off_ssm_D_;
+    std::string layout_sha256_;
 
     // Capacity (buffers are sized for max_B_ x max_T_; grown on demand)
     int max_B_ = 0, max_T_ = 0, max_bt_ = 0;
@@ -2072,6 +2073,7 @@ public:
         off_ssm_Ub_ = lay.off_ssm_Ub; off_ssm_Uc_ = lay.off_ssm_Uc;
         off_ssm_A_ = lay.off_ssm_A; off_ssm_D_ = lay.off_ssm_D;
         num_params = lay.num_params;
+        layout_sha256_ = param_init::layout_sha256(lay);
 
         // Host-side initialization, fixed RNG draw order (deterministic).
         std::vector<float> host_params;
@@ -3032,6 +3034,16 @@ public:
         CUDA_CHECK(cudaDeviceSynchronize());
     }
 
+    option_roles_detail::CheckpointContext checkpoint_context_for_io() const {
+        const auto layout = param_init::compute_layout(config);
+        const std::string current_layout_sha = param_init::layout_sha256(layout);
+        if (layout.num_params != num_params || current_layout_sha != layout_sha256_)
+            throw std::runtime_error(
+                "checkpoint layout differs from initialized model layout");
+        return param_init::checkpoint_context_from_layout(
+            config, layout, config.vocab_size == 162);
+    }
+
     void save(const std::string& path) const override {
         std::vector<float> host_params(num_params);
         const size_t payload_bytes = option_roles_detail::checked_array_bytes(
@@ -3039,16 +3051,14 @@ public:
         CUDA_CHECK(cudaMemcpy(host_params.data(), d_params_, payload_bytes,
                               cudaMemcpyDeviceToHost));
         const auto bytes = option_roles_detail::encode_checkpoint(
-            checkpoint_context_from_config(config, num_params),
-            host_params.data(), payload_bytes);
+            checkpoint_context_for_io(), host_params.data(), payload_bytes);
         write_bytes(path, bytes.data(), bytes.size());
     }
 
     void load(const std::string& path) override {
         auto data = read_bytes(path);
         const auto payload = option_roles_detail::decode_checkpoint(
-            data, checkpoint_context_from_config(config, num_params,
-                                                 config.vocab_size == 162));
+            data, checkpoint_context_for_io());
         CUDA_CHECK(cudaMemcpy(d_params_, payload.data, payload.size,
                               cudaMemcpyHostToDevice));
     }

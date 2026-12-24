@@ -10,6 +10,14 @@ Implements the Arm 1 section of `logs/lead-oov-structural-build-brief.md` on
 top of the pre-registered CPU probe (`ARM1-PROBE-PLAN.md`,
 `arm1_numeric_spans.py`, record `logs/od-repr-arm1-probe-7636149.json`).
 
+## IC-19 compatibility hold (2026-12-24)
+
+The pins and results below are historical V1 evidence. Current production
+checkpoint I/O requires V2 layout-bound identity. The pinned `bfd3fc6a.bin`
+source is V1 and is rejected. Do not run this probe or fetch its checkpoint.
+A V1 migration needs separate review. Synthetic V2 warm-start and init-from
+tests pass. The two historical real migration tests are explicitly skipped.
+
 ## What was built
 
 | Piece | File | Notes |

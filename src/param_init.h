@@ -7,7 +7,7 @@
 //
 // Layout (offsets in floats, computed with checked arithmetic):
 //   tok_emb [V, d]
-//   per layer l: ln1 [d], q/k/v/out [d, d] each, ln2 [d],
+//   per layer l: ln1 [d], q/out [d, d], k/v [d, d_kv], ln2 [d],
 //                gate/up [d, ff], down [ff, d]
 //   ln_final [d]
 //   head [d, k_max]
@@ -65,8 +65,10 @@ struct Layout {
 }
 
 inline Layout compute_layout(const ModelConfig& cfg) {
+    validate_gqa_config(cfg);
     const int d = cfg.d_model, ff = cfg.d_ff, V = cfg.vocab_size;
     const int L = cfg.n_layers, k_max = cfg.k_max;
+    const int d_kv = cfg.d_kv();
     auto checked_int_mul = [](int a, int b) {
         const int64_t n = (int64_t)a * (int64_t)b;
         if (n < 0 || n > std::numeric_limits<int>::max())
@@ -88,8 +90,8 @@ inline Layout compute_layout(const ModelConfig& cfg) {
         lay.off_ln1[l] = off; add_off(d);
         if (layer_window(l) == -1) {
             lay.off_q[l] = off; add_off(checked_int_mul(d, d));
-            lay.off_k[l] = off; add_off(checked_int_mul(d, d));
-            lay.off_v[l] = off; add_off(checked_int_mul(d, d));
+            lay.off_k[l] = off; add_off(checked_int_mul(d, d_kv));
+            lay.off_v[l] = off; add_off(checked_int_mul(d, d_kv));
         } else {
             // Gem 4: scan layers drop the q/k/v projections (the SSM consumes
             // ln1 directly). -1 sentinel; step()/forward()/backward() guard.
@@ -123,12 +125,71 @@ inline Layout compute_layout(const ModelConfig& cfg) {
     return lay;
 }
 
+// Canonical versioned serialization of every parameter offset. This is the
+// layout identity used by checkpoint format v2; runtime-only flags are
+// deliberately absent because they do not change parameter storage.
+inline void append_layout_offset(std::string& out, const char* name, int value) {
+    out += name;
+    out += "=";
+    out += std::to_string(value);
+    out += "\n";
+}
+
+inline void append_layout_offsets(std::string& out, const char* name,
+                                  const std::vector<int>& values) {
+    out += name;
+    out += "=";
+    for (size_t i = 0; i < values.size(); i++) {
+        if (i) out += ",";
+        out += std::to_string(values[i]);
+    }
+    out += "\n";
+}
+
+inline std::string layout_identity_payload(const Layout& layout) {
+    std::string out = "m5-host-parameter-layout-v1\n";
+    append_layout_offset(out, "off_tok_emb", layout.off_tok_emb);
+    append_layout_offsets(out, "off_ln1", layout.off_ln1);
+    append_layout_offsets(out, "off_q", layout.off_q);
+    append_layout_offsets(out, "off_k", layout.off_k);
+    append_layout_offsets(out, "off_v", layout.off_v);
+    append_layout_offsets(out, "off_out", layout.off_out);
+    append_layout_offsets(out, "off_ln2", layout.off_ln2);
+    append_layout_offsets(out, "off_gate", layout.off_gate);
+    append_layout_offsets(out, "off_up", layout.off_up);
+    append_layout_offsets(out, "off_down", layout.off_down);
+    append_layout_offset(out, "off_ln_final", layout.off_ln_final);
+    append_layout_offset(out, "off_head", layout.off_head);
+    append_layout_offset(out, "off_mu", layout.off_mu);
+    append_layout_offset(out, "off_tau", layout.off_tau);
+    append_layout_offset(out, "off_ssm_wdown", layout.off_ssm_wdown);
+    append_layout_offset(out, "off_ssm_Ud", layout.off_ssm_Ud);
+    append_layout_offset(out, "off_ssm_Ub", layout.off_ssm_Ub);
+    append_layout_offset(out, "off_ssm_Uc", layout.off_ssm_Uc);
+    append_layout_offsets(out, "off_ssm_A", layout.off_ssm_A);
+    append_layout_offsets(out, "off_ssm_D", layout.off_ssm_D);
+    append_layout_offset(out, "num_params", layout.num_params);
+    return out;
+}
+
+inline std::string layout_sha256(const Layout& layout) {
+    return option_roles_detail::sha256_hex(layout_identity_payload(layout));
+}
+
+inline option_roles_detail::CheckpointContext checkpoint_context_from_layout(
+    const ModelConfig& cfg, const Layout& layout, bool allow_pinned_v162_raw = false) {
+    return checkpoint_context_from_layout_sha(
+        cfg, layout.num_params, param_init::layout_sha256(layout),
+        allow_pinned_v162_raw);
+}
+
 // Host-side initialization, fixed RNG draw order (deterministic). Fills
 // host_params with exactly num_params floats.
 inline void fill_host_params(const ModelConfig& cfg, const Layout& lay,
                              uint64_t seed, std::vector<float>& host_params) {
     const int d = cfg.d_model, ff = cfg.d_ff, V = cfg.vocab_size;
     const int L = cfg.n_layers, k_max = cfg.k_max;
+    const int d_kv = cfg.d_kv();
     host_params.assign((size_t)lay.num_params, 0.0f);
     Rng rng(seed);
     const float emb_std = 0.02f;
@@ -138,11 +199,21 @@ inline void fill_host_params(const ModelConfig& cfg, const Layout& lay,
     for (int l = 0; l < L; l++) {
         for (int i = 0; i < d; i++) host_params[lay.off_ln1[l] + i] = 1.0f;
         if (layer_window(l) == -1) {
+            // Consume the incumbent Q/K/V/O draw sequence in full. GQA keeps
+            // the required K/V columns, so default MHA is byte-identical and
+            // later parameter draws keep their incumbent values at KV2 too.
             for (int i = 0; i < d * d; i++) {
-                host_params[lay.off_q[l] + i] = rng.next_normal() * proj_std;
-                host_params[lay.off_k[l] + i] = rng.next_normal() * proj_std;
-                host_params[lay.off_v[l] + i] = rng.next_normal() * proj_std;
-                host_params[lay.off_out[l] + i] = rng.next_normal() * proj_std;
+                const float q = rng.next_normal();
+                const float k = rng.next_normal();
+                const float v = rng.next_normal();
+                const float out = rng.next_normal();
+                host_params[lay.off_q[l] + i] = q * proj_std;
+                const int row = i / d, col = i % d;
+                if (col < d_kv) {
+                    host_params[lay.off_k[l] + row * d_kv + col] = k * proj_std;
+                    host_params[lay.off_v[l] + row * d_kv + col] = v * proj_std;
+                }
+                host_params[lay.off_out[l] + i] = out * proj_std;
             }
         } else {
             // Gem 4: scan layers have no q/k/v params. Consume-and-discard

@@ -517,7 +517,10 @@ class TestSeqLenCpp(unittest.TestCase):
         eval_driver.write_text(r'''#include "src/infer.cpp"
 class FakeModel final : public Model {
 public:
-    void init(const ModelConfig& cfg, uint64_t) override { config = cfg; num_params = 0; }
+    void init(const ModelConfig& cfg, uint64_t) override {
+        config = cfg;
+        num_params = param_init::compute_layout(cfg).num_params;
+    }
     BatchResult train_batch(const uint16_t*, const int32_t*, const int32_t*,
                             const float*, int, int) override { return {}; }
     void eval_probs(const uint16_t*, const int32_t*, const int32_t* ks,
@@ -529,6 +532,7 @@ public:
     void zero_grad() override {}
     void step(float) override {}
     void save(const std::string&) const override {}
+    // Checkpoint codec tests are separate; this driver isolates split semantics.
     void load(const std::string&) override {}
     std::string device_name() const override { return "cpu-stub"; }
     float peak_memory_mb() const override { return 0.0f; }

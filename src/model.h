@@ -136,10 +136,34 @@ inline bool role_row_fallback_split_allowed(const std::string& split) {
            split == "odarm2_rg_a" || split == "odarm2_rg_b";
 }
 
+inline int resolved_n_kv_heads(int n_heads, int n_kv_heads) {
+    if (n_heads < 1) throw std::invalid_argument("n_heads must be >= 1");
+    const int resolved = n_kv_heads == 0 ? n_heads : n_kv_heads;
+    if (resolved < 1 || n_heads % resolved != 0) {
+        throw std::invalid_argument("n_kv_heads must be 0 or a positive divisor of n_heads");
+    }
+    return resolved;
+}
+
 struct ModelConfig {
     int vocab_size = 256;
     int d_model = 128;
     int n_heads = 4;
+    // Runtime GQA configuration. Zero resolves to n_heads after parsing and
+    // preserves the incumbent MHA layout. Non-default values change K/V
+    // layout and num_params. native_tc_attn is runtime-only and is deliberately
+    // absent from checkpoint identity, just like compute_dtype.
+    int n_kv_heads = 0;
+    int native_tc_attn = 0;
+    // Runtime-only split-K factor for the BF16 BACKWARD_B GEMM (0 = off,
+    // bit-identical incumbent kernel). NOT checkpoint-bound, like
+    // native_tc_attn/compute_dtype. Values 1..64 slice the m-reduction into
+    // that many contiguous 16-chunk ranges; each slice writes a partial tile
+    // and a deterministic fixed-order reduce accumulates slices ascending
+    // into dB (mirrors ssm_ad_reduce_kernel). Rounding points and per-element
+    // load semantics are identical to the incumbent kernel; only the
+    // cross-chunk accumulation association changes.
+    int native_bwd_splitk = 0;
     int n_layers = 4;
     int d_ff = 512;
     int max_seq_len = 256;
@@ -155,7 +179,7 @@ struct ModelConfig {
     int a1_pool = 0;        // O-arm runtime readout mode: 1 = A1 post-SEP option-line
                             // pooling (position-indexed, all span tokens); 0 = incumbent
                             // canonical pre-SEP header scan. Runtime flag only: NOT
-                            // checkpoint-bound (checkpoint identity binds role+vocab+
+                            // checkpoint-bound (V2 identity binds role+vocab+layout+
                             // num_params). Train and eval must use the same value;
                             // arm manifests record it. Default 0 is bit-identical.
     OptionRoles option_roles;  // validated MetaInfo role image; required at init
@@ -188,12 +212,39 @@ struct ModelConfig {
     int init_batch = 32;
 
     int d_head() const { return d_model / n_heads; }
+    int kv_heads() const { return resolved_n_kv_heads(n_heads, n_kv_heads); }
+    int d_kv() const { return kv_heads() * d_head(); }
 
     // Parameter count comes from param_init::compute_layout in model init:
     // token embedding + encoder layers + final RMSNorm + readout head + shared
     // mu/tau maps + appended Gem4 SSM parameters. The old config-side formula
     // was removed (IC-9); checkpoint loads also require this exact count.
 };
+
+inline void validate_gqa_config(const ModelConfig& cfg) {
+    const int kv_heads = cfg.kv_heads();
+    if (cfg.native_tc_attn != 0 && cfg.native_tc_attn != 1) {
+        throw std::invalid_argument("native_tc_attn must be 0 or 1");
+    }
+    if (kv_heads != cfg.n_heads || cfg.native_tc_attn != 0) {
+        if (cfg.d_model != 128 || cfg.n_heads != 4 || kv_heads != 2 ||
+            cfg.n_layers != 4 || cfg.d_ff != 512) {
+            throw std::invalid_argument("GQA and native attention are restricted to D128/Q4/KV2/L4/F512");
+        }
+    }
+    if (cfg.native_tc_attn != 0 && cfg.compute_dtype != ComputeDtype::BF16) {
+        throw std::invalid_argument("native_tc_attn requires compute_dtype bf16");
+    }
+    if (cfg.native_tc_attn != 0 && cfg.d_head() % 16 != 0) {
+        throw std::invalid_argument("native_tc_attn requires a head dimension divisible by 16");
+    }
+    if (cfg.native_bwd_splitk < 0 || cfg.native_bwd_splitk > 64) {
+        throw std::invalid_argument("native_bwd_splitk must be in [0, 64]");
+    }
+    if (cfg.native_bwd_splitk != 0 && cfg.compute_dtype != ComputeDtype::BF16) {
+        throw std::invalid_argument("native_bwd_splitk requires compute_dtype bf16");
+    }
+}
 
 inline ModelConfig model_config_from_meta(const MetaInfo& meta) {
     ModelConfig cfg;
@@ -208,6 +259,8 @@ inline ModelConfig model_config_from_meta(const MetaInfo& meta) {
     return cfg;
 }
 
+// Legacy V1 role/vocab context for reference and regression tools.
+// Production checkpoint I/O uses the layout-bound V2 helper below.
 inline option_roles_detail::CheckpointContext checkpoint_context_from_config(
     const ModelConfig& cfg, uint64_t num_params, bool allow_pinned_v162_raw = false) {
     option_roles_detail::CheckpointContext ctx;
@@ -219,6 +272,16 @@ inline option_roles_detail::CheckpointContext checkpoint_context_from_config(
     return ctx;
 }
 
+inline option_roles_detail::CheckpointContext checkpoint_context_from_layout_sha(
+    const ModelConfig& cfg, uint64_t num_params, const std::string& layout_sha256,
+    bool allow_pinned_v162_raw = false) {
+    auto ctx = checkpoint_context_from_config(cfg, num_params, allow_pinned_v162_raw);
+    ctx.identity_version = 2;
+    ctx.layout_sha256 = layout_sha256;
+    return ctx;
+}
+
+// Legacy V1 metadata context retained for pinned regression fixtures.
 inline option_roles_detail::CheckpointContext checkpoint_context_from_meta(
     const MetaInfo& meta, uint64_t num_params, bool allow_pinned_v162_raw = false) {
     option_roles_detail::CheckpointContext ctx;
@@ -237,6 +300,82 @@ struct BatchResult {
     float brier = 0.0f;     // mean sum_k (p_k - t_k)^2 over examples in this batch
     int num_examples = 0;   // examples in this batch
 };
+
+inline constexpr int kBackboneRoleText = 0;
+inline constexpr int kBackboneRolePadding = -1;
+
+#if defined(__CUDACC__)
+__host__ __device__
+#endif
+inline float backbone_masked_value(float value, int32_t len, int32_t t) {
+    return t < len ? value : 0.0f;
+}
+
+// Additive hidden-state backbone input. x is row-major [B,T,d_model] and
+// role_ids is row-major [B,T]. These stem roles are separate from OptionRoles.
+struct BackboneView {
+    const float* x = nullptr;
+    const int32_t* role_ids = nullptr;
+    const int32_t* lens = nullptr;
+    int batch = 0;
+    int seq_len = 0;
+    int d_model = 0;
+};
+
+inline size_t backbone_checked_product(size_t a, size_t b) {
+    if (a != 0 && b > std::numeric_limits<size_t>::max() / a) {
+        throw std::invalid_argument("BackboneView dimensions overflow size_t");
+    }
+    return a * b;
+}
+
+inline std::vector<int32_t> backbone_role_ids_from_lens(
+        const int32_t* lens, int batch, int seq_len) {
+    if (batch < 1 || seq_len < 1 || lens == nullptr) {
+        throw std::invalid_argument("invalid backbone batch, sequence, or lens");
+    }
+    const size_t positions = backbone_checked_product(
+        static_cast<size_t>(batch), static_cast<size_t>(seq_len));
+    for (int b = 0; b < batch; b++) {
+        if (lens[b] < 1 || lens[b] > seq_len) {
+            throw std::invalid_argument("backbone lens outside [1, seq_len]");
+        }
+    }
+    std::vector<int32_t> roles(positions);
+    for (int b = 0; b < batch; b++) {
+        for (int t = 0; t < seq_len; t++) {
+            roles[static_cast<size_t>(b) * seq_len + t] =
+                t < lens[b] ? kBackboneRoleText : kBackboneRolePadding;
+        }
+    }
+    return roles;
+}
+
+inline void validate_backbone_view(const BackboneView& view,
+                                   int expected_d_model = 0) {
+    if (view.batch < 1 || view.seq_len < 1 || view.d_model < 1 ||
+        view.x == nullptr || view.role_ids == nullptr || view.lens == nullptr) {
+        throw std::invalid_argument("incomplete BackboneView");
+    }
+    if (expected_d_model > 0 && view.d_model != expected_d_model) {
+        throw std::invalid_argument("BackboneView d_model does not match the model");
+    }
+    const std::vector<int32_t> expected =
+        backbone_role_ids_from_lens(view.lens, view.batch, view.seq_len);
+    const size_t positions = expected.size();
+    for (size_t i = 0; i < positions; i++) {
+        if (view.role_ids[i] != expected[i]) {
+            throw std::invalid_argument("role_ids must be text 0 on valid positions and padding -1 beyond lens");
+        }
+    }
+    const size_t values = backbone_checked_product(
+        positions, static_cast<size_t>(view.d_model));
+    for (size_t i = 0; i < values; i++) {
+        if (!std::isfinite(view.x[i])) {
+            throw std::invalid_argument("BackboneView x must contain only finite values");
+        }
+    }
+}
 
 class Model {
 public:
@@ -267,6 +406,39 @@ public:
     virtual void eval_probs(const uint16_t* tokens, const int32_t* lens,
                             const int32_t* ks, int batch, int seq_len,
                             float* out_probs) = 0;
+
+    // Additive encoder-only interfaces. Output is row-major [B,T,d_model]
+    // before final RMSNorm and readout. Defaults keep existing Model mocks
+    // source-compatible; CudaModel overrides these methods. The token method
+    // embeds tokens and constructs text/padding roles before entering the same
+    // backbone path as direct hidden-state input.
+    virtual void backbone_forward(const BackboneView& input, float* out) {
+        (void)input; (void)out;
+        throw std::logic_error("backbone_forward requires a backbone-capable model");
+    }
+    virtual void backbone_tokens(const uint16_t* tokens, const int32_t* lens,
+                                 int batch, int seq_len, float* out) {
+        (void)tokens; (void)lens; (void)batch; (void)seq_len; (void)out;
+        throw std::logic_error("backbone_tokens requires a backbone-capable model");
+    }
+
+    // Full-readout direct-hidden interfaces. readout_tokens and ks are used
+    // only by OptionRoles/readout; direct x bypasses token embedding. The
+    // training method returns dL/dx in input_grad [B,T,d_model] and does not
+    // produce token-embedding gradients. OptionRoles remains separate from
+    // BackboneView role_ids. Defaults preserve existing Model mocks.
+    virtual BatchResult backbone_train_batch(
+            const BackboneView& input, const uint16_t* readout_tokens,
+            const int32_t* ks, const float* targets, float* input_grad) {
+        (void)input; (void)readout_tokens; (void)ks; (void)targets; (void)input_grad;
+        throw std::logic_error("backbone_train_batch requires a backbone-capable model");
+    }
+    virtual void backbone_eval_probs(
+            const BackboneView& input, const uint16_t* readout_tokens,
+            const int32_t* ks, float* out_probs) {
+        (void)input; (void)readout_tokens; (void)ks; (void)out_probs;
+        throw std::logic_error("backbone_eval_probs requires a backbone-capable model");
+    }
 
     virtual void zero_grad() = 0;
     virtual void step(float lr) = 0;  // AdamW lr; Muon uses runtime config.muon_lr

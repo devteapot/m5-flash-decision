@@ -399,3 +399,45 @@ No other discrepancy in the reviewer targeted check. No ruling change.
   and 622 CPU checks (with the runner's disclosed non-ASan fallback). A separate
   GPU probe is required for device-allocation evidence; no device-growth, GPU,
   or promotion claim is made by these host results.
+
+## IC-19: versioned layout-bound checkpoint identity (2026-12-24)
+
+- Checkpoint headers remain 92 bytes. They contain an 8-byte magic, a 4-byte
+  identity size, a 64-byte identity, an 8-byte parameter count, and an 8-byte
+  payload size. Total checkpoint bytes are unchanged.
+- V1 keeps `M5CKPT1` and the legacy role and vocab identity. V2 uses `M5CKPT2`.
+  Its identity is
+  `SHA256("m5-checkpoint-identity-v2\n" + role + "\n" + vocab + "\n" +
+  layout_sha)`.
+- The canonical layout payload version is `m5-host-parameter-layout-v1`. It
+  serializes every parameter offset and the parameter count. Runtime-only
+  compute dtype, initialization batch, maximum sequence, pooling, and split-K
+  flags do not alter layout identity.
+- Production `model.cu` save and load use V2. They recompute the current layout
+  and reject any divergence from the initialized layout SHA. Train and infer
+  print the version, layout-payload version, layout SHA, and checkpoint identity
+  before any load or save.
+- `src/warm_start.h` requires V2 contexts. It verifies both derived layout SHAs
+  before decode. The arm-1 warm-start tool uses the same contract and prints
+  both layout SHAs. Native reference models and legacy fixtures remain V1.
+- A context accepts only its own header-magic version. V2 rejects V1 and the
+  legacy raw and role-only identities. V1 rejects V2. Pinned V162 exceptions
+  remain available only in a V1 context.
+- There is no silent migration, guard-only acceptance, or cross-version fallback.
+  Existing V1 production checkpoints require the old runtime or a separately
+  reviewed migration. The historical real warm-start tests are explicitly
+  skipped while that migration is unapproved.
+- Local host evidence:
+  - `tools/test_checkpoint_layout_identity.py` passes 68 C++ checks and four
+    driver tests. The C++ checks run with ASan+UBSan. An untouched `d80bfd7`
+    decoder rejects a current V2 checkpoint.
+  - Warm-start passes 12 tests with two historical V1 migration tests skipped.
+    Train init-from passes six tests. The adapter C++ class passes 12 tests.
+    The real train-launch suite passes 29 tests.
+  - Capacity layout passes 87 checks. K16 layout passes 15 checks. Checkpoint
+    permissions pass three tests. Gem4 passes seven tests and 622 CPU checks.
+  - The full native run passes 12 of 17 tests. The active-path run passes 43 of
+    44 tests. Clean `d80bfd7` replays produce the identical failure sets. Every
+    remaining failure comes from a missing `data` fixture. No held data was
+    substituted.
+- These are host results. They are not GPU, quality, merge, or promotion claims.

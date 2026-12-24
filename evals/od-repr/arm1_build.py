@@ -72,6 +72,7 @@ BASE_NUM_PARAMS = 3017856            # 920704 + 128 * 16384 (pinned probe shape)
 ARM1_NUM_PARAMS = 3019008            # 920704 + 128 * 16393
 BASE_CHECKPOINT_SHA256 = "3bcea5cf23a5ebd23ab4d527be64649c39e90a4366aa2f37d6461dff0f36c329"
 BASE_CHECKPOINT_PATH = Path("/home/carlid/dev/m5-rig/checkpoints/bfd3fc6a.bin")
+# Historical V1 pins. IC-19 rejects this source pending a reviewed migration.
 BASE_CHECKPOINT_IDENTITY = "50008313ed6640bd7ccd3d195cd81014d2a9f38b24856f2071bb16100303f874"
 ARM1_CHECKPOINT_IDENTITY = "021634170556e178df0ccd4f915e5a28d49fde261f6469bf08986c1b86a171f5"
 APPEND_SEED = 42                     # dedicated appended-row init stream

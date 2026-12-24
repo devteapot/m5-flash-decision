@@ -15,6 +15,7 @@
 
 #include "common.h"
 #include "model.h"
+#include "param_init.h"
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -48,6 +49,8 @@ struct InferArgs {
     bool role_row_fallback = false;
     int d_model = 128;      // canonical architecture defaults
     int n_heads = 4;
+    int n_kv_heads = 0;     // resolved to n_heads after parsing
+    int native_tc_attn = 0;
     int n_layers = 4;
     int d_ff = 512;
     ComputeDtype compute_dtype = ComputeDtype::FP32;
@@ -64,6 +67,14 @@ void parse_args(int argc, char** argv, InferArgs& args) {
             if (i + 1 >= argc) throw std::runtime_error("missing value for " + a);
             return argv[++i];
         };
+        auto next_int_exact = [&]() -> int {
+            const std::string value = next();
+            size_t pos = 0;
+            const int parsed = std::stoi(value, &pos);
+            if (pos != value.size())
+                throw std::runtime_error("invalid integer for " + a + ": " + value);
+            return parsed;
+        };
         if (a == "--data") args.data_dir = next();
         else if (a == "--checkpoint") args.checkpoint = next();
         else if (a == "--split") args.split = next();
@@ -74,6 +85,8 @@ void parse_args(int argc, char** argv, InferArgs& args) {
         else if (a == kRoleRowFallbackFlag) args.role_row_fallback = true;
         else if (a == "--d-model") args.d_model = std::stoi(next());
         else if (a == "--n-heads") args.n_heads = std::stoi(next());
+        else if (a == "--n-kv-heads") args.n_kv_heads = next_int_exact();
+        else if (a == "--native-tc-attn") args.native_tc_attn = next_int_exact();
         else if (a == "--n-layers") args.n_layers = std::stoi(next());
         else if (a == "--d-ff") args.d_ff = std::stoi(next());
         else if (a == "--compute-dtype") args.compute_dtype = parse_compute_dtype(next());
@@ -84,7 +97,8 @@ void parse_args(int argc, char** argv, InferArgs& args) {
                 "usage: infer [--data DIR] [--checkpoint PATH] [--split NAME]\n"
                 "             [--num-examples N] [--seq-len T] [--strict-seq-len] [--eval-only] [--seed S]\n"
                 "             [--role-row-fallback] [--a1-pool]\n"
-                "             [--d-model D] [--n-heads H] [--n-layers L] [--d-ff F]\n"
+                "             [--d-model D] [--n-heads H] [--n-kv-heads KV]\n"
+                "             [--native-tc-attn 0|1] [--n-layers L] [--d-ff F]\n"
                 "             [--compute-dtype fp32|bf16]\n"
                 "defaults: --data data --checkpoint checkpoint.bin --split val\n"
                 "          --num-examples 16 (0 = whole split) --seq-len 0 (meta)\n"
@@ -108,6 +122,18 @@ void parse_args(int argc, char** argv, InferArgs& args) {
     if (args.seq_len < 0) throw std::runtime_error("--seq-len must be >= 0");
     if (args.d_model < 1 || args.n_heads < 1 || args.n_layers < 1 || args.d_ff < 1)
         throw std::runtime_error("architecture dims must be >= 1");
+    if (args.d_model % args.n_heads != 0)
+        throw std::runtime_error("--d-model must be divisible by --n-heads");
+    args.n_kv_heads = resolved_n_kv_heads(args.n_heads, args.n_kv_heads);
+    ModelConfig native_cfg;
+    native_cfg.d_model = args.d_model;
+    native_cfg.n_heads = args.n_heads;
+    native_cfg.n_kv_heads = args.n_kv_heads;
+    native_cfg.native_tc_attn = args.native_tc_attn;
+    native_cfg.n_layers = args.n_layers;
+    native_cfg.d_ff = args.d_ff;
+    native_cfg.compute_dtype = args.compute_dtype;
+    validate_gqa_config(native_cfg);
 }
 
 // Fill the batch-1 slot from example idx (same padding convention as train.cpp).
@@ -227,6 +253,8 @@ int main(int argc, char** argv) {
     ModelConfig cfg = model_config_from_meta(meta);
     cfg.d_model = args.d_model;
     cfg.n_heads = args.n_heads;
+    cfg.n_kv_heads = args.n_kv_heads;
+    cfg.native_tc_attn = args.native_tc_attn;
     cfg.n_layers = args.n_layers;
     cfg.d_ff = args.d_ff;
     cfg.brier_aux = 0.0f;
@@ -243,18 +271,34 @@ int main(int argc, char** argv) {
     std::printf("role_image_sha256: %s\n", cfg.option_roles.role_image_sha256.c_str());
     std::printf("vocab_sha256: %s\n", cfg.vocab_sha256.c_str());
     std::printf("compute_dtype: %s\n", compute_dtype_name(cfg.compute_dtype));
+    std::printf("native_attention: n_kv_heads=%d native_tc_attn=%d\n",
+                cfg.n_kv_heads, cfg.native_tc_attn);
     std::printf("model: d_model=%d n_heads=%d n_layers=%d d_ff=%d k_max=%d "
                 "params=%d device=%s a1_pool=%d\n",
                 cfg.d_model, cfg.n_heads, cfg.n_layers, cfg.d_ff, cfg.k_max,
                 model->num_params, model->device_name().c_str(), cfg.a1_pool);
     std::printf("init_batch: %d\n", cfg.init_batch);
+
+    // Eval preflight: reject version/layout/identity mismatch before loading.
+    const param_init::Layout ckpt_layout = param_init::compute_layout(cfg);
+    if (ckpt_layout.num_params != model->num_params) {
+        std::fprintf(stderr, "eval layout preflight parameter count mismatch\n");
+        delete model;
+        return 1;
+    }
+    const auto ckpt_context = param_init::checkpoint_context_from_layout(cfg, ckpt_layout);
+    std::printf("checkpoint_identity_version: %d\n", ckpt_context.identity_version);
+    std::printf("checkpoint_layout_payload_version: m5-host-parameter-layout-v1\n");
+    std::printf("checkpoint_layout_sha256: %s\n", ckpt_context.layout_sha256.c_str());
+    std::printf("checkpoint_identity_sha256: %s\n",
+                option_roles_detail::checkpoint_identity_sha256(ckpt_context).c_str());
     try {
         model->load(args.checkpoint);
         std::printf("loaded checkpoint: %s\n", args.checkpoint.c_str());
     } catch (const std::exception& e) {
         std::fprintf(stderr, "checkpoint load error: %s\n", e.what());
-        std::fprintf(stderr, "hint: architecture flags must match the checkpoint "
-                     "(canonical: --d-model 128 --n-heads 4 --n-layers 4 --d-ff 512)\n");
+        std::fprintf(stderr, "hint: checkpoint version, architecture, and layout identity "
+                     "must match; compare checkpoint_layout_sha256 above\n");
         delete model;
         return 1;
     }

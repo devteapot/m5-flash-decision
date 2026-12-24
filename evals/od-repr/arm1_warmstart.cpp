@@ -1,7 +1,8 @@
 // arm1_warmstart.cpp — host-only CLI for the pod-oov arm-1 warm-start
 // expansion (no CUDA, no GPU). Built and driven by
-// evals/od-repr/test_arm1_warmstart.py under ASan/UBSan; the same binary
-// produces the real data/init_checkpoint.bin for the held-for-GO probe run.
+// evals/od-repr/test_arm1_warmstart.py under ASan/UBSan with synthetic V2
+// fixtures. The historical pinned V1 source remains rejected pending a
+// separately reviewed migration.
 //
 // Every input is SHA-pinned and verified fail-closed before use:
 //   --expect-source-checkpoint-sha256  pinned source checkpoint bytes
@@ -12,12 +13,13 @@
 //   --expect-out-sha256                optional pin on the expansion output
 //
 // The expansion itself lives in src/warm_start.h (production code path):
-// source decodes under the pinned base context, append-only prefix identity
+// source decodes under the pinned V2 base context, append-only prefix identity
 // is verified on the actual token maps, the layout shift is verified block by
 // block, embedding prefix + all non-embedding parameters are copied verbatim,
 // appended rows come from the dedicated deterministic stream, and the result
-// is re-encoded under the arm-1 identity. Self-check: the output must decode
-// under the target context and MUST NOT decode under the source context.
+// is re-encoded under the V2 arm-1 role+vocab+layout identity. Self-check: the
+// output must decode under the target context and MUST NOT decode under the
+// source context.
 //
 // Usage:
 //   arm1_warmstart --source-checkpoint checkpoints/bfd3fc6a.bin
@@ -134,13 +136,12 @@ VocabFile load_vocab_file(const std::string& path, const std::string& expect_sha
     return vf;
 }
 
-CheckpointContext make_ctx(const VocabFile& vf, uint64_t num_params) {
-    CheckpointContext ctx;
-    ctx.vocab_size = (int)vf.vocab.size();
-    ctx.num_params = num_params;
-    ctx.role_image_sha256 = vf.roles.role_image_sha256;
-    ctx.vocab_sha256 = vf.sha256;
-    return ctx;
+CheckpointContext make_ctx(const VocabFile& vf, const warm_start::Arch& arch,
+                           const param_init::Layout& layout) {
+    ModelConfig cfg = warm_start::config_for(arch, (int)vf.vocab.size());
+    cfg.option_roles.role_image_sha256 = vf.roles.role_image_sha256;
+    cfg.vocab_sha256 = vf.sha256;
+    return param_init::checkpoint_context_from_layout(cfg, layout);
 }
 
 }  // namespace
@@ -166,8 +167,8 @@ int main(int argc, char** argv) {
             warm_start::config_for(args.arch, (int)src.vocab.size()));
         const param_init::Layout lay_tgt = param_init::compute_layout(
             warm_start::config_for(args.arch, (int)tgt.vocab.size()));
-        const CheckpointContext src_ctx = make_ctx(src, (uint64_t)lay_src.num_params);
-        const CheckpointContext tgt_ctx = make_ctx(tgt, (uint64_t)lay_tgt.num_params);
+        const CheckpointContext src_ctx = make_ctx(src, args.arch, lay_src);
+        const CheckpointContext tgt_ctx = make_ctx(tgt, args.arch, lay_tgt);
 
         const std::vector<uint8_t> source_bytes = read_bytes(args.source_checkpoint);
         const std::string source_sha =
@@ -203,6 +204,10 @@ int main(int argc, char** argv) {
                     result.source_identity.c_str());
         std::printf("WARMSTART_TARGET_IDENTITY=%s\n",
                     result.target_identity.c_str());
+        std::printf("WARMSTART_SOURCE_LAYOUT_SHA256=%s\n",
+                    src_ctx.layout_sha256.c_str());
+        std::printf("WARMSTART_TARGET_LAYOUT_SHA256=%s\n",
+                    tgt_ctx.layout_sha256.c_str());
         std::printf("WARMSTART_NUM_PARAMS_SRC=%llu\n",
                     (unsigned long long)result.num_params_src);
         std::printf("WARMSTART_NUM_PARAMS_TGT=%llu\n",

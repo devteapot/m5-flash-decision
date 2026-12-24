@@ -28,6 +28,7 @@
 
 #include "common.h"
 #include "model.h"
+#include "param_init.h"
 #include <cstdio>
 #include <cstring>
 #include <filesystem>
@@ -96,9 +97,9 @@ struct TrainArgs {
     // pod-oov arm 1: opt-in warm start. Empty = random init (bit-identical
     // default). When set, parameters are loaded after init through the exact
     // production identity-checked load path (CudaModel::load ->
-    // decode_checkpoint against THIS model's role+vocab identity and
-    // num_params), so a mismatched-vocab checkpoint fails closed. The arm-1
-    // expanded checkpoint is produced host-side by evals/od-repr/
+    // decode_checkpoint against THIS model's V2 role+vocab+layout identity and
+    // num_params), so a mismatched-vocab or layout checkpoint fails closed.
+    // The arm-1 expanded checkpoint is produced host-side by evals/od-repr/
     // arm1_warmstart (src/warm_start.h). Optimizer state (AdamW m/v) stays
     // zeroed from init: a fresh optimizer over warm-started parameters.
     std::string init_from;
@@ -872,6 +873,20 @@ int main(int argc, char** argv) {
                 model->num_params, model->num_params / 1e6,
                 model->device_name().c_str(), args.brier_aux, cfg.a1_pool);
 
+    // Train preflight: bind the exact host parameter layout before any load/save.
+    const param_init::Layout ckpt_layout = param_init::compute_layout(cfg);
+    if (ckpt_layout.num_params != model->num_params) {
+        std::fprintf(stderr, "train layout preflight parameter count mismatch\n");
+        delete model;
+        return 1;
+    }
+    const auto ckpt_context = param_init::checkpoint_context_from_layout(cfg, ckpt_layout);
+    std::printf("checkpoint_identity_version: %d\n", ckpt_context.identity_version);
+    std::printf("checkpoint_layout_payload_version: m5-host-parameter-layout-v1\n");
+    std::printf("checkpoint_layout_sha256: %s\n", ckpt_context.layout_sha256.c_str());
+    std::printf("checkpoint_identity_sha256: %s\n",
+                option_roles_detail::checkpoint_identity_sha256(ckpt_context).c_str());
+
     // --- Opt-in warm start (pod-oov arm 1; default off = bit-identical) ---
     if (!args.init_from.empty()) {
         try {
@@ -883,9 +898,7 @@ int main(int argc, char** argv) {
         }
         std::printf("init_from: %s\n", args.init_from.c_str());
         std::printf("init_from_identity: %s\n",
-                    option_roles_detail::checkpoint_identity_sha256(
-                        checkpoint_context_from_config(cfg, model->num_params))
-                        .c_str());
+                    option_roles_detail::checkpoint_identity_sha256(ckpt_context).c_str());
     }
 
     // --- Training loop ---

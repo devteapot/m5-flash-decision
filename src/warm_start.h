@@ -7,8 +7,9 @@
 // CPU-testable under ASan/UBSan and bit-deterministic.
 //
 // Contract (pod-oov arm 1 warm-start probe):
-//   1. The source checkpoint must decode under the pinned SOURCE context
-//      (fail closed on any identity / num_params / payload mismatch).
+//   1. The source checkpoint must decode under the pinned V2 SOURCE context
+//      (fail closed on any version / layout / identity / num_params / payload
+//      mismatch). V1 source checkpoints require a separately reviewed migration.
 //   2. The target vocab must be a strict append-only extension of the source
 //      vocab, verified on the actual token maps: every source token keeps its
 //      exact ID, target IDs are contiguous from 0, and the appended tokens
@@ -21,8 +22,8 @@
 //      [V_src, V_tgt) are initialized from a dedicated deterministic stream
 //      (Rng(append_seed), next_normal() * kEmbStd — the param_init.h embedding
 //      convention); every non-embedding parameter is copied verbatim.
-//   5. The result is re-encoded under the TARGET context, binding the new
-//      role+vocab identity; the source identity no longer decodes it.
+//   5. The result is re-encoded under the V2 TARGET context, binding the new
+//      role+vocab+layout identity; the source identity no longer decodes it.
 //
 // Deliberate non-goals (recorded in the arm manifest):
 //   - Optimizer state is NOT carried: AdamW m/v start zeroed at model init
@@ -151,9 +152,11 @@ inline void verify_layout_shift(const param_init::Layout& src,
 }
 
 // Expand one source checkpoint into the append-only target identity.
-// source_ctx/target_ctx carry the pinned role+vocab identities and the exact
-// num_params of each side; both are verified against the layouts derived from
-// the actual vocabs and the arch. Throws on any violation (fail closed).
+// source_ctx/target_ctx carry the pinned V2 role+vocab+layout identities and
+// the exact num_params of each side. Both contexts are verified against the
+// layouts derived from the actual vocabs and the arch. Throws on any violation
+// (fail closed). Explicit V1 contexts are rejected instead of silently
+// bypassing the production layout contract.
 inline ExpansionResult expand_checkpoint_append_only(
         const std::vector<uint8_t>& source_bytes,
         const option_roles_detail::CheckpointContext& source_ctx,
@@ -186,6 +189,12 @@ inline ExpansionResult expand_checkpoint_append_only(
         fail("source context num_params mismatch vs derived layout");
     if (target_ctx.num_params != (uint64_t)lay_tgt.num_params)
         fail("target context num_params mismatch vs derived layout");
+    if (source_ctx.identity_version != 2 || target_ctx.identity_version != 2)
+        fail("warm-start requires checkpoint identity version 2");
+    if (source_ctx.layout_sha256 != param_init::layout_sha256(lay_src))
+        fail("source context layout SHA mismatch vs derived layout");
+    if (target_ctx.layout_sha256 != param_init::layout_sha256(lay_tgt))
+        fail("target context layout SHA mismatch vs derived layout");
 
     // 1. Source must decode under the pinned source context (fail closed).
     const auto payload = option_roles_detail::decode_checkpoint(source_bytes,

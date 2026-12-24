@@ -2,11 +2,10 @@
 """Tests for the arm-1 warm-start expansion (src/warm_start.h via
 evals/od-repr/arm1_warmstart.cpp, built under ASan/UBSan).
 
-Synthetic fixtures build tiny append-only vocab pairs and source checkpoints
-through an independent Python replica of the checkpoint format and the
-param_init.h layout; the real test (skipUnless the pinned inputs exist)
-expands checkpoints/bfd3fc6a.bin into the arm-1 identity and verifies every
-safety property:
+Synthetic fixtures build tiny append-only vocab pairs and V2 source
+checkpoints through an independent Python replica of the checkpoint format and
+the param_init.h layout. Historical tests for the pinned V1 real checkpoint are
+explicitly skipped pending a reviewed migration. Synthetic tests verify:
 
   - source decodes only under the pinned base identity (fail closed)
   - append-only prefix identity verified on the actual token maps
@@ -14,8 +13,9 @@ safety property:
     after the exact (V_tgt - V_src) * d shift
   - appended rows deterministic per seed; seed change moves ONLY the
     appended region
-  - output decodes under the arm-1 identity and MUST NOT decode under the
-    base identity (old-V fail-closed)
+  - output decodes under the V2 arm-1 role+vocab+layout identity and MUST NOT
+    decode under the base identity (old-V fail-closed)
+  - V1 sources and wrong-layout V2 sources fail closed
   - num_params 3017856 -> 3019008 (= 920704 + 128 * V)
 """
 from __future__ import annotations
@@ -39,7 +39,8 @@ import test_arm_identity as ti  # noqa: E402
 fmt = ac.load_format()
 gen = ac.load_gen()
 
-MAGIC = b"M5CKPT1\x00"
+MAGIC_V1 = b"M5CKPT1\x00"
+MAGIC_V2 = b"M5CKPT2\x00"
 SSM_R = 32
 
 
@@ -50,43 +51,92 @@ def layer_window(l):
     return -1 if l % 3 == 2 else 128
 
 
-def compute_num_params(V, d, L, ff, k_max, ssm_r=SSM_R):
-    """Replica of param_init::compute_layout (offsets in floats)."""
-    off = V * d  # tok_emb
+def compute_layout(V, d, L, ff, k_max):
+    """Replica of param_init.h compute_layout and its MHA K/V offsets."""
+    vector_names = (
+        "off_ln1", "off_q", "off_k", "off_v", "off_out", "off_ln2",
+        "off_gate", "off_up", "off_down",
+    )
+    layout = {name: [] for name in vector_names}
+    layout["off_tok_emb"] = 0
+    off = V * d
     for l in range(L):
-        off += d  # ln1
+        layout["off_ln1"].append(off)
+        off += d
         if layer_window(l) == -1:
-            off += 3 * d * d  # q, k, v
-        off += d * d  # out
-        off += d  # ln2
-        off += d * ff  # gate
-        off += d * ff  # up
-        off += ff * d  # down
-    off += d  # ln_final
-    off += d * k_max  # head
-    off += d  # mu
-    off += d  # tau
-    off += d * ssm_r  # ssm W_down
-    off += 3 * ssm_r * d  # U_D, U_B, U_C
+            for name in ("off_q", "off_k", "off_v"):
+                layout[name].append(off)
+                off += d * d
+        else:
+            for name in ("off_q", "off_k", "off_v"):
+                layout[name].append(-1)
+        for name, size in (
+            ("off_out", d * d), ("off_ln2", d), ("off_gate", d * ff),
+            ("off_up", d * ff), ("off_down", ff * d),
+        ):
+            layout[name].append(off)
+            off += size
+    for name, size in (
+        ("off_ln_final", d), ("off_head", d * k_max), ("off_mu", d),
+        ("off_tau", d), ("off_ssm_wdown", d * SSM_R),
+        ("off_ssm_Ud", SSM_R * d), ("off_ssm_Ub", SSM_R * d),
+        ("off_ssm_Uc", SSM_R * d),
+    ):
+        layout[name] = off
+        off += size
+    layout["off_ssm_A"] = [-1] * L
+    layout["off_ssm_D"] = [-1] * L
     for l in range(L):
         if layer_window(l) == -1:
             continue
-        off += d  # A_l
-        off += d  # D_l
-    return off
+        layout["off_ssm_A"][l] = off
+        off += d
+        layout["off_ssm_D"][l] = off
+        off += d
+    layout["num_params"] = off
+    return layout
 
 
-def checkpoint_identity(role_image_sha, vocab_sha):
+def compute_num_params(V, d, L, ff, k_max):
+    return compute_layout(V, d, L, ff, k_max)["num_params"]
+
+
+def layout_identity_payload(layout):
+    names = (
+        "off_tok_emb", "off_ln1", "off_q", "off_k", "off_v", "off_out",
+        "off_ln2", "off_gate", "off_up", "off_down", "off_ln_final",
+        "off_head", "off_mu", "off_tau", "off_ssm_wdown", "off_ssm_Ud",
+        "off_ssm_Ub", "off_ssm_Uc", "off_ssm_A", "off_ssm_D", "num_params",
+    )
+    lines = ["m5-host-parameter-layout-v1"]
+    for name in names:
+        value = layout[name]
+        if isinstance(value, list):
+            value = ",".join(str(item) for item in value)
+        lines.append(f"{name}={value}")
+    return "\n".join(lines) + "\n"
+
+
+def layout_sha256(layout):
+    return hashlib.sha256(layout_identity_payload(layout).encode()).hexdigest()
+
+
+def checkpoint_identity(role_image_sha, vocab_sha, layout_sha):
+    return hashlib.sha256(
+        ("m5-checkpoint-identity-v2\n" + role_image_sha + "\n" + vocab_sha +
+         "\n" + layout_sha).encode()).hexdigest()
+
+
+def checkpoint_identity_v1(role_image_sha, vocab_sha):
     return hashlib.sha256(
         ("m5-checkpoint-identity-v1\n" + role_image_sha + "\n" + vocab_sha)
         .encode()).hexdigest()
 
 
-def encode_checkpoint_py(role_image_sha, vocab_sha, num_params, payload_floats):
-    identity = checkpoint_identity(role_image_sha, vocab_sha)
+def _encode_checkpoint(magic, identity, num_params, payload_floats):
     payload = struct.pack(f"<{len(payload_floats)}f", *payload_floats)
     out = bytearray()
-    out += MAGIC
+    out += magic
     out += struct.pack("<I", 64)
     out += identity.encode()
     out += struct.pack("<Q", num_params)
@@ -95,8 +145,19 @@ def encode_checkpoint_py(role_image_sha, vocab_sha, num_params, payload_floats):
     return bytes(out)
 
 
+def encode_checkpoint_py(role_image_sha, vocab_sha, num_params, payload_floats,
+                         *, layout_sha):
+    identity = checkpoint_identity(role_image_sha, vocab_sha, layout_sha)
+    return _encode_checkpoint(MAGIC_V2, identity, num_params, payload_floats)
+
+
+def encode_checkpoint_py_v1(role_image_sha, vocab_sha, num_params, payload_floats):
+    identity = checkpoint_identity_v1(role_image_sha, vocab_sha)
+    return _encode_checkpoint(MAGIC_V1, identity, num_params, payload_floats)
+
+
 def decode_checkpoint_py(data):
-    assert data[:8] == MAGIC, "bad magic"
+    assert data[:8] in (MAGIC_V1, MAGIC_V2), "bad magic"
     fp_size = struct.unpack("<I", data[8:12])[0]
     assert fp_size == 64
     identity = data[12:76].decode()
@@ -162,6 +223,18 @@ class TestLayoutReplica(unittest.TestCase):
         self.assertEqual(compute_num_params(16393, 128, 4, 512, 8), 3019008)
         self.assertEqual(compute_num_params(162, 128, 4, 512, 8), 941440)
 
+    def test_layout_sha_replica_matches_cpp_known_answers(self):
+        deep = compute_layout(16384, 160, 7, 576, 8)
+        wide = compute_layout(16384, 224, 4, 320, 8)
+        self.assertEqual(deep["num_params"], 4915680)
+        self.assertEqual(wide["num_params"], 4915680)
+        self.assertEqual(
+            layout_sha256(deep),
+            "4aa14dc06cf7edc04e80c94248cfa4b693d5718cf4c36bdc86e40ae6f03d6daa")
+        self.assertEqual(
+            layout_sha256(wide),
+            "aba708e545d8a3f529a1ab18696c52b94cfbf5f3dd6bd429527c82754f285baf")
+
 
 class TestSyntheticWarmstart(unittest.TestCase):
     @classmethod
@@ -188,10 +261,15 @@ class TestSyntheticWarmstart(unittest.TestCase):
         tgt_vocab_path = tmp / "tgt_vocab.json"
         src_vocab_sha = write_vocab_file(src_vocab_path, src_vocab)
         tgt_vocab_sha = write_vocab_file(tgt_vocab_path, tgt_vocab)
-        num_params = compute_num_params(v_src, d, L, ff, k_max)
+        src_layout = compute_layout(v_src, d, L, ff, k_max)
+        tgt_layout = compute_layout(v_tgt, d, L, ff, k_max)
+        src_layout_sha = layout_sha256(src_layout)
+        tgt_layout_sha = layout_sha256(tgt_layout)
+        num_params = src_layout["num_params"]
         payload = [((i * 7) % 13) - 6 + 0.25 for i in range(num_params)]
         ckpt = encode_checkpoint_py(src_roles["role_image_sha256"],
-                                    src_vocab_sha, num_params, payload)
+                                    src_vocab_sha, num_params, payload,
+                                    layout_sha=src_layout_sha)
         ckpt_path = tmp / "src.bin"
         ckpt_path.write_bytes(ckpt)
         return {
@@ -199,9 +277,10 @@ class TestSyntheticWarmstart(unittest.TestCase):
             "src_vocab_sha": src_vocab_sha, "tgt_vocab_sha": tgt_vocab_sha,
             "src_role": src_roles["role_image_sha256"],
             "tgt_role": tgt_roles["role_image_sha256"],
+            "src_layout_sha": src_layout_sha, "tgt_layout_sha": tgt_layout_sha,
             "ckpt_path": ckpt_path, "ckpt_sha": hashlib.sha256(ckpt).hexdigest(),
             "num_params_src": num_params,
-            "num_params_tgt": compute_num_params(v_tgt, d, L, ff, k_max),
+            "num_params_tgt": tgt_layout["num_params"],
             "payload": payload, "d": d, "v_src": v_src, "v_tgt": v_tgt,
             "arch": ["--k-max", str(k_max), "--d-model", str(d),
                      "--n-heads", "2", "--n-layers", str(L),
@@ -230,10 +309,19 @@ class TestSyntheticWarmstart(unittest.TestCase):
             run = self._run_tool(pair, out)
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertIn("WARMSTART_SELF_CHECK=PASS", run.stdout)
-            identity, num_params, payload = decode_checkpoint_py(out.read_bytes())
+            self.assertIn(
+                f"WARMSTART_SOURCE_LAYOUT_SHA256={pair['src_layout_sha']}",
+                run.stdout)
+            self.assertIn(
+                f"WARMSTART_TARGET_LAYOUT_SHA256={pair['tgt_layout_sha']}",
+                run.stdout)
+            out_bytes = out.read_bytes()
+            self.assertEqual(out_bytes[:8], MAGIC_V2)
+            identity, num_params, payload = decode_checkpoint_py(out_bytes)
             self.assertEqual(identity,
                              checkpoint_identity(pair["tgt_role"],
-                                                 pair["tgt_vocab_sha"]))
+                                                 pair["tgt_vocab_sha"],
+                                                 pair["tgt_layout_sha"]))
             self.assertEqual(num_params, pair["num_params_tgt"])
             d = pair["d"]
             emb_src = pair["v_src"] * d * 4
@@ -334,8 +422,9 @@ class TestSyntheticWarmstart(unittest.TestCase):
             pair = self._make_pair(tmp_path)
             # source checkpoint encoded under a DIFFERENT identity than the
             # pinned source vocab/role -> decode must fail closed
-            other = encode_checkpoint_py("ab" * 32, pair["src_vocab_sha"],
-                                         pair["num_params_src"], pair["payload"])
+            other = encode_checkpoint_py(
+                "ab" * 32, pair["src_vocab_sha"], pair["num_params_src"],
+                pair["payload"], layout_sha=pair["src_layout_sha"])
             bad_ckpt = tmp_path / "bad_src.bin"
             bad_ckpt.write_bytes(other)
             pair["ckpt_path"] = bad_ckpt
@@ -343,9 +432,41 @@ class TestSyntheticWarmstart(unittest.TestCase):
             run = self._run_tool(pair, tmp_path / "out.bin")
             self.assertEqual(run.returncode, 1)
 
+    def test_fail_closed_source_layout_mismatch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pair = self._make_pair(tmp_path)
+            other = encode_checkpoint_py(
+                pair["src_role"], pair["src_vocab_sha"],
+                pair["num_params_src"], pair["payload"],
+                layout_sha="cd" * 32)
+            bad_ckpt = tmp_path / "bad_layout.bin"
+            bad_ckpt.write_bytes(other)
+            pair["ckpt_path"] = bad_ckpt
+            pair["ckpt_sha"] = hashlib.sha256(other).hexdigest()
+            run = self._run_tool(pair, tmp_path / "out.bin")
+            self.assertEqual(run.returncode, 1)
+            self.assertIn("identity mismatch", run.stderr)
 
+    def test_fail_closed_legacy_v1_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp_path = Path(tmp)
+            pair = self._make_pair(tmp_path)
+            legacy = encode_checkpoint_py_v1(
+                pair["src_role"], pair["src_vocab_sha"],
+                pair["num_params_src"], pair["payload"])
+            bad_ckpt = tmp_path / "legacy_v1.bin"
+            bad_ckpt.write_bytes(legacy)
+            pair["ckpt_path"] = bad_ckpt
+            pair["ckpt_sha"] = hashlib.sha256(legacy).hexdigest()
+            run = self._run_tool(pair, tmp_path / "out.bin")
+            self.assertEqual(run.returncode, 1)
+            self.assertIn("checkpoint=1 current=2", run.stderr)
+
+
+@unittest.skip("Pinned V1 warm-start migration requires separate review")
 class TestRealWarmstart(unittest.TestCase):
-    """Real pinned inputs: bfd3fc6a.bin -> arm-1 identity expansion."""
+    """Historical V1 expansion tests; V2 rejects the pinned V1 source."""
 
     @classmethod
     def setUpClass(cls):

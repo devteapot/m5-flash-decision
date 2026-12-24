@@ -4,7 +4,7 @@
 // Includes the REAL src/train.cpp driver main unchanged, with create_model()
 // backed by a FakeModel whose load() runs the exact production
 // identity-checked decode (option_roles_detail::decode_checkpoint against
-// checkpoint_context_from_config) on the host. This proves:
+// param_init::checkpoint_context_from_layout) on the host. This proves:
 //   - default runs (no --init-from) are unchanged;
 //   - --init-from <matching-identity checkpoint> loads through the production
 //     decode path and prints the init_from/identity lines;
@@ -72,10 +72,13 @@ public:
     void load(const std::string& path) override {
         // Exact production identity-checked decode, host-side: the same
         // decode_checkpoint call CudaModel::load makes, against this model's
-        // config identity and layout-derived num_params.
+        // V2 role+vocab+layout identity and layout-derived num_params.
         auto data = read_bytes(path);
+        const auto layout = param_init::compute_layout(config);
+        if (layout.num_params != num_params)
+            throw std::runtime_error("fake model layout parameter count mismatch");
         const auto payload = option_roles_detail::decode_checkpoint(
-            data, checkpoint_context_from_config(config, num_params));
+            data, param_init::checkpoint_context_from_layout(config, layout));
         loaded_payload_bytes_ = payload.size;
         std::printf("FAKE_MODEL_LOAD identity_checked bytes=%zu\n",
                     payload.size);
