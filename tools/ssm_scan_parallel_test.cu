@@ -1,8 +1,8 @@
 // Same-process CUDA A/B test for the channel-parallel SSM scan.
 //
 // The reference kernels below are the incumbent one-block-per-example launch.
-// The production kernels are linked from src/model.cu and launched with one
-// warp per channel tile. Correctness requires bit-identical forward state,
+// The production kernels are linked from src/model.cu and launched with
+// channel-tile blocks. Correctness requires bit-identical forward state,
 // padding, and every backward output. Timing alternates reference/parallel
 // order on one stream and one GPU; it is not a cross-job comparison.
 //
@@ -35,7 +35,7 @@ __global__ void ssm_scan_backward_kernel(const float* x, const float* Dpre,
 
 namespace {
 
-constexpr int kParallelBlockThreads = 32;
+constexpr int kParallelBlockThreads = 128;
 constexpr float kSentinel = 987654.0f;
 int comparisons = 0;
 

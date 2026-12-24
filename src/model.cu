@@ -368,12 +368,12 @@ __device__ __forceinline__ float ssm_softplus(float x) {
     return fmaxf(x, 0.0f) + log1pf(expf(-fabsf(x)));
 }
 
-// One warp owns a tile of independent channel recurrences. grid.x is the
-// example and grid.y covers ceil(d / 32) channel tiles, so batch-1 scans are
-// not confined to one SM. Each channel keeps its original ascending-time
-// recurrence and operation order; scheduling tiles on different SMs therefore
-// preserves the incumbent's per-element numerics.
-inline constexpr int kSsmScanBlockThreads = 32;
+// A block owns a tile of independent channel recurrences. grid.x is the
+// example and grid.y covers ceil(d / 128) channel tiles, so wider scans can
+// span SMs instead of serializing channels inside one block. Each channel
+// keeps its original ascending-time recurrence and operation order; scheduling
+// tiles on different SMs therefore preserves per-element numerics.
+inline constexpr int kSsmScanBlockThreads = 128;
 
 inline dim3 ssm_scan_launch_grid(int B, int d) {
     return dim3(static_cast<unsigned>(B),

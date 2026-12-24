@@ -189,7 +189,7 @@ class ActivePathTest(unittest.TestCase):
 
     def test_ssm_scan_channel_parallel_launch_contract(self):
         src = (REPO / "src" / "model.cu").read_text()
-        self.assertIn("inline constexpr int kSsmScanBlockThreads = 32;", src)
+        self.assertIn("inline constexpr int kSsmScanBlockThreads = 128;", src)
         self.assertIn("ssm_scan_launch_grid(B, d)", src)
         for signature in ("__global__ void ssm_scan_kernel(",
                           "__global__ void ssm_scan_backward_kernel("):
