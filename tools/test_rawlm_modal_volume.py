@@ -364,6 +364,12 @@ class RawLMModalVolumeTest(unittest.TestCase):
                                              len(payload), "0" * 64)
             self.assertFalse(os.path.exists(bad_target))
 
+    def test_modal_rejects_global_continuation_cursor(self):
+        args = self.valid_args()
+        args.init_global_step = 131072
+        with self.assertRaisesRegex(ValueError, "continuation"):
+            real.validate_smoke_args(args)
+
     def test_volume_list_shape_fails_closed(self):
         proc = subprocess.CompletedProcess(["modal"], 0, stdout="{}", stderr="")
         with patch("rawlm_modal_volume.run_checked", return_value=proc):

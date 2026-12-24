@@ -42,6 +42,8 @@ struct Args {
     int max_steps = 0;
     size_t max_rows = 0;
     size_t start_row = 0;
+    uint64_t init_global_step = 0;
+    bool init_global_step_set = false;
     size_t val_rows = 0;
     int eval_every = 0;
     int eval_batches = 1;
@@ -127,6 +129,10 @@ Args parse_args(int argc, char** argv) {
         else if (arg == "--max-steps") args.max_steps = parse_int(next_value(argc, argv, i), "max steps");
         else if (arg == "--max-rows") args.max_rows = size_t(parse_u64(next_value(argc, argv, i), "max rows"));
         else if (arg == "--start-row") args.start_row = parse_start_row(next_value(argc, argv, i));
+        else if (arg == "--init-global-step") {
+            args.init_global_step = parse_start_row(next_value(argc, argv, i));
+            args.init_global_step_set = true;
+        }
         else if (arg == "--val-rows") args.val_rows = size_t(parse_u64(next_value(argc, argv, i), "val rows"));
         else if (arg == "--eval-every") args.eval_every = parse_int(next_value(argc, argv, i), "eval every");
         else if (arg == "--eval-batches") args.eval_batches = parse_int(next_value(argc, argv, i), "eval batches");
@@ -165,9 +171,24 @@ Args parse_args(int argc, char** argv) {
         fail("no-pack probe modes take no data, vocab, or init checkpoint");
     if (no_pack && args.unique_checkpoints)
         fail("no-pack probe modes do not take --unique-checkpoints");
-    if (no_pack && (args.start_row != 0 || args.lr_final >= 0.0f))
+    if (no_pack && (args.start_row != 0 || args.init_global_step_set || args.lr_final >= 0.0f))
         fail("no-pack probe modes do not take continuation or LR schedule options");
+    if (args.init_global_step_set && (args.init_from.empty() || args.start_row == 0))
+        fail("--init-global-step requires --init-from and --start-row > 0");
     return args;
+}
+
+bool continuation_cursor_matches(uint64_t init_global_step, uint64_t init_local_step,
+                                 uint64_t local_step, int batch_size, size_t cursor) {
+    if (init_global_step < init_local_step || batch_size <= 0 ||
+        local_step > std::numeric_limits<uint64_t>::max() - init_global_step)
+        return false;
+    const uint64_t global_step = init_global_step + local_step;
+    const uint64_t batch = uint64_t(batch_size);
+    if (global_step > std::numeric_limits<uint64_t>::max() / batch)
+        return false;
+    const uint64_t expected = global_step * batch;
+    return expected <= std::numeric_limits<size_t>::max() && uint64_t(cursor) == expected;
 }
 
 // Keep this zero-warmup cosine identical to src/train.cpp scheduled_lr.
@@ -517,15 +538,23 @@ int run_training(const Args& args) {
     rawlm::CudaModel model(pack.config, args.batch_size, args.seq_len);
     std::vector<float> params;
     uint64_t saved_step = 0;
+    uint64_t init_global_step = 0;
     if (args.init_from.empty()) {
         params = rawlm::initialize_host(pack.config);
         std::cout << "init: from-scratch seed=" << pack.config.seed << std::endl;
     } else {
         params = load_checkpoint(args.init_from, pack.config, layout, &saved_step);
-        if (args.start_row > 0 && saved_step != args.start_row)
-            fail("warm-start saved_step must equal --start-row for a continuation");
+        init_global_step = args.init_global_step_set ? args.init_global_step : saved_step;
+        if (args.start_row > 0 &&
+            !continuation_cursor_matches(init_global_step, saved_step, 0,
+                                         args.batch_size, args.start_row))
+            fail("warm-start cursor must equal init_global_step * batch-size");
         std::cout << "init: warm-start checkpoint=" << args.init_from
                   << " saved_step=" << saved_step << std::endl;
+        if (args.init_global_step_set) {
+            std::cout << "init_global_step: " << init_global_step << std::endl;
+            std::cout << "init_local_step: " << saved_step << std::endl;
+        }
     }
     model.init(params);
     std::cout << "model: V=" << pack.config.vocab_size << " D=" << pack.config.d_model
@@ -623,6 +652,13 @@ int run_training(const Args& args) {
         }
         if (args.eval_every > 0 && step % args.eval_every == 0)
             run_eval(step, true);
+    }
+    if (args.init_global_step_set) {
+        if (!continuation_cursor_matches(init_global_step, saved_step, uint64_t(step),
+                                         args.batch_size, cursor))
+            fail("final cursor must equal (init_global_step + local_step) * batch-size");
+        std::cout << "cursor_end: " << cursor << std::endl;
+        std::cout << "global_step_end: " << init_global_step + uint64_t(step) << std::endl;
     }
     if (args.eval_batches >= 0)
         run_eval(step, false);

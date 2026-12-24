@@ -68,6 +68,8 @@ void test_parser_defaults_and_continuation() {
     check(defaults.lr_final == -1.0f, "default lr-final");
     check(!defaults.lr_final_set, "default lr-final marker state");
     check(defaults.start_row == 0, "default start-row");
+    check(defaults.init_global_step == 0 && !defaults.init_global_step_set,
+          "default init-global-step is unset");
 
     auto fixed_values = real_args();
     fixed_values.insert(fixed_values.end(), {
@@ -105,6 +107,57 @@ void test_parser_rejects_invalid_schedule_and_cursor() {
     reject([&probe_row]() { (void)parse(probe_row); }, "no-pack start-row rejection");
 }
 
+void test_continuation_cursor_global_local() {
+    check(continuation_cursor_matches(122880, 122880, 0, 1, 122880),
+          "legacy init cursor remains valid");
+    check(continuation_cursor_matches(131072, 8192, 0, 1, 131072),
+          "chained init global cursor includes prior local steps");
+    check(continuation_cursor_matches(131072, 8192, 16384, 1, 147456),
+          "final cursor equals init global plus new local steps");
+    check(continuation_cursor_matches(131072, 8192, 16384, 2, 294912),
+          "batch-size cursor conversion");
+    check(!continuation_cursor_matches(131072, 8192, 0, 1, 131073),
+          "init cursor mismatch rejected");
+    check(!continuation_cursor_matches(8192, 8192, 0, 1, 131072),
+          "local-equality trap rejected");
+    check(!continuation_cursor_matches(131072, 8192, 16384, 1, 147455),
+          "short final cursor rejected");
+    check(!continuation_cursor_matches(131072, 8192, 16384, 1, 147457),
+          "long final cursor rejected");
+    check(!continuation_cursor_matches(4096, 8192, 0, 1, 4096),
+          "global step preceding init local step rejected");
+    check(!continuation_cursor_matches(std::numeric_limits<uint64_t>::max(),
+                                       0, 1, 1, 0),
+          "overflowing global cursor rejected");
+
+    auto values = real_args();
+    values.insert(values.end(), {"--init-from", "init.bin", "--max-steps", "16384",
+        "--max-rows", "147456", "--start-row", "131072",
+        "--init-global-step", "131072", "--lr-final", "0.00003"});
+    const Args args = parse(values);
+    check(args.init_global_step_set && args.init_global_step == 131072,
+          "init-global-step parses");
+    check(continuation_cursor_matches(args.init_global_step, 8192, 0,
+                                      args.batch_size, args.start_row),
+          "parsed init cursor accepts ruled global/local pair");
+    check(continuation_cursor_matches(args.init_global_step, 8192, 16384,
+                                      args.batch_size, 147456),
+          "parsed final cursor accepts ruled global/local pair");
+
+    auto negative = real_args();
+    negative.insert(negative.end(), {"--init-from", "init.bin", "--start-row", "131072",
+                                     "--init-global-step", "-1"});
+    reject([&negative]() { (void)parse(negative); }, "negative init-global-step");
+    auto no_init = real_args();
+    no_init.insert(no_init.end(), {"--start-row", "131072",
+                                   "--init-global-step", "131072"});
+    reject([&no_init]() { (void)parse(no_init); },
+           "init-global-step requires init-from");
+    const std::vector<std::string> probe = {"--self-test-only", "--start-row", "1",
+                                            "--init-global-step", "1"};
+    reject([&probe]() { (void)parse(probe); }, "no-pack global cursor rejection");
+}
+
 void test_zero_warmup_cosine_values() {
     const float initial = 3e-4f;
     const float final = 3e-5f;
@@ -133,6 +186,7 @@ void test_zero_warmup_cosine_values() {
 int main() {
     test_parser_defaults_and_continuation();
     test_parser_rejects_invalid_schedule_and_cursor();
+    test_continuation_cursor_global_local();
     test_zero_warmup_cosine_values();
     std::cout << "rawlm trainer parser/schedule CPU tests PASS\n";
     return 0;

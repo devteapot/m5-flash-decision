@@ -1201,5 +1201,126 @@ class RawLMColabRunTest(unittest.TestCase):
             load_references.assert_not_called()
 
 
+    def test_chained_decay_scale_profiles_render_and_drift(self):
+        with tempfile.TemporaryDirectory() as root:
+            for profile in (real.DECAY_SCALE_PROFILE, real.CONSTANT_SCALE_PROFILE):
+                with self.subTest(profile=profile):
+                    args = self.continuation_args(root, profile)
+                    real.validate_run_profile(args)
+                    self.assertEqual(args.init_global_step, 131072)
+                    self.assertEqual(args.start_row, 131072)
+                    self.assertEqual(args.max_steps, 16384)
+                    self.assertEqual(args.max_rows, 147456)
+                    command = real.build_run_command(args)
+                    self.assertIn("--init-global-step 131072", command)
+                    self.assertIn("--start-row 131072", command)
+                    self.assertIn("--max-steps 16384 --max-rows 147456", command)
+                    self.assertEqual(len(real.expected_checkpoint_steps(args)), 10)
+                    if profile == real.DECAY_SCALE_PROFILE:
+                        self.assertEqual(args.lr, 0.0003)
+                        self.assertEqual(args.lr_final, 0.00003)
+                        self.assertIn("--lr 0.0003", command)
+                        self.assertIn("--lr-final 3e-05", command)
+                    else:
+                        self.assertEqual(args.lr, 0.00003)
+                        self.assertEqual(args.lr_final, -1.0)
+                        self.assertIn("--lr 3e-05", command)
+                        self.assertIn("--lr-final -1.0", command)
+                    for name, value in (("init_global_step", 122880),
+                                        ("start_row", 122880), ("max_steps", 8192),
+                                        ("init_from", None)):
+                        drifted = copy.copy(args)
+                        setattr(drifted, name, value)
+                        with self.assertRaises(ValueError):
+                            real.validate_run_profile(drifted)
+            for profile in ("best122880-fixed8192", "best122880-decay8192"):
+                args = self.continuation_args(root, profile)
+                self.assertNotIn("--init-global-step", real.build_run_command(args))
+
+    def test_chained_init_local_global_header_and_cursor_gates(self):
+        with tempfile.TemporaryDirectory() as root:
+            args = self.continuation_args(root, real.DECAY_SCALE_PROFILE)
+            path = self.make_init_fixture(root, args, step=8192, num_params=2)
+            payload = Path(path).read_bytes()
+            with patch.multiple(
+                    real, DECAY_SCALE_INIT_FROM=str(path),
+                    DECAY_SCALE_INIT_BYTES=len(payload),
+                    DECAY_SCALE_INIT_SHA256=hashlib.sha256(payload).hexdigest(),
+                    DECAY_SCALE_INIT_NUM_PARAMS=2):
+                record = real.validate_continuation_init(args)
+                self.assertEqual(record, {"init_local_step": 8192,
+                                          "init_global_step": 131072,
+                                          "cursor_start": 131072})
+                for start_row in (8192, 131071, 131073):
+                    with self.subTest(start_row=start_row):
+                        bad = copy.copy(args)
+                        bad.start_row = start_row
+                        with self.assertRaisesRegex(ValueError, "cursor"):
+                            real.validate_continuation_init(bad)
+                for global_step in (0, 4096, 122880):
+                    with self.subTest(global_step=global_step):
+                        bad = copy.copy(args)
+                        bad.init_global_step = global_step
+                        with self.assertRaisesRegex(ValueError, "cursor"):
+                            real.validate_continuation_init(bad)
+            trap = self.make_init_fixture(root, args, step=131072, num_params=2)
+            payload = Path(trap).read_bytes()
+            with patch.multiple(
+                    real, DECAY_SCALE_INIT_FROM=str(trap),
+                    DECAY_SCALE_INIT_BYTES=len(payload),
+                    DECAY_SCALE_INIT_SHA256=hashlib.sha256(payload).hexdigest(),
+                    DECAY_SCALE_INIT_NUM_PARAMS=2):
+                with self.assertRaisesRegex(ValueError, "header"):
+                    real.validate_continuation_init(args)
+
+    def test_chained_global_local_log_markers_fail_closed(self):
+        import rawlm_modal_volume as volume
+        with tempfile.TemporaryDirectory() as root:
+            args = self.continuation_args(root, real.DECAY_SCALE_PROFILE)
+            marker = "init: warm-start checkpoint=init.bin saved_step=8192"
+            lines = self.continuation_log(args, marker)
+            lines[1:1] = ["init_global_step: 131072", "init_local_step: 8192"]
+            end = next(i for i, line in enumerate(lines) if line.startswith("num_steps:"))
+            lines[end:end] = ["cursor_end: 147456", "global_step_end: 147456"]
+            with contextlib.redirect_stdout(io.StringIO()):
+                volume.validate_run_log(lines, args, 123, 45)
+            for prefix, bad_marker in (
+                    ("init_global_step:", "init_global_step: 131071"),
+                    ("init_local_step:", "init_local_step: 131072"),
+                    ("cursor_end:", "cursor_end: 147455"),
+                    ("global_step_end:", "global_step_end: 147457")):
+                with self.subTest(prefix=prefix):
+                    bad = [bad_marker if line.startswith(prefix) else line for line in lines]
+                    with self.assertRaisesRegex(RuntimeError, "cursor marker"):
+                        volume.validate_run_log(bad, args, 123, 45)
+            missing = [line for line in lines if not line.startswith("cursor_end:")]
+            with self.assertRaisesRegex(RuntimeError, "cursor marker"):
+                volume.validate_run_log(missing, args, 123, 45)
+
+    def test_chained_expected_positions_and_wrap_rejection(self):
+        import rawlm_modal_volume as volume
+        train = [1024] * 147456
+        val = [1023, 8]
+        def lengths(_pack, split, _rows):
+            return train if split == "train" else val
+        args = SimpleNamespace(rawlm_pack="unused", max_rows=147456, val_rows=2,
+                               max_steps=16384, batch_size=1, start_row=131072,
+                               run_profile=real.DECAY_SCALE_PROFILE)
+        with patch.object(volume, "_read_lengths", side_effect=lengths):
+            self.assertEqual(volume.expected_run_positions(args), (16760832, 1029))
+            wrap = copy.copy(args)
+            wrap.max_steps = 16385
+            with self.assertRaisesRegex(ValueError, "wrap"):
+                volume.expected_run_positions(wrap)
+            incomplete = copy.copy(args)
+            incomplete.max_steps = 8192
+            with self.assertRaisesRegex(ValueError, "exactly once"):
+                volume.expected_run_positions(incomplete)
+            outside = copy.copy(args)
+            outside.start_row = 147456
+            with self.assertRaisesRegex(ValueError, "outside"):
+                volume.expected_run_positions(outside)
+
+
 if __name__ == "__main__":
     unittest.main()

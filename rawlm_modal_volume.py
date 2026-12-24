@@ -227,7 +227,8 @@ def validate_smoke_args(args):
         raise ValueError(f"unsupported Modal Raw-LM profile: {profile}")
     if getattr(args, "unique_checkpoints", False):
         raise ValueError("legacy Modal profiles do not support --unique-checkpoints")
-    if getattr(args, "lr_final", -1.0) != -1.0 or getattr(args, "start_row", 0) != 0:
+    if (getattr(args, "lr_final", -1.0) != -1.0 or getattr(args, "start_row", 0) != 0
+            or getattr(args, "init_global_step", 0) != 0):
         raise ValueError("legacy Modal profiles do not support continuation options")
     if profile in REUSE_VOLUME_PROFILES:
         if args.upload_pack:
@@ -302,8 +303,9 @@ def build_input_manifest(args):
     add(vocab, vocab_remote, expected_sha=ACCEPTED_VOCAB_SHA256)
     if common.is_continuation_profile(args):
         common.validate_continuation_init(args)
+        init_spec = common.continuation_init_spec(args)
         add(args.init_from, common.CONTINUATION_REMOTE_INIT,
-            common.CONTINUATION_INIT_BYTES, common.CONTINUATION_INIT_SHA256)
+            init_spec["bytes"], init_spec["sha256"])
     return entries, pack_remote, vocab_remote
 
 
@@ -477,11 +479,26 @@ def validate_run_log(lines, args, expected_train_positions, expected_val_positio
         return value
 
     if common.is_continuation_profile(args):
+        init_spec = common.continuation_init_spec(args)
         expected_init = (f"init: warm-start checkpoint={common.CONTINUATION_REMOTE_INIT} "
-                         f"saved_step={common.CONTINUATION_INIT_STEP}")
+                         f"saved_step={init_spec['local_step']}")
         init_markers = [line for line in lines if line.startswith("init:")]
         if init_markers != [expected_init]:
             raise RuntimeError("run did not report the exact pinned warm-start initialization")
+        if getattr(args, "init_global_step", 0) > 0:
+            expected_markers = (
+                ("init_global_step:", f"init_global_step: {init_spec['global_step']}"),
+                ("init_local_step:", f"init_local_step: {init_spec['local_step']}"),
+                ("cursor_end:", f"cursor_end: {args.start_row + args.max_steps * args.batch_size}"),
+                ("global_step_end:", f"global_step_end: {init_spec['global_step'] + args.max_steps}"),
+            )
+            for prefix, expected in expected_markers:
+                markers = [line for line in lines if line.startswith(prefix)]
+                if markers != [expected]:
+                    raise RuntimeError(f"run global/local cursor marker mismatch: {prefix}")
+        elif any(line.startswith(("init_global_step:", "init_local_step:",
+                                  "cursor_end:", "global_step_end:")) for line in lines):
+            raise RuntimeError("legacy continuation reported unexpected global cursor markers")
     elif _colon_marker(lines, "init") != f"from-scratch seed={args.seed}":
         raise RuntimeError("run did not report the required from-scratch initialization")
     data = _colon_marker(lines, "data") or ""
@@ -664,6 +681,8 @@ def main(argv=None):
         parser.error("real-pack Modal mode requires --checkpoint-out")
     if args.init_from:
         parser.error("the real-pack Modal smoke does not support --init-from")
+    if args.init_global_step:
+        parser.error("the real-pack Modal smoke does not support --init-global-step")
     if ((args.run_tag and not re.fullmatch(r"[A-Za-z0-9._-]+", args.run_tag)) or
             args.run_tag in (".", "..")):
         parser.error("unsafe --run-tag; use letters, digits, dot, underscore, or dash")

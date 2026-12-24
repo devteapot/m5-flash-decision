@@ -51,7 +51,20 @@ CONTINUATION_INIT_STEP = 122880
 CONTINUATION_INIT_SEED = 44
 CONTINUATION_INIT_NUM_PARAMS = 5241472
 CONTINUATION_REMOTE_INIT = "init.bin"
-CONTINUATION_PROFILES = frozenset(("best122880-fixed8192", "best122880-decay8192"))
+DECAY_SCALE_PROFILE = "best131072-decay16384"
+CONSTANT_SCALE_PROFILE = "best131072-constant16384"
+CHAINED_INIT_PROFILES = frozenset((DECAY_SCALE_PROFILE, CONSTANT_SCALE_PROFILE))
+DECAY_SCALE_INIT_FROM = ("/home/carlid/dev/m5-rig/artifacts/"
+                         "pod-oov-stage1-best122880-decay8192-20261224T153857Z/"
+                         "checkpoint-best.bin")
+DECAY_SCALE_INIT_SHA256 = "01ebf1e8805f38cb3706f52b0574b36ea0bbdb44adb39df8b809befec80cedaa"
+DECAY_SCALE_INIT_BYTES = 20965968
+DECAY_SCALE_INIT_LOCAL_STEP = 8192
+DECAY_SCALE_INIT_GLOBAL_STEP = 131072
+DECAY_SCALE_INIT_SEED = 44
+DECAY_SCALE_INIT_NUM_PARAMS = 5241472
+CONTINUATION_PROFILES = frozenset(("best122880-fixed8192", "best122880-decay8192",
+                                   *CHAINED_INIT_PROFILES))
 CONTINUATION_RUN_ARGS = {
     "gpu": "T4",
     "time_budget": 1800.0,
@@ -68,6 +81,7 @@ CONTINUATION_RUN_ARGS = {
     "max_steps": 8192,
     "max_rows": 131072,
     "start_row": 122880,
+    "init_global_step": 0,
     "val_rows": 2048,
     "eval_every": 2048,
     "eval_batches": 2048,
@@ -175,6 +189,29 @@ RUN_PROFILES = {
         **CONTINUATION_RUN_ARGS,
         "lr_final": 0.00003,
     },
+    DECAY_SCALE_PROFILE: {
+        **CONTINUATION_RUN_ARGS,
+        "time_budget": 3600.0,
+        "exec_timeout": 5400.0,
+        "max_steps": 16384,
+        "max_rows": 147456,
+        "start_row": DECAY_SCALE_INIT_GLOBAL_STEP,
+        "init_global_step": DECAY_SCALE_INIT_GLOBAL_STEP,
+        "init_from": DECAY_SCALE_INIT_FROM,
+        "lr_final": 0.00003,
+    },
+    CONSTANT_SCALE_PROFILE: {
+        **CONTINUATION_RUN_ARGS,
+        "time_budget": 3600.0,
+        "exec_timeout": 5400.0,
+        "max_steps": 16384,
+        "max_rows": 147456,
+        "start_row": DECAY_SCALE_INIT_GLOBAL_STEP,
+        "init_global_step": DECAY_SCALE_INIT_GLOBAL_STEP,
+        "init_from": DECAY_SCALE_INIT_FROM,
+        "lr": 0.00003,
+        "lr_final": -1.0,
+    },
 }
 REFERENCE_LOGS = {
     "32bf9032": (16384, "0e4fc2a2e82eb3fc9ea1946fb59f52c578b536bdd6cdf401efa628a836f869f0"),
@@ -213,6 +250,7 @@ def build_parser():
     parser.add_argument("--max-steps", type=int, default=0)
     parser.add_argument("--max-rows", type=int, default=0)
     parser.add_argument("--start-row", type=int, default=0)
+    parser.add_argument("--init-global-step", type=int, default=0)
     parser.add_argument("--val-rows", type=int, default=0)
     parser.add_argument("--eval-every", type=int, default=0)
     parser.add_argument("--eval-batches", type=int, default=1)
@@ -256,6 +294,29 @@ def is_continuation_profile(args):
     return getattr(args, "run_profile", None) in CONTINUATION_PROFILES
 
 
+def continuation_init_spec(args):
+    """Return the pinned local checkpoint step and its global row cursor."""
+    if getattr(args, "run_profile", None) in CHAINED_INIT_PROFILES:
+        return {
+            "init_from": DECAY_SCALE_INIT_FROM,
+            "sha256": DECAY_SCALE_INIT_SHA256,
+            "bytes": DECAY_SCALE_INIT_BYTES,
+            "local_step": DECAY_SCALE_INIT_LOCAL_STEP,
+            "global_step": DECAY_SCALE_INIT_GLOBAL_STEP,
+            "seed": DECAY_SCALE_INIT_SEED,
+            "num_params": DECAY_SCALE_INIT_NUM_PARAMS,
+        }
+    return {
+        "init_from": CONTINUATION_INIT_FROM,
+        "sha256": CONTINUATION_INIT_SHA256,
+        "bytes": CONTINUATION_INIT_BYTES,
+        "local_step": CONTINUATION_INIT_STEP,
+        "global_step": CONTINUATION_INIT_STEP,
+        "seed": CONTINUATION_INIT_SEED,
+        "num_params": CONTINUATION_INIT_NUM_PARAMS,
+    }
+
+
 def validate_run_profile(args):
     """Fail locally on any drift from the predeclared Colab profile."""
     if args.run_profile is None or args.run_profile not in RUN_PROFILES:
@@ -269,12 +330,13 @@ def validate_run_profile(args):
             or args.run_tag in (".", ".."):
         raise ValueError("a safe --run-tag is required for a pinned profile")
     if is_continuation_profile(args):
-        if args.init_from != CONTINUATION_INIT_FROM:
+        if args.init_from != continuation_init_spec(args)["init_from"]:
             raise ValueError(f"{args.run_profile} requires the pinned continuation init checkpoint")
     else:
         if args.init_from:
             raise ValueError(f"{args.run_profile} is from-scratch; --init-from is forbidden")
-        if getattr(args, "lr_final", -1.0) != -1.0 or getattr(args, "start_row", 0) != 0:
+        if (getattr(args, "lr_final", -1.0) != -1.0 or getattr(args, "start_row", 0) != 0
+                or getattr(args, "init_global_step", 0) != 0):
             raise ValueError(f"{args.run_profile} is from-scratch; continuation options are forbidden")
     if not args.checkpoint_out:
         raise ValueError(f"{args.run_profile} requires --checkpoint-out")
@@ -316,11 +378,12 @@ def validate_checkpoint_targets(args):
 
 
 def validate_continuation_init(args):
-    """Bind a continuation to one exact, private, header-checked checkpoint."""
+    """Bind local checkpoint steps to the pinned global row cursor."""
     if not is_continuation_profile(args):
-        return
+        return None
+    spec = continuation_init_spec(args)
     path = args.init_from
-    if path != CONTINUATION_INIT_FROM:
+    if path != spec["init_from"]:
         raise ValueError("continuation init-from must be the exact pinned absolute path")
     try:
         info = os.lstat(path)
@@ -330,7 +393,7 @@ def validate_continuation_init(args):
         raise ValueError("continuation init checkpoint must be a regular non-symlink file")
     if stat.S_IMODE(info.st_mode) != 0o600:
         raise ValueError("continuation init checkpoint mode must be 0600")
-    if info.st_size != CONTINUATION_INIT_BYTES:
+    if info.st_size != spec["bytes"]:
         raise ValueError(f"continuation init checkpoint size mismatch: {info.st_size}")
     with open(path, "rb") as handle:
         header = handle.read(CHECKPOINT_HEADER.size)
@@ -350,12 +413,18 @@ def validate_continuation_init(args):
     )
     if magic != b"M5RAWLM1" or version != 1 or fields != expected_fields:
         raise ValueError("continuation init checkpoint magic/architecture header mismatch")
-    if (seed != CONTINUATION_INIT_SEED or step != CONTINUATION_INIT_STEP
-            or num_params != CONTINUATION_INIT_NUM_PARAMS):
+    if (seed != spec["seed"] or step != spec["local_step"]
+            or num_params != spec["num_params"]):
         raise ValueError("continuation init checkpoint seed/step/parameter header mismatch")
     size, sha = file_identity(path)
-    if size != CONTINUATION_INIT_BYTES or sha != CONTINUATION_INIT_SHA256:
+    if size != spec["bytes"] or sha != spec["sha256"]:
         raise ValueError("continuation init checkpoint SHA-256/size mismatch")
+    init_global_step = args.init_global_step or step
+    if (init_global_step != spec["global_step"] or init_global_step < step
+            or args.start_row != init_global_step * args.batch_size):
+        raise ValueError("continuation cursor must equal init-global-step * batch-size")
+    return {"init_local_step": step, "init_global_step": init_global_step,
+            "cursor_start": args.start_row}
 
 
 def validate_inputs(args):
@@ -375,6 +444,7 @@ def validate_inputs(args):
     lr = getattr(args, "lr", 3e-4)
     lr_final = getattr(args, "lr_final", -1.0)
     start_row = getattr(args, "start_row", 0)
+    init_global_step = getattr(args, "init_global_step", 0)
     if not math.isfinite(lr) or lr <= 0:
         raise ValueError("--lr must be finite and positive")
     if (not math.isfinite(lr_final) or (lr_final < 0 and lr_final != -1.0)
@@ -384,6 +454,10 @@ def validate_inputs(args):
         raise ValueError("--lr-final schedule requires --max-steps > 0")
     if start_row < 0:
         raise ValueError("--start-row must be nonnegative")
+    if init_global_step < 0:
+        raise ValueError("--init-global-step must be nonnegative")
+    if init_global_step > 0 and (not args.init_from or start_row <= 0):
+        raise ValueError("--init-global-step requires --init-from and --start-row > 0")
     if start_row > 0:
         if args.max_steps <= 0:
             raise ValueError("--start-row continuation requires --max-steps > 0")
@@ -399,6 +473,7 @@ def validate_inputs(args):
     if no_pack and args.unique_checkpoints:
         raise ValueError("no-pack probe modes do not take --unique-checkpoints")
     if no_pack and (getattr(args, "start_row", 0) != 0
+                    or getattr(args, "init_global_step", 0) != 0
                     or getattr(args, "lr_final", -1.0) >= 0):
         raise ValueError("no-pack probe modes do not take continuation or LR schedule options")
     if args.upload_chunk_mib < 0 or args.upload_chunk_mib > 48:
@@ -485,6 +560,7 @@ def make_tarball(dest, args, entries=None):
                 if entries is None:
                     import rawlm_modal_volume as volume
                     entries, _pack_remote, _vocab_remote = volume.build_input_manifest(args)
+                init_spec = continuation_init_spec(args) if is_continuation_profile(args) else None
                 manifest = {}
                 for entry in entries:
                     local = os.path.abspath(entry["local"])
@@ -493,8 +569,8 @@ def make_tarball(dest, args, entries=None):
                     relative = ("rawlm_vocab.json" if local == os.path.abspath(args.rawlm_vocab)
                                 else CONTINUATION_REMOTE_INIT if is_init
                                 else f"rawlm_pack/{os.path.basename(local)}")
-                    if is_init and (entry["bytes"] != CONTINUATION_INIT_BYTES
-                                    or entry["sha256"] != CONTINUATION_INIT_SHA256):
+                    if is_init and (entry["bytes"] != init_spec["bytes"]
+                                    or entry["sha256"] != init_spec["sha256"]):
                         raise ValueError("pinned init.bin manifest identity mismatch")
                     if relative in manifest:
                         raise ValueError(f"duplicate remote input path: {relative}")
@@ -555,6 +631,8 @@ def build_run_command(args, data_path="rawlm_pack", vocab_path="rawlm_vocab.json
             command += f" --lr-final {args.lr_final}"
         if is_continuation_profile(args) or getattr(args, "start_row", 0) != 0:
             command += f" --start-row {args.start_row}"
+        if getattr(args, "init_global_step", 0) > 0:
+            command += f" --init-global-step {args.init_global_step}"
         if args.init_from:
             command += " --init-from init.bin"
         if args.allow_truncate:
