@@ -221,9 +221,13 @@ struct SourcePin {
     const char* sha256;
 };
 
+// Single-source allowlist: exactly one raw local header step + SHA-256 pair.
+// Global step 141312 is external provenance metadata only (strict collection
+// logs/pod-oov-stage1-best131072-constant16384-0792f060-collection-20261224.json,
+// SHA fb6a196be0d2f762c67a4ba9634edb8715fbc95c5636d5acb994f738f15f0623); it is
+// never a substitute for the header/local step 10240 pinned here.
 const SourcePin kSourcePins[] = {
-    {45056, "09692a3e558aeafc3360d825c744251e7eb1336dad2f3f686b4e464bd8e15128"},
-    {65536, "b79f9cd5bc113841c3167c0d257e0295f4dd3c0f2906a05242486c33616d36ea"},
+    {10240, "1a185d572cf33cad6713ff4a5a90887b2b91215f6fb4f797fbe2036d3b7fb47f"},
 };
 
 uint64_t parse_source_step(const std::string& text) {

@@ -27,11 +27,25 @@ TARGET_VOCAB_SHA = "7622e1e37e30d1866d3b4536a9e6c6d796791856522789dac5a9407e5799
 TARGET_ROLE_SHA = "05480afe1612f4204386d5dae0e01135c4e5668c51a2c078413bc782725ec10a"
 TARGET_IDENTITY = "50008313ed6640bd7ccd3d195cd81014d2a9f38b24856f2071bb16100303f874"
 SOURCE_SHAS = {
+    10240: "1a185d572cf33cad6713ff4a5a90887b2b91215f6fb4f797fbe2036d3b7fb47f",
+}
+# Retired pins kept as explicit rejected negatives, following the removed-32768
+# pattern: the real former source/SHA is used so that re-adding any of these pins
+# would make the matching regression fail instead of passing on an unrelated
+# mismatch. 122880/131072 are the retired predecessor pair; 45056/65536 the pair
+# before it; 32768 was removed earlier; 8192 is the retired init 01ebf1e8; 16384
+# is the rejected B final 5eb894bb; 12288 is another real step of the same run.
+# Global step 141312 is external metadata only and is never a header-step pin.
+RETIRED_SOURCE_SHAS = {
+    122880: "5e189367b6292860dd0968ae496e5e90e73b8cbdf3e5329713fb9be526f3e93d",
+    131072: "2642e1420de9719883693528fa939ea5a0e5a1284b200818f23dbadd118b022f",
     45056: "09692a3e558aeafc3360d825c744251e7eb1336dad2f3f686b4e464bd8e15128",
     65536: "b79f9cd5bc113841c3167c0d257e0295f4dd3c0f2906a05242486c33616d36ea",
+    32768: "1aa2a4b758f34b03a007297afe4322d43177ae70e84f55f8be62aca36669d74d",
+    8192: "01ebf1e8805f38cb3706f52b0574b36ea0bbdb44adb39df8b809befec80cedaa",
+    16384: "5eb894bb23c8c2672d2f86fd8fb80ad2dd20e188bffb8bad9f00ac6a10057f46",
+    12288: "539ce700e1d3ee642a721a36c6eabee783b1e11889ea2744b65080ffb28f6a7b",
 }
-REMOVED_SOURCE_STEP = 32768
-REMOVED_SOURCE_SHA = "1aa2a4b758f34b03a007297afe4322d43177ae70e84f55f8be62aca36669d74d"
 
 
 def sha(data: bytes) -> str:
@@ -85,9 +99,15 @@ def main() -> int:
     parser.add_argument("--source-meta", required=True)
     parser.add_argument("--source-vocab", required=True)
     parser.add_argument("--target-data-dir", required=True)
+    parser.add_argument("--real-source-10240", required=True)
+    parser.add_argument("--real-source-122880", required=True)
+    parser.add_argument("--real-source-131072", required=True)
     parser.add_argument("--real-source-45056", required=True)
     parser.add_argument("--real-source-65536", required=True)
     parser.add_argument("--real-source-32768", required=True)
+    parser.add_argument("--real-source-8192", required=True)
+    parser.add_argument("--real-source-16384", required=True)
+    parser.add_argument("--real-source-12288", required=True)
     parser.add_argument("--work-dir", required=True)
     args = parser.parse_args()
 
@@ -95,8 +115,15 @@ def main() -> int:
     source_meta_path = Path(args.source_meta)
     source_vocab_path = Path(args.source_vocab)
     target_dir = Path(args.target_data_dir)
-    real_sources = {45056: Path(args.real_source_45056), 65536: Path(args.real_source_65536)}
-    removed_source = Path(args.real_source_32768)
+    real_sources = {10240: Path(args.real_source_10240)}
+    retired_sources = {122880: Path(args.real_source_122880),
+                       131072: Path(args.real_source_131072),
+                       45056: Path(args.real_source_45056),
+                       65536: Path(args.real_source_65536),
+                       32768: Path(args.real_source_32768),
+                       8192: Path(args.real_source_8192),
+                       16384: Path(args.real_source_16384),
+                       12288: Path(args.real_source_12288)}
     work_dir = Path(args.work_dir)
     assert stat.S_IMODE(work_dir.lstat().st_mode) == 0o700
     assert stat.S_IMODE(target_dir.lstat().st_mode) == 0o700
@@ -111,7 +138,8 @@ def main() -> int:
     assert sha(target_vocab_bytes) == TARGET_VOCAB_SHA
     for step, path in real_sources.items():
         assert sha(read_private(path)) == SOURCE_SHAS[step]
-    assert sha(read_private(removed_source)) == REMOVED_SOURCE_SHA
+    for step, path in retired_sources.items():
+        assert sha(read_private(path)) == RETIRED_SOURCE_SHAS[step]
 
     root = Path(tempfile.mkdtemp(prefix="rawlm-adapter-v2-cli-", dir=work_dir))
     os.chmod(root, 0o700)
@@ -146,7 +174,7 @@ def main() -> int:
         assert not out.exists() and not rep.exists(), (label, "unexpected output")
         rejections += 1
 
-    def real_command(label: str, step: int = 45056, source_sha: str | None = None,
+    def real_command(label: str, step: int = 10240, source_sha: str | None = None,
                      expected_step: int | None = None, target: Path = target_dir):
         out, rep = paths(label)
         argv = command(real_sources[step], expected_step or step,
@@ -159,23 +187,28 @@ def main() -> int:
     del argv[index:index + 2]
     rejected("missing-step", argv, out, rep)
 
-    argv, out, rep = real_command("wrong-step", expected_step=65536)
+    argv, out, rep = real_command("wrong-step", expected_step=10241)
     rejected("wrong-step", argv, out, rep)
 
-    argv, out, rep = real_command("unlisted-step", expected_step=45057)
+    # External global step 141312 must never substitute for header/local step 10240.
+    argv, out, rep = real_command("global-step-as-header-step", expected_step=141312)
+    rejected("global-step-as-header-step", argv, out, rep)
+
+    argv, out, rep = real_command("unlisted-step", expected_step=2048)
     rejected("unlisted-step", argv, out, rep)
 
-    # Lead review O1: use the actual former source/SHA so re-adding its pin
+    # Lead review O1: use each actual former source/SHA so re-adding its pin
     # would make this regression fail instead of passing on an unrelated mismatch.
-    out, rep = paths("removed-32768")
-    argv = command(removed_source, REMOVED_SOURCE_STEP, REMOVED_SOURCE_SHA, out, rep)
-    rejected("removed-32768", argv, out, rep)
+    for step, path in retired_sources.items():
+        out, rep = paths(f"removed-{step}")
+        argv = command(path, step, RETIRED_SOURCE_SHAS[step], out, rep)
+        rejected(f"removed-{step}", argv, out, rep)
 
-    argv, out, rep = real_command("wrong-source-sha", source_sha=SOURCE_SHAS[65536])
+    argv, out, rep = real_command("wrong-source-sha", source_sha=RETIRED_SOURCE_SHAS[16384])
     rejected("wrong-source-sha", argv, out, rep)
 
-    # Full-shape synthetic checkpoints at both new steps have no real-driver bypass.
-    for step in (45056, 65536):
+    # A full-shape synthetic checkpoint at the pinned step has no real-driver bypass.
+    for step in (10240,):
         synthetic = root / f"synthetic-{step}.bin"
         synthetic_bytes = make_synthetic_source(step)
         write_private(synthetic, synthetic_bytes)
@@ -249,8 +282,30 @@ def main() -> int:
     assert sentinel.read_bytes() == b"preserve-symlink-target"
     rejections += 1
 
+    # Mode enforcement: a world-readable copy of the real source is rejected.
+    real_bytes = read_private(real_sources[10240])
+    wrong_mode = root / "wrong-mode-input.bin"
+    write_private(wrong_mode, real_bytes, mode=0o644)
+    out, rep = paths("wrong-mode-source")
+    argv = command(wrong_mode, 10240, SOURCE_SHAS[10240], out, rep)
+    rejected("wrong-mode-source", argv, out, rep)
+
+    # Truncated/trailing real-derived payloads are rejected fail-closed (the
+    # decode-level rejections themselves are proven in the C++ synthetic suite).
+    truncated = root / "truncated-input.bin"
+    write_private(truncated, real_bytes[:-1])
+    out, rep = paths("truncated-source")
+    argv = command(truncated, 10240, SOURCE_SHAS[10240], out, rep)
+    rejected("truncated-source", argv, out, rep)
+
+    trailing = root / "trailing-input.bin"
+    write_private(trailing, real_bytes + b"\x00")
+    out, rep = paths("trailing-source")
+    argv = command(trailing, 10240, SOURCE_SHAS[10240], out, rep)
+    rejected("trailing-source", argv, out, rep)
+
     print("RAWLM_DECISION_ADAPTER_V2_CLI_REJECTION_PASS "
-          f"checks={rejections} synthetic_steps=2 no_output_on_failure=true "
+          f"checks={rejections} synthetic_steps=1 no_output_on_failure=true "
           "no_synthetic_sha_bypass=true")
     return 0
 

@@ -1,4 +1,4 @@
-// Independent verifier for versioned real steps 45056 and 65536.
+// Independent verifier for versioned real step 10240.
 // Deliberately includes neither the reviewed adapter header nor the v2 driver.
 #include "src/common.h"
 #include "src/model.h"
@@ -34,15 +34,13 @@ struct SourcePin {
 };
 
 // Actual exclusive-run input/output/report SHA-256 pins; mismatch fails closed.
+// Global step 141312 is external provenance metadata only, never a header step.
+// Output/report pins are filled in ONLY after double-build byte-identical production.
 const SourcePin kSourcePins[] = {
-    {45056,
-     "09692a3e558aeafc3360d825c744251e7eb1336dad2f3f686b4e464bd8e15128",
-     "ecd84bdc4a18f72441be8c45c69f05479ae47fd5c12973b9236701b126aa95e0",
-     "ecd6aa16d2eec98963638f5061ea9253e836d5eb455dec3dc590bcb967d7081f"},
-    {65536,
-     "b79f9cd5bc113841c3167c0d257e0295f4dd3c0f2906a05242486c33616d36ea",
-     "c99e3c52d2546455cc964401340bf11f67083fcd9ff9bac2cdf2955c4203d6cc",
-     "f6a62f0a03c4ddc695ad42331c43601c60786b8c7622461bec9c34422bc211fd"},
+    {10240,
+     "1a185d572cf33cad6713ff4a5a90887b2b91215f6fb4f797fbe2036d3b7fb47f",
+     "8a1e0b8b99e5a8119a755012d97aecdf519e36775f8ff8040ad90eb3c1739ba4",
+     "ab8e8dfe464e2fd5004e3d09185675b53e91fbd1d7b1b5386bfad82754e61d87"},
 };
 
 uint64_t parse_source_step(const std::string& text) {

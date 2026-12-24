@@ -1,4 +1,4 @@
-// Full-shape host-only synthetic tests for the reviewed mapping at steps 45056/65536.
+// Full-shape host-only synthetic tests for the reviewed mapping at step 10240.
 // No trained checkpoint, OD row, CUDA device, network, or real-driver SHA bypass is used.
 #include "tools/rawlm_decision_adapter.h"
 
@@ -356,12 +356,16 @@ void expect_read_rejection(const std::vector<uint8_t>& bytes, bool wide,
 }
 
 void verify_rejections(Fixture& f) {
-    const SyntheticSource source = make_source(f, 45056);
+    const SyntheticSource source = make_source(f, 10240);
     f.options.source_config = source.config;
     f.options.source_checkpoint_sha256 = option_roles_detail::sha256_hex(source.bytes);
     auto options = f.options;
-    options.source_config.step = 65536;
-    expect_rejection(f, source, options, "wrong step");
+    // External global step 141312 must never substitute for header/local step 10240.
+    options.source_config.step = 141312;
+    expect_rejection(f, source, options, "global step substituted for header step");
+    options = f.options;
+    options.source_config.step = 10241;
+    expect_rejection(f, source, options, "wrong local step");
     options = f.options;
     options.source_checkpoint_sha256[0] = options.source_checkpoint_sha256[0] == '0' ? '1' : '0';
     expect_rejection(f, source, options, "wrong source SHA");
@@ -403,6 +407,20 @@ void verify_rejections(Fixture& f) {
     malformed = source.bytes;
     malformed.push_back(0);
     expect_raw_decode_rejection(malformed, "trailing byte");
+    malformed = source.bytes;
+    {
+        // Header parameter-count field (u64 at offset 72) no longer matches layout.
+        const uint64_t wrong_count = 5241473;
+        for (int i = 0; i < 8; i++) malformed[72 + i] = static_cast<uint8_t>(wrong_count >> (8 * i));
+    }
+    expect_raw_decode_rejection(malformed, "header count mismatch");
+    malformed = source.bytes;
+    {
+        // First payload float (offset 80) replaced with a quiet NaN bit pattern.
+        const uint32_t nan_bits = 0x7fc00000u;
+        for (int i = 0; i < 4; i++) malformed[80 + i] = static_cast<uint8_t>(nan_bits >> (8 * i));
+    }
+    expect_raw_decode_rejection(malformed, "nonfinite payload");
     expect_read_rejection(std::vector<uint8_t>(3, 0), false, "truncated u32");
     expect_read_rejection(std::vector<uint8_t>(7, 0), true, "truncated u64");
 }
@@ -413,11 +431,10 @@ int main(int argc, char** argv) {
     try {
         check(argc == 4, "usage: synthetic_test SOURCE_META SOURCE_VOCAB TARGET_DIR");
         Fixture f = make_fixture(argv[1], argv[2], argv[3]);
-        verify_positive(f, 45056);
-        verify_positive(f, 65536);
+        verify_positive(f, 10240);
         verify_rejections(f);
         std::cout << "RAWLM_DECISION_ADAPTER_V2_SYNTHETIC_SUITE_PASS checks=" << checks
-                  << " steps=2 full_shape=true rejections=15 malformed=5 no_real_driver_sha_bypass=true\n";
+                  << " steps=1 full_shape=true rejections=18 malformed=7 no_real_driver_sha_bypass=true\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n";

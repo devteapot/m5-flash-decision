@@ -281,6 +281,10 @@ struct AdaptOptions {
     std::string target_vocab_sha256;
     std::string target_role_image_sha256;
     std::string target_checkpoint_identity_sha256;
+    // Default-off preserves every legacy V1 caller byte-for-byte. New transfer
+    // tracks opt in to the layout-bound V2 context and pin its canonical SHA.
+    bool emit_v2 = false;
+    std::string target_layout_sha256;
 };
 
 struct AdaptResult {
@@ -299,6 +303,7 @@ struct AdaptResult {
     std::string embedding_map_sha256;
     std::string source_sha256;
     std::string target_identity;
+    std::string target_layout_sha256;
     std::string output_sha256;
 };
 
@@ -323,6 +328,9 @@ inline AdaptResult adapt(const std::vector<uint8_t>& source_bytes,
     require_sha_pin(options.target_vocab_sha256, "target vocab");
     require_sha_pin(options.target_role_image_sha256, "target role image");
     require_sha_pin(options.target_checkpoint_identity_sha256, "target checkpoint identity");
+    if (options.emit_v2) require_sha_pin(options.target_layout_sha256, "target layout");
+    if (!options.emit_v2 && !options.target_layout_sha256.empty())
+        fail("legacy V1 adapter unexpectedly carries a layout pin");
     if (options.init_seed != 42) fail("adapter requires param_init seed 42");
 
     AdaptResult result;
@@ -377,8 +385,13 @@ inline AdaptResult adapt(const std::vector<uint8_t>& source_bytes,
     if (target_layout.num_params < 0 ||
         static_cast<uint64_t>(target_layout.num_params) != options.target_num_params)
         fail("target parameter count mismatch");
-    const auto target_ctx = checkpoint_context_from_config(
-        options.target_config, options.target_num_params);
+    const std::string target_layout_sha = param_init::layout_sha256(target_layout);
+    const auto target_ctx = options.emit_v2
+        ? param_init::checkpoint_context_from_layout(options.target_config, target_layout)
+        : checkpoint_context_from_config(options.target_config, options.target_num_params);
+    if (options.emit_v2 && target_layout_sha != options.target_layout_sha256)
+        fail("target layout SHA-256 mismatch");
+    result.target_layout_sha256 = options.emit_v2 ? target_layout_sha : "";
     result.target_identity = option_roles_detail::checkpoint_identity_sha256(target_ctx);
     if (result.target_identity != options.target_checkpoint_identity_sha256)
         fail("target checkpoint identity mismatch");

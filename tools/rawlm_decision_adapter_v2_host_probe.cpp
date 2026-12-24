@@ -49,11 +49,10 @@ struct SourcePin {
 
 int main(int argc, char** argv) {
     try {
-        check(argc == 6, "usage: host_probe SOURCE_META SOURCE_VOCAB TARGET_DIR SOURCE45056 SOURCE65536");
+        check(argc == 5, "usage: host_probe SOURCE_META SOURCE_VOCAB TARGET_DIR SOURCE10240");
         const std::string source_meta_path = argv[1], source_vocab_path = argv[2], target_dir = argv[3];
         const SourcePin pins[] = {
-            {45056, "09692a3e558aeafc3360d825c744251e7eb1336dad2f3f686b4e464bd8e15128", argv[4]},
-            {65536, "b79f9cd5bc113841c3167c0d257e0295f4dd3c0f2906a05242486c33616d36ea", argv[5]},
+            {10240, "1a185d572cf33cad6713ff4a5a90887b2b91215f6fb4f797fbe2036d3b7fb47f", argv[4]},
         };
         const auto source_meta_bytes = read_private(source_meta_path);
         const auto source_vocab_bytes = read_private(source_vocab_path);
@@ -133,8 +132,8 @@ int main(int argc, char** argv) {
                       << " finite_values=" << raw.params.size()
                       << " decision_domain_rejected=true\n";
         }
-        check(finite_values == 10482944, "aggregate finite-value count");
-        std::cout << "RAWLM_HOST_PROBE_SUITE_PASS checks=" << checks << " checkpoints=2"
+        check(finite_values == 5241472, "aggregate finite-value count");
+        std::cout << "RAWLM_HOST_PROBE_SUITE_PASS checks=" << checks << " checkpoints=1"
                   << " finite_values=" << finite_values << " target_identity=" << kTargetIdentity << "\n";
         return 0;
     } catch (const std::exception& e) {
