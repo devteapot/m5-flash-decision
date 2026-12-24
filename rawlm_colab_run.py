@@ -3,6 +3,7 @@
 
 import argparse
 import hashlib
+import io
 import json
 import math
 import os
@@ -29,6 +30,7 @@ SOURCE_FILES = [
     "rawlm/rawlm_model.cu",
     "rawlm/rawlm_train.cpp",
     "rawlm/rawlm_cpu_tests.cpp",
+    "rawlm_verify_inputs.py",
     "rawlm_checkpoint_manifest.py",
 ]
 PACK_SUFFIXES = ("tokens", "offsets", "lengths", "flags")
@@ -41,6 +43,7 @@ RUN_PROFILES = {
     "scale65536": {
         "gpu": "T4",
         "time_budget": 3600.0,
+        "exec_timeout": 5400.0,
         "batch_size": 1,
         "seq_len": 1024,
         "d_model": 128,
@@ -161,9 +164,10 @@ def validate_run_profile(args):
 def expected_checkpoint_steps(args):
     """Return remote checkpoint name -> expected header step (best is parsed)."""
     expected = {}
-    if args.unique_checkpoints and args.save_every > 0:
-        for step in range(args.save_every, args.max_steps + 1, args.save_every):
-            expected[f"checkpoint-step{step:08d}.bin"] = step
+    if args.unique_checkpoints:
+        if args.save_every > 0:
+            for step in range(args.save_every, args.max_steps + 1, args.save_every):
+                expected[f"checkpoint-step{step:08d}.bin"] = step
         expected["checkpoint-best.bin"] = None
     if args.checkpoint_out:
         expected["checkpoint.bin"] = args.max_steps
@@ -205,7 +209,7 @@ def validate_inputs(args):
     if args.batch_size <= 0 or args.seq_len <= 0 or args.max_steps < 0:
         raise ValueError("invalid batch, sequence, or step argument")
     if args.eval_batches <= 0:
-        raise ValueError("--eval-batches must be positive; zero means unbounded final eval")
+        raise ValueError("--eval-batches must be positive; zero is rejected to prevent unbounded final eval")
     if no_pack and (args.rawlm_pack or args.rawlm_vocab or args.init_from or args.checkpoint_out):
         raise ValueError("no-pack probe modes take no data or checkpoint paths")
     if no_pack and args.unique_checkpoints:
@@ -259,7 +263,7 @@ def validate_inputs(args):
     validate_checkpoint_targets(args)
 
 
-def make_tarball(dest, args):
+def make_tarball(dest, args, entries=None):
     count = 0
     with tarfile.open(dest, "w:gz") as tar:
         for rel in SOURCE_FILES:
@@ -283,6 +287,26 @@ def make_tarball(dest, args):
             tar.add(os.path.abspath(args.rawlm_vocab), arcname="rawlm_vocab.json",
                     recursive=False)
             count += 1
+            if args.run_profile in RUN_PROFILES:
+                if entries is None:
+                    import rawlm_modal_volume as volume
+                    entries, _pack_remote, _vocab_remote = volume.build_input_manifest(args)
+                manifest = {}
+                for entry in entries:
+                    local = os.path.abspath(entry["local"])
+                    relative = ("rawlm_vocab.json" if local == os.path.abspath(args.rawlm_vocab)
+                                else f"rawlm_pack/{os.path.basename(local)}")
+                    if relative in manifest:
+                        raise ValueError(f"duplicate remote input path: {relative}")
+                    manifest[relative] = {"bytes": entry["bytes"], "sha256": entry["sha256"]}
+                payload = json.dumps(manifest, sort_keys=True,
+                                     separators=(",", ":")).encode("utf-8")
+                info = tarfile.TarInfo("rawlm_input_manifest.json")
+                info.size = len(payload)
+                info.mode = 0o600
+                info.mtime = 0
+                tar.addfile(info, io.BytesIO(payload))
+                count += 1
             if args.init_from:
                 tar.add(os.path.abspath(args.init_from), arcname="init.bin", recursive=False)
                 count += 1
@@ -338,6 +362,13 @@ def build_run_command(args, data_path="rawlm_pack", vocab_path="rawlm_vocab.json
         if args.unique_checkpoints:
             command += " --unique-checkpoints"
         if args.run_profile in RUN_PROFILES:
+            command = command.replace(
+                " && ./build-rawlm/rawlm_train",
+                " && ctest --test-dir build-rawlm --output-on-failure "
+                "&& ./build-rawlm/rawlm_train", 1)
+            command = ("python3 rawlm_verify_inputs.py "
+                       "--manifest rawlm_input_manifest.json --require-gpu "
+                       f"{shlex.quote(args.gpu)} && " + command)
             command += (" && python3 rawlm_checkpoint_manifest.py "
                         "--directory . --require-best")
     return command
@@ -492,11 +523,10 @@ def report_eval_trend(lines):
                   f"delta_nll={current - previous:.17g}", flush=True)
 
 
-def report_repeat_deltas(lines, args):
-    """Print exact shared-step deltas; position mismatch is a hard failure."""
+def load_reference_logs():
+    """Verify pinned reference identity and completeness before GPU work."""
     import rawlm_modal_volume as volume
-    current = volume._training_step_records(lines)
-    summaries = {}
+    references = {}
     for job, (reference_steps, expected_sha) in REFERENCE_LOGS.items():
         path = f"/home/carlid/dev/m5-flash-decision/pool/logs/{job}.log"
         with open(path, "rb") as handle:
@@ -508,7 +538,21 @@ def report_repeat_deltas(lines, args):
                 or volume._marker(reference_lines, "REMOTE_EXIT_CODE") != "0" \
                 or not any(line.startswith("RUN_LOG_VERIFY_PASS ") for line in reference_lines):
             raise RuntimeError(f"reference log is incomplete: {job}")
-        reference = volume._training_step_records(reference_lines)
+        references[job] = (reference_steps, volume._training_step_records(reference_lines))
+    return references
+
+
+def report_repeat_deltas(lines, args, references=None):
+    """Print exact shared-step deltas; position mismatch is a hard failure."""
+    import rawlm_modal_volume as volume
+    if references is None:
+        references = load_reference_logs()
+    current = volume._training_step_records(lines)
+    summaries = {}
+    for job, (reference_steps, reference) in references.items():
+        if job == "173c86bf":
+            print("REPEAT_REFERENCE_NOTE job=173c86bf local_legacy_gate=FAIL_PRESERVED "
+                  "remote_coverage=PASS deltas=descriptive", flush=True)
         shared = sorted(set([1] + list(range(512, reference_steps + 1, 512))))
         deltas = {}
         for step in shared:
@@ -535,8 +579,10 @@ def report_repeat_deltas(lines, args):
     return summaries
 
 
-def validate_strict_run(result, args):
+def validate_strict_run(result, args, references=None):
     import rawlm_modal_volume as volume
+    if references is None:
+        references = load_reference_logs()
     lines = result.stdout.splitlines()
     lines.append(f"REMOTE_EXIT_CODE={result.returncode}")
     expected_train, expected_val = volume.expected_run_positions(args)
@@ -544,7 +590,8 @@ def validate_strict_run(result, args):
     records, expected_steps = validate_checkpoint_manifest(lines, args)
     report_eval_trend(lines)
     download_strict_checkpoints(args, records, expected_steps)
-    summaries = report_repeat_deltas(lines, args)
+    # Position mismatches fail only after verified artifacts are preserved.
+    summaries = report_repeat_deltas(lines, args, references)
     print(f"RAWLM_STRICT_RUN_VERIFY_PASS profile={args.run_profile} run_tag={args.run_tag} "
           f"steps={args.max_steps} train_positions={expected_train} "
           f"val_positions={expected_val} checkpoints={len(records)} "
@@ -562,22 +609,25 @@ def main(argv=None):
     except ValueError as error:
         parser.error(str(error))
 
-    if not (args.self_test_only or args.shape_probe_only):
-        import rawlm_modal_volume as volume
-        entries, _pack_remote, _vocab_remote = volume.build_input_manifest(args)
-        print(f"RAWLM_INPUT_VERIFY_PASS files={len(entries)} "
-              f"bytes={sum(entry['bytes'] for entry in entries)}", flush=True)
-    if args.run_profile is not None:
-        print(f"RAWLM_RUN_PROFILE={args.run_profile}", flush=True)
-        print(f"RAWLM_RUN_TAG={args.run_tag}", flush=True)
-
     run_cmd = build_run_command(args)
     tmpdir = tempfile.mkdtemp(prefix="rawlm_colab_")
     tarball_path = os.path.join(tmpdir, "rawlm.tar.gz")
     runner_path = os.path.join(tmpdir, "runner.py")
+    entries = None
+    references = None
     rc = 1
     try:
-        count = make_tarball(tarball_path, args)
+        if args.run_profile in RUN_PROFILES:
+            references = load_reference_logs()
+        if not (args.self_test_only or args.shape_probe_only):
+            import rawlm_modal_volume as volume
+            entries, _pack_remote, _vocab_remote = volume.build_input_manifest(args)
+            print(f"RAWLM_INPUT_VERIFY_PASS files={len(entries)} "
+                  f"bytes={sum(entry['bytes'] for entry in entries)}", flush=True)
+        if args.run_profile is not None:
+            print(f"RAWLM_RUN_PROFILE={args.run_profile}", flush=True)
+            print(f"RAWLM_RUN_TAG={args.run_tag}", flush=True)
+        count = make_tarball(tarball_path, args, entries)
         print(f"packed {count} Raw-LM files ({os.path.getsize(tarball_path) / 1024:.0f} KB)", flush=True)
         base.ensure_session(args.auth, args.session, args.gpu)
         base.upload_tarball(args.auth, args.session, tarball_path)
@@ -599,7 +649,7 @@ def main(argv=None):
             print(result.stderr, file=sys.stderr)
         rc = result.returncode
         if rc == 0 and args.run_profile is not None:
-            validate_strict_run(result, args)
+            validate_strict_run(result, args, references)
         elif rc == 0 and args.checkpoint_out:
             size, sha = base.parse_remote_checkpoint(result.stdout)
             if size is None or sha is None:
@@ -613,6 +663,9 @@ def main(argv=None):
                     rc = 1
                 else:
                     os.chmod(args.checkpoint_out, 0o600)
+    except subprocess.TimeoutExpired as error:
+        print(f"RAWLM_COLAB_ERROR: remote exec timeout: {error}", file=sys.stderr, flush=True)
+        rc = 1
     except (OSError, RuntimeError, ValueError, KeyError) as error:
         print(f"RAWLM_COLAB_ERROR: {error}", file=sys.stderr, flush=True)
         rc = 1

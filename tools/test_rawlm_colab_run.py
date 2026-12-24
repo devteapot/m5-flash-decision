@@ -8,8 +8,10 @@ from pathlib import Path
 import stat
 import subprocess
 import sys
+import tarfile
 import tempfile
 import unittest
+from types import SimpleNamespace
 from unittest.mock import patch
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
@@ -20,7 +22,7 @@ class RawLMColabRunTest(unittest.TestCase):
     def valid_args(self, root):
         checkpoint = Path(root) / "unique" / "checkpoint.bin"
         return real.build_parser().parse_args(f"""
-            --rawlm --gpu T4 --time-budget 3600 --run-profile scale65536
+            --rawlm --gpu T4 --time-budget 3600 --exec-timeout 5400 --run-profile scale65536
             --run-tag test-s65536 --rawlm-pack /tmp/pack --rawlm-vocab /tmp/vocab.json
             --checkpoint-out {checkpoint} --self-test --measure-vram --validate-pack
             --rawlm-skip-test --batch-size 1 --seq-len 1024 --d-model 128
@@ -35,7 +37,8 @@ class RawLMColabRunTest(unittest.TestCase):
             args = self.valid_args(root)
             real.validate_run_profile(args)
             for name, value in (
-                ("gpu", "L4"), ("time_budget", 1800.0), ("batch_size", 2),
+                ("gpu", "L4"), ("time_budget", 1800.0), ("exec_timeout", 3600.0),
+                ("batch_size", 2),
                 ("seq_len", 512), ("d_model", 64), ("n_heads", 2),
                 ("n_layers", 2), ("d_ff", 256), ("lr", 0.001), ("seed", 43),
                 ("max_steps", 32768), ("max_rows", 32768), ("val_rows", 1024),
@@ -66,6 +69,10 @@ class RawLMColabRunTest(unittest.TestCase):
             self.assertEqual(expected["checkpoint-step00065536.bin"], 65536)
             self.assertIsNone(expected["checkpoint-best.bin"])
             self.assertEqual(expected["checkpoint.bin"], 65536)
+            edge = copy.copy(args)
+            edge.save_every = 0
+            self.assertEqual(set(real.expected_checkpoint_steps(edge)),
+                             {"checkpoint-best.bin", "checkpoint.bin"})
             real.validate_checkpoint_targets(args)
             os.mkdir(Path(root) / "unique", 0o700)
             with self.assertRaises(ValueError):
@@ -77,13 +84,20 @@ class RawLMColabRunTest(unittest.TestCase):
             command = real.build_run_command(args)
             self.assertIn("--unique-checkpoints", command)
             self.assertIn("rawlm_checkpoint_manifest.py --directory . --require-best", command)
+            self.assertIn("rawlm_verify_inputs.py --manifest rawlm_input_manifest.json --require-gpu T4", command)
+            self.assertIn("ctest --test-dir build-rawlm --output-on-failure", command)
             self.assertIn("--max-steps 65536 --max-rows 65536", command)
+            self.assertIn("--val-rows 2048 --eval-every 4096 --eval-batches 2048", command)
+            self.assertIn("--time-budget 3600.0", command)
+            self.assertIn("--measure-vram --vram-cap-mb 14000.0", command)
             legacy = copy.copy(args)
             legacy.run_profile = "scale32768"
             legacy.unique_checkpoints = False
             legacy_command = real.build_run_command(legacy)
             self.assertNotIn("--unique-checkpoints", legacy_command)
             self.assertNotIn("rawlm_checkpoint_manifest.py", legacy_command)
+            self.assertNotIn("rawlm_verify_inputs.py", legacy_command)
+            self.assertNotIn("ctest --test-dir", legacy_command)
 
     def test_remote_checkpoint_manifest_script(self):
         with tempfile.TemporaryDirectory() as root:
@@ -202,6 +216,116 @@ class RawLMColabRunTest(unittest.TestCase):
             with self.assertRaises(FileExistsError):
                 real.download_strict_checkpoints(args, records, expected)
 
+    def test_exec_timeout_is_caught_and_returns_failure(self):
+        import rawlm_modal_volume as volume
+        with tempfile.TemporaryDirectory() as root:
+            args = self.valid_args(root)
+            class Parser:
+                def parse_args(self, _argv):
+                    return args
+                def error(self, message):
+                    raise AssertionError(message)
+            def run_colab(_auth, argv, timeout=120):
+                if argv[0] == "exec":
+                    raise subprocess.TimeoutExpired("colab exec", timeout)
+                return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
+            stderr = io.StringIO()
+            def fake_tarball(dest, _args, _entries):
+                Path(dest).write_bytes(b"tar")
+                return 0
+            with patch.object(real, "build_parser", return_value=Parser()), \
+                 patch.object(real, "validate_inputs"), \
+                 patch.object(real, "build_run_command", return_value="true"), \
+                 patch.object(real, "load_reference_logs", return_value={}), \
+                 patch.object(real, "make_tarball", side_effect=fake_tarball), \
+                 patch.object(volume, "build_input_manifest", return_value=([], None, None)), \
+                 patch.object(real.base, "ensure_session"), \
+                 patch.object(real.base, "upload_tarball"), \
+                 patch.object(real.base, "run_colab", side_effect=run_colab), \
+                 contextlib.redirect_stderr(stderr):
+                rc = real.main([])
+            self.assertEqual(rc, 1)
+            self.assertIn("remote exec timeout", stderr.getvalue())
+
+    def test_position_mismatch_fails_after_artifact_preservation(self):
+        import rawlm_modal_volume as volume
+        with tempfile.TemporaryDirectory() as root:
+            args = self.valid_args(root)
+            result = SimpleNamespace(stdout="", returncode=0)
+            events = []
+            def fail_repeat(*_args):
+                events.append("repeat")
+                raise RuntimeError("REPEAT_COMPARE_ISSUES")
+            with patch.object(volume, "expected_run_positions", return_value=(1, 1)), \
+                 patch.object(volume, "validate_run_log"), \
+                 patch.object(real, "validate_checkpoint_manifest",
+                              return_value=({"checkpoint.bin": (real.CHECKPOINT_BYTES, "0" * 64)},
+                                            {"checkpoint.bin": 65536})), \
+                 patch.object(real, "report_eval_trend"), \
+                 patch.object(real, "download_strict_checkpoints",
+                              side_effect=lambda *_args: events.append("download")), \
+                 patch.object(real, "report_repeat_deltas", side_effect=fail_repeat):
+                with self.assertRaisesRegex(RuntimeError, "REPEAT_COMPARE_ISSUES"):
+                    real.validate_strict_run(result, args, {"reference": (1, {})})
+            self.assertEqual(events, ["download", "repeat"])
+
+    def test_tarball_remote_input_and_gpu_verification(self):
+        with tempfile.TemporaryDirectory() as root:
+            args = self.valid_args(root)
+            pack = Path(root) / "pack"
+            pack.mkdir()
+            args.rawlm_pack = str(pack)
+            vocab = Path(root) / "vocab.json"
+            args.rawlm_vocab = str(vocab)
+            files = [pack / "meta.json"]
+            files.extend(pack / f"{split}_{suffix}.bin"
+                         for split in ("train", "val")
+                         for suffix in real.PACK_SUFFIXES)
+            files.append(vocab)
+            entries = []
+            for index, path in enumerate(files):
+                payload = f"fixture-{index}-{path.name}".encode()
+                path.write_bytes(payload)
+                entries.append({"local": str(path), "bytes": len(payload),
+                                "sha256": hashlib.sha256(payload).hexdigest()})
+            tarball = Path(root) / "payload.tar.gz"
+            real.make_tarball(tarball, args, entries)
+            extracted = Path(root) / "extracted"
+            extracted.mkdir()
+            with tarfile.open(tarball) as archive:
+                self.assertEqual(archive.getmember("rawlm_input_manifest.json").mode, 0o600)
+                archive.extractall(extracted, filter="data")
+            script = extracted / "rawlm_verify_inputs.py"
+            result = subprocess.run(
+                [sys.executable, str(script), "--manifest", "rawlm_input_manifest.json"],
+                cwd=extracted, text=True, capture_output=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("REMOTE_INPUT_VERIFY_PASS files=10", result.stdout)
+            fake_bin = Path(root) / "bin"
+            fake_bin.mkdir()
+            nvidia_smi = fake_bin / "nvidia-smi"
+            nvidia_smi.write_text("#!/bin/sh\necho 'Tesla T4'\n")
+            nvidia_smi.chmod(0o700)
+            env = dict(os.environ, PATH=f"{fake_bin}:{os.environ['PATH']}")
+            gpu = subprocess.run(
+                [sys.executable, str(script), "--manifest", "rawlm_input_manifest.json",
+                 "--require-gpu", "T4"],
+                cwd=extracted, env=env, text=True, capture_output=True, check=False)
+            self.assertEqual(gpu.returncode, 0, gpu.stderr)
+            self.assertIn("REMOTE_GPU_VERIFY_PASS name=Tesla T4", gpu.stdout)
+            nvidia_smi.write_text("#!/bin/sh\necho 'L4'\n")
+            wrong_gpu = subprocess.run(
+                [sys.executable, str(script), "--manifest", "rawlm_input_manifest.json",
+                 "--require-gpu", "T4"],
+                cwd=extracted, env=env, text=True, capture_output=True, check=False)
+            self.assertNotEqual(wrong_gpu.returncode, 0)
+            (extracted / "rawlm_vocab.json").write_bytes(b"corrupted")
+            corrupted = subprocess.run(
+                [sys.executable, str(script), "--manifest", "rawlm_input_manifest.json"],
+                cwd=extracted, text=True, capture_output=True, check=False)
+            self.assertNotEqual(corrupted.returncode, 0)
+            self.assertIn("identity mismatch", corrupted.stderr)
+
     def test_repeat_deltas_and_position_mismatch(self):
         import rawlm_modal_volume as volume
         steps = sorted(set([1] + list(range(512, 32769, 512))))
@@ -234,6 +358,12 @@ class RawLMColabRunTest(unittest.TestCase):
              patch("builtins.open", side_effect=fake_open), contextlib.redirect_stdout(io.StringIO()):
             with self.assertRaisesRegex(RuntimeError, "REPEAT_COMPARE_ISSUES"):
                 real.report_repeat_deltas(mismatch, None)
+        bad_pins = dict(pins)
+        bad_pins["32bf9032"] = (16384, "0" * 64)
+        with patch.object(real, "REFERENCE_LOGS", bad_pins), \
+             patch("builtins.open", side_effect=fake_open):
+            with self.assertRaisesRegex(RuntimeError, "SHA-256 mismatch"):
+                real.load_reference_logs()
 
 
 if __name__ == "__main__":
