@@ -50,6 +50,7 @@ struct InferArgs {
     int n_heads = 4;
     int n_layers = 4;
     int d_ff = 512;
+    ComputeDtype compute_dtype = ComputeDtype::FP32;
     uint64_t seed = 42;     // init seed; parameters are overwritten by load()
     // O-arm (od-readout): opt-in A1 post-SEP option-line pooling readout mode.
     // Runtime flag only (not checkpoint-bound); must match the training run.
@@ -75,6 +76,7 @@ void parse_args(int argc, char** argv, InferArgs& args) {
         else if (a == "--n-heads") args.n_heads = std::stoi(next());
         else if (a == "--n-layers") args.n_layers = std::stoi(next());
         else if (a == "--d-ff") args.d_ff = std::stoi(next());
+        else if (a == "--compute-dtype") args.compute_dtype = parse_compute_dtype(next());
         else if (a == "--seed") args.seed = std::stoull(next());
         else if (a == "--a1-pool") args.a1_pool = true;
         else if (a == "--help" || a == "-h") {
@@ -83,6 +85,7 @@ void parse_args(int argc, char** argv, InferArgs& args) {
                 "             [--num-examples N] [--seq-len T] [--strict-seq-len] [--eval-only] [--seed S]\n"
                 "             [--role-row-fallback] [--a1-pool]\n"
                 "             [--d-model D] [--n-heads H] [--n-layers L] [--d-ff F]\n"
+                "             [--compute-dtype fp32|bf16]\n"
                 "defaults: --data data --checkpoint checkpoint.bin --split val\n"
                 "          --num-examples 16 (0 = whole split) --seq-len 0 (meta)\n"
                 "          --strict-seq-len rejects T above meta, row truncation,\n"
@@ -225,6 +228,7 @@ int main(int argc, char** argv) {
     cfg.n_layers = args.n_layers;
     cfg.d_ff = args.d_ff;
     cfg.brier_aux = 0.0f;
+    cfg.compute_dtype = args.compute_dtype;
     cfg.role_row_fallback = args.role_row_fallback ? 1 : 0;
     cfg.role_row_split = args.split;
     cfg.a1_pool = args.a1_pool ? 1 : 0;
@@ -233,6 +237,7 @@ int main(int argc, char** argv) {
     model->init(cfg, args.seed);
     std::printf("role_image_sha256: %s\n", cfg.option_roles.role_image_sha256.c_str());
     std::printf("vocab_sha256: %s\n", cfg.vocab_sha256.c_str());
+    std::printf("compute_dtype: %s\n", compute_dtype_name(cfg.compute_dtype));
     std::printf("model: d_model=%d n_heads=%d n_layers=%d d_ff=%d k_max=%d "
                 "params=%d device=%s a1_pool=%d\n",
                 cfg.d_model, cfg.n_heads, cfg.n_layers, cfg.d_ff, cfg.k_max,

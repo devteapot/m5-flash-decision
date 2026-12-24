@@ -39,6 +39,7 @@ Notes:
 import argparse
 import hashlib
 import os
+import shlex
 import subprocess
 import sys
 import tarfile
@@ -321,6 +322,8 @@ def build_parser() -> argparse.ArgumentParser:
                              "(O-arm runtime flag; not checkpoint-bound; must "
                              "match train/eval)")
     parser.add_argument("--train-args", default="")
+    parser.add_argument("--compute-dtype", choices=("fp32", "bf16"), default=None,
+                        help="Compute dtype for train or infer; default preserves the FP32 path")
     parser.add_argument("--session", default="m5-train", help="Colab session name")
     parser.add_argument("--keep-session", action="store_true",
                         help="Don't stop the session after the run")
@@ -340,6 +343,14 @@ def build_parser() -> argparse.ArgumentParser:
 
 def validate_args(parser, args) -> None:
     """Reject CPU sessions and accidental bare training submissions."""
+    compute_dtype = getattr(args, "compute_dtype", None)
+    legacy_dtype = any(token == "--compute-dtype" or
+                       token.startswith("--compute-dtype=")
+                       for token in shlex.split(args.train_args))
+    if args.infer and legacy_dtype:
+        parser.error("infer dtype uses --compute-dtype, not --train-args")
+    if compute_dtype and legacy_dtype:
+        parser.error("dtype specified twice; use only --compute-dtype or --train-args")
     if not args.gpu or args.gpu.strip().lower() in ("cpu", "none", ""):
         parser.error("CUDA is required: --gpu cpu is not supported (CMake "
                      "requires nvcc and fails clearly without it). Choose a "
@@ -372,6 +383,8 @@ def build_run_command(args) -> str:
     """Build (+ train/infer) command executed on the VM (cwd = REMOTE_WORKDIR)."""
     arch = {"T4": "75", "L4": "89", "A100": "80", "H100": "90"}.get(args.gpu.upper())
     arch_arg = f" -DCMAKE_CUDA_ARCHITECTURES={arch}" if arch else ""
+    compute_dtype = getattr(args, "compute_dtype", None)
+    dtype_arg = f"--compute-dtype {compute_dtype}" if compute_dtype else ""
     build_cmd = (f"cmake -B build -S . -DCMAKE_BUILD_TYPE=Release{arch_arg} && "
                  "cmake --build build -j$(nproc)")
     if args.build_only:
@@ -391,6 +404,7 @@ def build_run_command(args) -> str:
             + f"--d-model {args.d_model} --n-heads {args.n_heads} "
             f"--n-layers {args.n_layers} --d-ff {args.d_ff} "
             f"--seed {args.seed}"
+            + (f" {dtype_arg}" if dtype_arg else "")
         )
     return (
         build_cmd + " && "
@@ -402,6 +416,7 @@ def build_run_command(args) -> str:
         + (f"--max-steps {args.max_steps} " if args.max_steps > 0 else "")
         + ("--strict-seq-len " if args.strict_seq_len else "")
         + ("--a1-pool " if args.a1_pool else "")
+        + (f"{dtype_arg} " if dtype_arg else "")
         + args.train_args + " --output checkpoint.bin"
     )
 

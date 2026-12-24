@@ -43,6 +43,7 @@ Requires: modal CLI authenticated (modal token set).
 
 import argparse
 import os
+import shlex
 import subprocess
 import sys
 import tempfile
@@ -208,6 +209,8 @@ def infer_checkpoint(args):
 def build_command(args) -> str:
     arch = {"T4": "75", "L4": "89", "A100": "80", "H100": "90"}.get(args.gpu.upper())
     arch_arg = f" -DCMAKE_CUDA_ARCHITECTURES={arch}" if arch else ""
+    compute_dtype = getattr(args, "compute_dtype", None)
+    dtype_arg = f"--compute-dtype {compute_dtype}" if compute_dtype else ""
     build = (f"cmake -B build -S . -DCMAKE_BUILD_TYPE=Release{arch_arg} "
              "&& cmake --build build -j8")
     if args.build_only:
@@ -224,6 +227,7 @@ def build_command(args) -> str:
                 + f"--d-model {args.d_model} --n-heads {args.n_heads} "
                 f"--n-layers {args.n_layers} --d-ff {args.d_ff} "
                 f"--seed {args.seed}"
+                + (f" {dtype_arg}" if dtype_arg else "")
                 + (" --a1-pool" if args.a1_pool else ""))
     train = (f"./build/train --data data --time-budget {args.time_budget} "
              f"--batch-size {args.batch_size} --seq-len {args.seq_len} "
@@ -233,6 +237,7 @@ def build_command(args) -> str:
                         + (f"--max-steps {args.max_steps} " if args.max_steps > 0 else "")
                         + ("--strict-seq-len " if args.strict_seq_len else "")
                         + ("--a1-pool " if args.a1_pool else "")
+                        + (f"{dtype_arg} " if dtype_arg else "")
                         + args.train_args + " "
              f"--output checkpoint.bin")
     return build + " && " + train
@@ -405,6 +410,8 @@ def build_parser() -> argparse.ArgumentParser:
                              "post-SEP option-line pooling readout (O-arm runtime "
                              "flag; not checkpoint-bound; must match train/eval)")
     parser.add_argument("--train-args", default="")
+    parser.add_argument("--compute-dtype", choices=("fp32", "bf16"), default=None,
+                        help="Compute dtype for train or infer; default preserves the FP32 path")
     parser.add_argument("--eval-every", type=int, default=50, help="Print train metrics every N steps")
     parser.add_argument("--keep", action="store_true",
                         help="Download checkpoint.bin locally after the run (via Modal Volume)")
@@ -434,6 +441,14 @@ def validate_args(parser, args) -> None:
     Training runs require an explicit --time-budget (no silent default);
     --build-only, --infer and --fetch-checkpoint do not need one.
     """
+    compute_dtype = getattr(args, "compute_dtype", None)
+    legacy_dtype = any(token == "--compute-dtype" or
+                       token.startswith("--compute-dtype=")
+                       for token in shlex.split(args.train_args))
+    if args.infer and legacy_dtype:
+        parser.error("infer dtype uses --compute-dtype, not --train-args")
+    if compute_dtype and legacy_dtype:
+        parser.error("dtype specified twice; use only --compute-dtype or --train-args")
     training = not args.build_only and not args.infer and not args.fetch_checkpoint
     if training and args.time_budget is None:
         parser.error("--time-budget is required for training runs "
