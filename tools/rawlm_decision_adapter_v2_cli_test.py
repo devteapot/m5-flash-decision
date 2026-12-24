@@ -30,6 +30,8 @@ SOURCE_SHAS = {
     45056: "09692a3e558aeafc3360d825c744251e7eb1336dad2f3f686b4e464bd8e15128",
     65536: "b79f9cd5bc113841c3167c0d257e0295f4dd3c0f2906a05242486c33616d36ea",
 }
+REMOVED_SOURCE_STEP = 32768
+REMOVED_SOURCE_SHA = "1aa2a4b758f34b03a007297afe4322d43177ae70e84f55f8be62aca36669d74d"
 
 
 def sha(data: bytes) -> str:
@@ -85,6 +87,7 @@ def main() -> int:
     parser.add_argument("--target-data-dir", required=True)
     parser.add_argument("--real-source-45056", required=True)
     parser.add_argument("--real-source-65536", required=True)
+    parser.add_argument("--real-source-32768", required=True)
     parser.add_argument("--work-dir", required=True)
     args = parser.parse_args()
 
@@ -93,6 +96,7 @@ def main() -> int:
     source_vocab_path = Path(args.source_vocab)
     target_dir = Path(args.target_data_dir)
     real_sources = {45056: Path(args.real_source_45056), 65536: Path(args.real_source_65536)}
+    removed_source = Path(args.real_source_32768)
     work_dir = Path(args.work_dir)
     assert stat.S_IMODE(work_dir.lstat().st_mode) == 0o700
     assert stat.S_IMODE(target_dir.lstat().st_mode) == 0o700
@@ -107,6 +111,7 @@ def main() -> int:
     assert sha(target_vocab_bytes) == TARGET_VOCAB_SHA
     for step, path in real_sources.items():
         assert sha(read_private(path)) == SOURCE_SHAS[step]
+    assert sha(read_private(removed_source)) == REMOVED_SOURCE_SHA
 
     root = Path(tempfile.mkdtemp(prefix="rawlm-adapter-v2-cli-", dir=work_dir))
     os.chmod(root, 0o700)
@@ -159,6 +164,12 @@ def main() -> int:
 
     argv, out, rep = real_command("unlisted-step", expected_step=45057)
     rejected("unlisted-step", argv, out, rep)
+
+    # Lead review O1: use the actual former source/SHA so re-adding its pin
+    # would make this regression fail instead of passing on an unrelated mismatch.
+    out, rep = paths("removed-32768")
+    argv = command(removed_source, REMOVED_SOURCE_STEP, REMOVED_SOURCE_SHA, out, rep)
+    rejected("removed-32768", argv, out, rep)
 
     argv, out, rep = real_command("wrong-source-sha", source_sha=SOURCE_SHAS[65536])
     rejected("wrong-source-sha", argv, out, rep)

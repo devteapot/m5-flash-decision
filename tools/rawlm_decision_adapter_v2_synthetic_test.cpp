@@ -332,6 +332,29 @@ void expect_rejection(Fixture& f, const SyntheticSource& source, AdaptOptions op
     check(rejected, "expected full-shape rejection: " + name);
 }
 
+void expect_raw_decode_rejection(const std::vector<uint8_t>& bytes,
+                                 const std::string& name) {
+    bool rejected = false;
+    try {
+        (void)rawlm_decision_adapter::decode_raw_checkpoint(bytes);
+    } catch (const std::exception&) {
+        rejected = true;
+    }
+    check(rejected, "expected malformed Raw-LM rejection: " + name);
+}
+
+void expect_read_rejection(const std::vector<uint8_t>& bytes, bool wide,
+                           const std::string& name) {
+    bool rejected = false;
+    try {
+        if (wide) (void)rawlm_decision_adapter::read_u64(bytes, 0);
+        else (void)rawlm_decision_adapter::read_u32(bytes, 0);
+    } catch (const std::exception&) {
+        rejected = true;
+    }
+    check(rejected, "expected bounded-read rejection: " + name);
+}
+
 void verify_rejections(Fixture& f) {
     const SyntheticSource source = make_source(f, 45056);
     f.options.source_config = source.config;
@@ -367,6 +390,21 @@ void verify_rejections(Fixture& f) {
     options = f.options;
     options.target_config.decide_id = 3;
     expect_rejection(f, source, options, "wrong target special ID");
+
+    // Isolate format failures from the CLI's hard source-SHA pins, which
+    // reject changed files before decoding. Positive controls above prove
+    // these same decoder paths accept a valid full-shape checkpoint.
+    auto malformed = source.bytes;
+    malformed.resize(79);
+    expect_raw_decode_rejection(malformed, "truncated header");
+    malformed = source.bytes;
+    malformed.pop_back();
+    expect_raw_decode_rejection(malformed, "truncated payload");
+    malformed = source.bytes;
+    malformed.push_back(0);
+    expect_raw_decode_rejection(malformed, "trailing byte");
+    expect_read_rejection(std::vector<uint8_t>(3, 0), false, "truncated u32");
+    expect_read_rejection(std::vector<uint8_t>(7, 0), true, "truncated u64");
 }
 
 }  // namespace
@@ -379,7 +417,7 @@ int main(int argc, char** argv) {
         verify_positive(f, 65536);
         verify_rejections(f);
         std::cout << "RAWLM_DECISION_ADAPTER_V2_SYNTHETIC_SUITE_PASS checks=" << checks
-                  << " steps=2 full_shape=true rejections=10 no_real_driver_sha_bypass=true\n";
+                  << " steps=2 full_shape=true rejections=15 malformed=5 no_real_driver_sha_bypass=true\n";
         return 0;
     } catch (const std::exception& e) {
         std::cerr << e.what() << "\n";
