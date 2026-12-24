@@ -86,9 +86,23 @@ SCALE_D256_L4_PROFILES = frozenset((SCALE_D256_L4_PROFILE,
 # Q/K/V/O, gate/up/down) + D (final LN) = 12580096 parameters.
 SCALE_D256_L4_NUM_PARAMS = 12580096
 SCALE_D256_L4_CHECKPOINT_BYTES = CHECKPOINT_HEADER.size + SCALE_D256_L4_NUM_PARAMS * 4
+D256_LOWLR_PROFILE = "d256-best20480-lowlr8192"
+D256_LOWLR_INIT_FROM = ("/home/carlid/dev/m5-rig/artifacts/"
+                        "pod-oov-stage1-scale-d256-l4-32768-20261224T2010Z/"
+                        "checkpoint-best.bin")
+D256_LOWLR_INIT_SHA256 = "c9e2a68e34b45dc0e5cfca2977b38e75c7326ca6b40ce0257edc8e5742ac3663"
+D256_LOWLR_INIT_BYTES = 50320464
+D256_LOWLR_INIT_LOCAL_STEP = 20480
+D256_LOWLR_INIT_GLOBAL_STEP = 20480
+D256_LOWLR_INIT_SEED = 44
+D256_LOWLR_INIT_NUM_PARAMS = 12580096
+D256_LOWLR_INIT_VAL_NLL = 4.818081474
+D256_PROFILES = frozenset((*SCALE_D256_L4_PROFILES, D256_LOWLR_PROFILE))
 CONTINUATION_PROFILES = frozenset(("best122880-fixed8192", "best122880-decay8192",
-                                   *CHAINED_INIT_PROFILES, B_BEST_PROFILE))
-EARLY_STOP_PROFILES = frozenset((B_BEST_PROFILE, *SCALE_D256_L4_PROFILES))
+                                   *CHAINED_INIT_PROFILES, B_BEST_PROFILE,
+                                   D256_LOWLR_PROFILE))
+EARLY_STOP_PROFILES = frozenset((B_BEST_PROFILE, D256_LOWLR_PROFILE,
+                                 *SCALE_D256_L4_PROFILES))
 # The pinned D128 from-scratch reference logs are not comparable to a different
 # architecture, and an early stop truncates the shared step prefix, so the
 # repeat-delta gate is skipped for these profiles only.
@@ -291,6 +305,19 @@ RUN_PROFILES[SCALE_D256_L4_LONG_PROFILE] = {
     "max_steps": 32768,
     "max_rows": 32768,
 }
+# Low-LR continuation from the verified D256 best checkpoint with fresh AdamW state.
+RUN_PROFILES[D256_LOWLR_PROFILE] = {
+    **RUN_PROFILES[SCALE_D256_L4_LONG_PROFILE],
+    "time_budget": 3600.0,
+    "exec_timeout": 5400.0,
+    "lr": 3e-5,
+    "max_steps": 8192,
+    "max_rows": 28672,
+    "start_row": D256_LOWLR_INIT_GLOBAL_STEP,
+    "init_global_step": D256_LOWLR_INIT_GLOBAL_STEP,
+    "init_from": D256_LOWLR_INIT_FROM,
+    "init_best_val_nll": D256_LOWLR_INIT_VAL_NLL,
+}
 REFERENCE_LOGS = {
     "32bf9032": (16384, "0e4fc2a2e82eb3fc9ea1946fb59f52c578b536bdd6cdf401efa628a836f869f0"),
     "173c86bf": (32768, "140d5e84cffecd0a81e92547652f05e87ad1c0ea66e90e123e4077ea0af52e2a"),
@@ -391,7 +418,7 @@ def skips_repeat_compare(args):
 
 def expected_checkpoint_num_params(args):
     """Pinned checkpoint header parameter count for the profile architecture."""
-    if getattr(args, "run_profile", None) in SCALE_D256_L4_PROFILES:
+    if getattr(args, "run_profile", None) in D256_PROFILES:
         return SCALE_D256_L4_NUM_PARAMS
     return CHECKPOINT_NUM_PARAMS
 
@@ -402,6 +429,17 @@ def expected_checkpoint_bytes(args):
 
 def continuation_init_spec(args):
     """Return the pinned local checkpoint step and its global row cursor."""
+    if getattr(args, "run_profile", None) == D256_LOWLR_PROFILE:
+        return {
+            "init_from": D256_LOWLR_INIT_FROM,
+            "sha256": D256_LOWLR_INIT_SHA256,
+            "bytes": D256_LOWLR_INIT_BYTES,
+            "local_step": D256_LOWLR_INIT_LOCAL_STEP,
+            "global_step": D256_LOWLR_INIT_GLOBAL_STEP,
+            "seed": D256_LOWLR_INIT_SEED,
+            "num_params": D256_LOWLR_INIT_NUM_PARAMS,
+            "best_val_nll": D256_LOWLR_INIT_VAL_NLL,
+        }
     if getattr(args, "run_profile", None) == B_BEST_PROFILE:
         return {
             "init_from": B_BEST_INIT_FROM,
