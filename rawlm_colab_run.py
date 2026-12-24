@@ -2,10 +2,14 @@
 """Run the wrapper-free Raw-LM CUDA trainer on Colab through the shared pool."""
 
 import argparse
+import hashlib
 import json
+import math
 import os
+import re
 import shlex
 import stat
+import struct
 import subprocess
 import sys
 import tarfile
@@ -25,10 +29,47 @@ SOURCE_FILES = [
     "rawlm/rawlm_model.cu",
     "rawlm/rawlm_train.cpp",
     "rawlm/rawlm_cpu_tests.cpp",
+    "rawlm_checkpoint_manifest.py",
 ]
 PACK_SUFFIXES = ("tokens", "offsets", "lengths", "flags")
 SPLITS = ("train", "val", "test")
 DATASET_ROOT = "/mnt/ssd/m5-datasets"
+CHECKPOINT_HEADER = struct.Struct("<8sI11iQQQ")
+CHECKPOINT_NUM_PARAMS = 5241472
+CHECKPOINT_BYTES = CHECKPOINT_HEADER.size + CHECKPOINT_NUM_PARAMS * 4
+RUN_PROFILES = {
+    "scale65536": {
+        "gpu": "T4",
+        "time_budget": 3600.0,
+        "batch_size": 1,
+        "seq_len": 1024,
+        "d_model": 128,
+        "n_heads": 4,
+        "n_layers": 4,
+        "d_ff": 512,
+        "lr": 3e-4,
+        "seed": 44,
+        "max_steps": 65536,
+        "max_rows": 65536,
+        "val_rows": 2048,
+        "eval_every": 4096,
+        "eval_batches": 2048,
+        "log_every": 512,
+        "save_every": 4096,
+        "allow_truncate": False,
+        "validate_pack": True,
+        "self_test": True,
+        "rawlm_skip_test": True,
+        "measure_vram": True,
+        "vram_cap_mb": 14000.0,
+        "unique_checkpoints": True,
+    },
+}
+REFERENCE_LOGS = {
+    "32bf9032": (16384, "0e4fc2a2e82eb3fc9ea1946fb59f52c578b536bdd6cdf401efa628a836f869f0"),
+    "173c86bf": (32768, "140d5e84cffecd0a81e92547652f05e87ad1c0ea66e90e123e4077ea0af52e2a"),
+    "37f46601": (16384, "db08d74817dff50fb9a8c417ed77faccca238eb1faca45a4e54de49c5043ff11"),
+}
 
 
 def build_parser():
@@ -42,6 +83,8 @@ def build_parser():
     parser.add_argument("--rawlm-pack", default=None)
     parser.add_argument("--rawlm-vocab", default=None)
     parser.add_argument("--rawlm-skip-test", action="store_true")
+    parser.add_argument("--run-profile", default=None)
+    parser.add_argument("--run-tag", default=None)
     parser.add_argument("--init-from", default=None)
     parser.add_argument("--output", default="checkpoint.bin")
     parser.add_argument("--checkpoint-out", default=None)
@@ -61,6 +104,7 @@ def build_parser():
     parser.add_argument("--eval-batches", type=int, default=1)
     parser.add_argument("--log-every", type=int, default=1)
     parser.add_argument("--save-every", type=int, default=0)
+    parser.add_argument("--unique-checkpoints", action="store_true")
     parser.add_argument("--allow-truncate", action="store_true")
     parser.add_argument("--validate-pack", action="store_true")
     parser.add_argument("--self-test", action="store_true")
@@ -94,8 +138,61 @@ def check_dataset_permissions(path, is_dir):
         parent = os.path.dirname(parent)
 
 
+def validate_run_profile(args):
+    """Fail locally on any drift from the predeclared Colab profile."""
+    if args.run_profile is None or args.run_profile not in RUN_PROFILES:
+        return
+    for name, expected in RUN_PROFILES[args.run_profile].items():
+        actual = getattr(args, name)
+        if actual != expected:
+            flag = "--" + name.replace("_", "-")
+            raise ValueError(f"{args.run_profile} requires {flag} {expected!r}; got {actual!r}")
+    if not args.run_tag or not re.fullmatch(r"[A-Za-z0-9._-]+", args.run_tag) \
+            or args.run_tag in (".", ".."):
+        raise ValueError("a safe --run-tag is required for a pinned profile")
+    if args.init_from:
+        raise ValueError(f"{args.run_profile} is from-scratch; --init-from is forbidden")
+    if not args.checkpoint_out:
+        raise ValueError(f"{args.run_profile} requires --checkpoint-out")
+    if os.path.basename(args.checkpoint_out) != "checkpoint.bin":
+        raise ValueError(f"{args.run_profile} requires checkpoint-out basename checkpoint.bin")
+
+
+def expected_checkpoint_steps(args):
+    """Return remote checkpoint name -> expected header step (best is parsed)."""
+    expected = {}
+    if args.unique_checkpoints and args.save_every > 0:
+        for step in range(args.save_every, args.max_steps + 1, args.save_every):
+            expected[f"checkpoint-step{step:08d}.bin"] = step
+        expected["checkpoint-best.bin"] = None
+    if args.checkpoint_out:
+        expected["checkpoint.bin"] = args.max_steps
+    return expected
+
+
+def checkpoint_targets(args):
+    parent = os.path.dirname(os.path.abspath(args.checkpoint_out))
+    return {
+        name: (os.path.abspath(args.checkpoint_out) if name == "checkpoint.bin"
+               else os.path.join(parent, name))
+        for name in expected_checkpoint_steps(args)
+    }
+
+
+def validate_checkpoint_targets(args):
+    if args.run_profile is None or args.run_profile not in RUN_PROFILES:
+        return
+    parent = os.path.dirname(os.path.abspath(args.checkpoint_out))
+    if os.path.lexists(parent):
+        raise ValueError(f"job-unique checkpoint parent already exists: {parent}")
+    for path in checkpoint_targets(args).values():
+        if os.path.lexists(path):
+            raise ValueError(f"checkpoint target already exists: {path}")
+
+
 def validate_inputs(args):
     no_pack = args.self_test_only or args.shape_probe_only
+    validate_run_profile(args)
     if args.self_test_only and args.shape_probe_only:
         raise ValueError("--self-test-only and --shape-probe-only are mutually exclusive")
     if not no_pack:
@@ -111,6 +208,8 @@ def validate_inputs(args):
         raise ValueError("--eval-batches must be positive; zero means unbounded final eval")
     if no_pack and (args.rawlm_pack or args.rawlm_vocab or args.init_from or args.checkpoint_out):
         raise ValueError("no-pack probe modes take no data or checkpoint paths")
+    if no_pack and args.unique_checkpoints:
+        raise ValueError("no-pack probe modes do not take --unique-checkpoints")
     if args.vram_cap_mb <= 0:
         raise ValueError("--vram-cap-mb must be positive")
     if args.output != "checkpoint.bin":
@@ -157,6 +256,7 @@ def validate_inputs(args):
                     raise ValueError(f"pack file size mismatch: {path}")
         if args.init_from and not os.path.isfile(args.init_from):
             raise ValueError("init checkpoint is missing")
+    validate_checkpoint_targets(args)
 
 
 def make_tarball(dest, args):
@@ -235,17 +335,241 @@ def build_run_command(args, data_path="rawlm_pack", vocab_path="rawlm_vocab.json
             command += " --self-test"
         if args.measure_vram:
             command += f" --measure-vram --vram-cap-mb {args.vram_cap_mb}"
+        if args.unique_checkpoints:
+            command += " --unique-checkpoints"
+        if args.run_profile in RUN_PROFILES:
+            command += (" && python3 rawlm_checkpoint_manifest.py "
+                        "--directory . --require-best")
     return command
+
+
+def _remote_checkpoint_records(lines):
+    pattern = re.compile(
+        r"RAWLM_CHECKPOINT_REMOTE name=([A-Za-z0-9._-]+) bytes=(\d+) sha256=([0-9a-f]{64})")
+    records = {}
+    for line in lines:
+        match = pattern.fullmatch(line)
+        if not match:
+            continue
+        name, size, sha = match.groups()
+        if name in records:
+            raise RuntimeError(f"duplicate remote checkpoint marker: {name}")
+        records[name] = (int(size), sha)
+    passes = [line for line in lines if line.startswith("RAWLM_CHECKPOINT_MANIFEST_PASS ")]
+    if len(passes) != 1:
+        raise RuntimeError("remote checkpoint manifest PASS marker is missing or repeated")
+    match = re.fullmatch(r"RAWLM_CHECKPOINT_MANIFEST_PASS files=(\d+) bytes=(\d+)", passes[0])
+    if not match or int(match[1]) != len(records) or int(match[2]) != sum(v[0] for v in records.values()):
+        raise RuntimeError("remote checkpoint manifest totals do not match its records")
+    return records
+
+
+def _best_checkpoint_result(lines, args):
+    periodic = []
+    for line in lines:
+        match = re.fullmatch(r"periodic_checkpoint: (\S+) step: (\d+)", line)
+        if match:
+            periodic.append((match[1], int(match[2])))
+    expected_periodic = [
+        (name, step) for name, step in expected_checkpoint_steps(args).items()
+        if name.startswith("checkpoint-step")
+    ]
+    if periodic != expected_periodic:
+        raise RuntimeError("periodic checkpoint marker schedule mismatch")
+    final_markers = []
+    updates = []
+    for line in lines:
+        match = re.fullmatch(r"best_checkpoint_final: (\S+) step: (\d+) val_lm_nll: (\S+)", line)
+        if match:
+            final_markers.append((match[1], int(match[2]), float(match[3])))
+        match = re.fullmatch(r"best_checkpoint: (\S+) step: (\d+) val_lm_nll: (\S+)", line)
+        if match:
+            updates.append((match[1], int(match[2]), float(match[3])))
+    if len(final_markers) != 1 or not updates:
+        raise RuntimeError("best checkpoint markers are missing or repeated")
+    final = final_markers[0]
+    if final[0] != "checkpoint-best.bin" or updates[-1] != final:
+        raise RuntimeError("best checkpoint final marker does not match the last improvement")
+    if any(path != "checkpoint-best.bin" for path, _step, _nll in updates):
+        raise RuntimeError("unexpected best checkpoint path")
+    if any(not math.isfinite(nll) for _path, _step, nll in updates + final_markers):
+        raise RuntimeError("nonfinite best checkpoint NLL")
+    if any(later[2] > earlier[2] for earlier, later in zip(updates, updates[1:])):
+        raise RuntimeError("best checkpoint NLL sequence increases")
+    candidates = []
+    for line in lines:
+        match = re.fullmatch(r"eval_step: (\d+) val_lm_nll: (\S+)", line)
+        if match:
+            candidates.append((int(match[1]), float(match[2])))
+    num_steps = int(next(line.split(":", 1)[1] for line in lines if line.startswith("num_steps:")))
+    final_nll = float(next(line.split(":", 1)[1] for line in lines if line.startswith("val_lm_nll:")))
+    candidates.append((num_steps, final_nll))
+    if not any(step == final[1] and nll == final[2] for step, nll in candidates):
+        raise RuntimeError("best checkpoint step/NLL is absent from the eval trend")
+    if final[2] > min(nll for _step, nll in candidates):
+        raise RuntimeError("best checkpoint NLL is not the minimum printed eval NLL")
+    return final[1]
+
+
+def validate_checkpoint_manifest(lines, args):
+    records = _remote_checkpoint_records(lines)
+    expected = expected_checkpoint_steps(args)
+    if set(records) != set(expected):
+        raise RuntimeError(
+            f"checkpoint file set mismatch: expected {sorted(expected)}, got {sorted(records)}")
+    for name, (size, _sha) in records.items():
+        if size != CHECKPOINT_BYTES:
+            raise RuntimeError(f"unexpected checkpoint size for {name}: {size}")
+    best_step = _best_checkpoint_result(lines, args)
+    expected["checkpoint-best.bin"] = best_step
+    return records, expected
+
+
+def verify_checkpoint_header(path, args, expected_step):
+    with open(path, "rb") as handle:
+        header = handle.read(CHECKPOINT_HEADER.size)
+    if len(header) != CHECKPOINT_HEADER.size:
+        raise RuntimeError(f"short checkpoint header: {path}")
+    magic, version, *rest = CHECKPOINT_HEADER.unpack(header)
+    fields = rest[:11]
+    seed, step, num_params = rest[11:]
+    with open(os.path.join(args.rawlm_pack, "meta.json"), encoding="utf-8") as handle:
+        meta = json.load(handle)
+    special = meta["special_ids"]
+    expected_fields = (
+        int(meta["vocab_size"]), args.d_model, args.n_heads, args.n_layers,
+        args.d_ff, int(meta["max_seq_len"]), int(special["pad_id"]),
+        int(special["unk_id"]), int(special["bos_id"]), int(special["eos_id"]),
+        int(special["rejected_decide_id"]),
+    )
+    if magic != b"M5RAWLM1" or version != 1 or tuple(fields) != expected_fields:
+        raise RuntimeError(f"checkpoint architecture/header mismatch: {path}")
+    if seed != args.seed or step != expected_step or num_params != CHECKPOINT_NUM_PARAMS:
+        raise RuntimeError(f"checkpoint seed/step/parameter mismatch: {path}")
+    if os.path.getsize(path) != CHECKPOINT_BYTES:
+        raise RuntimeError(f"checkpoint payload size mismatch: {path}")
+
+
+def download_strict_checkpoints(args, records, expected_steps):
+    parent = os.path.dirname(os.path.abspath(args.checkpoint_out))
+    os.makedirs(parent, mode=0o700, exist_ok=False)
+    targets = checkpoint_targets(args)
+    for name in sorted(records):
+        local = targets[name]
+        temporary = os.path.join(parent, f".{name}.download-{os.getpid()}")
+        if os.path.lexists(temporary) or os.path.lexists(local):
+            raise RuntimeError(f"checkpoint download target already exists: {local}")
+        size, sha = records[name]
+        base.download_checkpoint(
+            args.auth, args.session, temporary,
+            remote_path=base.REMOTE_WORKDIR + "/" + name)
+        if not base.verify_checkpoint(temporary, size, sha):
+            raise RuntimeError(f"checkpoint byte identity failed: {name}")
+        os.chmod(temporary, 0o600)
+        verify_checkpoint_header(temporary, args, expected_steps[name])
+        os.link(temporary, local)
+        os.unlink(temporary)
+        print(f"CHECKPOINT_DOWNLOAD_PASS name={name} path={local} bytes={size} "
+              f"sha256={sha} step={expected_steps[name]} mode=0600", flush=True)
+    if _mode(parent) != 0o700 or any(_mode(path) != 0o600 for path in targets.values()):
+        raise RuntimeError("checkpoint private mode verification failed")
+    print(f"CHECKPOINTS_VERIFY_PASS files={len(records)} "
+          f"bytes={sum(size for size, _sha in records.values())}", flush=True)
+
+
+def report_eval_trend(lines):
+    evals = []
+    for line in lines:
+        match = re.fullmatch(r"eval_step: (\d+) val_lm_nll: (\S+)", line)
+        if match:
+            evals.append((int(match[1]), float(match[2])))
+    for step, nll in evals:
+        print(f"EVAL_TREND step={step} val_lm_nll={nll:.17g}", flush=True)
+    for (previous_step, previous), (step, current) in zip(evals, evals[1:]):
+        if current > previous:
+            print(f"EVAL_UPTICK step={step} previous_step={previous_step} "
+                  f"previous_nll={previous:.17g} current_nll={current:.17g} "
+                  f"delta_nll={current - previous:.17g}", flush=True)
+
+
+def report_repeat_deltas(lines, args):
+    """Print exact shared-step deltas; position mismatch is a hard failure."""
+    import rawlm_modal_volume as volume
+    current = volume._training_step_records(lines)
+    summaries = {}
+    for job, (reference_steps, expected_sha) in REFERENCE_LOGS.items():
+        path = f"/home/carlid/dev/m5-flash-decision/pool/logs/{job}.log"
+        with open(path, "rb") as handle:
+            payload = handle.read()
+        if hashlib.sha256(payload).hexdigest() != expected_sha:
+            raise RuntimeError(f"reference log SHA-256 mismatch: {job}")
+        reference_lines = payload.decode("utf-8").splitlines()
+        if volume._colon_marker(reference_lines, "num_steps") != str(reference_steps) \
+                or volume._marker(reference_lines, "REMOTE_EXIT_CODE") != "0" \
+                or not any(line.startswith("RUN_LOG_VERIFY_PASS ") for line in reference_lines):
+            raise RuntimeError(f"reference log is incomplete: {job}")
+        reference = volume._training_step_records(reference_lines)
+        shared = sorted(set([1] + list(range(512, reference_steps + 1, 512))))
+        deltas = {}
+        for step in shared:
+            if step not in current or step not in reference:
+                raise RuntimeError(f"REPEAT_COMPARE_ISSUES job={job} missing_step={step}")
+            current_nll, current_positions = current[step]
+            reference_nll, reference_positions = reference[step]
+            if current_positions != reference_positions:
+                raise RuntimeError(
+                    f"REPEAT_COMPARE_ISSUES job={job} step={step} "
+                    f"current_positions={current_positions} reference_positions={reference_positions}")
+            delta = current_nll - reference_nll
+            deltas[step] = delta
+            print(f"REPEAT_DELTA job={job} step={step} predicted_positions={current_positions} "
+                  f"current_nll={current_nll:.17g} reference_nll={reference_nll:.17g} "
+                  f"delta_nll={delta:.17g}", flush=True)
+        max_step = max(deltas, key=lambda step: abs(deltas[step]))
+        mean = sum(deltas.values()) / len(deltas)
+        summaries[job] = {"shared_steps": len(deltas), "max_abs_dnll": abs(deltas[max_step]),
+                          "max_step": max_step, "mean_dnll": mean}
+        print(f"REPEAT_DELTA_SUMMARY job={job} shared_steps={len(deltas)} "
+              f"max_abs_dnll={abs(deltas[max_step]):.17g} max_step={max_step} "
+              f"mean_dnll={mean:.17g}", flush=True)
+    return summaries
+
+
+def validate_strict_run(result, args):
+    import rawlm_modal_volume as volume
+    lines = result.stdout.splitlines()
+    lines.append(f"REMOTE_EXIT_CODE={result.returncode}")
+    expected_train, expected_val = volume.expected_run_positions(args)
+    volume.validate_run_log(lines, args, expected_train, expected_val)
+    records, expected_steps = validate_checkpoint_manifest(lines, args)
+    report_eval_trend(lines)
+    download_strict_checkpoints(args, records, expected_steps)
+    summaries = report_repeat_deltas(lines, args)
+    print(f"RAWLM_STRICT_RUN_VERIFY_PASS profile={args.run_profile} run_tag={args.run_tag} "
+          f"steps={args.max_steps} train_positions={expected_train} "
+          f"val_positions={expected_val} checkpoints={len(records)} "
+          f"reference_jobs={len(summaries)}", flush=True)
 
 
 def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     parser = build_parser()
     args = parser.parse_args(argv)
+    if args.run_profile is not None and args.run_profile not in RUN_PROFILES:
+        parser.error(f"unsupported Colab Raw-LM profile: {args.run_profile}")
     try:
         validate_inputs(args)
     except ValueError as error:
         parser.error(str(error))
+
+    if not (args.self_test_only or args.shape_probe_only):
+        import rawlm_modal_volume as volume
+        entries, _pack_remote, _vocab_remote = volume.build_input_manifest(args)
+        print(f"RAWLM_INPUT_VERIFY_PASS files={len(entries)} "
+              f"bytes={sum(entry['bytes'] for entry in entries)}", flush=True)
+    if args.run_profile is not None:
+        print(f"RAWLM_RUN_PROFILE={args.run_profile}", flush=True)
+        print(f"RAWLM_RUN_TAG={args.run_tag}", flush=True)
 
     run_cmd = build_run_command(args)
     tmpdir = tempfile.mkdtemp(prefix="rawlm_colab_")
@@ -274,7 +598,9 @@ def main(argv=None):
         if result.stderr:
             print(result.stderr, file=sys.stderr)
         rc = result.returncode
-        if rc == 0 and args.checkpoint_out:
+        if rc == 0 and args.run_profile is not None:
+            validate_strict_run(result, args)
+        elif rc == 0 and args.checkpoint_out:
             size, sha = base.parse_remote_checkpoint(result.stdout)
             if size is None or sha is None:
                 print("remote checkpoint markers are missing", file=sys.stderr)
@@ -287,6 +613,9 @@ def main(argv=None):
                     rc = 1
                 else:
                     os.chmod(args.checkpoint_out, 0o600)
+    except (OSError, RuntimeError, ValueError, KeyError) as error:
+        print(f"RAWLM_COLAB_ERROR: {error}", file=sys.stderr, flush=True)
+        rc = 1
     finally:
         if not args.keep_session:
             print(f"stopping session {args.session!r}", flush=True)

@@ -44,6 +44,7 @@ struct Args {
     int eval_batches = 1;
     int log_every = 1;
     int save_every = 0;
+    bool unique_checkpoints = false;
     bool allow_truncate = false;
     bool validate_pack = false;
     bool self_test = false;
@@ -116,6 +117,7 @@ Args parse_args(int argc, char** argv) {
         else if (arg == "--eval-batches") args.eval_batches = parse_int(next_value(argc, argv, i), "eval batches");
         else if (arg == "--log-every") args.log_every = parse_int(next_value(argc, argv, i), "log every");
         else if (arg == "--save-every") args.save_every = parse_int(next_value(argc, argv, i), "save every");
+        else if (arg == "--unique-checkpoints") args.unique_checkpoints = true;
         else if (arg == "--allow-truncate") args.allow_truncate = true;
         else if (arg == "--validate-pack") args.validate_pack = true;
         else if (arg == "--self-test") args.self_test = true;
@@ -139,6 +141,8 @@ Args parse_args(int argc, char** argv) {
     if (args.time_budget_set && args.time_budget <= 0.0) fail("time budget must be positive");
     if (no_pack && (!args.data.empty() || !args.vocab.empty() || !args.init_from.empty()))
         fail("no-pack probe modes take no data, vocab, or init checkpoint");
+    if (no_pack && args.unique_checkpoints)
+        fail("no-pack probe modes do not take --unique-checkpoints");
     return args;
 }
 
@@ -478,6 +482,27 @@ int run_training(const Args& args) {
     uint64_t train_positions = 0;
     LossResult final_val;
     bool have_val = false;
+    double best_val_nll = std::numeric_limits<double>::infinity();
+    uint64_t best_step = 0;
+    const std::string best_path = args.unique_checkpoints
+        ? rawlm::checkpoint_best_path(args.output) : std::string();
+    auto run_eval = [&](int eval_step, bool periodic) {
+        final_val = evaluate(model, pack.val, args.batch_size, args.seq_len,
+                             args.allow_truncate, args.eval_batches);
+        have_val = true;
+        if (periodic) {
+            std::cout << std::setprecision(10) << "eval_step: " << eval_step
+                      << " val_lm_nll: " << final_val.val_lm_nll << std::endl;
+        }
+        if (args.unique_checkpoints && final_val.val_lm_nll < best_val_nll) {
+            best_val_nll = final_val.val_lm_nll;
+            best_step = uint64_t(eval_step);
+            save_checkpoint(best_path, pack.config, layout, model.params(), best_step);
+            std::cout << std::setprecision(10) << "best_checkpoint: " << best_path
+                      << " step: " << best_step
+                      << " val_lm_nll: " << best_val_nll << std::endl;
+        }
+    };
     while (args.max_steps == 0 || step < args.max_steps) {
         const double elapsed = std::chrono::duration<double>(
             std::chrono::steady_clock::now() - started).count();
@@ -501,22 +526,26 @@ int run_training(const Args& args) {
                       << " predicted_positions: " << loss.predicted_positions
                       << " elapsed_sec: " << step_elapsed << std::endl;
         }
-        if (args.save_every > 0 && step % args.save_every == 0)
-            save_checkpoint(args.output, pack.config, layout, model.params(), uint64_t(step));
-        if (args.eval_every > 0 && step % args.eval_every == 0) {
-            final_val = evaluate(model, pack.val, args.batch_size, args.seq_len,
-                                 args.allow_truncate, args.eval_batches);
-            have_val = true;
-            std::cout << std::setprecision(10) << "eval_step: " << step
-                      << " val_lm_nll: " << final_val.val_lm_nll << std::endl;
+        if (args.save_every > 0 && step % args.save_every == 0) {
+            const std::string path = args.unique_checkpoints
+                ? rawlm::checkpoint_step_path(args.output, uint64_t(step)) : args.output;
+            save_checkpoint(path, pack.config, layout, model.params(), uint64_t(step));
+            if (args.unique_checkpoints)
+                std::cout << "periodic_checkpoint: " << path
+                          << " step: " << step << std::endl;
         }
+        if (args.eval_every > 0 && step % args.eval_every == 0)
+            run_eval(step, true);
     }
-    if (args.eval_batches >= 0) {
-        final_val = evaluate(model, pack.val, args.batch_size, args.seq_len,
-                             args.allow_truncate, args.eval_batches);
-        have_val = true;
-    }
+    if (args.eval_batches >= 0)
+        run_eval(step, false);
     save_checkpoint(args.output, pack.config, layout, model.params(), uint64_t(step));
+    if (args.unique_checkpoints) {
+        if (!have_val || !std::isfinite(best_val_nll))
+            fail("unique-checkpoint run produced no finite best validation result");
+        std::cout << std::setprecision(10) << "best_checkpoint_final: " << best_path
+                  << " step: " << best_step << " val_lm_nll: " << best_val_nll << "\n";
+    }
     const double train_nll = train_positions ? train_ce / double(train_positions) : 0.0;
     std::cout << std::setprecision(10) << "num_steps: " << step << "\n"
               << "train_lm_nll: " << train_nll << "\n"

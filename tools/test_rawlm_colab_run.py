@@ -1,0 +1,240 @@
+import contextlib
+import copy
+import hashlib
+import io
+import json
+import os
+from pathlib import Path
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from unittest.mock import patch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
+import rawlm_colab_run as real
+
+
+class RawLMColabRunTest(unittest.TestCase):
+    def valid_args(self, root):
+        checkpoint = Path(root) / "unique" / "checkpoint.bin"
+        return real.build_parser().parse_args(f"""
+            --rawlm --gpu T4 --time-budget 3600 --run-profile scale65536
+            --run-tag test-s65536 --rawlm-pack /tmp/pack --rawlm-vocab /tmp/vocab.json
+            --checkpoint-out {checkpoint} --self-test --measure-vram --validate-pack
+            --rawlm-skip-test --batch-size 1 --seq-len 1024 --d-model 128
+            --n-heads 4 --n-layers 4 --d-ff 512 --lr 0.0003 --seed 44
+            --max-steps 65536 --max-rows 65536 --val-rows 2048
+            --eval-every 4096 --eval-batches 2048 --log-every 512
+            --save-every 4096 --unique-checkpoints --vram-cap-mb 14000
+        """.split())
+
+    def test_scale65536_profile_and_drift_rejection(self):
+        with tempfile.TemporaryDirectory() as root:
+            args = self.valid_args(root)
+            real.validate_run_profile(args)
+            for name, value in (
+                ("gpu", "L4"), ("time_budget", 1800.0), ("batch_size", 2),
+                ("seq_len", 512), ("d_model", 64), ("n_heads", 2),
+                ("n_layers", 2), ("d_ff", 256), ("lr", 0.001), ("seed", 43),
+                ("max_steps", 32768), ("max_rows", 32768), ("val_rows", 1024),
+                ("eval_every", 2048), ("eval_batches", 1024), ("log_every", 256),
+                ("save_every", 0), ("unique_checkpoints", False),
+                ("validate_pack", False), ("self_test", False),
+                ("measure_vram", False), ("rawlm_skip_test", False),
+            ):
+                with self.subTest(name=name):
+                    drifted = copy.copy(args)
+                    setattr(drifted, name, value)
+                    with self.assertRaises(ValueError):
+                        real.validate_run_profile(drifted)
+            for name, value in (("run_tag", None), ("run_tag", "../bad"),
+                                ("init_from", "/tmp/init.bin"), ("checkpoint_out", None)):
+                with self.subTest(name=name, value=value):
+                    drifted = copy.copy(args)
+                    setattr(drifted, name, value)
+                    with self.assertRaises(ValueError):
+                        real.validate_run_profile(drifted)
+
+    def test_checkpoint_names_targets_and_oexcl_parent(self):
+        with tempfile.TemporaryDirectory() as root:
+            args = self.valid_args(root)
+            expected = real.expected_checkpoint_steps(args)
+            self.assertEqual(len(expected), 18)
+            self.assertEqual(expected["checkpoint-step00004096.bin"], 4096)
+            self.assertEqual(expected["checkpoint-step00065536.bin"], 65536)
+            self.assertIsNone(expected["checkpoint-best.bin"])
+            self.assertEqual(expected["checkpoint.bin"], 65536)
+            real.validate_checkpoint_targets(args)
+            os.mkdir(Path(root) / "unique", 0o700)
+            with self.assertRaises(ValueError):
+                real.validate_checkpoint_targets(args)
+
+    def test_strict_and_legacy_command_boundaries(self):
+        with tempfile.TemporaryDirectory() as root:
+            args = self.valid_args(root)
+            command = real.build_run_command(args)
+            self.assertIn("--unique-checkpoints", command)
+            self.assertIn("rawlm_checkpoint_manifest.py --directory . --require-best", command)
+            self.assertIn("--max-steps 65536 --max-rows 65536", command)
+            legacy = copy.copy(args)
+            legacy.run_profile = "scale32768"
+            legacy.unique_checkpoints = False
+            legacy_command = real.build_run_command(legacy)
+            self.assertNotIn("--unique-checkpoints", legacy_command)
+            self.assertNotIn("rawlm_checkpoint_manifest.py", legacy_command)
+
+    def test_remote_checkpoint_manifest_script(self):
+        with tempfile.TemporaryDirectory() as root:
+            for name in ("checkpoint.bin", "checkpoint-best.bin", "checkpoint-step00004096.bin"):
+                (Path(root) / name).write_bytes(name.encode())
+            script = Path(real.__file__).with_name("rawlm_checkpoint_manifest.py")
+            result = subprocess.run(
+                [sys.executable, str(script), "--directory", root, "--require-best"],
+                text=True, capture_output=True, check=False)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("RAWLM_CHECKPOINT_MANIFEST_PASS files=3", result.stdout)
+            for name in ("checkpoint.bin", "checkpoint-best.bin", "checkpoint-step00004096.bin"):
+                sha = hashlib.sha256(name.encode()).hexdigest()
+                self.assertIn(f"name={name} bytes={len(name)} sha256={sha}", result.stdout)
+            (Path(root) / "checkpoint-best.bin").unlink()
+            missing = subprocess.run(
+                [sys.executable, str(script), "--directory", root, "--require-best"],
+                text=True, capture_output=True, check=False)
+            self.assertNotEqual(missing.returncode, 0)
+            self.assertIn("missing required checkpoints", missing.stderr)
+
+    def manifest_lines(self, args):
+        lines = []
+        expected = real.expected_checkpoint_steps(args)
+        records = {}
+        evals = []
+        updates = []
+        best = None
+        for step in range(4096, 65537, 4096):
+            name = f"checkpoint-step{step:08d}.bin"
+            lines.append(f"periodic_checkpoint: {name} step: {step}")
+            nll = 10.0 - step * 0.0001
+            evals.append((step, nll))
+            lines.append(f"eval_step: {step} val_lm_nll: {nll:.10g}")
+            best = (step, float(f"{nll:.10g}"))
+            updates.append(("checkpoint-best.bin", step, float(f"{nll:.10g}")))
+            lines.append(f"best_checkpoint: checkpoint-best.bin step: {step} val_lm_nll: {nll:.10g}")
+        final_nll = float(f"{10.0 - 65536 * 0.0001:.10g}")
+        lines.extend([
+            "num_steps: 65536",
+            f"val_lm_nll: {final_nll:.10g}",
+            f"best_checkpoint_final: checkpoint-best.bin step: 65536 val_lm_nll: {final_nll:.10g}",
+        ])
+        for name in expected:
+            sha = hashlib.sha256(name.encode()).hexdigest()
+            records[name] = (real.CHECKPOINT_BYTES, sha)
+            lines.append(f"RAWLM_CHECKPOINT_REMOTE name={name} bytes={real.CHECKPOINT_BYTES} sha256={sha}")
+        lines.append(f"RAWLM_CHECKPOINT_MANIFEST_PASS files={len(records)} bytes={len(records) * real.CHECKPOINT_BYTES}")
+        return lines, records
+
+    def test_checkpoint_manifest_and_best_gates(self):
+        with tempfile.TemporaryDirectory() as root:
+            args = self.valid_args(root)
+            lines, records = self.manifest_lines(args)
+            parsed, steps = real.validate_checkpoint_manifest(lines, args)
+            self.assertEqual(parsed, records)
+            self.assertEqual(steps["checkpoint-best.bin"], 65536)
+            with self.assertRaises(RuntimeError):
+                real.validate_checkpoint_manifest(lines[:-2], args)
+            wrong_size = list(lines)
+            wrong_size[-2] = wrong_size[-2].replace(str(real.CHECKPOINT_BYTES), "1", 1)
+            with self.assertRaises(RuntimeError):
+                real.validate_checkpoint_manifest(wrong_size, args)
+            bad_best = [line.replace("best_checkpoint_final: checkpoint-best.bin step: 65536",
+                                     "best_checkpoint_final: checkpoint-best.bin step: 4096")
+                        for line in lines]
+            with self.assertRaises(RuntimeError):
+                real.validate_checkpoint_manifest(bad_best, args)
+
+    def test_checkpoint_header_verification(self):
+        with tempfile.TemporaryDirectory() as root:
+            args = self.valid_args(root)
+            pack = Path(root) / "pack"
+            pack.mkdir()
+            meta = {"vocab_size": 16374, "max_seq_len": 1024,
+                    "special_ids": {"pad_id": 0, "unk_id": 1, "bos_id": 2,
+                                    "eos_id": 3, "rejected_decide_id": 4}}
+            (pack / "meta.json").write_text(json.dumps(meta))
+            args.rawlm_pack = str(pack)
+            path = Path(root) / "checkpoint.bin"
+            fields = (16374, 128, 4, 4, 512, 1024, 0, 1, 2, 3, 4)
+            header = real.CHECKPOINT_HEADER.pack(
+                b"M5RAWLM1", 1, *fields, 44, 65536, real.CHECKPOINT_NUM_PARAMS)
+            with path.open("wb") as handle:
+                handle.write(header)
+                handle.truncate(real.CHECKPOINT_BYTES)
+            real.verify_checkpoint_header(path, args, 65536)
+            with self.assertRaises(RuntimeError):
+                real.verify_checkpoint_header(path, args, 4096)
+            bad = Path(root) / "bad.bin"
+            bad.write_bytes(header)
+            with self.assertRaises(RuntimeError):
+                real.verify_checkpoint_header(bad, args, 65536)
+
+    def test_strict_download_modes_and_no_overwrite(self):
+        with tempfile.TemporaryDirectory() as root:
+            args = self.valid_args(root)
+            args.max_steps = 8192
+            expected = real.expected_checkpoint_steps(args)
+            expected["checkpoint-best.bin"] = 4096
+            records = {name: (3, hashlib.sha256(b"abc").hexdigest()) for name in expected}
+            def fake_download(_auth, _session, local, remote_path=None):
+                Path(local).write_bytes(b"abc")
+                os.chmod(local, 0o600)
+            with patch.object(real.base, "download_checkpoint", side_effect=fake_download), \
+                 patch.object(real.base, "verify_checkpoint", return_value=True), \
+                 patch.object(real, "verify_checkpoint_header"), \
+                 contextlib.redirect_stdout(io.StringIO()):
+                real.download_strict_checkpoints(args, records, expected)
+            parent = Path(args.checkpoint_out).parent
+            self.assertEqual(stat.S_IMODE(parent.stat().st_mode), 0o700)
+            self.assertEqual(len(list(parent.iterdir())), 4)
+            for path in parent.iterdir():
+                self.assertEqual(stat.S_IMODE(path.stat().st_mode), 0o600)
+                self.assertEqual(path.read_bytes(), b"abc")
+            with self.assertRaises(FileExistsError):
+                real.download_strict_checkpoints(args, records, expected)
+
+    def test_repeat_deltas_and_position_mismatch(self):
+        import rawlm_modal_volume as volume
+        steps = sorted(set([1] + list(range(512, 32769, 512))))
+        current = [f"step: {step} train_lm_nll: 10 predicted_positions: 1 elapsed_sec: {i + 1}"
+                   for i, step in enumerate(steps)]
+        def reference(job, limit):
+            lines = [f"num_steps: {limit}", "REMOTE_EXIT_CODE=0",
+                     f"RUN_LOG_VERIFY_PASS profile=scale{limit} steps={limit}"]
+            ref_steps = sorted(set([1] + list(range(512, limit + 1, 512))))
+            lines.extend(f"step: {step} train_lm_nll: 9.5 predicted_positions: 1 elapsed_sec: {i + 1}"
+                         for i, step in enumerate(ref_steps))
+            return "\n".join(lines)
+        payloads = {job: reference(job, 32768 if job == "173c86bf" else 16384).encode()
+                    for job in ("32bf9032", "173c86bf", "37f46601")}
+        pins = {job: (32768 if job == "173c86bf" else 16384,
+                      hashlib.sha256(payload).hexdigest())
+                for job, payload in payloads.items()}
+        def fake_open(path, *args, **kwargs):
+            job = Path(path).name.split(".")[0]
+            return io.BytesIO(payloads[job])
+        with patch.object(real, "REFERENCE_LOGS", pins), \
+             patch("builtins.open", side_effect=fake_open), contextlib.redirect_stdout(io.StringIO()):
+            summaries = real.report_repeat_deltas(current, None)
+        self.assertEqual(summaries["32bf9032"]["shared_steps"], 33)
+        self.assertEqual(summaries["173c86bf"]["shared_steps"], 65)
+        self.assertEqual(summaries["37f46601"]["max_abs_dnll"], 0.5)
+        mismatch = list(current)
+        mismatch[1] = mismatch[1].replace("predicted_positions: 1", "predicted_positions: 2")
+        with patch.object(real, "REFERENCE_LOGS", pins), \
+             patch("builtins.open", side_effect=fake_open), contextlib.redirect_stdout(io.StringIO()):
+            with self.assertRaisesRegex(RuntimeError, "REPEAT_COMPARE_ISSUES"):
+                real.report_repeat_deltas(mismatch, None)
+
+
+if __name__ == "__main__":
+    unittest.main()

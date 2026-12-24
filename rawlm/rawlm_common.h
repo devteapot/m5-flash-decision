@@ -9,6 +9,8 @@
 #include <cstddef>
 #include <cstdint>
 #include <limits>
+#include <iomanip>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -78,6 +80,20 @@ inline size_t checked_mul(size_t a, size_t b) {
     if (a != 0 && b > std::numeric_limits<size_t>::max() / a)
         throw Error("size overflow");
     return a * b;
+}
+
+inline std::string checkpoint_step_path(const std::string& output, uint64_t step) {
+    std::ostringstream suffix;
+    suffix << "-step" << std::setfill('0') << std::setw(8) << step << ".bin";
+    if (output.size() >= 4 && output.compare(output.size() - 4, 4, ".bin") == 0)
+        return output.substr(0, output.size() - 4) + suffix.str();
+    return output + suffix.str();
+}
+
+inline std::string checkpoint_best_path(const std::string& output) {
+    if (output.size() >= 4 && output.compare(output.size() - 4, 4, ".bin") == 0)
+        return output.substr(0, output.size() - 4) + "-best.bin";
+    return output + "-best.bin";
 }
 
 inline void validate_config(const Config& cfg) {

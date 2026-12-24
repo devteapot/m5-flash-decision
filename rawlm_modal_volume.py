@@ -216,14 +216,17 @@ def build_parser():
     parser = common.build_parser()
     parser.add_argument("--volume", default=DEFAULT_VOLUME)
     parser.add_argument("--upload-pack", action="store_true")
-    parser.add_argument("--run-tag", default=None)
-    parser.add_argument("--run-profile", choices=tuple(RUN_PROFILES), default="smoke1")
+    parser.set_defaults(run_profile="smoke1")
     return parser
 
 
 def validate_smoke_args(args):
     """Fail locally on any drift from an allowlisted bounded run profile."""
     profile = args.run_profile
+    if profile not in RUN_PROFILES:
+        raise ValueError(f"unsupported Modal Raw-LM profile: {profile}")
+    if getattr(args, "unique_checkpoints", False):
+        raise ValueError("legacy Modal profiles do not support --unique-checkpoints")
     if profile in REUSE_VOLUME_PROFILES:
         if args.upload_pack:
             raise ValueError(f"{profile} reuses the existing volume; --upload-pack is forbidden")

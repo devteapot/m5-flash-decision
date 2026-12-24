@@ -171,11 +171,28 @@ void test_reference_loss_and_causality() {
     std::cout << "rawlm CPU reference tests PASS\n";
 }
 
+void test_checkpoint_paths() {
+    CHECK(checkpoint_step_path("checkpoint.bin", 4096) ==
+          "checkpoint-step00004096.bin");
+    CHECK(checkpoint_step_path("checkpoint.bin", 65536) ==
+          "checkpoint-step00065536.bin");
+    CHECK(checkpoint_step_path("/tmp/run/output.bin", 12) ==
+          "/tmp/run/output-step00000012.bin");
+    CHECK(checkpoint_step_path("checkpoint", 7) ==
+          "checkpoint-step00000007.bin");
+    CHECK(checkpoint_best_path("checkpoint.bin") == "checkpoint-best.bin");
+    CHECK(checkpoint_best_path("/tmp/run/output.bin") ==
+          "/tmp/run/output-best.bin");
+    CHECK(checkpoint_best_path("checkpoint") == "checkpoint-best.bin");
+    std::cout << "rawlm CPU checkpoint-path tests PASS\n";
+}
+
 }  // namespace
 
 int main() {
     test_layout_and_init();
     test_pack_and_batches();
     test_reference_loss_and_causality();
+    test_checkpoint_paths();
     return 0;
 }

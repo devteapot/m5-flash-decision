@@ -167,12 +167,12 @@ def parse_remote_checkpoint(text):
     return size, sha
 
 
-def download_checkpoint(auth, session, local_path):
-    """Download the remote checkpoint to local_path; retry once on failure."""
+def download_checkpoint(auth, session, local_path, remote_path=REMOTE_CHECKPOINT):
+    """Download a remote checkpoint to local_path; retry once on failure."""
     for attempt in (1, 2):
         dl = run_colab(
             auth,
-            ["download", "-s", session, REMOTE_CHECKPOINT, local_path],
+            ["download", "-s", session, remote_path, local_path],
             timeout=600,
         )
         if dl.returncode == 0:
