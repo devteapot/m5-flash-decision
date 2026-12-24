@@ -60,6 +60,51 @@ class RawLMColabRunTest(unittest.TestCase):
                     with self.assertRaises(ValueError):
                         real.validate_run_profile(drifted)
 
+    def test_scale131072_profile_schedule_and_drift_rejection(self):
+        with tempfile.TemporaryDirectory() as root:
+            checkpoint = Path(root) / "unique" / "checkpoint.bin"
+            args = real.build_parser().parse_args(f"""
+                --rawlm --gpu T4 --time-budget 7200 --exec-timeout 9000 --upload-chunk-mib 32
+                --run-profile scale131072 --run-tag test-s131072
+                --rawlm-pack /tmp/pack --rawlm-vocab /tmp/vocab.json
+                --checkpoint-out {checkpoint} --self-test --measure-vram --validate-pack
+                --rawlm-skip-test --batch-size 1 --seq-len 1024 --d-model 128
+                --n-heads 4 --n-layers 4 --d-ff 512 --lr 0.0003 --seed 44
+                --max-steps 131072 --max-rows 131072 --val-rows 2048
+                --eval-every 8192 --eval-batches 2048 --log-every 512
+                --save-every 8192 --unique-checkpoints --vram-cap-mb 14000
+            """.split())
+            real.validate_run_profile(args)
+            expected = real.expected_checkpoint_steps(args)
+            self.assertEqual(len(expected), 18)
+            self.assertEqual(expected["checkpoint-step00008192.bin"], 8192)
+            self.assertEqual(expected["checkpoint-step00131072.bin"], 131072)
+            self.assertEqual(expected["checkpoint.bin"], 131072)
+            self.assertIsNone(expected["checkpoint-best.bin"])
+            command = real.build_run_command(args)
+            self.assertEqual(len(command.encode()), 765)
+            self.assertEqual(hashlib.sha256(command.encode()).hexdigest(),
+                             "d15a45a8114667028b682c04db6e3adb340a6b94e80e512a59b60e5d91dd47f1")
+            self.assertIn("--time-budget 7200.0", command)
+            self.assertIn("--max-steps 131072 --max-rows 131072", command)
+            self.assertIn("--val-rows 2048 --eval-every 8192 --eval-batches 2048", command)
+            self.assertIn("--log-every 512 --save-every 8192", command)
+            logged = {1, *range(512, 131073, 512)}
+            self.assertEqual(len(logged), 257)
+            for reference_steps, _sha in real.REFERENCE_LOGS.values():
+                shared = {1, *range(512, min(reference_steps, args.max_steps) + 1, 512)}
+                self.assertTrue(shared <= logged)
+            for name, value in (("time_budget", 3600.0), ("exec_timeout", 5400.0),
+                                ("max_steps", 65536), ("max_rows", 65536),
+                                ("val_rows", 4096), ("eval_every", 4096),
+                                ("save_every", 4096), ("log_every", 1024),
+                                ("seed", 43), ("init_from", "/tmp/init.bin")):
+                with self.subTest(name=name, value=value):
+                    drifted = copy.copy(args)
+                    setattr(drifted, name, value)
+                    with self.assertRaises(ValueError):
+                        real.validate_run_profile(drifted)
+
     def test_capture4096_profile_and_checkpoint_schedule(self):
         with tempfile.TemporaryDirectory() as root:
             args = self.valid_args(root)
