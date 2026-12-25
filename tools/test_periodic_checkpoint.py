@@ -721,7 +721,7 @@ class RunnerPeriodicTest(unittest.TestCase):
         real_popen = subprocess.Popen
 
         def fake_subprocess_run(argv, **kwargs):
-            if argv == ["nvidia-smi"]:
+            if argv == ["nvidia-smi"] or argv[-1] == "nvidia-smi":
                 return subprocess.CompletedProcess(argv, 0, stdout="", stderr="")
             return real_run(argv, **kwargs)
 
@@ -1177,7 +1177,7 @@ class RunnerPeriodicTest(unittest.TestCase):
                 self.stdout = io.StringIO(output)
                 self.returncode = 0
 
-            def wait(self):
+            def wait(self, timeout=None):
                 return self.returncode
 
         def fake_final(*args, **kwargs):

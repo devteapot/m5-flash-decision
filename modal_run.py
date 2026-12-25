@@ -6,10 +6,11 @@ Usage:
     python3 modal_run.py --time-budget 7200 --max-steps 38400 --seed 42
         # canonical training run (an explicit --time-budget is REQUIRED for
         # training; there is no silent default)
-    python3 modal_run.py --build-only         # just verify the build (no budget needed)
-    python3 modal_run.py --gpu L4 --ssm-scan-test  # same-process CUDA A/B test
+    python3 modal_run.py --build-only --time-budget 600  # bounded build verification
+    python3 modal_run.py --gpu L4 --ssm-scan-test --time-budget 600
     python3 modal_run.py --gpu H100 --time-budget 7200 --max-steps 38400
-    python3 modal_run.py --infer --num-examples 16   # v2 inference (no budget needed)
+    python3 modal_run.py --infer --time-budget 600 --num-examples 16 \
+        --expect-checkpoint-sha256 SHA256  # exact local checkpoint, bounded infer
     python3 modal_run.py --time-budget 7200 --max-steps 38400 --keep
         # also download checkpoint.bin locally
     python3 modal_run.py --time-budget 600 --max-steps 50   # short diagnostic run
@@ -17,8 +18,11 @@ Usage:
     python3 modal_run.py --fetch-checkpoint ./ckpt.bin --remote-path RUN_TAG/checkpoint.bin
 
 The canonical training protocol is --time-budget 7200 --max-steps 38400 with
-paired --seed values. --build-only, --ssm-scan-test, --infer and
---fetch-checkpoint do not require a budget.
+paired --seed values. Every Modal launch requires a positive integer-second
+total wall-clock budget; only --fetch-checkpoint does not launch an app.
+Infer requires a local regular non-symlink checkpoint and never falls back to
+the volume's latest/checkpoint.bin. --eval-only additionally requires the
+exact --expect-checkpoint-sha256 identity.
 
 Checkpoint transfer (ckpt/volume branch):
     Every training run writes checkpoint.bin into the Modal Volume
@@ -37,8 +41,8 @@ Opt-in periodic checkpoints use --train-args "--save-at N,... --save-dir NAME"
 with --keep and a new absolute --periodic-out directory. Trainer markers are
 cross-checked against remote and downloaded size/SHA256 values. Valid subsets
 are preserved before an incomplete-set failure is returned. This is matched-step
-preservation after a completed training subprocess only; it does not provide
-container-hard-kill/preemption recovery or a new streaming checkpoint system.
+preservation after a completed training subprocess only; the total-job timeout
+is a hard stop with no retry, not preemption recovery or a streaming checkpoint system.
 Periodic files never use latest/; the final restored-best checkpoint retains
 the independent pre-existing checkpoint.bin upload and download path.
 
@@ -52,14 +56,24 @@ Requires: modal CLI authenticated (modal token set).
 """
 
 import argparse
+import decimal
+import hashlib
+import math
 import os
 import re
 import shlex
+import signal
+import stat
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 
 REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
+POOL_DEADLINE_MONOTONIC_ENV = "M5_POOL_DEADLINE_MONOTONIC"
+POOL_DEADLINE_WALL_ENV = "M5_POOL_DEADLINE_WALL"
+MODAL_MAX_TIMEOUT_SECONDS = 86400
 
 # Files sent to the remote machine (relative to repo root).
 SEND_FILES = [
@@ -200,12 +214,13 @@ REMOTE_WORKDIR = __REMOTE_WORKDIR__
 PERIODIC_FILES = __PERIODIC_FILES__
 EARLY_STOP_SPEC = __EARLY_STOP_SPEC__
 MAX_STEPS = __MAX_STEPS__
+BUDGET = __BUDGET__
+DEADLINE = __DEADLINE__
+EXPECT_CHECKPOINT_SHA256 = __EXPECT_CHECKPOINT_SHA256__
 
 
-@app.function(image=cuda_image, gpu=__GPU__, timeout=9000, cpu=8.0, memory=32768,
-              volumes={VOLUME_MOUNT: volume})
-def run_experiment(command: str, files_blob: bytes, want_checkpoint: bool,
-                   save_to_volume: bool, run_tag: str) -> int:
+def _run_experiment_impl(command: str, files_blob: bytes, want_checkpoint: bool,
+                         save_to_volume: bool, run_tag: str) -> int:
     import gzip
     import hashlib
     import json
@@ -215,6 +230,23 @@ def run_experiment(command: str, files_blob: bytes, want_checkpoint: bool,
     import shutil
     import stat
     import time
+
+    def remaining_seconds():
+        """Return the shared local/remote wall-clock budget remaining."""
+        return max(0.0, DEADLINE - time.time())
+
+    def bounded_argv(argv):
+        """Wrap a remote command in a no-grace, process-group hard timeout."""
+        remaining = remaining_seconds()
+        if remaining <= 0:
+            return None
+        # GNU timeout accepts fractional seconds and, without --foreground,
+        # signals the command's process group. SIGKILL avoids a grace period.
+        return ["timeout", "-s", "KILL", f"{remaining:.6f}", *argv]
+
+    if remaining_seconds() <= 0:
+        print("[modal] remote exit code: 124", flush=True)
+        return 124
 
     files = pickle.loads(gzip.decompress(files_blob))
     workdir = REMOTE_WORKDIR
@@ -227,15 +259,26 @@ def run_experiment(command: str, files_blob: bytes, want_checkpoint: bool,
 
     print(f"[modal] workdir: {workdir}", flush=True)
     print(f"[modal] command: {command}", flush=True)
-    subprocess.run(["nvidia-smi"], check=False)
+    fingerprint_argv = bounded_argv(["nvidia-smi"])
+    if fingerprint_argv is None:
+        print("[modal] remote exit code: 124", flush=True)
+        return 124
+    subprocess.run(fingerprint_argv, check=False)
+    if remaining_seconds() <= 0:
+        print("[modal] remote exit code: 124", flush=True)
+        return 124
 
     # Periodic preservation needs the trainer's markers. Tee its combined
     # output live while retaining an independent copy for validation. The
     # default-off path retains the original inherited-stream subprocess call.
     training_output = ""
+    command_argv = bounded_argv(["bash", "-c", command])
+    if command_argv is None:
+        print("[modal] remote exit code: 124", flush=True)
+        return 124
     if PERIODIC_FILES:
         process = subprocess.Popen(
-            ["bash", "-c", command], cwd=workdir,
+            command_argv, cwd=workdir,
             stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
         captured = []
         assert process.stdout is not None
@@ -248,15 +291,23 @@ def run_experiment(command: str, files_blob: bytes, want_checkpoint: bool,
         training_output = "".join(captured)
     else:
         # Inherit stdout/stderr so default-off output streams live as before.
-        result = subprocess.run(["bash", "-c", command], cwd=workdir)
+        result = subprocess.run(command_argv, cwd=workdir)
         training_returncode = result.returncode
+    if remaining_seconds() <= 0:
+        training_returncode = 124
     print(f"[modal] remote exit code: {training_returncode}", flush=True)
+    if remaining_seconds() <= 0:
+        return 124
 
     preservation_failed = False
 
     def copy_final_checkpoint():
         """Keep the pre-existing final/best checkpoint upload independent."""
         nonlocal preservation_failed
+        if remaining_seconds() <= 0:
+            print("CHECKPOINT_VOLUME_ERROR=deadline exceeded", flush=True)
+            preservation_failed = True
+            return
         if not save_to_volume:
             return
         ckpt = os.path.join(workdir, "checkpoint.bin")
@@ -339,6 +390,10 @@ def run_experiment(command: str, files_blob: bytes, want_checkpoint: bool,
     def copy_periodic_checkpoints():
         """Commit every valid marker-matching file, including valid subsets."""
         nonlocal preservation_failed
+        if remaining_seconds() <= 0:
+            print("PERIODIC_CHECKPOINT_VOLUME_ERROR=deadline exceeded", flush=True)
+            preservation_failed = True
+            return
         periodic_files = required_periodic_files()
         if not periodic_files:
             return
@@ -503,15 +558,53 @@ def run_experiment(command: str, files_blob: bytes, want_checkpoint: bool,
         print(f"PERIODIC_CHECKPOINT_VOLUME_ERROR={error}", flush=True)
         preservation_failed = True
 
+    if remaining_seconds() <= 0:
+        return 124
     if preservation_failed and training_returncode == 0:
         return 2
     return training_returncode
 
 
+@app.function(image=cuda_image, gpu=__GPU__, timeout=BUDGET, cpu=8.0, memory=32768,
+              volumes={VOLUME_MOUNT: volume})
+def run_experiment(command: str, files_blob: bytes, want_checkpoint: bool,
+                   save_to_volume: bool, run_tag: str) -> int:
+    """Independent remote backstop for the shared absolute wall-clock deadline."""
+    import threading
+    import time
+
+    remaining = DEADLINE - time.time()
+    if remaining <= 0:
+        print("modal_remote_timeout: deadline already exhausted", flush=True)
+        return 124
+    if remaining > BUDGET:
+        print("modal_remote_timeout: remote clock skew would extend the budget",
+              flush=True)
+        return 124
+
+    def expire():
+        # Timer is cancelable on every normal return. If any remote operation
+        # (including a volume commit) stalls, this kills the function process
+        # at the same absolute deadline as the local client and pool.
+        print("modal_remote_timeout: absolute deadline exhausted", flush=True)
+        os._exit(124)
+
+    watchdog = threading.Timer(remaining, expire)
+    watchdog.daemon = True
+    watchdog.start()
+    try:
+        return _run_experiment_impl(
+            command, files_blob, want_checkpoint, save_to_volume, run_tag)
+    finally:
+        watchdog.cancel()
+
+
 @app.local_entrypoint()
 def main():
     import gzip
+    import hashlib
     import pickle
+    import stat
 
     files = {}
     for rel in __SEND_FILES__:
@@ -525,20 +618,29 @@ def main():
             with open(os.path.join(data_dir, fname), "rb") as f:
                 files[f"data/{fname}"] = f.read()
 
-    # Ship the local checkpoint for --infer (remote command uses
-    # --checkpoint checkpoint.bin); when absent, the command falls back to
-    # the volume's latest/checkpoint.bin mounted at VOLUME_MOUNT.
+    # Ship only the verified local regular file. There is deliberately no
+    # volume latest/ fallback: eval identity must fail closed before launch.
     ckpt_rel = __CHECKPOINT_FILE__
     if ckpt_rel:
         full = os.path.join(REPO_ROOT, ckpt_rel)
-        if os.path.isfile(full):
-            with open(full, "rb") as f:
-                files["checkpoint.bin"] = f.read()
-            print(f"[modal] shipping checkpoint {ckpt_rel} -> checkpoint.bin",
-                  flush=True)
-        else:
-            print(f"[modal] warning: local checkpoint {ckpt_rel} not found",
-                  flush=True)
+        info = os.lstat(full)
+        if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
+            raise RuntimeError(f"checkpoint is not a regular non-symlink file: {full}")
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        descriptor = os.open(full, flags)
+        with os.fdopen(descriptor, "rb") as f:
+            opened = os.fstat(f.fileno())
+            if not stat.S_ISREG(opened.st_mode):
+                raise RuntimeError(f"checkpoint changed type while shipping: {full}")
+            payload = f.read()
+        actual_sha = hashlib.sha256(payload).hexdigest()
+        if EXPECT_CHECKPOINT_SHA256 is not None and actual_sha != EXPECT_CHECKPOINT_SHA256:
+            raise RuntimeError(
+                f"checkpoint SHA256 mismatch while shipping: {actual_sha} != "
+                f"{EXPECT_CHECKPOINT_SHA256}")
+        files["checkpoint.bin"] = payload
+        print(f"[modal] shipping checkpoint {ckpt_rel} -> checkpoint.bin "
+              f"sha256={actual_sha}", flush=True)
 
     print(f"[modal] shipping {len(files)} files "
           f"({sum(len(v) for v in files.values()) / 1e6:.1f} MB raw)", flush=True)
@@ -550,18 +652,97 @@ def main():
 '''
 
 
-def infer_checkpoint(args):
-    """Return (remote --checkpoint argument, local file to ship or None).
+def read_local_checkpoint(args):
+    """Read and authenticate the exact local checkpoint or raise ValueError.
 
-    Prefers the local checkpoint file (shipped into the remote workdir as
-    checkpoint.bin); falls back to the volume's latest/checkpoint.bin, which
-    is mounted in the remote function at VOLUME_MOUNT.
+    The final component must be a regular file and must not be a symlink.
+    O_NOFOLLOW and fstat close the check/open race where the platform offers
+    it. Eval-only callers must additionally pin --expect-checkpoint-sha256.
     """
     local = os.path.join(REPO_ROOT, args.checkpoint)
-    if os.path.isfile(local):
-        return "checkpoint.bin", args.checkpoint
-    return f"{VOLUME_MOUNT}/latest/checkpoint.bin", None
+    expected = getattr(args, "expect_checkpoint_sha256", None)
+    if expected is not None and not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise ValueError("--expect-checkpoint-sha256 must be 64 lowercase hex characters")
+    try:
+        info = os.lstat(local)
+    except OSError as error:
+        raise ValueError(f"local checkpoint is required for --infer: {local}: {error}") from error
+    if not stat.S_ISREG(info.st_mode) or stat.S_ISLNK(info.st_mode):
+        raise ValueError(f"local checkpoint must be a regular non-symlink file: {local}")
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+    try:
+        descriptor = os.open(local, flags)
+        with os.fdopen(descriptor, "rb") as handle:
+            opened = os.fstat(handle.fileno())
+            if not stat.S_ISREG(opened.st_mode):
+                raise ValueError(f"local checkpoint changed type while opening: {local}")
+            payload = handle.read()
+    except ValueError:
+        raise
+    except OSError as error:
+        raise ValueError(f"local checkpoint cannot be opened safely: {local}: {error}") from error
+    actual = hashlib.sha256(payload).hexdigest()
+    if expected is not None and actual != expected:
+        raise ValueError(
+            f"local checkpoint SHA256 mismatch: {actual} != {expected}")
+    return local, payload, actual
 
+
+def infer_checkpoint(args):
+    """Return (remote --checkpoint argument, local file to ship).
+
+    Every infer uses the authenticated local file shipped as checkpoint.bin.
+    Volume latest/checkpoint.bin fallback is intentionally removed.
+    """
+    read_local_checkpoint(args)
+    return "checkpoint.bin", args.checkpoint
+
+
+def positive_integer_budget(value) -> int:
+    """Return an exact positive integer-second budget or raise ValueError."""
+    if isinstance(value, bool):
+        raise ValueError("time budget must be a positive integer number of seconds")
+    try:
+        number = decimal.Decimal(str(value).strip())
+    except (decimal.InvalidOperation, TypeError, ValueError) as error:
+        raise ValueError("time budget must be a positive integer number of seconds") from error
+    if (not number.is_finite() or number <= 0 or
+            number != number.to_integral_value()):
+        raise ValueError("time budget must be a finite positive integer number of seconds")
+    seconds = int(number)
+    if seconds > MODAL_MAX_TIMEOUT_SECONDS:
+        raise ValueError(
+            f"time budget must be <= Modal's {MODAL_MAX_TIMEOUT_SECONDS}-second maximum")
+    return seconds
+
+
+def job_deadlines(budget: int):
+    """Return one aligned local/remote deadline using the earliest time source.
+
+    Pool exports both timestamps. A single remaining duration is derived from
+    the budget and both values so inconsistent clocks/environment cannot give
+    the remote a later deadline than the local client. Either value may shorten
+    the budget; neither can extend it. Exactly one supplied value is invalid.
+    """
+    raw_monotonic = os.environ.get(POOL_DEADLINE_MONOTONIC_ENV)
+    raw_wall = os.environ.get(POOL_DEADLINE_WALL_ENV)
+    if (raw_monotonic is None) != (raw_wall is None):
+        raise ValueError(
+            f"{POOL_DEADLINE_MONOTONIC_ENV} and {POOL_DEADLINE_WALL_ENV} "
+            "must be supplied together")
+    remaining = float(budget)
+    if raw_monotonic is not None:
+        try:
+            pool_monotonic = float(raw_monotonic)
+            pool_wall = float(raw_wall)
+        except ValueError as error:
+            raise ValueError("pool deadline timestamps must be finite") from error
+        if not math.isfinite(pool_monotonic) or not math.isfinite(pool_wall):
+            raise ValueError("pool deadline timestamps must be finite")
+        remaining = min(remaining,
+                        pool_monotonic - time.monotonic(),
+                        pool_wall - time.time())
+    return time.monotonic() + remaining, time.time() + remaining
 
 def build_command(args) -> str:
     arch = {"T4": "75", "L4": "89", "A100": "80", "H100": "90"}.get(args.gpu.upper())
@@ -619,9 +800,42 @@ def _find_downloaded_file(tmpdir: str, basename: str):
     return all_files[0] if all_files else None
 
 
+def _kill_process_group(proc):
+    """Kill a start_new_session child and its descendants, then reap it."""
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def _run_volume_get(argv, deadline):
+    """Run one volume-get with an optional process-group hard deadline."""
+    if deadline is None:
+        # Manual fetch-only compatibility path; pooled train/eval always passes
+        # a deadline and therefore always takes the group-scoped branch below.
+        return subprocess.run(argv, capture_output=True, text=True)
+    if time.monotonic() >= deadline:
+        raise subprocess.TimeoutExpired(cmd=argv, timeout=0)
+    proc = subprocess.Popen(
+        argv, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+        text=True, start_new_session=True)
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(cmd=argv, timeout=0)
+        stdout, stderr = proc.communicate(timeout=remaining)
+        if time.monotonic() >= deadline:
+            raise subprocess.TimeoutExpired(cmd=argv, timeout=remaining)
+        return subprocess.CompletedProcess(argv, proc.returncode, stdout, stderr)
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc)
+        proc.communicate()
+        raise
+
+
 def fetch_from_volume(volume_name: str, remote_path: str, local_path: str,
                       expect_size: int = None, expect_sha256: str = None,
-                      exclusive: bool = False) -> bool:
+                      exclusive: bool = False, deadline: float = None) -> bool:
     """Download remote_path from a Modal Volume to local_path via the modal CLI.
 
     Verifies the downloaded file's size and sha256 against the sidecar
@@ -636,9 +850,8 @@ def fetch_from_volume(volume_name: str, remote_path: str, local_path: str,
     tmpdir = tempfile.mkdtemp(prefix="m5-ckpt-fetch-")
     meta_tmpdir = tempfile.mkdtemp(prefix="m5-ckpt-meta-")
     try:
-        proc = subprocess.run(
-            ["modal", "volume", "get", volume_name, remote_path, tmpdir],
-            capture_output=True, text=True)
+        get_argv = ["modal", "volume", "get", volume_name, remote_path, tmpdir]
+        proc = _run_volume_get(get_argv, deadline)
         if proc.returncode != 0:
             print(f"error: modal volume get failed for {remote_path}:\n"
                   f"{proc.stdout}{proc.stderr}", file=sys.stderr)
@@ -653,9 +866,8 @@ def fetch_from_volume(volume_name: str, remote_path: str, local_path: str,
         remote_dir = os.path.dirname(remote_path.rstrip("/"))
         sidecar = f"{remote_dir}/meta.json" if remote_dir else "meta.json"
         meta = None
-        mproc = subprocess.run(
-            ["modal", "volume", "get", volume_name, sidecar, meta_tmpdir],
-            capture_output=True, text=True)
+        meta_argv = ["modal", "volume", "get", volume_name, sidecar, meta_tmpdir]
+        mproc = _run_volume_get(meta_argv, deadline)
         if mproc.returncode == 0:
             msrc = _find_downloaded_file(meta_tmpdir, "meta.json")
             if msrc:
@@ -963,7 +1175,7 @@ def resolve_periodic_output(path: str) -> str:
 
 
 def download_periodic_checkpoints(args, spec: list[dict], run_tag: str,
-                                  output: str) -> list[dict]:
+                                  output: str, deadline: float = None) -> list[dict]:
     """Download every valid record, then report any incomplete/failed chain."""
     import hashlib
     import stat
@@ -991,7 +1203,7 @@ def download_periodic_checkpoints(args, spec: list[dict], run_tag: str,
             ok = fetch_from_volume(
                 args.volume, record["path"], local_path,
                 expect_size=record["bytes"], expect_sha256=record["sha256"],
-                exclusive=True)
+                exclusive=True, deadline=deadline)
             if not ok:
                 raise RuntimeError("download verification failed")
             info = os.lstat(local_path)
@@ -1043,8 +1255,14 @@ def checkpoint_to_ship(args):
     return infer_checkpoint(args)[1]
 
 
-def render_app_source(args, command, run_tag, save_to_volume) -> str:
+def render_app_source(args, command, run_tag, save_to_volume,
+                      deadline_wall: float = None) -> str:
     """Render the self-contained Modal app source for this run."""
+    budget = positive_integer_budget(getattr(args, "time_budget", None))
+    if deadline_wall is None:
+        deadline_wall = time.time() + budget
+    if not math.isfinite(deadline_wall):
+        raise ValueError("Modal deadline must be finite")
     ship = checkpoint_to_ship(args)
     periodic_spec = getattr(args, "periodic_spec", None)
     if periodic_spec is None:
@@ -1065,6 +1283,10 @@ def render_app_source(args, command, run_tag, save_to_volume) -> str:
             .replace("__PERIODIC_FILES__", repr(periodic_spec))
             .replace("__EARLY_STOP_SPEC__", repr(early_stop))
             .replace("__MAX_STEPS__", repr(int(args.max_steps)))
+            .replace("__BUDGET__", repr(budget))
+            .replace("__DEADLINE__", repr(float(deadline_wall)))
+            .replace("__EXPECT_CHECKPOINT_SHA256__",
+                     repr(getattr(args, "expect_checkpoint_sha256", None)))
             .replace("__SEND_FILES__", repr(SEND_FILES))
             .replace("__CHECKPOINT_FILE__", repr(ship)))
 
@@ -1076,10 +1298,10 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--ssm-scan-test", action="store_true",
                         help="Build and run the same-process SSM scan CUDA A/B test")
     parser.add_argument("--infer", action="store_true", help="Run v2 inference instead of training")
-    parser.add_argument("--time-budget", type=float, default=None,
-                        help="Training time budget in seconds. REQUIRED for training "
-                             "runs (canonical: 7200 with --max-steps 38400); not needed "
-                             "for --build-only/--infer/--fetch-checkpoint")
+    parser.add_argument("--time-budget", type=str, default=None,
+                        help="Total Modal job wall-clock budget in positive integer "
+                             "seconds, including build/upload/remote/download; "
+                             "REQUIRED for every Modal launch (not fetch-only)")
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--seq-len", type=int, default=256)
     parser.add_argument("--d-model", type=int, default=128)
@@ -1127,9 +1349,11 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Path inside the volume for --fetch-checkpoint "
                              "(default latest/checkpoint.bin)")
     parser.add_argument("--checkpoint", default="checkpoint.bin",
-                        help="Local checkpoint file to ship and use for --infer "
-                             "(default checkpoint.bin; falls back to the volume's "
-                             "latest/checkpoint.bin when missing locally)")
+                        help="Local regular non-symlink checkpoint file to ship and "
+                             "use for --infer (default checkpoint.bin; no volume fallback)")
+    parser.add_argument("--expect-checkpoint-sha256", default=None,
+                        help="Exact lowercase SHA-256 of the local infer checkpoint; "
+                             "REQUIRED for --eval-only and verified before render/shipping")
     parser.add_argument("--split", default="val",
                         help="Dataset split for --infer (default val)")
     parser.add_argument("--num-examples", type=int, default=16,
@@ -1140,8 +1364,9 @@ def build_parser() -> argparse.ArgumentParser:
 def validate_args(parser, args) -> None:
     """Reject accidental bare training submissions.
 
-    Training runs require an explicit --time-budget (no silent default);
-    --build-only, --ssm-scan-test, --infer and --fetch-checkpoint do not need one.
+    Every Modal launch requires an explicit finite positive integer-second
+    --time-budget. The budget covers local build/upload/remote/download scope;
+    fetch-only mode does not launch a Modal app.
     """
     ssm_scan_test = getattr(args, "ssm_scan_test", False)
     if ssm_scan_test and (args.build_only or args.infer or args.fetch_checkpoint):
@@ -1164,13 +1389,27 @@ def validate_args(parser, args) -> None:
         parser.error("dtype specified twice; use only --compute-dtype or --train-args")
     training = (not args.build_only and not ssm_scan_test and not args.infer
                 and not args.fetch_checkpoint)
-    if training and args.time_budget is None:
-        parser.error("--time-budget is required for training runs "
-                     "(canonical: --time-budget 7200 --max-steps 38400); "
-                     "--build-only, --ssm-scan-test, --infer and "
-                     "--fetch-checkpoint do not need one")
-    if args.time_budget is not None and args.time_budget <= 0:
-        parser.error("--time-budget must be > 0")
+    if not args.fetch_checkpoint and args.time_budget is None:
+        parser.error("--time-budget is required for every Modal launch and must "
+                     "cover build/upload/remote/download wall time")
+    if args.time_budget is not None:
+        try:
+            args.time_budget = positive_integer_budget(args.time_budget)
+        except ValueError as error:
+            parser.error(str(error))
+    expected_checkpoint_sha = getattr(args, "expect_checkpoint_sha256", None)
+    if expected_checkpoint_sha is not None:
+        if not args.infer:
+            parser.error("--expect-checkpoint-sha256 requires --infer")
+        if not re.fullmatch(r"[0-9a-f]{64}", expected_checkpoint_sha):
+            parser.error("--expect-checkpoint-sha256 must be 64 lowercase hex characters")
+    if getattr(args, "eval_only", False) and expected_checkpoint_sha is None:
+        parser.error("--eval-only requires --expect-checkpoint-sha256 for exact final identity")
+    if args.infer:
+        try:
+            infer_checkpoint(args)
+        except ValueError as error:
+            parser.error(str(error))
     if args.num_examples < 0:
         parser.error("--num-examples must be >= 0")
     if getattr(args, "eval_only", False) and not args.infer:
@@ -1238,6 +1477,64 @@ def validate_args(parser, args) -> None:
             parser.error(str(error))
 
 
+
+def run_modal_process(app_file: str, deadline: float, argv=None):
+    """Run the Modal CLI until the absolute local deadline.
+
+    Returns (exit_code, captured_output, timed_out). A reader thread keeps the
+    pipe drained while wait(timeout=...) enforces the deadline; timeout kills
+    the whole local process group and returns the conventional exit code 124.
+    Optional argv is a hermetic test seam; production always uses modal run.
+    """
+    argv = list(argv) if argv is not None else ["modal", "run", app_file]
+    if time.monotonic() >= deadline:
+        print("modal_local_timeout: deadline expired before provider launch",
+              flush=True)
+        return 124, "", True
+    proc = subprocess.Popen(
+        argv,
+        cwd=REPO_ROOT,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        text=True,
+        errors="replace",
+        start_new_session=True,
+    )
+    captured = []
+
+    def pump():
+        assert proc.stdout is not None
+        for line in proc.stdout:
+            sys.stdout.write(line)
+            sys.stdout.flush()
+            captured.append(line)
+        proc.stdout.close()
+
+    reader = threading.Thread(target=pump, daemon=True)
+    reader.start()
+    timed_out = False
+    try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(cmd=argv, timeout=0)
+        rc = proc.wait(timeout=remaining)
+        if time.monotonic() >= deadline:
+            timed_out = True
+            _kill_process_group(proc)
+            proc.wait()
+            rc = 124
+    except subprocess.TimeoutExpired:
+        timed_out = True
+        print("modal_local_timeout: total job wall-clock budget exhausted; "
+              "killing local process group (remote has the same absolute deadline)",
+              flush=True)
+        _kill_process_group(proc)
+        proc.wait()
+        rc = 124
+    reader.join(timeout=1.0)
+    return rc, "".join(captured), timed_out
+
+
 def main():
     parser = build_parser()
     args = parser.parse_args()
@@ -1248,16 +1545,26 @@ def main():
         ok = fetch_from_volume(args.volume, args.remote_path, args.fetch_checkpoint)
         sys.exit(0 if ok else 1)
 
-    command = build_command(args)
+    # One absolute deadline covers local preparation, Modal build/upload,
+    # remote execution, and all requested downloads. The remote app receives
+    # the corresponding wall-clock deadline plus a full-budget function backstop.
+    budget = args.time_budget
+    try:
+        deadline, deadline_wall = job_deadlines(budget)
+        command = build_command(args)
+        import uuid
+        run_tag = (time.strftime("%Y%m%d-%H%M%S", time.gmtime())
+                   + "-" + uuid.uuid4().hex[:6])
+        save_to_volume = ((not args.build_only) and (not args.ssm_scan_test)
+                          and (not args.infer) and (not args.no_volume_save))
+        app_source = render_app_source(
+            args, command, run_tag, save_to_volume, deadline_wall=deadline_wall)
+    except ValueError as error:
+        parser.error(str(error))
 
-    import time
-    import uuid
-    run_tag = (time.strftime("%Y%m%d-%H%M%S", time.gmtime())
-               + "-" + uuid.uuid4().hex[:6])
-    save_to_volume = ((not args.build_only) and (not args.ssm_scan_test)
-                      and (not args.infer) and (not args.no_volume_save))
-
-    app_source = render_app_source(args, command, run_tag, save_to_volume)
+    if time.monotonic() >= deadline:
+        print("modal_local_timeout: budget exhausted before provider launch", flush=True)
+        sys.exit(124)
 
     with tempfile.NamedTemporaryFile(mode="w", suffix=".py", delete=False) as f:
         f.write(app_source)
@@ -1267,31 +1574,17 @@ def main():
         print(f"GPU: {args.gpu}")
         print(f"command: {command}")
         print(f"run_tag: {run_tag}")
+        print(f"time_budget_seconds: {budget} (total job wall clock)")
         print(f"checkpoint volume: {args.volume} "
               f"({'saving to volume' if save_to_volume else 'volume save disabled'})")
         print("running on Modal (first run builds the CUDA image, may take a few minutes)...")
 
-        # Tee modal's output: stream live to our stdout while capturing a copy.
-        proc = subprocess.Popen(
-            ["modal", "run", app_file],
-            cwd=REPO_ROOT,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
-        captured = []
-        assert proc.stdout is not None
-        for line in proc.stdout:
-            sys.stdout.write(line)
-            sys.stdout.flush()
-            captured.append(line)
-        proc.wait()
-        output = "".join(captured)
+        rc, output, timed_out = run_modal_process(app_file, deadline)
+        print(f"MODAL_LOCAL_EXIT_CODE={rc}", flush=True)
 
-        # Always attempt the normal final/best --keep download first. Neither
-        # path may prevent the other preservation attempt from running.
+        # No preservation download may start or continue after the deadline.
         preservation_failed = False
-        if args.keep:
+        if not timed_out and args.keep:
             try:
                 vol_path = vol_size = vol_sha = None
                 for line in output.splitlines():
@@ -1307,7 +1600,8 @@ def main():
                     raise RuntimeError("no complete CHECKPOINT_VOLUME marker set")
                 ckpt_path = os.path.join(REPO_ROOT, "checkpoint.bin")
                 ok = fetch_from_volume(args.volume, vol_path, ckpt_path,
-                                       expect_size=vol_size, expect_sha256=vol_sha)
+                                       expect_size=vol_size, expect_sha256=vol_sha,
+                                       deadline=deadline)
                 if not ok:
                     raise RuntimeError("checkpoint download verification failed")
             except Exception as error:
@@ -1315,18 +1609,20 @@ def main():
                 print(f"warning: final checkpoint retrieval FAILED: {error}",
                       file=sys.stderr)
 
-        if getattr(args, "periodic_out", None):
+        if not timed_out and getattr(args, "periodic_out", None):
             try:
                 download_periodic_checkpoints(
-                    args, args.periodic_spec, run_tag, output)
+                    args, args.periodic_spec, run_tag, output, deadline=deadline)
             except Exception as error:
                 preservation_failed = True
                 print(f"warning: periodic checkpoint retrieval FAILED: {error}",
                       file=sys.stderr)
 
-        if preservation_failed and proc.returncode == 0:
+        if timed_out or time.monotonic() >= deadline:
+            sys.exit(124)
+        if preservation_failed and rc == 0:
             sys.exit(1)
-        sys.exit(proc.returncode)
+        sys.exit(rc)
     finally:
         os.unlink(app_file)
 

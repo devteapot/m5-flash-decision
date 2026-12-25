@@ -26,9 +26,13 @@ pool/logs/<id>.log. Queue state lives in pool/{queue,claimed,done}.
 """
 
 import argparse
+import decimal
 import json
+import math
 import os
 import re
+import shlex
+import signal
 import subprocess
 import sys
 import threading
@@ -41,6 +45,8 @@ CLAIMED = os.path.join(POOL_DIR, "claimed")
 DONE = os.path.join(POOL_DIR, "done")
 LOGS = os.path.join(POOL_DIR, "logs")
 DAEMON_PID = os.path.join(POOL_DIR, "daemon.pid")
+COLAB_LOCK = "/tmp/m5-gpu-lock"
+MODAL_MAX_TIMEOUT_SECONDS = 86400
 
 
 def ensure_dirs():
@@ -81,7 +87,70 @@ def log(msg):
         f.write(line + "\n")
 
 
+def positive_integer_budget(value) -> int:
+    """Validate a job budget without adding grace or changing the job schema."""
+    if isinstance(value, bool):
+        raise ValueError("time_budget must be a finite positive integer seconds")
+    try:
+        number = decimal.Decimal(str(value).strip())
+    except (decimal.InvalidOperation, TypeError, ValueError) as error:
+        raise ValueError("time_budget must be a finite positive integer seconds") from error
+    if (not number.is_finite() or number <= 0 or
+            number != number.to_integral_value()):
+        raise ValueError("time_budget must be a finite positive integer seconds")
+    seconds = int(number)
+    if seconds > threading.TIMEOUT_MAX:
+        raise ValueError("time_budget exceeds the platform timeout range")
+    return seconds
+
+
+def _kill_process_group(proc):
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except ProcessLookupError:
+        pass
+
+
+def _wait_with_deadline(proc, deadline: float):
+    """Return (returncode, timed_out), killing/reaping the group on expiry."""
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        _kill_process_group(proc)
+        proc.wait()
+        return 124, True
+    try:
+        rc = proc.wait(timeout=remaining)
+    except subprocess.TimeoutExpired:
+        _kill_process_group(proc)
+        proc.wait()
+        return 124, True
+    if time.monotonic() >= deadline:
+        _kill_process_group(proc)
+        proc.wait()
+        return 124, True
+    return rc, False
+
+
+def provider_budget(provider: str, value) -> int:
+    """Apply provider limits before queueing or launching any process."""
+    budget = positive_integer_budget(value)
+    # provider 'any' uses the Modal else-branch in build_runner_argv.
+    if provider in ("modal", "any") and budget > MODAL_MAX_TIMEOUT_SECONDS:
+        raise ValueError(
+            f"Modal time_budget must be <= {MODAL_MAX_TIMEOUT_SECONDS} seconds")
+    return budget
+
+
+def budget_argument(value: str) -> float:
+    """Validate the original token exactly, then preserve historical JSON form."""
+    positive_integer_budget(value)
+    # Accepted values are <= threading.TIMEOUT_MAX (< 2**53), so this float is
+    # finite and represents the validated integer exactly.
+    return float(value)
+
+
 def submit(args):
+    provider_budget(args.provider, args.time_budget)
     ensure_dirs()
     job = {
         "id": uuid.uuid4().hex[:8],
@@ -115,6 +184,35 @@ def parse_metrics(log_path):
     return out
 
 
+def build_runner_argv(job):
+    """Build the direct provider argv without starting any process."""
+    # Pass an argv directly: shell-built commands broke quoted values such as
+    # --train-args "--brier-aux 0.25" and made flock reject the command.
+    extra_args = shlex.split(job.get("extra") or "")
+    provider = job["provider"]
+    jid = job["id"]
+    if provider == "colab":
+        # Colab allows one concurrent T4 account-wide; serialize with agent-driven
+        # runs through the same flock lock the swarm uses. The pool's outer
+        # exact deadline below remains authoritative over this inner timeout.
+        exec_timeout = float(job["time_budget"]) + 1800.0
+        return [
+            "flock", COLAB_LOCK,
+            "python3", "colab_run.py",
+            "--gpu", str(job["gpu"]),
+            "--session", f"pool-{jid}",
+            "--exec-timeout", str(exec_timeout),
+            "--time-budget", str(job["time_budget"]),
+            *extra_args,
+        ]
+    return [
+        "python3", "modal_run.py",
+        "--gpu", str(job["gpu"]),
+        "--time-budget", str(job["time_budget"]),
+        *extra_args,
+    ]
+
+
 def run_job(job, worker_id):
     """Execute one job to completion. Returns the result dict."""
     ensure_dirs()
@@ -122,34 +220,47 @@ def run_job(job, worker_id):
     log_path = os.path.join(LOGS, jid + ".log")
     wt = job["worktree"]
     provider = job["provider"]
+    budget = provider_budget(provider, job["time_budget"])
     log(f"[{worker_id}] job {jid} start: {job['desc']} on {provider}")
 
+    # Start the total job window before any local probe or provider work.
+    t0 = time.monotonic()
+    deadline = t0 + budget
+    deadline_wall = time.time() + budget
+    child_env = dict(os.environ)
+    child_env["M5_POOL_DEADLINE_MONOTONIC"] = repr(deadline)
+    child_env["M5_POOL_DEADLINE_WALL"] = repr(deadline_wall)
+
     try:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            raise subprocess.TimeoutExpired(cmd="git rev-parse", timeout=0)
         commit = subprocess.run(
             ["git", "-C", wt, "rev-parse", "--short", "HEAD"],
-            capture_output=True, text=True, timeout=15).stdout.strip()
+            capture_output=True, text=True,
+            timeout=min(15.0, remaining)).stdout.strip()
     except Exception:
         commit = "unknown"
 
-    extra = (" " + job["extra"]) if job.get("extra") else ""
-    if provider == "colab":
-        # Colab allows one concurrent T4 account-wide; serialize with agent-driven
-        # runs through the same flock lock the swarm uses.
-        # PP-4 fix (reviewer-perf-pipeline): colab_run.py defaults --exec-timeout
-        # to 3600 s, killing canonical-length jobs (~4800 s) at 60 min.
-        exec_timeout = float(job["time_budget"]) + 1800.0
-        cmd = (f"flock /tmp/m5-gpu-lock -c \"cd {wt} && python3 colab_run.py "
-               f"--gpu {job['gpu']} --session pool-{jid} "
-               f"--exec-timeout {exec_timeout} "
-               f"--time-budget {job['time_budget']}{extra} > {log_path} 2>&1\"")
-    else:
-        cmd = (f"cd {wt} && python3 modal_run.py --gpu {job['gpu']} "
-               f"--time-budget {job['time_budget']}{extra} "
-               f"> {log_path} 2>&1")
+    argv = build_runner_argv(job)
 
-    t0 = time.time()
-    rc = subprocess.run(["bash", "-c", cmd]).returncode
-    elapsed = time.time() - t0
+    # The pool deadline covers the complete local provider command, including
+    # build/upload/remote/download. The inner Colab exec timeout remains a
+    # secondary guard; this outer exact budget is authoritative and has no grace.
+    timed_out = False
+    with open(log_path, "w") as log_file:
+        if time.monotonic() >= deadline:
+            rc, timed_out = 124, True
+        else:
+            proc = subprocess.Popen(
+                argv, cwd=wt, stdout=log_file, stderr=subprocess.STDOUT,
+                start_new_session=True, env=child_env)
+            rc, timed_out = _wait_with_deadline(proc, deadline)
+    elapsed = time.monotonic() - t0
+    timed_out = timed_out or rc == 124
+    if timed_out:
+        log(f"[{worker_id}] job {jid} TIMEOUT after {elapsed:.3f}s budget={budget}s; "
+            "group kill on pool expiry; no retry")
 
     result = {
         **job,
@@ -157,6 +268,8 @@ def run_job(job, worker_id):
         "commit": commit,
         "elapsed_sec": round(elapsed, 1),
         "local_exit": rc,
+        "timed_out": timed_out,
+        "timeout_seconds": budget,
         "log": log_path,
         "finished": time.time(),
         "metrics": parse_metrics(log_path),
@@ -314,9 +427,9 @@ def build_parser() -> argparse.ArgumentParser:
     s.add_argument("--desc", required=True)
     s.add_argument("--provider", default="any", choices=["any", "colab", "modal"])
     s.add_argument("--gpu", default="T4")
-    s.add_argument("--time-budget", type=float, required=True,
-                   help="Training time budget in seconds (REQUIRED, no default; "
-                        "canonical: 7200 with --extra \"--max-steps 38400 --seed 42\")")
+    s.add_argument("--time-budget", type=budget_argument, required=True,
+                   help="Total job wall-clock budget in positive integer seconds "
+                        "(REQUIRED, no default; includes provider build/run/download)")
     s.add_argument("--extra", default="")
     s.set_defaults(fn=submit)
 

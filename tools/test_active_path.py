@@ -5,11 +5,11 @@ and the legacy-scanner cleanliness goal.
 
 Hermetic by construction: the runner modules are copied into a temp directory
 and loaded from there, so their REPO_ROOT / POOL_DIR point at the temp copy.
-Tests call pure parser and command-render functions on those copies and compile
-host-side argument-parser tests. Pool run_job() appears only with its subprocess
-module fully mocked to capture shell argv. Tests never call runner main(), submit(),
-a train/infer driver main, an unmocked pool subprocess, or any provider/network/GPU
-path. Real pool state is never touched.
+Tests call pure parser, command-render, and pool argv-builder functions on those
+copies and compile host-side argument-parser tests. Real process deadline behavior
+is covered separately by tools/test_failclosed_budget.py using local fixtures only.
+Tests never call runner main(), submit(), a train/infer driver main, an unmocked
+pool subprocess, or any provider/network/GPU path. Real pool state is never touched.
 
 Run from the repo root:
     python3 tools/test_active_path.py
@@ -734,39 +734,9 @@ int main() {
                 ])
 
     def test_compute_dtype_pool_transport_characterization(self):
-        """Characterize the stale worktree pool with all processes mocked.
-
-        Lead ruling 1f0cb8bd classifies this copy as a historical defect. This
-        test is not a verdict on the fixed executing pool 5242bcb4.
-        """
-        class FakeSubprocess:
-            def __init__(self):
-                self.calls = []
-
-            def run(self, argv, **kwargs):
-                self.calls.append(list(argv))
-                if argv[0] == "git":
-                    return type("Result", (), {"stdout": "deadbeef\n"})()
-                if argv[0] == "bash":
-                    return type("Result", (), {"returncode": 0})()
-                raise AssertionError(f"unexpected real process attempt: {argv}")
-
-        def captured_runner_argv(provider, command):
-            outer = shlex.split(command)
-            inner = (outer[outer.index("-c") + 1]
-                     if provider == "colab" else command)
-            tokens = shlex.split(inner)
-            runner = tokens.index(f"{provider}_run.py")
-            argv = tokens[runner + 1:]
-            if ">" in argv:
-                argv = argv[:argv.index(">")]
-            return argv
-
+        """Current isolated pool preserves direct argv without any process call."""
         for provider in ("modal", "colab"):
             with self.subTest(provider=provider):
-                fake = FakeSubprocess()
-                original = self.pool.subprocess
-                self.pool.subprocess = fake
                 job = {
                     "id": f"cpu-{provider}",
                     "worktree": str(self.tmp),
@@ -777,27 +747,15 @@ int main() {
                               "--compute-dtype bf16\""),
                     "desc": "CPU transport fixture",
                 }
-                try:
-                    with contextlib.redirect_stdout(io.StringIO()):
-                        self.pool.run_job(job, "cpu-fixture")
-                finally:
-                    self.pool.subprocess = original
-                self.assertEqual(len(fake.calls), 2)
-                command = fake.calls[1][2]
-                argv = captured_runner_argv(provider, command)
+                argv = self.pool.build_runner_argv(job)
+                self.assertNotIn("bash", argv)
+                runner = f"{provider}_run.py"
+                tokens = argv[argv.index(runner) + 1:]
                 mod = self.colab if provider == "colab" else self.modal
-                parser = mod.build_parser()
-                if provider == "colab":
-                    # This stale worktree flock string splits nested quotes.
-                    # Ruling 1f0cb8bd classifies it as a historical defect already
-                    # fixed in executing pool 5242bcb4, not a current production
-                    # verdict or a passing Stage-2 integration path.
-                    self.expect_rejected(parser.parse_args, argv)
-                else:
-                    args = parser.parse_args(argv)
-                    self.assertEqual(
-                        args.train_args,
-                        "--eval-every 50 --compute-dtype bf16")
+                args = mod.build_parser().parse_args(tokens)
+                self.assertEqual(
+                    args.train_args, "--eval-every 50 --compute-dtype bf16")
+                self.assertEqual(int(args.time_budget), 1800)
 
     def test_compute_dtype_protocol_fail_closed_fixtures(self):
         base = dict(
@@ -941,16 +899,22 @@ int main() {
         args = p.parse_args([])
         self.expect_rejected(self.modal.validate_args, p, args)
 
-    def test_modal_build_only_infer_fetch_need_no_budget(self):
+    def test_modal_launch_modes_require_budget_except_fetch(self):
         p = self.modal.build_parser()
-        for argv in (["--build-only"], ["--ssm-scan-test"], ["--infer"],
-                     ["--fetch-checkpoint", str(self.tmp / "ck.bin")]):
+        for argv in (["--build-only"], ["--ssm-scan-test"], ["--infer"]):
             args = p.parse_args(argv)
-            self.modal.validate_args(p, args)  # must not raise
+            self.expect_rejected(self.modal.validate_args, p, args)
+        args = p.parse_args(["--fetch-checkpoint", str(self.tmp / "ck.bin")])
+        self.modal.validate_args(p, args)  # fetch-only launches no Modal app
+        for argv in (["--build-only", "--time-budget", "600"],
+                     ["--ssm-scan-test", "--time-budget", "600"]):
+            args = p.parse_args(argv)
+            self.modal.validate_args(p, args)
 
     def test_modal_ssm_scan_test_command_and_mode_isolation(self):
         p = self.modal.build_parser()
-        args = p.parse_args(["--gpu", "L4", "--ssm-scan-test"])
+        args = p.parse_args(["--gpu", "L4", "--ssm-scan-test",
+                             "--time-budget", "600"])
         self.modal.validate_args(p, args)
         cmd = self.modal.build_command(args)
         self.assertIn("-DCMAKE_CUDA_ARCHITECTURES=89", cmd)
@@ -961,9 +925,9 @@ int main() {
         src = self.modal.render_app_source(args, cmd, "testtag", False)
         compile(src, "generated_modal_ssm_test.py", "exec")
         self.assertEqual(self.rendered_ckpt_rel(src), "ckpt_rel = None")
-        for argv in (["--ssm-scan-test", "--infer"],
-                     ["--ssm-scan-test", "--build-only"],
-                     ["--ssm-scan-test", "--keep"]):
+        for argv in (["--ssm-scan-test", "--infer", "--time-budget", "600"],
+                     ["--ssm-scan-test", "--build-only", "--time-budget", "600"],
+                     ["--ssm-scan-test", "--keep", "--time-budget", "600"]):
             args = p.parse_args(argv)
             self.expect_rejected(self.modal.validate_args, p, args)
 
@@ -983,42 +947,46 @@ int main() {
             for gpu, arch in (("T4", "75"), ("L4", "89"),
                               ("A100", "80"), ("H100", "90")):
                 with self.subTest(runner=mod.__name__, gpu=gpu):
-                    args = mod.build_parser().parse_args(
-                        ["--gpu", gpu, "--build-only"])
+                    argv = ["--gpu", gpu, "--build-only"]
+                    if mod is self.modal:
+                        argv += ["--time-budget", "600"]
+                    args = mod.build_parser().parse_args(argv)
                     cmd = getattr(mod, builder)(args)
                     self.assertIn(f"-DCMAKE_CUDA_ARCHITECTURES={arch}", cmd)
 
-    def test_modal_nonpositive_budget_rejected(self):
+    def test_modal_invalid_budget_rejected(self):
         p = self.modal.build_parser()
-        for bad in ("0", "-5"):
-            args = p.parse_args(["--time-budget", bad])
+        for bad in ("0", "-5", "1.5", "nan", "inf", "-inf"):
+            args = p.parse_args([f"--time-budget={bad}"])
             self.expect_rejected(self.modal.validate_args, p, args)
 
     def test_modal_infer_command_is_v2(self):
         p = self.modal.build_parser()
-        args = p.parse_args(["--infer", "--num-examples", "8"])
+        (self.tmp / "checkpoint.bin").write_bytes(b"fake")
+        args = p.parse_args(["--infer", "--time-budget", "600",
+                             "--num-examples", "8"])
         self.modal.validate_args(p, args)
-        # no local checkpoint in the temp REPO_ROOT -> volume fallback
         cmd = self.modal.build_command(args)
         self.assertIn("./build/infer", cmd)
         self.assertNotIn("./build/train", cmd)
         self.assertIn("--num-examples 8", cmd)
-        self.assertIn("latest/checkpoint.bin", cmd)
-        self.assertNotIn("eval_batch", cmd)
-        # with a local checkpoint present -> shipped as checkpoint.bin
-        (self.tmp / "checkpoint.bin").write_bytes(b"fake")
-        cmd = self.modal.build_command(args)
         self.assertIn("--checkpoint checkpoint.bin", cmd)
+        self.assertNotIn("latest/checkpoint.bin", cmd)
+        self.assertNotIn("eval_batch", cmd)
 
     def test_modal_generated_script_compiles(self):
         p = self.modal.build_parser()
-        args = p.parse_args(["--infer", "--num-examples", "4"])
+        (self.tmp / "checkpoint.bin").write_bytes(b"fake")
+        args = p.parse_args(["--infer", "--time-budget", "600",
+                             "--num-examples", "4"])
         self.modal.validate_args(p, args)
         cmd = self.modal.build_command(args)
         src = self.modal.render_app_source(args, cmd, "testtag", False)
         compile(src, "generated_modal_app.py", "exec")  # raises on syntax error
         for placeholder in ("__SEND_FILES__", "__COMMAND__", "__CHECKPOINT_FILE__",
-                            "__GPU__", "__RUN_TAG__", "__VOLUME_NAME__"):
+                            "__GPU__", "__RUN_TAG__", "__VOLUME_NAME__",
+                            "__BUDGET__", "__DEADLINE__",
+                            "__EXPECT_CHECKPOINT_SHA256__"):
             self.assertNotIn(placeholder, src)
         self.assertNotIn("model_cpu", src)
 
@@ -1045,7 +1013,7 @@ int main() {
         # (the 4.3MB file). Non-infer modes must still render no shipping.
         (self.tmp / "checkpoint.bin").write_bytes(b"fake-checkpoint")
 
-        _args, cmd, src = self.render(["--build-only"])
+        _args, cmd, src = self.render(["--build-only", "--time-budget", "600"])
         self.assertEqual(self.rendered_ckpt_rel(src), "ckpt_rel = None")
         self.assertNotIn("./build/train", cmd)
         self.assertNotIn("./build/infer", cmd)
@@ -1058,27 +1026,28 @@ int main() {
 
         # fetch mode never renders in main(), but a direct render must be safe
         p = self.modal.build_parser()
-        args = p.parse_args(["--fetch-checkpoint", str(self.tmp / "dl.bin")])
+        args = p.parse_args(["--fetch-checkpoint", str(self.tmp / "dl.bin"),
+                             "--time-budget", "600"])
         self.modal.validate_args(p, args)
         src = self.modal.render_app_source(args, "true", "testtag", False)
         compile(src, "generated_modal_app.py", "exec")
         self.assertEqual(self.rendered_ckpt_rel(src), "ckpt_rel = None")
 
         # infer WITH a local checkpoint: the shipping path is active
-        _args, cmd, src = self.render(["--infer", "--num-examples", "4"])
+        _args, cmd, src = self.render(["--infer", "--time-budget", "600",
+                                       "--num-examples", "4"])
         self.assertEqual(self.rendered_ckpt_rel(src), "ckpt_rel = 'checkpoint.bin'")
         self.assertIn("--checkpoint checkpoint.bin", cmd)
         self.assertIn("./build/infer", cmd)
 
-    def test_render_infer_without_local_checkpoint_falls_back_to_volume(self):
-        # No checkpoint.bin in the temp REPO_ROOT: infer must ship nothing and
-        # the command must point at the volume's latest checkpoint instead.
+    def test_render_infer_without_local_checkpoint_fails_closed(self):
         self.assertFalse((self.tmp / "checkpoint.bin").exists())
-        _args, cmd, src = self.render(["--infer", "--num-examples", "4"])
-        self.assertEqual(self.rendered_ckpt_rel(src), "ckpt_rel = None")
-        self.assertIn("latest/checkpoint.bin", cmd)
-        self.assertIn(self.modal.VOLUME_MOUNT, cmd)
-        self.assertIn("./build/infer", cmd)
+        self.expect_rejected(self.render, ["--infer", "--time-budget", "600",
+                                           "--num-examples", "4"])
+        (self.tmp / "real.bin").write_bytes(b"real")
+        (self.tmp / "checkpoint.bin").symlink_to(self.tmp / "real.bin")
+        self.expect_rejected(self.render, ["--infer", "--time-budget", "600",
+                                           "--num-examples", "4"])
 
     # --- colab CLI behavior ---------------------------------------------------
     def test_colab_cpu_rejected(self):
