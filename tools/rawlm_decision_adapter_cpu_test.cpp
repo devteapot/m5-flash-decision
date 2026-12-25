@@ -1,5 +1,6 @@
 // Host-only tests for tools/rawlm_decision_adapter.h. No CUDA or network.
 #include "tools/rawlm_decision_adapter.h"
+#include "tools/rawlm_decision_transfer_accounting.h"
 
 #include <cmath>
 #include <cstring>
@@ -178,6 +179,13 @@ bool same_floats(const float* a, const float* b, size_t count) {
 
 void verify_success(const Fixture& f, const rawlm_decision_adapter::AdaptResult& result) {
     const auto target_layout = param_init::compute_layout(f.target);
+    const auto derived = rawlm_decision_transfer_accounting::derive(
+        f.raw, f.target, f.source_vocab, f.target_vocab);
+    rawlm_decision_transfer_accounting::require_match(derived, result);
+    check(derived.source_num_params == f.source_params.size() &&
+          derived.target_num_params == result.target_params.size() &&
+          derived.blocks.size() == result.blocks.size(),
+          "payload-derived synthetic accounting");
     std::vector<float> control;
     param_init::fill_host_params(f.target, target_layout, 42, control);
     std::vector<float> expected = control;
@@ -255,7 +263,9 @@ void verify_success(const Fixture& f, const rawlm_decision_adapter::AdaptResult&
     check(same_floats(result.target_params.data(), expected.data(), expected.size()),
           "every target parameter matches independent expected vector");
     check(result.bytes.size() == 92 + expected.size() * sizeof(float), "target checkpoint byte count");
-    const auto ctx = checkpoint_context_from_config(f.target, target_layout.num_params);
+    const auto ctx = f.options.emit_v2
+        ? param_init::checkpoint_context_from_layout(f.target, target_layout)
+        : checkpoint_context_from_config(f.target, target_layout.num_params);
     const auto decoded = option_roles_detail::decode_checkpoint(result.bytes, ctx);
     check(decoded.size == expected.size() * sizeof(float) &&
           same_floats(reinterpret_cast<const float*>(decoded.data), expected.data(), expected.size()),
@@ -287,6 +297,18 @@ void expect_failure(Fixture f, const std::string& name) {
     check(rejected, "expected rejection: " + name);
 }
 
+void expect_accounting_failure(const rawlm_decision_transfer_accounting::Derived& expected,
+                               const rawlm_decision_adapter::AdaptResult& actual,
+                               const std::string& name) {
+    bool rejected = false;
+    try {
+        rawlm_decision_transfer_accounting::require_match(expected, actual);
+    } catch (const std::exception&) {
+        rejected = true;
+    }
+    check(rejected, "expected accounting rejection: " + name);
+}
+
 }  // namespace
 
 int main() {
@@ -299,6 +321,42 @@ int main() {
             f.source_bytes, f.source_meta_bytes, f.source_vocab, f.target_vocab, f.options);
         verify_success(f, result);
         check(f.source_bytes == source_before, "source artifact remains byte-identical");
+        bool negative_offset_rejected = false;
+        try {
+            rawlm_decision_transfer_accounting::require_range(-1, 1, 10, "negative-test");
+        } catch (const std::exception&) {
+            negative_offset_rejected = true;
+        }
+        check(negative_offset_rejected, "negative offset guard");
+
+        const auto derived = rawlm_decision_transfer_accounting::derive(
+            f.raw, f.target, f.source_vocab, f.target_vocab);
+        auto dropped_block = result;
+        dropped_block.blocks.erase(dropped_block.blocks.begin());
+        expect_accounting_failure(derived, dropped_block, "dropped block");
+        auto shifted_offset = result;
+        shifted_offset.blocks[0].target_offset++;
+        expect_accounting_failure(derived, shifted_offset, "shifted block offset");
+        auto wrong_total = result;
+        wrong_total.copied_floats++;
+        expect_accounting_failure(derived, wrong_total, "wrong float total");
+
+        Fixture v2 = make_fixture();
+        v2.options.emit_v2 = true;
+        const auto v2_layout = param_init::compute_layout(v2.options.target_config);
+        v2.options.target_layout_sha256 = param_init::layout_sha256(v2_layout);
+        const auto v2_ctx = param_init::checkpoint_context_from_layout(
+            v2.options.target_config, v2_layout);
+        v2.options.target_checkpoint_identity_sha256 =
+            option_roles_detail::checkpoint_identity_sha256(v2_ctx);
+        const auto v2_result = rawlm_decision_adapter::adapt(
+            v2.source_bytes, v2.source_meta_bytes, v2.source_vocab, v2.target_vocab, v2.options);
+        verify_success(v2, v2_result);
+        check(v2_result.target_layout_sha256 == v2.options.target_layout_sha256 &&
+              v2_result.target_identity == v2.options.target_checkpoint_identity_sha256,
+              "synthetic emit_v2 layout and identity");
+        expect_failure([&] { auto x=v2; x.options.target_layout_sha256[0]^=1; return x; }(),
+                       "V2 layout pin");
 
         expect_failure([&] { auto x=f; x.options.source_checkpoint_sha256[0]^=1; return x; }(), "source checkpoint SHA");
         expect_failure([&] { auto x=f; x.options.source_meta_sha256[0]^=1; return x; }(), "source meta SHA");

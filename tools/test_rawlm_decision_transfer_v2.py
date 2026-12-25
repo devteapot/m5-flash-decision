@@ -28,6 +28,11 @@ D128_LAYOUT = "d1a7250e4fcae2913c24a2fd2e600509eaf882c80e10edf7f9b2d165ae82f504"
 D128_IDENTITY = "559c9c36ca1658a41cf16c27959a00c89f7188769844dbe62cb29ebf83d6c1d4"
 D256_LAYOUT = "9bb4e46913aff7e09b95a1c8f01bf39765079812405ec0c69135876d251733fa"
 D256_IDENTITY = "45219d24ce885299a3b7081e2e441832880925c5b5b93726b3e1ca9105fa6cfa"
+L8_LAYOUT = "9d4864bde686bfa73de2233aa6fc70aa95eea2a2937492300bc7f85f3342aa4c"
+L8_IDENTITY = "4880e9aa0969c3388cfd53890e21ef3775afb82c9f3f87829e99090a533c2546"
+L8_ROOT = Path("/home/carlid/dev/m5-rig/private/pod-arch-l8-unlock-20261225T0610Z")
+SSM_R = 32
+K_MAX = 8
 
 ARMS = [
     {
@@ -42,6 +47,22 @@ ARMS = [
         "layout": D256_LAYOUT, "identity": D256_IDENTITY,
         "init_sha": "469bebec2016344d0f6bbb1573d87a99fd476c197144e69ec090afbfb4f4df55",
         "report_sha": "2fb58efbbf548bfbec994f0088a0b36585c2b5d95b52bbeeebce74c22b08af6d",
+        "expected_blocks": 61,
+    },
+    {
+        "name": "d256-l8-best32768",
+        "source": Path("/home/carlid/dev/m5-rig/artifacts/pod-oov-stage1-d256-l8-best32768-lr3e5-8192-20261225T0308Z/checkpoint-best.bin"),
+        "source_sha": "196d795e36dc22e188a39d499d67c524fc537294f7ee76f85cd72daf4d6fc98b",
+        "evidence": Path("/home/carlid/dev/m5-rig/logs/pod-oov-stage1-d256-l8-best32768-lr3e5-8192-43a4d204-collection-20261225.json"),
+        "evidence_sha": "063e0f234ac74f241ad290faac01555e97ccae1502d35aa01ba560170ca14f86",
+        "local_step": 4096, "global_step": 36864,
+        "d_model": 256, "n_heads": 8, "n_layers": 8, "d_ff": 341,
+        "source_params": 12580096, "target_params": 7249664,
+        "layout": L8_LAYOUT, "identity": L8_IDENTITY,
+        "init_sha": "e47e0d60c9f5f4e1f88ce350ac1536b364a3588d7570f80f4c79c5cf8c699936",
+        "report_sha": "4a42ba187d620497ed3007456f288d55a1a1a2dff513738ad07674493a18dd3e",
+        "expected_blocks": 110,
+        "artifact_root": L8_ROOT,
     },
     {
         "name": "d128-best141312",
@@ -55,6 +76,7 @@ ARMS = [
         "layout": D128_LAYOUT, "identity": D128_IDENTITY,
         "init_sha": "37b70cbe1358ad50704b4f9b162d21f7143adf2411e0fd7beaa1fb287f6aa98a",
         "report_sha": "94028b311d3b531d6862f0aeb600611f7a4db0710e4e67a2f5f076a22b87487e",
+        "expected_blocks": 61,
     },
     {
         "name": "d128-step36864",
@@ -68,11 +90,14 @@ ARMS = [
         "layout": D128_LAYOUT, "identity": D128_IDENTITY,
         "init_sha": "189143c73a0d9e4ec3c3e59179b9c1c310e3d68c037e7fdca68ef34c9b083225",
         "report_sha": "f0db6526b506fa2936bb5385d7a3113b137abccd46d82495973c6dd18a6b3822",
+        "expected_blocks": 61,
     },
 ]
 for arm in ARMS:
-    arm["init"] = ROOT / "real" / f"{arm['name']}-v2.bin"
-    arm["report"] = ROOT / "real" / f"{arm['name']}-v2-report.json"
+    artifact_root = arm.get("artifact_root", ROOT)
+    arm["init"] = artifact_root / "real" / f"{arm['name']}-v2.bin"
+    arm["report"] = artifact_root / "real" / f"{arm['name']}-v2-report.json"
+ARMS_BY_NAME = {arm["name"]: arm for arm in ARMS}
 
 
 def sha_bytes(data: bytes) -> str:
@@ -187,6 +212,156 @@ def compare_bytes(actual: bytes, actual_offset: int, expected: bytes,
     assert actual[actual_offset:actual_offset + count] == expected[expected_offset:expected_offset + count]
 
 
+def geometry(arm: dict, source_vocab_size: int, target_vocab_size: int) -> tuple[dict, dict]:
+    """Reconstruct raw and decision offsets directly from the architecture rule."""
+    d, ff, layers = arm["d_model"], arm["d_ff"], arm["n_layers"]
+    vector_names = ("ln1", "q", "k", "v", "out", "ln2", "gate", "up", "down")
+    raw = {name: [] for name in vector_names}
+    raw["tok_emb"] = 0
+    offset = source_vocab_size * d
+    for _ in range(layers):
+        raw["ln1"].append(offset)
+        offset += d
+        for name in ("q", "k", "v", "out"):
+            raw[name].append(offset)
+            offset += d * d
+        raw["ln2"].append(offset)
+        offset += d
+        for name in ("gate", "up", "down"):
+            raw[name].append(offset)
+            offset += d * ff
+    raw["ln_final"] = offset
+    offset += d
+    raw["head"] = offset
+    offset += d * source_vocab_size
+    raw["num_params"] = offset
+
+    decision = {name: [] for name in vector_names}
+    decision["tok_emb"] = 0
+    offset = target_vocab_size * d
+    for layer in range(layers):
+        decision["ln1"].append(offset)
+        offset += d
+        if layer % 3 == 2:
+            for name in ("q", "k", "v"):
+                decision[name].append(offset)
+                offset += d * d
+        else:
+            for name in ("q", "k", "v"):
+                decision[name].append(-1)
+        decision["out"].append(offset)
+        offset += d * d
+        decision["ln2"].append(offset)
+        offset += d
+        for name in ("gate", "up", "down"):
+            decision[name].append(offset)
+            offset += d * ff
+    decision["ln_final"] = offset
+    offset += d
+    decision["head"] = offset
+    offset += d * K_MAX
+    decision["mu"] = offset
+    offset += d
+    decision["tau"] = offset
+    offset += d
+    decision["ssm_wdown"] = offset
+    offset += d * SSM_R
+    for name in ("ssm_Ud", "ssm_Ub", "ssm_Uc"):
+        decision[name] = offset
+        offset += SSM_R * d
+    decision["ssm_A"] = [-1] * layers
+    decision["ssm_D"] = [-1] * layers
+    for layer in range(layers):
+        if layer % 3 != 2:
+            decision["ssm_A"][layer] = offset
+            offset += d
+            decision["ssm_D"][layer] = offset
+            offset += d
+    decision["num_params"] = offset
+    return raw, decision
+
+
+def layout_payload(layout: dict) -> bytes:
+    lines = ["m5-host-parameter-layout-v1", f"off_tok_emb={layout['tok_emb']}"]
+    for name in ("ln1", "q", "k", "v", "out", "ln2", "gate", "up", "down"):
+        lines.append(f"off_{name}=" + ",".join(str(value) for value in layout[name]))
+    for name in ("ln_final", "head", "mu", "tau", "ssm_wdown", "ssm_Ud", "ssm_Ub", "ssm_Uc"):
+        lines.append(f"off_{name}={layout[name]}")
+    for name in ("ssm_A", "ssm_D"):
+        lines.append(f"off_{name}=" + ",".join(str(value) for value in layout[name]))
+    lines.append(f"num_params={layout['num_params']}")
+    return ("\n".join(lines) + "\n").encode()
+
+
+def expected_block_records(arm: dict, raw: dict, decision: dict,
+                           copied_rows: int, fresh_rows: int, unused_rows: int) -> list[dict]:
+    d, ff, layers = arm["d_model"], arm["d_ff"], arm["n_layers"]
+    blocks = []
+    copied_names = set()
+
+    def add(name: str, action: str, source_offset: int, target_offset: int, count: int) -> None:
+        if action == "copy":
+            assert source_offset >= 0 and target_offset >= 0, name
+        elif action == "fresh_seed42":
+            assert source_offset == -1 and target_offset >= 0, name
+        elif action == "unused_source":
+            assert source_offset >= 0 and target_offset == -1, name
+        else:
+            raise AssertionError(action)
+        blocks.append({"name": name, "action": action, "source_offset": source_offset,
+                       "target_offset": target_offset, "floats": count})
+
+    def copy(name: str, source_offset: int, target_offset: int, count: int) -> None:
+        add(name, "copy", source_offset, target_offset, count)
+        copied_names.add(name)
+
+    def unused(name: str, source_offset: int, count: int) -> None:
+        if name not in copied_names:
+            assert source_offset >= 0, name
+            add(name, "unused_source", source_offset, -1, count)
+
+    def fresh(name: str, target_offset: int, count: int) -> None:
+        if target_offset >= 0 and name not in copied_names:
+            add(name, "fresh_seed42", -1, target_offset, count)
+
+    add("tok_emb.exact_token_and_approved_aliases", "copy", raw["tok_emb"],
+        decision["tok_emb"], copied_rows * d)
+    add("tok_emb.target_only_and_rejected_decide", "fresh_seed42", -1,
+        decision["tok_emb"], fresh_rows * d)
+    add("tok_emb.source_only_and_rejected_decide", "unused_source", raw["tok_emb"],
+        -1, unused_rows * d)
+    copied_names.add("tok_emb")
+    for layer in range(layers):
+        prefix = f"layer{layer}."
+        copy(prefix + "ln1", raw["ln1"][layer], decision["ln1"][layer], d)
+        copy(prefix + "ln2", raw["ln2"][layer], decision["ln2"][layer], d)
+        for name in ("gate", "up", "down"):
+            copy(prefix + name, raw[name][layer], decision[name][layer], d * ff)
+    copy("ln_final", raw["ln_final"], decision["ln_final"], d)
+    for layer in range(layers):
+        prefix = f"layer{layer}."
+        for name in ("ln1", "q", "k", "v", "out", "ln2", "gate", "up", "down"):
+            unused(prefix + name, raw[name][layer], d * d if name in ("q", "k", "v", "out") else
+                   d * ff if name in ("gate", "up", "down") else d)
+        for name in ("ln1", "q", "k", "v", "out", "ln2", "gate", "up", "down"):
+            fresh(prefix + name, decision[name][layer], d * d if name in ("q", "k", "v", "out") else
+                  d * ff if name in ("gate", "up", "down") else d)
+    unused("ln_final", raw["ln_final"], d)
+    unused("lm_head", raw["head"], raw["num_params"] - raw["head"])
+    fresh("ln_final", decision["ln_final"], d)
+    fresh("head", decision["head"], d * K_MAX)
+    fresh("mu", decision["mu"], d)
+    fresh("tau", decision["tau"], d)
+    fresh("ssm_wdown", decision["ssm_wdown"], d * SSM_R)
+    for name in ("ssm_Ud", "ssm_Ub", "ssm_Uc"):
+        fresh(name, decision[name], SSM_R * d)
+    for layer in range(layers):
+        prefix = f"layer{layer}."
+        fresh(prefix + "ssm_A", decision["ssm_A"][layer], d)
+        fresh(prefix + "ssm_D", decision["ssm_D"][layer], d)
+    return blocks
+
+
 def verify_evidence(arm: dict) -> None:
     # Central collection reports are mode 0600 in shared m5-rig/logs (0755).
     # Checkpoints and private adapted artifacts retain the 0700-parent check.
@@ -238,22 +413,27 @@ def verify_arm(arm: dict, control: bytes) -> dict:
     assert report["output"]["bytes"] == len(init) and report["output"]["mode"] == "0600"
     assert all(report["verification"][key] for key in
                ("v1_rejected", "wrong_layout_rejected", "source_domain_rejected"))
-    assert len(report["blocks"]) == 61 and len(report["aliases"]) == 5
+    alias_actions = ["copy_exact_pad_alias", "copy_exact_unk_alias",
+                     "copy_rawlm_bos_to_decision_cls", "copy_rawlm_eos_to_decision_sep",
+                     "fresh_seed42_rawlm_rejected_decide"]
+    assert len(report["aliases"]) == len(alias_actions)
+    for index, alias in enumerate(report["aliases"]):
+        assert alias["id"] == alias["source_id"] == alias["target_id"] == index
+        assert alias["action"] == alias_actions[index]
 
     d = arm["d_model"]
     source_vocab = json.loads(read_private(SOURCE_VOCAB))
     target_vocab = json.loads(read_private(TARGET / "vocab.json"))
-    assert len(source_vocab) == 16374 and len(target_vocab) == 16384
-    assert set(source_vocab.values()) == set(range(16374))
-    assert set(target_vocab.values()) == set(range(16384))
+    assert set(source_vocab.values()) == set(range(len(source_vocab)))
+    assert set(target_vocab.values()) == set(range(len(target_vocab)))
     target_by_id = {index: token for token, index in target_vocab.items()}
-    assert len(set(source_vocab) & set(target_vocab)) == 7444
+    shared_strings = len(set(source_vocab) & set(target_vocab))
     source_coverage = bytearray(arm["source_params"])
     target_coverage = bytearray(arm["target_params"])
     mapping = []
     used_source = set()
     copied_rows = fresh_rows = 0
-    for target_id in range(16384):
+    for target_id in range(len(target_vocab)):
         token = target_by_id[target_id]
         source_id = source_vocab.get(token, -1) if target_id != 4 else -1
         action = "C" if source_id >= 0 else "F"
@@ -270,12 +450,21 @@ def verify_arm(arm: dict, control: bytes) -> dict:
             compare_bytes(init, 92 + target_offset * 4, control, target_offset * 4, d * 4)
             mark(target_coverage, target_offset, d)
             fresh_rows += 1
-    unused_rows = [source_id for source_id in range(16374) if source_id not in used_source]
+    unused_rows = [source_id for source_id in range(len(source_vocab)) if source_id not in used_source]
     for source_id in unused_rows:
         mark(source_coverage, source_id * d, d)
         mapping.append(f"U{source_id}\n")
-    assert (copied_rows, fresh_rows, len(unused_rows)) == (7443, 8941, 8931)
+    assert copied_rows + fresh_rows == len(target_vocab)
+    assert copied_rows + len(unused_rows) == len(source_vocab)
     assert sha_bytes("".join(mapping).encode()) == report["embedding_map_sha256"]
+
+    raw, decision = geometry(arm, len(source_vocab), len(target_vocab))
+    assert raw["num_params"] == arm["source_params"]
+    assert decision["num_params"] == arm["target_params"]
+    assert sha_bytes(layout_payload(decision)) == arm["layout"]
+    expected_blocks = expected_block_records(arm, raw, decision, copied_rows, fresh_rows, len(unused_rows))
+    assert len(expected_blocks) == arm["expected_blocks"]
+    assert report["blocks"] == expected_blocks
 
     sums = {"copy": copied_rows * d, "fresh_seed42": fresh_rows * d,
             "unused_source": len(unused_rows) * d}
@@ -301,6 +490,10 @@ def verify_arm(arm: dict, control: bytes) -> dict:
         else:
             raise AssertionError(action)
     accounting = report["accounting"]
+    assert accounting["shared_token_strings"] == shared_strings
+    assert accounting["target_embedding_rows"] == len(target_vocab)
+    assert accounting["block_records"] == len(expected_blocks)
+    assert accounting["alias_records"] == len(report["aliases"])
     assert sums["copy"] == accounting["copied_floats"]
     assert sums["fresh_seed42"] == accounting["fresh_floats"]
     assert sums["unused_source"] == accounting["unused_source_floats"]
@@ -317,6 +510,8 @@ def verify_arm(arm: dict, control: bytes) -> dict:
         "evidence_sha256": arm["evidence_sha"], "local_step": arm["local_step"],
         "global_step": arm["global_step"], "target_params": arm["target_params"],
         "layout_sha256": arm["layout"], "v2_identity": arm["identity"],
+        "derived_block_records": len(expected_blocks),
+        "independent_layout_payload_sha256": sha_bytes(layout_payload(decision)),
         "accounting": accounting, "full_float_and_coverage_verify": True,
     }
 
@@ -324,7 +519,9 @@ def verify_arm(arm: dict, control: bytes) -> dict:
 def main() -> int:
     parser = argparse.ArgumentParser()
     parser.add_argument("--binary", type=Path, required=True)
+    parser.add_argument("--binary-second", type=Path, required=True)
     parser.add_argument("--init-dump", type=Path, required=True)
+    parser.add_argument("--init-dump-second", type=Path, required=True)
     parser.add_argument("--work-dir", type=Path, required=True)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
@@ -337,24 +534,35 @@ def main() -> int:
         work = Path(temporary)
         os.chmod(work, 0o700)
         controls = {}
-        for d_model, heads, ff, layout, identity, count in (
-            (128, 4, 512, D128_LAYOUT, D128_IDENTITY, 3017856),
-            (256, 8, 1024, D256_LAYOUT, D256_IDENTITY, 7837952),
+        control_identities = []
+        for d_model, heads, layers, ff, layout, identity, count in (
+            (128, 4, 4, 512, D128_LAYOUT, D128_IDENTITY, 3017856),
+            (256, 8, 4, 1024, D256_LAYOUT, D256_IDENTITY, 7837952),
+            (256, 8, 8, 341, L8_LAYOUT, L8_IDENTITY, 7249664),
         ):
-            output = work / f"control-{d_model}.bin"
-            result = subprocess.run(
-                [str(args.init_dump), str(TARGET), str(d_model), str(heads), "4", str(ff), str(output)],
-                capture_output=True, text=True, timeout=180)
-            assert result.returncode == 0, result.stdout + result.stderr
-            assert f"num_params={count}" in result.stdout
-            assert f"layout_sha256={layout}" in result.stdout
-            assert f"v2_identity={identity}" in result.stdout
-            controls[d_model] = read_private(output)
-            assert len(controls[d_model]) == count * 4
-            finite_floats(controls[d_model], count)
+            outputs = [work / f"control-{d_model}-L{layers}-{suffix}.bin" for suffix in ("a", "b")]
+            for binary, output in zip((args.init_dump, args.init_dump_second), outputs):
+                result = subprocess.run(
+                    [str(binary), str(TARGET), str(d_model), str(heads), str(layers), str(ff), str(output)],
+                    capture_output=True, text=True, timeout=180)
+                assert result.returncode == 0, result.stdout + result.stderr
+                assert f"num_params={count}" in result.stdout
+                assert f"layout_sha256={layout}" in result.stdout
+                assert f"v2_identity={identity}" in result.stdout
+            control = read_private(outputs[0])
+            assert control == read_private(outputs[1])
+            assert len(control) == count * 4
+            finite_floats(control, count)
+            controls[(d_model, layers, ff)] = control
+            control_identities.append({"d_model": d_model, "n_layers": layers, "d_ff": ff,
+                                       "num_params": count, "layout_sha256": layout,
+                                       "v2_identity": identity, "payload_sha256": sha_bytes(control),
+                                       "double_build_byte_identity": True})
 
-        results = [verify_arm(arm, controls[arm["d_model"]]) for arm in ARMS]
+        results = [verify_arm(arm, controls[(arm["d_model"], arm["n_layers"], arm["d_ff"])])
+                   for arm in ARMS]
 
+        double_build_arms = []
         for arm in ARMS:
             output = work / f"{arm['name']}-repeat.bin"
             report = work / f"{arm['name']}-repeat.json"
@@ -365,12 +573,27 @@ def main() -> int:
             production_report = json.loads(read_private(arm["report"]))
             repeated_report["output"]["path"] = production_report["output"]["path"]
             assert repeated_report == production_report
+
+            second_output = work / f"{arm['name']}-repeat-second.bin"
+            second_report_path = work / f"{arm['name']}-repeat-second.json"
+            second = run_driver(args.binary_second, arm, second_output, second_report_path)
+            assert second.returncode == 0, second.stdout + second.stderr
+            assert read_private(second_output) == read_private(output)
+            second_report = json.loads(read_private(second_report_path))
+            second_report["output"]["path"] = production_report["output"]["path"]
+            assert second_report == production_report
+            double_build_arms.append(arm["name"])
+
             before = read_private(output)
+            report_before = read_private(report)
             result = run_driver(args.binary, arm, output, report)
             assert result.returncode != 0
             assert read_private(output) == before
+            assert read_private(report) == report_before
 
         negative_names = []
+        treatment = ARMS_BY_NAME["d256-best36864"]
+        d128 = ARMS_BY_NAME["d128-best141312"]
         negative_overrides = [
             {"--expected-source-name": "d128-best141312"},
             {"--expected-source-step": "8193"},
@@ -378,23 +601,39 @@ def main() -> int:
             {"--expected-source-checkpoint-sha256": "0" * 64},
             {"--expected-source-evidence-sha256": "0" * 64},
             {"--expected-source-meta-sha256": "0" * 64},
+            {"--expected-source-vocab-sha256": "0" * 64},
             {"--expected-target-meta-sha256": "0" * 64},
+            {"--expected-target-vocab-sha256": "0" * 64},
+            {"--expected-target-role-image-sha256": "0" * 64},
             {"--expected-target-layout-sha256": "0" * 64},
             {"--expected-target-identity-sha256": "0" * 64},
-            {"--source-checkpoint": str(ARMS[1]["source"])},
-            {"--source-evidence": str(ARMS[1]["evidence"])},
+            {"--source-checkpoint": str(d128["source"])},
+            {"--source-evidence": str(d128["evidence"])},
         ]
-        treatment = ARMS[0]
-        for index, overrides in enumerate(negative_overrides):
-            output = work / f"negative-{index}.bin"
-            report = work / f"negative-{index}.json"
-            result = run_driver(args.binary, treatment, output, report, overrides)
-            assert result.returncode != 0, (index, result.stdout)
-            assert not output.exists() and not report.exists(), index
-            negative_names.append(next(iter(overrides)))
+        negative_cases = [(treatment, overrides) for overrides in negative_overrides]
+        l8 = ARMS_BY_NAME["d256-l8-best32768"]
+        l8_negative_overrides = [
+            {"--expected-source-name": "d256-best36864"},
+            {"--expected-source-step": "4095"},
+            {"--expected-source-global-step": "36865"},
+            {"--expected-source-checkpoint-sha256": "0" * 64},
+            {"--expected-target-layout-sha256": D256_LAYOUT},
+            {"--expected-target-identity-sha256": D256_IDENTITY},
+            {"--source-checkpoint": str(treatment["source"])},
+            {"--source-evidence": str(treatment["evidence"])},
+        ]
+        negative_cases.extend((l8, overrides) for overrides in l8_negative_overrides)
+        for index, (arm, overrides) in enumerate(negative_cases):
+            for suffix, binary in (("a", args.binary), ("b", args.binary_second)):
+                output = work / f"negative-{index}-{suffix}.bin"
+                report = work / f"negative-{index}-{suffix}.json"
+                result = run_driver(binary, arm, output, report, overrides)
+                assert result.returncode != 0, (index, suffix, result.stdout)
+                assert not output.exists() and not report.exists(), (index, suffix)
+            negative_names.append(f"{arm['name']}:{next(iter(overrides))}")
 
         legacy_v2 = read_private(ROOT / "work" / "d128-legacy-migration-v2.bin")
-        assert legacy_v2 == read_private(ARMS[1]["init"])
+        assert legacy_v2 == read_private(d128["init"])
         legacy_v1_path = Path("/home/carlid/dev/m5-rig/private/pod-oov-adapter-bbest10240-20261224/real/bbest-step10240-adapted.bin")
         legacy_v1 = read_private(legacy_v1_path)
         assert sha_bytes(legacy_v1) == "8a1e0b8b99e5a8119a755012d97aecdf519e36775f8ff8040ad90eb3c1739ba4"
@@ -407,8 +646,19 @@ def main() -> int:
         "status": "PASS",
         "arms": results,
         "deterministic_repeat_and_no_clobber": True,
+        "double_build_byte_identity": True,
+        "double_build_arms": double_build_arms,
+        "control_double_builds": control_identities,
+        "driver_binary_sha256": sha_file(args.binary),
+        "second_driver_binary_sha256": sha_file(args.binary_second),
+        "init_dump_binary_sha256": sha_file(args.init_dump),
+        "second_init_dump_binary_sha256": sha_file(args.init_dump_second),
+        "cross_load_negative_contexts": "every distinct pinned target identity rejected in every positive run",
         "negative_tests": negative_names,
         "negative_tests_passed": len(negative_names),
+        "negative_binary_executions": 2 * len(negative_names),
+        "technical_unlock_only": True,
+        "matched_efficacy_control": None,
         "legacy_d128_v1_payload_and_v2_byte_identity": True,
         "legacy_v2_sha256": sha_bytes(legacy_v2),
         "source_preservation": True,
@@ -419,7 +669,7 @@ def main() -> int:
     }
     write_new_json(args.out, document)
     print(f"TRANSFER_VERIFY_PASS arms={len(results)} negatives={len(negative_names)} "
-          f"sha256={sha_file(args.out)}")
+          f"double_builds={len(double_build_arms)} sha256={sha_file(args.out)}")
     return 0
 
 

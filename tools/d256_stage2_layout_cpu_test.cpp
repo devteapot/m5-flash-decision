@@ -58,8 +58,10 @@ int main(int argc, char** argv) {
         const MetaInfo meta = load_meta(argv[1]);
         const Summary d128 = summarize(meta, 128, 4, 4, 512);
         const Summary d256 = summarize(meta, 256, 8, 4, 1024);
+        const Summary l8 = summarize(meta, 256, 8, 8, 341);
         print_summary(d128);
         print_summary(d256);
+        print_summary(l8);
 
         // Legacy regression pins from tools/test_checkpoint_v1_to_v2_migrate.py.
         if (d128.num_params != 3017856 ||
@@ -76,6 +78,16 @@ int main(int argc, char** argv) {
             d256.layout_sha256 == d128.layout_sha256 ||
             d256.num_params == d128.num_params) {
             std::fprintf(stderr, "D256/V2 layout separation regression\n");
+            return 1;
+        }
+        if (l8.num_params != 7249664 ||
+            l8.layout_sha256 != "9d4864bde686bfa73de2233aa6fc70aa95eea2a2937492300bc7f85f3342aa4c" ||
+            l8.v1_identity != "50008313ed6640bd7ccd3d195cd81014d2a9f38b24856f2071bb16100303f874" ||
+            l8.v2_identity != "4880e9aa0969c3388cfd53890e21ef3775afb82c9f3f87829e99090a533c2546" ||
+            l8.v1_identity != d256.v1_identity || l8.v2_identity == d256.v2_identity ||
+            l8.v2_identity == d128.v2_identity || l8.layout_sha256 == d256.layout_sha256 ||
+            l8.num_params == d256.num_params) {
+            std::fprintf(stderr, "L8 layout/identity regression\n");
             return 1;
         }
         std::puts("D256_STAGE2_LAYOUT_CPU_PASS");

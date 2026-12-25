@@ -2,6 +2,7 @@
 // The reviewed mapping is reused with explicit layout-bound V2 output.
 // Build: g++ -std=c++17 -O2 -Wall -Wextra -Werror -I . tools/rawlm_decision_adapter_transfer_v2.cpp -o rawlm_decision_adapter_transfer_v2
 #include "tools/rawlm_decision_adapter.h"
+#include "tools/rawlm_decision_transfer_accounting.h"
 
 #include <cerrno>
 #include <fcntl.h>
@@ -239,32 +240,37 @@ struct SourcePin {
     int n_heads;
     int n_layers;
     int d_ff;
-    uint64_t source_num_params;
-    uint64_t target_num_params;
     const char* target_layout_sha256;
     const char* target_identity_sha256;
 };
 
-// Local header step and external global step are separate identities. The
-// secondary D128 step-36864 arm is geometry/step matched but not LR/trajectory
-// matched; the named D128 best arm remains a best-checkpoint transfer control.
+// Local header step and external global step are separate identities. Parameter
+// counts and all mapping totals are derived from the actual payloads below;
+// these pins bind only the reviewed source and target identities. The L8 entry
+// is a technical transfer unlock, not a matched efficacy control.
 const SourcePin kSourcePins[] = {
     {"d256-best36864", 8192, 36864,
      "df6504dfd5fc78d8236d8c94a63b77b66e9e51fd82449ef9a96712d64d1cbce9",
      "06c8044fd57db633b7373aa4abde17100dba333b85220ca14e0ff954420938d5",
-     256, 8, 4, 1024, 12580096, 7837952,
+     256, 8, 4, 1024,
      "9bb4e46913aff7e09b95a1c8f01bf39765079812405ec0c69135876d251733fa",
      "45219d24ce885299a3b7081e2e441832880925c5b5b93726b3e1ca9105fa6cfa"},
+    {"d256-l8-best32768", 4096, 36864,
+     "196d795e36dc22e188a39d499d67c524fc537294f7ee76f85cd72daf4d6fc98b",
+     "063e0f234ac74f241ad290faac01555e97ccae1502d35aa01ba560170ca14f86",
+     256, 8, 8, 341,
+     "9d4864bde686bfa73de2233aa6fc70aa95eea2a2937492300bc7f85f3342aa4c",
+     "4880e9aa0969c3388cfd53890e21ef3775afb82c9f3f87829e99090a533c2546"},
     {"d128-best141312", 10240, 141312,
      "1a185d572cf33cad6713ff4a5a90887b2b91215f6fb4f797fbe2036d3b7fb47f",
      "fb6a196be0d2f762c67a4ba9634edb8715fbc95c5636d5acb994f738f15f0623",
-     128, 4, 4, 512, 5241472, 3017856,
+     128, 4, 4, 512,
      "d1a7250e4fcae2913c24a2fd2e600509eaf882c80e10edf7f9b2d165ae82f504",
      "559c9c36ca1658a41cf16c27959a00c89f7188769844dbe62cb29ebf83d6c1d4"},
     {"d128-step36864", 36864, 36864,
      "3ad607cad9e25acc15c4c6aec1b4b9c13dca2486484b5abb18e46545c77b0a27",
      "6baec54bb7f68419a8e9baea70b42aa959004880f6eee82ef238650348816f2d",
-     128, 4, 4, 512, 5241472, 3017856,
+     128, 4, 4, 512,
      "d1a7250e4fcae2913c24a2fd2e600509eaf882c80e10edf7f9b2d165ae82f504",
      "559c9c36ca1658a41cf16c27959a00c89f7188769844dbe62cb29ebf83d6c1d4"},
 };
@@ -438,12 +444,12 @@ int main(int argc, char** argv) {
         const auto target_vocab = rawlm_decision_adapter::parse_vocab_bytes(target_vocab_bytes);
         require_exact_pin(source_vocab.sha256, kSourceVocabSha, "actual source vocab");
         require_exact_pin(target_vocab.sha256, kTargetVocabSha, "actual target vocab");
-        if (source_vocab.tokens.size() != 16374 || target_vocab.tokens.size() != 16384)
-            fail("unlisted source/target vocab size");
+        if (source_vocab.by_id.size() != source_vocab.tokens.size() ||
+            target_vocab.by_id.size() != target_vocab.tokens.size())
+            fail("source/target vocab ID coverage mismatch");
         uint64_t shared_token_strings = 0;
         for (const auto& item : source_vocab.tokens)
             if (target_vocab.tokens.count(item.first)) shared_token_strings++;
-        if (shared_token_strings != 7444) fail("reviewed shared token-string count mismatch");
 
         const JsonValue target_meta_json = parse_json(
             std::string(target_meta_bytes.begin(), target_meta_bytes.end()));
@@ -469,7 +475,8 @@ int main(int argc, char** argv) {
         target_config.d_ff = source_pin.d_ff;
         target_config.compute_dtype = ComputeDtype::FP32;
         target_config.a1_pool = 1;
-        if (target_config.vocab_size != 16384 || target_config.max_seq_len != 1024 ||
+        if (target_config.vocab_size != static_cast<int>(target_vocab.tokens.size()) ||
+            target_config.max_seq_len != 1024 ||
             target_config.k_max != 8 || target_config.pad_id != 0 || meta.unk_id != 1 ||
             meta.cls_id != 2 || target_config.sep_id != 3 || target_config.decide_id != 4)
             fail("unlisted target decision shape/special-ID contract");
@@ -477,8 +484,6 @@ int main(int argc, char** argv) {
                           "production target role");
         const auto target_layout = param_init::compute_layout(target_config);
         const uint64_t target_num_params = static_cast<uint64_t>(target_layout.num_params);
-        if (target_num_params != source_pin.target_num_params)
-            fail("unlisted target parameter count");
         const std::string target_layout_sha = param_init::layout_sha256(target_layout);
         require_exact_pin(target_layout_sha, source_pin.target_layout_sha256,
                           "production target layout");
@@ -487,7 +492,7 @@ int main(int argc, char** argv) {
                           source_pin.target_identity_sha256, "production target V2 identity");
 
         RawConfig expected_source;
-        expected_source.vocab_size = 16374;
+        expected_source.vocab_size = static_cast<int>(source_vocab.tokens.size());
         expected_source.d_model = source_pin.d_model;
         expected_source.n_heads = source_pin.n_heads;
         expected_source.n_layers = source_pin.n_layers;
@@ -507,14 +512,14 @@ int main(int argc, char** argv) {
         expected_meta.apply_rule = "arm2-greedy-longest-match-v1";
         expected_meta.identity_class = "accepted-candidate";
         expected_meta.vocab_sha256 = kSourceVocabSha;
-        expected_meta.vocab_size = 16374;
-        expected_meta.max_seq_len = 1024;
-        expected_meta.payload_capacity = 1022;
-        expected_meta.pad_id = 0;
-        expected_meta.unk_id = 1;
-        expected_meta.bos_id = 2;
-        expected_meta.eos_id = 3;
-        expected_meta.rejected_decide_id = 4;
+        expected_meta.vocab_size = expected_source.vocab_size;
+        expected_meta.max_seq_len = expected_source.max_seq_len;
+        expected_meta.payload_capacity = expected_source.max_seq_len - 2;
+        expected_meta.pad_id = expected_source.pad_id;
+        expected_meta.unk_id = expected_source.unk_id;
+        expected_meta.bos_id = expected_source.bos_id;
+        expected_meta.eos_id = expected_source.eos_id;
+        expected_meta.rejected_decide_id = expected_source.rejected_decide_id;
 
         AdaptOptions options;
         options.source_config = expected_source;
@@ -534,29 +539,23 @@ int main(int argc, char** argv) {
             source_bytes, source_meta_bytes, source_vocab, target_vocab, options);
         const uint64_t source_num_params =
             rawlm_decision_adapter::compute_raw_layout(expected_source).num_params;
-        if (source_num_params != source_pin.source_num_params ||
+        const auto derived = rawlm_decision_transfer_accounting::derive(
+            expected_source, target_config, source_vocab, target_vocab);
+        rawlm_decision_transfer_accounting::require_match(derived, result);
+        if (source_num_params != derived.source_num_params ||
+            target_num_params != derived.target_num_params ||
+            shared_token_strings != derived.shared_token_strings ||
             result.target_params.size() != target_num_params ||
             result.bytes.size() != 92 + target_num_params * sizeof(float) ||
             result.target_layout_sha256 != target_layout_sha ||
             result.target_identity != source_pin.target_identity_sha256 ||
             !std::equal(option_roles_detail::kCheckpointMagicV2.begin(),
-                        option_roles_detail::kCheckpointMagicV2.end(), result.bytes.begin()) ||
-            shared_token_strings != 7444 || result.copied_embedding_rows != 7443 ||
-            result.fresh_embedding_rows != 8941 || result.unused_source_embedding_rows != 8931 ||
-            result.embedding_rows.size() != 16384 || result.aliases.size() != 5 ||
-            result.blocks.size() != 61 ||
-            result.copied_floats + result.fresh_floats != target_num_params ||
-            result.copied_floats + result.unused_source_floats != source_num_params)
-            fail("transfer real-artifact size, block, or aggregate accounting mismatch");
-        for (int i = 0; i < 5; i++) {
-            const auto& alias = result.aliases[i];
-            if (alias.id != i || alias.source_id != i || alias.target_id != i)
-                fail("numeric special-ID alias record mismatch");
-        }
-        if (result.aliases[4].action != "fresh_seed42_rawlm_rejected_decide")
-            fail("Raw-LM ID 4 is not fresh at target ID 4");
+                        option_roles_detail::kCheckpointMagicV2.end(), result.bytes.begin()))
+            fail("transfer real-artifact size, identity, or derived accounting mismatch");
 
         const auto v1_ctx = checkpoint_context_from_config(target_config, target_num_params);
+        require_exact_pin(option_roles_detail::checkpoint_identity_sha256(v1_ctx),
+                          kTargetV1Identity, "production target V1 identity");
         bool v1_rejected = false;
         try {
             (void)option_roles_detail::decode_checkpoint(result.bytes, v1_ctx);
@@ -565,21 +564,32 @@ int main(int argc, char** argv) {
         }
         if (!v1_rejected) fail("V2 output decoded under the colliding V1 identity");
 
-        ModelConfig wrong_config = target_config;
-        if (source_pin.d_model == 256) {
-            wrong_config.d_model = 128; wrong_config.n_heads = 4; wrong_config.d_ff = 512;
-        } else {
-            wrong_config.d_model = 256; wrong_config.n_heads = 8; wrong_config.d_ff = 1024;
+        size_t cross_layout_rejections = 0;
+        for (const auto& other_pin : kSourcePins) {
+            if (std::string(other_pin.target_identity_sha256) == source_pin.target_identity_sha256)
+                continue;
+            ModelConfig wrong_config = target_config;
+            wrong_config.d_model = other_pin.d_model;
+            wrong_config.n_heads = other_pin.n_heads;
+            wrong_config.n_layers = other_pin.n_layers;
+            wrong_config.d_ff = other_pin.d_ff;
+            const auto wrong_layout = param_init::compute_layout(wrong_config);
+            const auto wrong_ctx = param_init::checkpoint_context_from_layout(wrong_config, wrong_layout);
+            require_exact_pin(param_init::layout_sha256(wrong_layout),
+                              other_pin.target_layout_sha256, "cross-load layout");
+            require_exact_pin(option_roles_detail::checkpoint_identity_sha256(wrong_ctx),
+                              other_pin.target_identity_sha256, "cross-load identity");
+            bool rejected = false;
+            try {
+                (void)option_roles_detail::decode_checkpoint(result.bytes, wrong_ctx);
+            } catch (const std::exception&) {
+                rejected = true;
+            }
+            if (!rejected) fail("alternate pinned layout accepted the V2 output: " +
+                                std::string(other_pin.name));
+            cross_layout_rejections++;
         }
-        const auto wrong_layout = param_init::compute_layout(wrong_config);
-        const auto wrong_ctx = param_init::checkpoint_context_from_layout(wrong_config, wrong_layout);
-        bool wrong_layout_rejected = false;
-        try {
-            (void)option_roles_detail::decode_checkpoint(result.bytes, wrong_ctx);
-        } catch (const std::exception&) {
-            wrong_layout_rejected = true;
-        }
-        if (!wrong_layout_rejected) fail("alternate D128/D256 layout accepted the V2 output");
+        if (cross_layout_rejections == 0) fail("no distinct cross-load negative was exercised");
 
         const std::string report = make_report(args, source_pin, expected_source, expected_meta,
                                                target_config, source_num_params, target_num_params,
