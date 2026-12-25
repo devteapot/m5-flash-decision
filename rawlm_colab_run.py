@@ -109,6 +109,22 @@ D320_BEST36864_LR1E5_INIT_SEED = 44
 D320_BEST36864_LR1E5_INIT_NUM_PARAMS = 17855680
 D320_BEST36864_LR1E5_INIT_VAL_NLL = 4.442120049
 D320_BEST36864_FINAL40960_SHA256 = "94942d267069185c5b4bc053d6775ae4dacd527b2fc32c12477e00b8f42ec45c"
+# Continuation from only the verified D320 best38912 checkpoint. Its header/local
+# step is 2048 while the external global row cursor is 38912. Final43008 and
+# every other init source are forbidden.
+D320_BEST38912_LR1E6_PROFILE = "d320-best38912-lr1e6-8192"
+D320_BEST38912_LR1E6_INIT_FROM = (
+    "/home/carlid/dev/m5-rig/artifacts/"
+    "pod-oov-stage1-d320-best36864-lr1e5-20261225T1040Z/"
+    "checkpoint-best.bin")
+D320_BEST38912_LR1E6_INIT_SHA256 = "7637e643e0e7c5f2d43b056e0e664f0e5ae188731b989b4958c4da4e9e8610e1"
+D320_BEST38912_LR1E6_INIT_BYTES = 71422800
+D320_BEST38912_LR1E6_INIT_LOCAL_STEP = 2048
+D320_BEST38912_LR1E6_INIT_GLOBAL_STEP = 38912
+D320_BEST38912_LR1E6_INIT_SEED = 44
+D320_BEST38912_LR1E6_INIT_NUM_PARAMS = 17855680
+D320_BEST38912_LR1E6_INIT_VAL_NLL = 4.417187811
+D320_BEST38912_FINAL43008_SHA256 = "38e94f847f8551ca109b2c6a46da69202841b2e3d8728d281890a82a03fdd16b"
 # From-scratch FP32 T1024 D256 H8 L4 F1024 on the accepted V16374 pack:
 # 2*V*D (token embedding + head) + L*(2*D + 4*D*D + 3*D*F) (per-layer LN,
 # Q/K/V/O, gate/up/down) + D (final LN) = 12580096 parameters.
@@ -197,6 +213,7 @@ CHECKPOINT_NUM_PARAMS_BY_PROFILE = {
     **{name: SCALE_D256_L4_NUM_PARAMS for name in D256_PROFILES},
     SCALE_D320_DEEP_WIDE_PROFILE: SCALE_D320_DEEP_WIDE_NUM_PARAMS,
     D320_BEST36864_LR1E5_PROFILE: SCALE_D320_DEEP_WIDE_NUM_PARAMS,
+    D320_BEST38912_LR1E6_PROFILE: SCALE_D320_DEEP_WIDE_NUM_PARAMS,
 }
 CONTINUATION_PROFILES = frozenset(("best122880-fixed8192", "best122880-decay8192",
                                    *CHAINED_INIT_PROFILES, B_BEST_PROFILE,
@@ -206,7 +223,8 @@ CONTINUATION_PROFILES = frozenset(("best122880-fixed8192", "best122880-decay8192
                                    D256_L8_BEST24576_LR3E5_PROFILE,
                                    D256_L8_BEST32768_LR3E5_PROFILE,
                                    D256_L8_BEST36864_LR1E5_PROFILE,
-                                   D320_BEST36864_LR1E5_PROFILE))
+                                   D320_BEST36864_LR1E5_PROFILE,
+                                   D320_BEST38912_LR1E6_PROFILE))
 EARLY_STOP_PROFILES = frozenset((B_BEST_PROFILE, D256_LOWLR_PROFILE,
                                  D256_BEST28672_LOWLR_PROFILE,
                                  D256_BEST36864_LOWLR_PROFILE,
@@ -215,6 +233,7 @@ EARLY_STOP_PROFILES = frozenset((B_BEST_PROFILE, D256_LOWLR_PROFILE,
                                  D256_L8_BEST32768_LR3E5_PROFILE,
                                  D256_L8_BEST36864_LR1E5_PROFILE,
                                  D320_BEST36864_LR1E5_PROFILE,
+                                 D320_BEST38912_LR1E6_PROFILE,
                                  *SCALE_ALL_FROM_SCRATCH_PROFILES))
 # The pinned D128 from-scratch reference logs are not comparable to a different
 # architecture, and an early stop truncates the shared step prefix, so the
@@ -457,6 +476,19 @@ RUN_PROFILES[D320_BEST36864_LR1E5_PROFILE] = {
     "init_best_val_nll": D320_BEST36864_LR1E5_INIT_VAL_NLL,
     "save_every": 0,
 }
+# Constant-LR continuation from only the verified D320 best38912 checkpoint.
+# Local optimizer/checkpoint steps restart at zero; global step and row start at
+# 38912 and end at 47104. Final43008 and all other init sources are forbidden.
+RUN_PROFILES[D320_BEST38912_LR1E6_PROFILE] = {
+    **RUN_PROFILES[D320_BEST36864_LR1E5_PROFILE],
+    "lr": 0.000001,
+    "max_rows": D320_BEST38912_LR1E6_INIT_GLOBAL_STEP + 8192,
+    "start_row": D320_BEST38912_LR1E6_INIT_GLOBAL_STEP,
+    "init_global_step": D320_BEST38912_LR1E6_INIT_GLOBAL_STEP,
+    "init_from": D320_BEST38912_LR1E6_INIT_FROM,
+    "init_best_val_nll": D320_BEST38912_LR1E6_INIT_VAL_NLL,
+    "save_every": 0,
+}
 # Low-LR continuation from the verified D256 best checkpoint with fresh AdamW state.
 RUN_PROFILES[D256_LOWLR_PROFILE] = {
     **RUN_PROFILES[SCALE_D256_L4_LONG_PROFILE],
@@ -659,6 +691,17 @@ def expected_checkpoint_bytes(args):
 
 def continuation_init_spec(args):
     """Return the pinned local checkpoint step and its global row cursor."""
+    if getattr(args, "run_profile", None) == D320_BEST38912_LR1E6_PROFILE:
+        return {
+            "init_from": D320_BEST38912_LR1E6_INIT_FROM,
+            "sha256": D320_BEST38912_LR1E6_INIT_SHA256,
+            "bytes": D320_BEST38912_LR1E6_INIT_BYTES,
+            "local_step": D320_BEST38912_LR1E6_INIT_LOCAL_STEP,
+            "global_step": D320_BEST38912_LR1E6_INIT_GLOBAL_STEP,
+            "seed": D320_BEST38912_LR1E6_INIT_SEED,
+            "num_params": D320_BEST38912_LR1E6_INIT_NUM_PARAMS,
+            "best_val_nll": D320_BEST38912_LR1E6_INIT_VAL_NLL,
+        }
     if getattr(args, "run_profile", None) == D320_BEST36864_LR1E5_PROFILE:
         return {
             "init_from": D320_BEST36864_LR1E5_INIT_FROM,
@@ -792,6 +835,9 @@ def validate_run_profile(args):
     if args.run_profile == D320_BEST36864_LR1E5_PROFILE \
             and os.path.basename(args.init_from or "") != "checkpoint-best.bin":
         raise ValueError("D320 best36864 requires checkpoint-best.bin; final40960 is forbidden")
+    if args.run_profile == D320_BEST38912_LR1E6_PROFILE \
+            and os.path.basename(args.init_from or "") != "checkpoint-best.bin":
+        raise ValueError("D320 best38912 requires checkpoint-best.bin; final43008 is forbidden")
     for name, expected in RUN_PROFILES[args.run_profile].items():
         actual = getattr(args, name)
         if actual != expected:
@@ -879,6 +925,9 @@ def validate_continuation_init(args):
     if args.run_profile == D320_BEST36864_LR1E5_PROFILE \
             and os.path.basename(path) != "checkpoint-best.bin":
         raise ValueError("D320 best36864 requires checkpoint-best.bin; final40960 is forbidden")
+    if args.run_profile == D320_BEST38912_LR1E6_PROFILE \
+            and os.path.basename(path) != "checkpoint-best.bin":
+        raise ValueError("D320 best38912 requires checkpoint-best.bin; final43008 is forbidden")
     if args.run_profile == B_BEST_PROFILE \
             and os.path.basename(path) != "checkpoint-best.bin":
         raise ValueError("B-best init requires checkpoint-best.bin; final weights are forbidden")
@@ -928,6 +977,9 @@ def validate_continuation_init(args):
     if args.run_profile == D320_BEST36864_LR1E5_PROFILE \
             and sha == D320_BEST36864_FINAL40960_SHA256:
         raise ValueError("D320 final40960 checkpoint is forbidden; use only best36864")
+    if args.run_profile == D320_BEST38912_LR1E6_PROFILE \
+            and sha == D320_BEST38912_FINAL43008_SHA256:
+        raise ValueError("D320 final43008 checkpoint is forbidden; use only best38912")
     if size != spec["bytes"] or sha != spec["sha256"]:
         raise ValueError("continuation init checkpoint SHA-256/size mismatch")
     if args.run_profile == B_BEST_PROFILE and sha == B_BEST_FORBIDDEN_FINAL_SHA256:
