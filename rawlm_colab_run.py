@@ -123,19 +123,34 @@ D256_BEST36864_LOWLR_INIT_SEED = 44
 D256_BEST36864_LOWLR_INIT_NUM_PARAMS = 12580096
 D256_BEST36864_LOWLR_INIT_VAL_NLL = 4.607869035
 D256_BEST36864_LR1E5_PROFILE = "d256-best36864-lr1e5"
+D256_L8_BEST24576_LR3E5_PROFILE = "d256-l8-best24576-lr3e5-8192"
+D256_L8_BEST24576_LR3E5_INIT_FROM = (
+    "/home/carlid/dev/m5-rig/artifacts/"
+    "pod-oov-stage1-scale-d256-l8f341-32768-20261224T2340Z/"
+    "checkpoint-best.bin")
+D256_L8_BEST24576_LR3E5_INIT_SHA256 = "8d7204b17a04d7cecdffdc98d93e20737a077d96b80eb85487aeb51cc3e40be5"
+D256_L8_BEST24576_LR3E5_INIT_BYTES = 50320464
+D256_L8_BEST24576_LR3E5_INIT_LOCAL_STEP = 24576
+D256_L8_BEST24576_LR3E5_INIT_GLOBAL_STEP = 24576
+D256_L8_BEST24576_LR3E5_INIT_SEED = 44
+D256_L8_BEST24576_LR3E5_INIT_NUM_PARAMS = 12580096
+D256_L8_BEST24576_LR3E5_INIT_VAL_NLL = 4.771095469
 D256_PROFILES = frozenset((*SCALE_D256_FROM_SCRATCH_PROFILES, D256_LOWLR_PROFILE,
                            D256_BEST28672_LOWLR_PROFILE,
                            D256_BEST36864_LOWLR_PROFILE,
-                           D256_BEST36864_LR1E5_PROFILE))
+                           D256_BEST36864_LR1E5_PROFILE,
+                           D256_L8_BEST24576_LR3E5_PROFILE))
 CONTINUATION_PROFILES = frozenset(("best122880-fixed8192", "best122880-decay8192",
                                    *CHAINED_INIT_PROFILES, B_BEST_PROFILE,
                                    D256_LOWLR_PROFILE, D256_BEST28672_LOWLR_PROFILE,
                                    D256_BEST36864_LOWLR_PROFILE,
-                                   D256_BEST36864_LR1E5_PROFILE))
+                                   D256_BEST36864_LR1E5_PROFILE,
+                                   D256_L8_BEST24576_LR3E5_PROFILE))
 EARLY_STOP_PROFILES = frozenset((B_BEST_PROFILE, D256_LOWLR_PROFILE,
                                  D256_BEST28672_LOWLR_PROFILE,
                                  D256_BEST36864_LOWLR_PROFILE,
                                  D256_BEST36864_LR1E5_PROFILE,
+                                 D256_L8_BEST24576_LR3E5_PROFILE,
                                  *SCALE_D256_FROM_SCRATCH_PROFILES))
 # The pinned D128 from-scratch reference logs are not comparable to a different
 # architecture, and an early stop truncates the shared step prefix, so the
@@ -387,6 +402,21 @@ RUN_PROFILES[D256_BEST36864_LR1E5_PROFILE] = {
     "lr": 0.00001,
     "save_every": 0,
 }
+# Local optimizer/checkpoint steps restart at zero. The source run was from
+# scratch, so its best header/local step and external global cursor are both
+# 24576. Only the verified best checkpoint is eligible for this continuation.
+RUN_PROFILES[D256_L8_BEST24576_LR3E5_PROFILE] = {
+    **RUN_PROFILES[SCALE_D256_DEEP_PROFILE],
+    "time_budget": 3600.0,
+    "exec_timeout": 5400.0,
+    "lr": 3e-5,
+    "max_steps": 8192,
+    "max_rows": D256_L8_BEST24576_LR3E5_INIT_GLOBAL_STEP + 8192,
+    "start_row": D256_L8_BEST24576_LR3E5_INIT_GLOBAL_STEP,
+    "init_global_step": D256_L8_BEST24576_LR3E5_INIT_GLOBAL_STEP,
+    "init_from": D256_L8_BEST24576_LR3E5_INIT_FROM,
+    "init_best_val_nll": D256_L8_BEST24576_LR3E5_INIT_VAL_NLL,
+}
 REFERENCE_LOGS = {
     "32bf9032": (16384, "0e4fc2a2e82eb3fc9ea1946fb59f52c578b536bdd6cdf401efa628a836f869f0"),
     "173c86bf": (32768, "140d5e84cffecd0a81e92547652f05e87ad1c0ea66e90e123e4077ea0af52e2a"),
@@ -498,6 +528,17 @@ def expected_checkpoint_bytes(args):
 
 def continuation_init_spec(args):
     """Return the pinned local checkpoint step and its global row cursor."""
+    if getattr(args, "run_profile", None) == D256_L8_BEST24576_LR3E5_PROFILE:
+        return {
+            "init_from": D256_L8_BEST24576_LR3E5_INIT_FROM,
+            "sha256": D256_L8_BEST24576_LR3E5_INIT_SHA256,
+            "bytes": D256_L8_BEST24576_LR3E5_INIT_BYTES,
+            "local_step": D256_L8_BEST24576_LR3E5_INIT_LOCAL_STEP,
+            "global_step": D256_L8_BEST24576_LR3E5_INIT_GLOBAL_STEP,
+            "seed": D256_L8_BEST24576_LR3E5_INIT_SEED,
+            "num_params": D256_L8_BEST24576_LR3E5_INIT_NUM_PARAMS,
+            "best_val_nll": D256_L8_BEST24576_LR3E5_INIT_VAL_NLL,
+        }
     if getattr(args, "run_profile", None) == D256_BEST36864_LR1E5_PROFILE:
         return {
             "init_from": D256_BEST36864_LOWLR_INIT_FROM,
@@ -598,6 +639,9 @@ def validate_run_profile(args):
         if args.run_profile == B_BEST_PROFILE \
                 and os.path.basename(args.init_from or "") != "checkpoint-best.bin":
             raise ValueError("B-best init requires checkpoint-best.bin; final weights are forbidden")
+        if args.run_profile == D256_L8_BEST24576_LR3E5_PROFILE \
+                and os.path.basename(args.init_from or "") != "checkpoint-best.bin":
+            raise ValueError("D256 L8 continuation requires checkpoint-best.bin; final weights are forbidden")
         if args.init_from != continuation_init_spec(args)["init_from"]:
             raise ValueError(f"{args.run_profile} requires the pinned continuation init checkpoint")
     else:
@@ -660,6 +704,9 @@ def validate_continuation_init(args):
     if args.run_profile == B_BEST_PROFILE \
             and os.path.basename(path) != "checkpoint-best.bin":
         raise ValueError("B-best init requires checkpoint-best.bin; final weights are forbidden")
+    if args.run_profile == D256_L8_BEST24576_LR3E5_PROFILE \
+            and os.path.basename(path) != "checkpoint-best.bin":
+        raise ValueError("D256 L8 continuation requires checkpoint-best.bin; final weights are forbidden")
     if path != spec["init_from"]:
         raise ValueError("continuation init-from must be the exact pinned absolute path")
     try:
