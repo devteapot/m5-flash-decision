@@ -85,15 +85,22 @@ SCALE_D256_DEEP_PROFILE = "scale-d256-l8f341-32768"
 SCALE_D256_FROM_SCRATCH_PROFILES = frozenset((
     *SCALE_D256_L4_PROFILES, SCALE_D256_DEEP_PROFILE))
 SCALE_D320_DEEP_WIDE_PROFILE = "scale-d320-h10-l10-f341-cos49152"
-SCALE_D320_FROM_SCRATCH_PROFILES = frozenset((SCALE_D320_DEEP_WIDE_PROFILE,))
-COSINE_DECAY_FROM_SCRATCH_PROFILES = frozenset((SCALE_D320_DEEP_WIDE_PROFILE,))
+SCALE_D320_F1280_PROFILE = "scale-d320-h10-l10-f1280-cos49152"
+SCALE_D320_FROM_SCRATCH_PROFILES = frozenset((
+    SCALE_D320_DEEP_WIDE_PROFILE, SCALE_D320_F1280_PROFILE))
+COSINE_DECAY_FROM_SCRATCH_PROFILES = frozenset((
+    SCALE_D320_DEEP_WIDE_PROFILE, SCALE_D320_F1280_PROFILE))
 SCALE_ALL_FROM_SCRATCH_PROFILES = frozenset((
     *SCALE_D256_FROM_SCRATCH_PROFILES, *SCALE_D320_FROM_SCRATCH_PROFILES))
-# From-scratch FP32 T1024 D320 H10 L10 F341 with zero-warmup cosine decay:
-# 2*V*D + L*(2*D + 4*D*D + 3*D*F) + D = 17855680 parameters.
+# From-scratch FP32 T1024 D320 H10 L10 with zero-warmup cosine decay:
+# 2*V*D + L*(2*D + 4*D*D + 3*D*F) + D parameters.
 SCALE_D320_DEEP_WIDE_NUM_PARAMS = 17855680
 SCALE_D320_DEEP_WIDE_CHECKPOINT_BYTES = (
     CHECKPOINT_HEADER.size + SCALE_D320_DEEP_WIDE_NUM_PARAMS * 4)
+# Four-times-FF Stage-1 shape arm; Stage-2-incompatible and not a continuation.
+SCALE_D320_F1280_NUM_PARAMS = 26870080
+SCALE_D320_F1280_CHECKPOINT_BYTES = (
+    CHECKPOINT_HEADER.size + SCALE_D320_F1280_NUM_PARAMS * 4)
 # CPU-only continuation proposal: the verified from-scratch best checkpoint has
 # identical local/global step 36864. Final step 40960 and every other init are forbidden.
 D320_BEST36864_LR1E5_PROFILE = "d320-best36864-lr1e5-8192"
@@ -212,6 +219,7 @@ D256_PROFILES = frozenset((*SCALE_D256_FROM_SCRATCH_PROFILES, D256_LOWLR_PROFILE
 CHECKPOINT_NUM_PARAMS_BY_PROFILE = {
     **{name: SCALE_D256_L4_NUM_PARAMS for name in D256_PROFILES},
     SCALE_D320_DEEP_WIDE_PROFILE: SCALE_D320_DEEP_WIDE_NUM_PARAMS,
+    SCALE_D320_F1280_PROFILE: SCALE_D320_F1280_NUM_PARAMS,
     D320_BEST36864_LR1E5_PROFILE: SCALE_D320_DEEP_WIDE_NUM_PARAMS,
     D320_BEST38912_LR1E6_PROFILE: SCALE_D320_DEEP_WIDE_NUM_PARAMS,
 }
@@ -458,6 +466,12 @@ RUN_PROFILES[SCALE_D320_DEEP_WIDE_PROFILE] = {
     "max_steps": 49152,
     "max_rows": 49152,
     "save_every": 0,
+}
+# Authorized four-times-FF from-scratch cosine arm. Every schedule/data field
+# matches the equal-step F341 reference except d_ff and derived parameter count.
+RUN_PROFILES[SCALE_D320_F1280_PROFILE] = {
+    **RUN_PROFILES[SCALE_D320_DEEP_WIDE_PROFILE],
+    "d_ff": 1280,
 }
 # Constant-LR continuation from only the verified D320 best36864 checkpoint.
 # Local optimizer/checkpoint steps restart at zero; global step and row start at

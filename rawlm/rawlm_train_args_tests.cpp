@@ -239,6 +239,35 @@ void test_early_stop_parser_boundaries_and_overflow() {
     reject([&overflow]() { (void)parse(overflow); }, "init-global parse overflow rejected");
 }
 
+void test_shape_probe_shape_guard() {
+    const Args legacy = parse({"--shape-probe-only", "--batch-size", "1",
+        "--seq-len", "1024", "--d-model", "128", "--n-heads", "4",
+        "--n-layers", "4", "--d-ff", "512"});
+    check(shape_probe_supported(legacy), "legacy D128 shape probe remains allowed");
+    const Args f1280 = parse({"--shape-probe-only", "--batch-size", "1",
+        "--seq-len", "1024", "--d-model", "320", "--n-heads", "10",
+        "--n-layers", "10", "--d-ff", "1280"});
+    check(shape_probe_supported(f1280), "authorized F1280 shape probe allowed");
+    auto wrong_ff = f1280;
+    wrong_ff.d_ff = 341;
+    check(!shape_probe_supported(wrong_ff), "F341 is not an authorized probe shape");
+    auto wrong_model = f1280;
+    wrong_model.d_model = 256;
+    check(!shape_probe_supported(wrong_model), "wrong d-model rejected");
+    auto wrong_heads = f1280;
+    wrong_heads.n_heads = 8;
+    check(!shape_probe_supported(wrong_heads), "wrong head count rejected");
+    auto wrong_layers = f1280;
+    wrong_layers.n_layers = 8;
+    check(!shape_probe_supported(wrong_layers), "wrong layer count rejected");
+    auto wrong_batch = f1280;
+    wrong_batch.batch_size = 2;
+    check(!shape_probe_supported(wrong_batch), "wrong batch rejected");
+    auto wrong_seq = f1280;
+    wrong_seq.seq_len = 512;
+    check(!shape_probe_supported(wrong_seq), "wrong sequence length rejected");
+}
+
 void test_zero_warmup_cosine_values() {
     const float initial = 3e-4f;
     const float final = 3e-5f;
@@ -269,6 +298,7 @@ int main() {
     test_parser_rejects_invalid_schedule_and_cursor();
     test_continuation_cursor_global_local();
     test_early_stop_parser_boundaries_and_overflow();
+    test_shape_probe_shape_guard();
     test_zero_warmup_cosine_values();
     std::cout << "rawlm trainer parser/schedule CPU tests PASS\n";
     return 0;

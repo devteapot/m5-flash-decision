@@ -440,10 +440,19 @@ void self_test() {
               << " params=" << params.size() << std::endl;
 }
 
+bool shape_probe_supported(const Args& args) {
+    const bool legacy = args.batch_size == 1 && args.seq_len == 1024 &&
+        args.d_model == 128 && args.n_heads == 4 && args.n_layers == 4 &&
+        args.d_ff == 512;
+    const bool f1280 = args.batch_size == 1 && args.seq_len == 1024 &&
+        args.d_model == 320 && args.n_heads == 10 && args.n_layers == 10 &&
+        args.d_ff == 1280;
+    return legacy || f1280;
+}
+
 int run_shape_probe(const Args& args) {
-    if (args.batch_size != 1 || args.seq_len != 1024 || args.d_model != 128 ||
-        args.n_heads != 4 || args.n_layers != 4 || args.d_ff != 512)
-        fail("shape probe requires B1 T1024 D128 H4 L4 F512");
+    if (!shape_probe_supported(args))
+        fail("shape probe requires B1 T1024 D128 H4 L4 F512 or D320 H10 L10 F1280");
     Config cfg = config_from_args(args);
     if (cfg.vocab_size != 16374) fail("shape probe requires V16374");
     const Layout layout = rawlm::compute_layout(cfg);
