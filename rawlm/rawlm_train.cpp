@@ -447,12 +447,15 @@ bool shape_probe_supported(const Args& args) {
     const bool f1280 = args.batch_size == 1 && args.seq_len == 1024 &&
         args.d_model == 320 && args.n_heads == 10 && args.n_layers == 10 &&
         args.d_ff == 1280;
-    return legacy || f1280;
+    const bool l13f886 = args.batch_size == 1 && args.seq_len == 1024 &&
+        args.d_model == 320 && args.n_heads == 10 && args.n_layers == 13 &&
+        args.d_ff == 886;
+    return legacy || f1280 || l13f886;
 }
 
 int run_shape_probe(const Args& args) {
     if (!shape_probe_supported(args))
-        fail("shape probe requires B1 T1024 D128 H4 L4 F512 or D320 H10 L10 F1280");
+        fail("shape probe requires B1 T1024 D128 H4 L4 F512, D320 H10 L10 F1280, or D320 H10 L13 F886");
     Config cfg = config_from_args(args);
     if (cfg.vocab_size != 16374) fail("shape probe requires V16374");
     const Layout layout = rawlm::compute_layout(cfg);

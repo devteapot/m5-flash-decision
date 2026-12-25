@@ -266,6 +266,23 @@ void test_shape_probe_shape_guard() {
     auto wrong_seq = f1280;
     wrong_seq.seq_len = 512;
     check(!shape_probe_supported(wrong_seq), "wrong sequence length rejected");
+
+    const Args l13f886 = parse({"--shape-probe-only", "--batch-size", "1",
+        "--seq-len", "1024", "--d-model", "320", "--n-heads", "10",
+        "--n-layers", "13", "--d-ff", "886"});
+    check(shape_probe_supported(l13f886), "authorized L13/F886 shape probe allowed");
+    auto l13_wrong_ff = l13f886;
+    l13_wrong_ff.d_ff = 1280;
+    check(!shape_probe_supported(l13_wrong_ff), "L13 with F1280 rejected");
+    auto l13_wrong_layers = l13f886;
+    l13_wrong_layers.n_layers = 10;
+    check(!shape_probe_supported(l13_wrong_layers), "L13 with L10 rejected");
+    auto l13_wrong_model = l13f886;
+    l13_wrong_model.d_model = 256;
+    check(!shape_probe_supported(l13_wrong_model), "L13 wrong d-model rejected");
+    auto l13_wrong_heads = l13f886;
+    l13_wrong_heads.n_heads = 8;
+    check(!shape_probe_supported(l13_wrong_heads), "L13 wrong head count rejected");
 }
 
 void test_zero_warmup_cosine_values() {

@@ -127,6 +127,29 @@ void test_scale_d320_deep_wide_layout() {
     CHECK(compute_layout(cfg).num_params == 12580096);
 }
 
+// The parameter-identical deeper arm: D320/H10/L13/F886 from-scratch cosine.
+// 2*V*D + L*(2*D + 4*D*D + 3*D*F) + D = 26,870,080, exactly matching L10/F1280.
+void test_scale_d320_l13_f886_layout() {
+    Config cfg;
+    cfg.d_model = 320;
+    cfg.n_heads = 10;
+    cfg.n_layers = 13;
+    cfg.d_ff = 886;
+    const Layout layout = compute_layout(cfg);
+    CHECK(layout.num_params == 26870080);
+    CHECK(attention_elements(1, 1024, 10) == 10485760);
+    const auto params = initialize_host(cfg);
+    CHECK(params.size() == layout.num_params);
+    for (float x : params) CHECK(std::isfinite(x));
+    // Parameter-identical to the L10/F1280 reference arm.
+    cfg.n_layers = 10;
+    cfg.d_ff = 1280;
+    CHECK(compute_layout(cfg).num_params == 26870080);
+    // The incumbent D320/L10/F341 shape is unchanged.
+    cfg.d_ff = 341;
+    CHECK(compute_layout(cfg).num_params == 17855680);
+}
+
 void test_pack_and_batches() {
     char path[] = "/tmp/rawlm-data-test-XXXXXX";
     CHECK(mkdtemp(path) != nullptr);
@@ -234,6 +257,7 @@ int main() {
     test_layout_and_init();
     test_scale_d256_l4_layout();
     test_scale_d320_deep_wide_layout();
+    test_scale_d320_l13_f886_layout();
     test_pack_and_batches();
     test_reference_loss_and_causality();
     test_checkpoint_paths();
