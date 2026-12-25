@@ -107,6 +107,26 @@ void test_scale_d256_l4_layout() {
     CHECK(compute_layout(cfg).num_params == 5241472);
 }
 
+// The bounded D320/H10/L10/F341 from-scratch cosine-decay profile shape.
+void test_scale_d320_deep_wide_layout() {
+    Config cfg;
+    cfg.d_model = 320;
+    cfg.n_heads = 10;
+    cfg.n_layers = 10;
+    cfg.d_ff = 341;
+    const Layout layout = compute_layout(cfg);
+    CHECK(layout.num_params == 17855680);
+    CHECK(attention_elements(1, 1024, 10) == 10485760);
+    CHECK(attention_elements(1, 1024, 10) * sizeof(float) == 41943040);
+    const auto params = initialize_host(cfg);
+    CHECK(params.size() == layout.num_params);
+    for (float x : params) CHECK(std::isfinite(x));
+    cfg.d_model = 256;  // The incumbent parameter-matched D256/L8 shape is unchanged.
+    cfg.n_heads = 8;
+    cfg.n_layers = 8;
+    CHECK(compute_layout(cfg).num_params == 12580096);
+}
+
 void test_pack_and_batches() {
     char path[] = "/tmp/rawlm-data-test-XXXXXX";
     CHECK(mkdtemp(path) != nullptr);
@@ -213,6 +233,7 @@ void test_checkpoint_paths() {
 int main() {
     test_layout_and_init();
     test_scale_d256_l4_layout();
+    test_scale_d320_deep_wide_layout();
     test_pack_and_batches();
     test_reference_loss_and_causality();
     test_checkpoint_paths();

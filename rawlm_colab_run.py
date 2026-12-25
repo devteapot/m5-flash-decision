@@ -84,6 +84,16 @@ SCALE_D256_L4_PROFILES = frozenset((SCALE_D256_L4_PROFILE,
 SCALE_D256_DEEP_PROFILE = "scale-d256-l8f341-32768"
 SCALE_D256_FROM_SCRATCH_PROFILES = frozenset((
     *SCALE_D256_L4_PROFILES, SCALE_D256_DEEP_PROFILE))
+SCALE_D320_DEEP_WIDE_PROFILE = "scale-d320-h10-l10-f341-cos49152"
+SCALE_D320_FROM_SCRATCH_PROFILES = frozenset((SCALE_D320_DEEP_WIDE_PROFILE,))
+COSINE_DECAY_FROM_SCRATCH_PROFILES = frozenset((SCALE_D320_DEEP_WIDE_PROFILE,))
+SCALE_ALL_FROM_SCRATCH_PROFILES = frozenset((
+    *SCALE_D256_FROM_SCRATCH_PROFILES, *SCALE_D320_FROM_SCRATCH_PROFILES))
+# From-scratch FP32 T1024 D320 H10 L10 F341 with zero-warmup cosine decay:
+# 2*V*D + L*(2*D + 4*D*D + 3*D*F) + D = 17855680 parameters.
+SCALE_D320_DEEP_WIDE_NUM_PARAMS = 17855680
+SCALE_D320_DEEP_WIDE_CHECKPOINT_BYTES = (
+    CHECKPOINT_HEADER.size + SCALE_D320_DEEP_WIDE_NUM_PARAMS * 4)
 # From-scratch FP32 T1024 D256 H8 L4 F1024 on the accepted V16374 pack:
 # 2*V*D (token embedding + head) + L*(2*D + 4*D*D + 3*D*F) (per-layer LN,
 # Q/K/V/O, gate/up/down) + D (final LN) = 12580096 parameters.
@@ -168,6 +178,10 @@ D256_PROFILES = frozenset((*SCALE_D256_FROM_SCRATCH_PROFILES, D256_LOWLR_PROFILE
                            D256_L8_BEST24576_LR3E5_PROFILE,
                            D256_L8_BEST32768_LR3E5_PROFILE,
                            D256_L8_BEST36864_LR1E5_PROFILE))
+CHECKPOINT_NUM_PARAMS_BY_PROFILE = {
+    **{name: SCALE_D256_L4_NUM_PARAMS for name in D256_PROFILES},
+    SCALE_D320_DEEP_WIDE_PROFILE: SCALE_D320_DEEP_WIDE_NUM_PARAMS,
+}
 CONTINUATION_PROFILES = frozenset(("best122880-fixed8192", "best122880-decay8192",
                                    *CHAINED_INIT_PROFILES, B_BEST_PROFILE,
                                    D256_LOWLR_PROFILE, D256_BEST28672_LOWLR_PROFILE,
@@ -183,11 +197,11 @@ EARLY_STOP_PROFILES = frozenset((B_BEST_PROFILE, D256_LOWLR_PROFILE,
                                  D256_L8_BEST24576_LR3E5_PROFILE,
                                  D256_L8_BEST32768_LR3E5_PROFILE,
                                  D256_L8_BEST36864_LR1E5_PROFILE,
-                                 *SCALE_D256_FROM_SCRATCH_PROFILES))
+                                 *SCALE_ALL_FROM_SCRATCH_PROFILES))
 # The pinned D128 from-scratch reference logs are not comparable to a different
 # architecture, and an early stop truncates the shared step prefix, so the
 # repeat-delta gate is skipped for these profiles only.
-REPEAT_COMPARE_SKIP_PROFILES = SCALE_D256_FROM_SCRATCH_PROFILES
+REPEAT_COMPARE_SKIP_PROFILES = SCALE_ALL_FROM_SCRATCH_PROFILES
 CONTINUATION_RUN_ARGS = {
     "gpu": "T4",
     "time_budget": 1800.0,
@@ -394,6 +408,20 @@ RUN_PROFILES[SCALE_D256_DEEP_PROFILE] = {
     "d_ff": 341,
     "save_every": 0,
 }
+# Bounded deeper/wider from-scratch arm with full-schedule cosine decay.
+RUN_PROFILES[SCALE_D320_DEEP_WIDE_PROFILE] = {
+    **RUN_PROFILES[SCALE_D256_DEEP_PROFILE],
+    "time_budget": 30000.0,
+    "exec_timeout": 32400.0,
+    "d_model": 320,
+    "n_heads": 10,
+    "n_layers": 10,
+    "d_ff": 341,
+    "lr_final": 0.00003,
+    "max_steps": 49152,
+    "max_rows": 49152,
+    "save_every": 0,
+}
 # Low-LR continuation from the verified D256 best checkpoint with fresh AdamW state.
 RUN_PROFILES[D256_LOWLR_PROFILE] = {
     **RUN_PROFILES[SCALE_D256_L4_LONG_PROFILE],
@@ -586,9 +614,8 @@ def skips_repeat_compare(args):
 
 def expected_checkpoint_num_params(args):
     """Pinned checkpoint header parameter count for the profile architecture."""
-    if getattr(args, "run_profile", None) in D256_PROFILES:
-        return SCALE_D256_L4_NUM_PARAMS
-    return CHECKPOINT_NUM_PARAMS
+    return CHECKPOINT_NUM_PARAMS_BY_PROFILE.get(
+        getattr(args, "run_profile", None), CHECKPOINT_NUM_PARAMS)
 
 
 def expected_checkpoint_bytes(args):
@@ -744,7 +771,9 @@ def validate_run_profile(args):
     else:
         if args.init_from:
             raise ValueError(f"{args.run_profile} is from-scratch; --init-from is forbidden")
-        if (getattr(args, "lr_final", -1.0) != -1.0 or getattr(args, "start_row", 0) != 0
+        if ((getattr(args, "lr_final", -1.0) != -1.0
+             and args.run_profile not in COSINE_DECAY_FROM_SCRATCH_PROFILES)
+                or getattr(args, "start_row", 0) != 0
                 or getattr(args, "init_global_step", 0) != 0):
             raise ValueError(f"{args.run_profile} is from-scratch; continuation options are forbidden")
     if not args.checkpoint_out:
