@@ -769,7 +769,10 @@ def build_command(args) -> str:
                 f"--n-layers {args.n_layers} --d-ff {args.d_ff} "
                 f"--seed {args.seed}"
                 + (f" {dtype_arg}" if dtype_arg else "")
-                + (" --a1-pool" if args.a1_pool else ""))
+                + (" --a1-pool" if args.a1_pool else "")
+                + (f" --temperature {args.temperature}"
+                   if getattr(args, "temperature", None) is not None else "")
+                + (" --probs-full" if getattr(args, "probs_full", False) else ""))
     train = (f"./build/train --data data --time-budget {args.time_budget} "
              f"--batch-size {args.batch_size} --seq-len {args.seq_len} "
              f"--d-model {args.d_model} --n-heads {args.n_heads} "
@@ -1358,6 +1361,16 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Dataset split for --infer (default val)")
     parser.add_argument("--num-examples", type=int, default=16,
                         help="Examples to run for --infer (default 16; 0 = whole split)")
+    parser.add_argument("--temperature", default=None, metavar="T",
+                        help="Forward --temperature T to ./build/infer ONLY: global "
+                             "inference temperature, finite and > 0 (default 1 = "
+                             "bit-identical); applied inside inference before "
+                             "probabilities are emitted")
+    parser.add_argument("--probs-full", action="store_true",
+                        help="Forward --probs-full to ./build/infer ONLY: option-indexed "
+                             "full-precision probability emission for non-OD fit arms; "
+                             "rejected with --eval-only (official eval output format "
+                             "must stay unchanged)")
     return parser
 
 
@@ -1417,6 +1430,26 @@ def validate_args(parser, args) -> None:
     if args.role_row_fallback and not args.infer:
         parser.error("--role-row-fallback is infer-only (od-review-2 ruling); "
                      "training runs hard-reject it")
+    temperature = getattr(args, "temperature", None)
+    if temperature is not None:
+        if not args.infer:
+            parser.error("--temperature is infer-only; training runs hard-reject it")
+        token = str(temperature)
+        if not re.fullmatch(r"\+?(\d+(\.\d*)?|\.\d+)([eE][-+]?\d+)?", token):
+            parser.error("--temperature must be a plain finite decimal number > 0")
+        try:
+            value = float(token)
+        except (ValueError, OverflowError):
+            parser.error("--temperature must be a finite number > 0")
+        if not math.isfinite(value) or value <= 0.0:
+            parser.error("--temperature must be finite and > 0")
+    if getattr(args, "probs_full", False):
+        if not args.infer:
+            parser.error("--probs-full is infer-only; training runs hard-reject it")
+        if getattr(args, "eval_only", False):
+            parser.error("--probs-full is for non-OD fit arms only and is rejected "
+                         "with --eval-only; the official eval output format must "
+                         "stay unchanged")
     try:
         periodic_spec = periodic_save_spec(args.train_args)
     except ValueError as error:
