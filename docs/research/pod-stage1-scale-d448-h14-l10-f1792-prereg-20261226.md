@@ -110,14 +110,14 @@ Fallback remote command SHA-256: `28568100f6d8b32f61616d59c9bc39ae42b71abf9bd4ee
 
 Embed in the prereg and any future GO. The probe reports `step_seconds` (wall time of exactly one real training step: forward+loss+backward+AdamW, measured via `std::chrono::steady_clock`) and `peak_vram_mib` in its `SHAPE_PROBE_PASS` output line; these are the measured values used below.
 
-**Pinned eval overhead**: the incumbent F1280 reference (job 7cd74197) measured ~207 s per eval (2048 eval batches at B1/T1024) from its `elapsed_sec` log markers. Scaled by the D448/F1280 parameter ratio (46,793,152 / 26,870,080 = 1.7415) and rounded up conservatively: **360 s per eval** for D448. Number of evals: 49152/2048 = 24 for the full schedule, 40960/2048 = 20 for the fallback. Pinned eval overhead totals: **8640 s** (49152) and **7200 s** (40960).
+**Pinned eval overhead**: the incumbent F1280 reference (job 7cd74197, log `/home/carlid/dev/m5-flash-decision/pool/logs/7cd74197.log`) has 20 eval markers; per-eval overhead derived from `elapsed_sec` deltas minus pure-training segments gives mean 206.44 s, observed range 200.77–209.09 s. Scaled by the D448/F1280 parameter ratio (46,793,152 / 26,870,080 = 1.7414593), the observed maximum gives 209.09 × 1.7414593 = 364.12 s; rounded up conservatively to the observed-max ceiling: **365 s per eval** for D448. Number of evals: 49152/2048 = 24 for the full schedule, 40960/2048 = 20 for the fallback. Pinned eval overhead totals: **8760 s** (49152) and **7300 s** (40960).
 
 1. **Full 49152** is allowed only if ALL of:
    - measured probe `step_seconds` <= 0.46 s
-   - projected full schedule: `step_seconds * 49152 + 8640` <= 30000 s
+   - projected full schedule: `step_seconds * 49152 + 8760` <= 30000 s
    - measured probe `peak_vram_mib` <= 14000 MiB
 2. If 49152 does not fit, **full 40960** (the pre-pinned fallback) is allowed only if:
-   - projected fallback schedule: `step_seconds * 40960 + 7200` <= 30000 s
+   - projected fallback schedule: `step_seconds * 40960 + 7300` <= 30000 s
    - measured probe `peak_vram_mib` <= 14000 MiB
 3. If neither fits: **NO full submit**; return ISSUES for lead ruling.
 
