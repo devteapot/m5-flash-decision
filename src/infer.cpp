@@ -5,6 +5,16 @@
 // distributions plus aggregate soft-target NLL and argmax accuracy. Explicit
 // --eval-only mode emits predictions only when target/outcome files are absent.
 //
+// --temperature T (pod-calib-ts wave v1): opt-in global inference temperature,
+// finite and > 0, applied to the readout softmax inside inference before any
+// metric or probability emission (src/temperature.h). Default T=1 skips the
+// transform entirely and stays bit-identical. --probs-full (non-OD fit arms
+// only) emits option-indexed probabilities at full float32 round-trip
+// precision instead of the official sorted-descending %.4f format; the default
+// official output format is unchanged when the flag is absent. OD predictions
+// are never rewritten after inference: the temperature is applied inside this
+// program before emission, never as a post-hoc edit of emitted rows.
+//
 // Interface contract: docs/implementation-spec.md (section 7) and src/model.h
 // (MODEL_INTERFACE_JEV_V2). Architecture defaults are the canonical
 // d_model=128 / n_heads=4 / n_layers=4 / d_ff=512; vocab_size, max_seq_len,
@@ -15,6 +25,7 @@
 
 #include "common.h"
 #include "model.h"
+#include "temperature.h"
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -55,6 +66,14 @@ struct InferArgs {
     // O-arm (od-readout): opt-in A1 post-SEP option-line pooling readout mode.
     // Runtime flag only (not checkpoint-bound); must match the training run.
     bool a1_pool = false;
+    // Global inference temperature (pod-calib-ts wave v1): finite and > 0.
+    // Applied inside inference before probabilities are emitted; the default
+    // 1.0 skips the transform entirely (bit-identical output).
+    double temperature = 1.0;
+    // Non-OD fit arms only: emit option-indexed probabilities at full
+    // float32 round-trip precision instead of the official sorted/%.4f
+    // format. Never combined with --eval-only at the runner layer.
+    bool probs_full = false;
 };
 
 void parse_args(int argc, char** argv, InferArgs& args) {
@@ -63,6 +82,46 @@ void parse_args(int argc, char** argv, InferArgs& args) {
         auto next = [&]() -> std::string {
             if (i + 1 >= argc) throw std::runtime_error("missing value for " + a);
             return argv[++i];
+        };
+        auto next_double_exact = [&]() -> double {
+            const std::string value = next();
+            // Plain decimal token only: optional sign, digits with at most
+            // one '.', optional exponent. Rejects hex floats, leading
+            // whitespace, inf/nan spellings, and trailing junk that
+            // std::stod would otherwise silently accept.
+            size_t i = 0;
+            if (i < value.size() && (value[i] == '+' || value[i] == '-')) i++;
+            bool digits_before = false, digits_after = false;
+            while (i < value.size() &&
+                   std::isdigit((unsigned char)value[i])) { i++; digits_before = true; }
+            if (i < value.size() && value[i] == '.') {
+                i++;
+                while (i < value.size() &&
+                       std::isdigit((unsigned char)value[i])) { i++; digits_after = true; }
+            }
+            if (!digits_before && !digits_after)
+                throw std::runtime_error("invalid number for " + a + ": " + value);
+            if (i < value.size() && (value[i] == 'e' || value[i] == 'E')) {
+                i++;
+                if (i < value.size() && (value[i] == '+' || value[i] == '-')) i++;
+                bool exp_digits = false;
+                while (i < value.size() &&
+                       std::isdigit((unsigned char)value[i])) { i++; exp_digits = true; }
+                if (!exp_digits)
+                    throw std::runtime_error("invalid number for " + a + ": " + value);
+            }
+            if (i != value.size())
+                throw std::runtime_error("invalid number for " + a + ": " + value);
+            size_t pos = 0;
+            double parsed = 0.0;
+            try {
+                parsed = std::stod(value, &pos);
+            } catch (const std::out_of_range&) {
+                throw std::runtime_error("number out of range for " + a + ": " + value);
+            }
+            if (pos != value.size())
+                throw std::runtime_error("invalid number for " + a + ": " + value);
+            return parsed;
         };
         if (a == "--data") args.data_dir = next();
         else if (a == "--checkpoint") args.checkpoint = next();
@@ -79,6 +138,8 @@ void parse_args(int argc, char** argv, InferArgs& args) {
         else if (a == "--compute-dtype") args.compute_dtype = parse_compute_dtype(next());
         else if (a == "--seed") args.seed = std::stoull(next());
         else if (a == "--a1-pool") args.a1_pool = true;
+        else if (a == "--temperature") args.temperature = next_double_exact();
+        else if (a == "--probs-full") args.probs_full = true;
         else if (a == "--help" || a == "-h") {
             std::printf(
                 "usage: infer [--data DIR] [--checkpoint PATH] [--split NAME]\n"
@@ -86,6 +147,7 @@ void parse_args(int argc, char** argv, InferArgs& args) {
                 "             [--role-row-fallback] [--a1-pool]\n"
                 "             [--d-model D] [--n-heads H] [--n-layers L] [--d-ff F]\n"
                 "             [--compute-dtype fp32|bf16]\n"
+                "             [--temperature T] [--probs-full]\n"
                 "defaults: --data data --checkpoint checkpoint.bin --split val\n"
                 "          --num-examples 16 (0 = whole split) --seq-len 0 (meta)\n"
                 "          --strict-seq-len rejects T above meta, row truncation,\n"
@@ -99,13 +161,20 @@ void parse_args(int argc, char** argv, InferArgs& args) {
                 "          with an unambiguous final [DECIDE] at valid_len-1 (early or\n"
                 "          missing [DECIDE] exits 1); any other split or a multi-row\n"
                 "          split exits 1\n"
-                "          canonical arch --d-model 128 --n-heads 4 --n-layers 4 --d-ff 512\n");
+                "          canonical arch --d-model 128 --n-heads 4 --n-layers 4 --d-ff 512\n"
+                "          --temperature T global inference temperature, finite and > 0,\n"
+                "          applied inside inference before probabilities are emitted;\n"
+                "          default 1 is bit-identical (transform skipped entirely)\n"
+                "          --probs-full non-OD fit arms only: option-indexed full-precision\n"
+                "          probability emission; official sorted/%%.4f format unchanged\n");
             std::exit(0);
         }
         else throw std::runtime_error("unknown arg: " + a);
     }
     if (args.num_examples < 0) throw std::runtime_error("--num-examples must be >= 0");
     if (args.seq_len < 0) throw std::runtime_error("--seq-len must be >= 0");
+    if (!std::isfinite(args.temperature) || args.temperature <= 0.0)
+        throw std::runtime_error("--temperature must be finite and > 0");
     if (args.d_model < 1 || args.n_heads < 1 || args.n_layers < 1 || args.d_ff < 1)
         throw std::runtime_error("architecture dims must be >= 1");
 }
@@ -269,6 +338,13 @@ int main(int argc, char** argv) {
 
     std::printf("running eval_probs on %d examples (batch-1, fixed order)...\n",
                 n_run);
+    // Non-default-mode markers only: the default (T=1, no --probs-full) stdout
+    // stays byte-identical to the pre-temperature binary.
+    if (args.temperature != 1.0)
+        std::printf("temperature: %.17g (applied inside inference before emission)\n",
+                    args.temperature);
+    if (args.probs_full)
+        std::printf("probs_format: option-indexed full-precision (non-OD fit arm only)\n");
     if (data.eval_only)
         std::printf("per-example: K / len / predicted argmax / "
                     "option probabilities (sorted desc; predictions only)\n");
@@ -285,6 +361,10 @@ int main(int argc, char** argv) {
                           probs.data());
 
         int K = data.seq_k(i);
+        // Global inference temperature (opt-in): scale the readout softmax
+        // inside inference, before any metric or probability emission.
+        // T=1 (default) returns without touching the buffer: bit-identical.
+        apply_temperature(probs.data(), K, args.temperature);
         const float* p = probs.data();
         const float* t = data.eval_only ? nullptr : data.seq_target(i);
 
@@ -305,11 +385,9 @@ int main(int argc, char** argv) {
             correct += (argmax_p == argmax_t) ? 1 : 0;
         }
 
-        // Option probabilities sorted by model probability, descending.
-        std::vector<int> order((size_t)K);
-        for (int k = 0; k < K; k++) order[(size_t)k] = k;
-        std::stable_sort(order.begin(), order.end(),
-                         [&](int a, int b) { return p[a] > p[b]; });
+        // Option probabilities sorted by model probability, descending
+        // (option-index order in --probs-full fit mode).
+        std::vector<int> order = prob_emission_order(p, K, args.probs_full);
 
         if (data.eval_only)
             std::printf("example %d: K=%d len=%d pred=%d probs=",
@@ -317,9 +395,17 @@ int main(int argc, char** argv) {
         else
             std::printf("example %d: K=%d len=%d pred=%d target=%d outcome=%d probs=",
                         i, K, len, argmax_p, argmax_t, data.seq_outcome(i));
-        for (int k = 0; k < K; k++)
-            std::printf("%s%d:%.4f", k == 0 ? "" : " ", order[(size_t)k],
-                        p[order[(size_t)k]]);
+        if (args.probs_full) {
+            // Non-OD fit arms only: option-indexed, full float32 round-trip
+            // precision. The official sorted/%.4f emission is untouched when
+            // the flag is absent.
+            for (int k = 0; k < K; k++)
+                std::printf("%s%d:%.9g", k == 0 ? "" : " ", k, (double)p[k]);
+        } else {
+            for (int k = 0; k < K; k++)
+                std::printf("%s%d:%.4f", k == 0 ? "" : " ", order[(size_t)k],
+                            p[order[(size_t)k]]);
+        }
         std::printf("\n");
     }
 
