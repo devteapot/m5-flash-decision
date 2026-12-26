@@ -404,7 +404,7 @@ class RawLMColabD448F1792Test(unittest.TestCase):
         self.assertIn("args.d_model == 448 && args.n_heads == 14 && args.n_layers == 10 &&",
                       source)
         self.assertIn("args.d_ff == 1792", source)
-        self.assertIn("return legacy || f1280 || l13f886 || d448f1792;", source)
+        self.assertIn("return legacy || f1280 || l13f886 || d448f1792 || d512f2048 || d576f2304 || d640f2560;", source)
         # Mutant check: if we remove the d448f1792 term, the return changes.
         mutated = source.replace(" || d448f1792", "")
         self.assertNotEqual(mutated, source)

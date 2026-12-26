@@ -306,6 +306,43 @@ void test_shape_probe_shape_guard() {
     auto d448_wrong_seq = d448f1792;
     d448_wrong_seq.seq_len = 512;
     check(!shape_probe_supported(d448_wrong_seq), "D448 wrong sequence length rejected");
+
+    // Stage-1 XL ladder (lead GO private/lead-stage1-xl-go-v1): d_head=32 arms.
+    const Args d512f2048 = parse({"--shape-probe-only", "--batch-size", "1",
+        "--seq-len", "1024", "--d-model", "512", "--n-heads", "16",
+        "--n-layers", "10", "--d-ff", "2048"});
+    check(shape_probe_supported(d512f2048), "authorized D512/H16/L10/F2048 shape probe allowed");
+    auto d512_wrong_ff = d512f2048;
+    d512_wrong_ff.d_ff = 1792;
+    check(!shape_probe_supported(d512_wrong_ff), "D512 with F1792 rejected");
+    auto d512_wrong_heads = d512f2048;
+    d512_wrong_heads.n_heads = 14;
+    check(!shape_probe_supported(d512_wrong_heads), "D512 wrong head count rejected");
+
+    const Args d576f2304 = parse({"--shape-probe-only", "--batch-size", "1",
+        "--seq-len", "1024", "--d-model", "576", "--n-heads", "18",
+        "--n-layers", "10", "--d-ff", "2304"});
+    check(shape_probe_supported(d576f2304), "authorized D576/H18/L10/F2304 shape probe allowed");
+    auto d576_wrong_layers = d576f2304;
+    d576_wrong_layers.n_layers = 13;
+    check(!shape_probe_supported(d576_wrong_layers), "D576 with L13 rejected");
+    auto d576_wrong_model = d576f2304;
+    d576_wrong_model.d_model = 512;
+    check(!shape_probe_supported(d576_wrong_model), "D576 wrong d-model rejected");
+
+    const Args d640f2560 = parse({"--shape-probe-only", "--batch-size", "1",
+        "--seq-len", "1024", "--d-model", "640", "--n-heads", "20",
+        "--n-layers", "10", "--d-ff", "2560"});
+    check(shape_probe_supported(d640f2560), "authorized D640/H20/L10/F2560 shape probe allowed");
+    auto d640_wrong_ff = d640f2560;
+    d640_wrong_ff.d_ff = 2304;
+    check(!shape_probe_supported(d640_wrong_ff), "D640 with F2304 rejected");
+    auto d640_wrong_batch = d640f2560;
+    d640_wrong_batch.batch_size = 2;
+    check(!shape_probe_supported(d640_wrong_batch), "D640 wrong batch rejected");
+    auto d640_wrong_seq = d640f2560;
+    d640_wrong_seq.seq_len = 512;
+    check(!shape_probe_supported(d640_wrong_seq), "D640 wrong sequence length rejected");
 }
 
 void test_zero_warmup_cosine_values() {

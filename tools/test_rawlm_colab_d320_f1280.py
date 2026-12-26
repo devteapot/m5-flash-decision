@@ -227,7 +227,7 @@ class RawLMColabD320F1280Test(unittest.TestCase):
         source = (Path(real.__file__).parent / "rawlm" / "rawlm_train.cpp").read_text()
         self.assertIn("bool shape_probe_supported(const Args& args)", source)
         self.assertIn("args.d_ff == 1280", source)
-        self.assertIn("return legacy || f1280;", source)
+        self.assertIn("return legacy || f1280 || l13f886 || d448f1792 || d512f2048 || d576f2304 || d640f2560;", source)
         for name, value in (
             ("rawlm_pack", PACK), ("rawlm_vocab", VOCAB),
             ("init_from", "/tmp/init.bin"), ("checkpoint_out", "/tmp/checkpoint.bin"),

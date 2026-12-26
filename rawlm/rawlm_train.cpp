@@ -489,12 +489,22 @@ bool shape_probe_supported(const Args& args) {
     const bool d448f1792 = args.batch_size == 1 && args.seq_len == 1024 &&
         args.d_model == 448 && args.n_heads == 14 && args.n_layers == 10 &&
         args.d_ff == 1792;
-    return legacy || f1280 || l13f886 || d448f1792;
+    // Stage-1 XL ladder (lead GO private/lead-stage1-xl-go-v1): d_head=32 arms.
+    const bool d512f2048 = args.batch_size == 1 && args.seq_len == 1024 &&
+        args.d_model == 512 && args.n_heads == 16 && args.n_layers == 10 &&
+        args.d_ff == 2048;
+    const bool d576f2304 = args.batch_size == 1 && args.seq_len == 1024 &&
+        args.d_model == 576 && args.n_heads == 18 && args.n_layers == 10 &&
+        args.d_ff == 2304;
+    const bool d640f2560 = args.batch_size == 1 && args.seq_len == 1024 &&
+        args.d_model == 640 && args.n_heads == 20 && args.n_layers == 10 &&
+        args.d_ff == 2560;
+    return legacy || f1280 || l13f886 || d448f1792 || d512f2048 || d576f2304 || d640f2560;
 }
 
 int run_shape_probe(const Args& args) {
     if (!shape_probe_supported(args))
-        fail("shape probe requires B1 T1024 D128 H4 L4 F512, D320 H10 L10 F1280, D320 H10 L13 F886, or D448 H14 L10 F1792");
+        fail("shape probe requires B1 T1024 D128 H4 L4 F512, D320 H10 L10 F1280, D320 H10 L13 F886, D448 H14 L10 F1792, D512 H16 L10 F2048, D576 H18 L10 F2304, or D640 H20 L10 F2560");
     Config cfg = config_from_args(args);
     if (cfg.vocab_size != 16374) fail("shape probe requires V16374");
     const Layout layout = rawlm::compute_layout(cfg);
