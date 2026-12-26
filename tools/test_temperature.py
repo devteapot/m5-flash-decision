@@ -640,6 +640,44 @@ class EndToEndMockTest(unittest.TestCase):
         self.assertEqual(r.returncode, 2, r.stdout + r.stderr)
 
 
+class RunnerShipListTest(unittest.TestCase):
+    """Every quoted include of a shipped source must itself be shipped.
+
+    Regression gate for the 89e3f62b failure: src/temperature.h was added to
+    infer.cpp but omitted from the runners' ship lists, so the remote build
+    failed with 'temperature.h: No such file or directory' while all local
+    CPU builds (which compile from the repo root) passed.
+    """
+
+    def _check(self, shipped, label):
+        shipped_set = set(shipped)
+        missing = []
+        for rel in shipped:
+            path = REPO / rel
+            if not path.exists() or path.suffix not in ('.cpp', '.cu', '.h'):
+                continue
+            for m in re.finditer(r'#include\s+"([^"]+)"', path.read_text()):
+                inc = m.group(1)
+                candidates = [path.parent / inc, REPO / inc, REPO / 'src' / inc]
+                resolved = next((c for c in candidates if c.exists()), None)
+                if resolved is None:
+                    continue  # system or generated header
+                rel_resolved = resolved.relative_to(REPO).as_posix()
+                if rel_resolved not in shipped_set:
+                    missing.append(f'{rel} includes {inc} -> {rel_resolved} '
+                                   f'not in ship list')
+        self.assertEqual(missing, [], f'{label} ship-list gaps: {missing}')
+
+    def test_modal_send_files_cover_quoted_includes(self):
+        self.assertIn('src/temperature.h', modal_run.SEND_FILES)
+        self._check(modal_run.SEND_FILES, 'modal_run.SEND_FILES')
+
+    def test_colab_file_paths_cover_quoted_includes(self):
+        colab_run = load_module('temp_colab', REPO / 'colab_run.py')
+        self.assertIn('src/temperature.h', colab_run.FILE_PATHS)
+        self._check(colab_run.FILE_PATHS, 'colab_run.FILE_PATHS')
+
+
 class ModalRunnerForwardingTest(unittest.TestCase):
     """modal_run.py: forwarding, defaults, and fail-closed validation."""
 
