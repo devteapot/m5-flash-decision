@@ -357,6 +357,34 @@ class TestHostTrainDriver(FixtureMixin, unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(r.stdout.count("FAKE_TRAIN_BATCH batch=2 seq_len=1024"), 2)
 
+    def test_vram_sample_steps_flag_reports_max_over_time(self):
+        """pod-d448-l4 v2 GO: opt-in per-step VRAM sampling + finiteness gate."""
+        r = self.run_driver("--time-budget", 60, "--max-steps", 4,
+                            "--batch-size", 1, "--seq-len", MAX_SEQ_LEN,
+                            "--strict-seq-len", "--seed", 42,
+                            "--vram-sample-steps",
+                            "--output", self.root / "ckpt-vram.bin")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        out = r.stdout
+        # One cudaMemGetInfo sample per optimizer step (FakeModel reports 0.0).
+        self.assertRegex(out, r"step_vram_samples:\s+4\b")
+        self.assertRegex(out, r"step_sampled_max_vram_mb:\s+0\.0\b")
+        self.assertIn("finite_metrics_check: PASS", out)
+        # Legacy end-of-run snapshot line is preserved unchanged.
+        self.assertRegex(out, r"peak_vram_mb:\s+0\.0\b")
+        self.assertRegex(out, r"num_steps:\s+4\b")
+
+    def test_vram_sample_steps_default_off_preserves_output(self):
+        """Default-off preservation: no new lines and no behavior change."""
+        r = self.run_driver("--time-budget", 60, "--max-steps", 4,
+                            "--batch-size", 1, "--seq-len", MAX_SEQ_LEN,
+                            "--strict-seq-len", "--seed", 42,
+                            "--output", self.root / "ckpt-vram-default.bin")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertNotIn("step_vram_samples", r.stdout)
+        self.assertNotIn("step_sampled_max_vram_mb", r.stdout)
+        self.assertNotIn("finite_metrics_check", r.stdout)
+
     def test_nonstrict_default_path_unchanged(self):
         r = self.run_driver("--time-budget", 60, "--max-steps", 2,
                             "--batch-size", 1, "--seq-len", MAX_SEQ_LEN,
@@ -750,6 +778,34 @@ class TestModalLaunchPath(RunnerCopyMixin, unittest.TestCase):
                               "--seed", "42"])
         self.mod.validate_args(p, args2)
         self.assertNotIn("--strict-seq-len", self.mod.build_command(args2))
+
+    def test_vram_sampler_flag_renders_and_defaults_off(self):
+        """pod-d448-l4 v2 GO: external nvidia-smi sampler opt-in plumbing."""
+        p = self.mod.build_parser()
+        args = p.parse_args(["--time-budget", "240", "--max-steps", "128",
+                             "--batch-size", "1", "--seq-len", "1024",
+                             "--strict-seq-len", "--seed", "42",
+                             "--vram-sampler",
+                             "--train-args", "--vram-sample-steps"])
+        self.mod.validate_args(p, args)
+        self.assertTrue(args.vram_sampler)
+        cmd = self.mod.build_command(args)
+        # train-args passthrough reaches the train binary verbatim.
+        self.assertIn("--vram-sample-steps", cmd)
+        src = self.mod.render_app_source(args, cmd, "testtag", False)
+        self.assertIn("VRAM_SAMPLER = True", src)
+        compile(src, "generated_modal_app.py", "exec")
+        # Default off: sampler disabled in the rendered app, command unchanged.
+        args2 = p.parse_args(["--time-budget", "240", "--max-steps", "128",
+                              "--batch-size", "1", "--seq-len", "1024",
+                              "--strict-seq-len", "--seed", "42"])
+        self.mod.validate_args(p, args2)
+        self.assertFalse(args2.vram_sampler)
+        cmd2 = self.mod.build_command(args2)
+        self.assertNotIn("--vram-sample-steps", cmd2)
+        src2 = self.mod.render_app_source(args2, cmd2, "testtag", False)
+        self.assertIn("VRAM_SAMPLER = False", src2)
+        compile(src2, "generated_modal_app.py", "exec")
 
 
 class TestPoolForwarding(unittest.TestCase):

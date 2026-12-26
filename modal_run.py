@@ -217,6 +217,7 @@ MAX_STEPS = __MAX_STEPS__
 BUDGET = __BUDGET__
 DEADLINE = __DEADLINE__
 EXPECT_CHECKPOINT_SHA256 = __EXPECT_CHECKPOINT_SHA256__
+VRAM_SAMPLER = __VRAM_SAMPLER__
 
 
 def _run_experiment_impl(command: str, files_blob: bytes, want_checkpoint: bool,
@@ -276,6 +277,40 @@ def _run_experiment_impl(command: str, files_blob: bytes, want_checkpoint: bool,
     if command_argv is None:
         print("[modal] remote exit code: 124", flush=True)
         return 124
+
+    # Opt-in external VRAM sampler (pod-d448-l4 v2 envelope GO): an independent
+    # nvidia-smi memory.used sampler at a target period below 1 s for the full
+    # build+train command window. Default off: zero behavior change. Coverage
+    # and limitations are printed honestly; zero samples fails the gate
+    # loudly instead of silently passing.
+    vram_samples = []
+    vram_stop = None
+    vram_thread = None
+    if VRAM_SAMPLER:
+        import threading
+
+        vram_stop = threading.Event()
+
+        def _vram_sampler():
+            while not vram_stop.is_set():
+                started = time.time()
+                try:
+                    out = subprocess.run(
+                        ["nvidia-smi", "--query-gpu=memory.used",
+                         "--format=csv,noheader,nounits"],
+                        capture_output=True, text=True, timeout=5)
+                    mib = float(out.stdout.strip().splitlines()[0].strip())
+                    vram_samples.append((started, mib))
+                    print(f"[vram-sample] t={started:.3f} mib={mib:.0f}", flush=True)
+                except Exception as exc:
+                    print(f"[vram-sample] sampler-error: {exc!r}", flush=True)
+                # Target period 0.9 s so the actual interval stays under 1 s
+                # even with query overhead.
+                vram_stop.wait(max(0.0, 0.9 - (time.time() - started)))
+
+        vram_thread = threading.Thread(target=_vram_sampler, daemon=True)
+        vram_thread.start()
+
     if PERIODIC_FILES:
         process = subprocess.Popen(
             command_argv, cwd=workdir,
@@ -295,6 +330,22 @@ def _run_experiment_impl(command: str, files_blob: bytes, want_checkpoint: bool,
         training_returncode = result.returncode
     if remaining_seconds() <= 0:
         training_returncode = 124
+    if vram_thread is not None:
+        vram_stop.set()
+        vram_thread.join(timeout=10)
+        if vram_samples:
+            mibs = [m for _, m in vram_samples]
+            intervals = [vram_samples[i + 1][0] - vram_samples[i][0]
+                         for i in range(len(vram_samples) - 1)]
+            print(f"[modal] vram_sampler_samples: {len(vram_samples)}", flush=True)
+            print(f"[modal] vram_sampler_max_mib: {max(mibs):.0f}", flush=True)
+            print(f"[modal] vram_sampler_coverage_sec: "
+                  f"{vram_samples[-1][0] - vram_samples[0][0]:.1f}", flush=True)
+            print(f"[modal] vram_sampler_max_interval_sec: "
+                  f"{(max(intervals) if intervals else 0.0):.3f}", flush=True)
+        else:
+            print("[modal] vram_sampler_samples: 0 "
+                  "(NO SAMPLES - sampled-VRAM gate cannot be evaluated)", flush=True)
     print(f"[modal] remote exit code: {training_returncode}", flush=True)
     if remaining_seconds() <= 0:
         return 124
@@ -1287,6 +1338,8 @@ def render_app_source(args, command, run_tag, save_to_volume,
             .replace("__DEADLINE__", repr(float(deadline_wall)))
             .replace("__EXPECT_CHECKPOINT_SHA256__",
                      repr(getattr(args, "expect_checkpoint_sha256", None)))
+            .replace("__VRAM_SAMPLER__",
+                     repr(bool(getattr(args, "vram_sampler", False))))
             .replace("__SEND_FILES__", repr(SEND_FILES))
             .replace("__CHECKPOINT_FILE__", repr(ship)))
 
@@ -1334,6 +1387,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--train-args", default="")
     parser.add_argument("--compute-dtype", choices=("fp32", "bf16"), default=None,
                         help="Compute dtype for train or infer; default preserves the FP32 path")
+    parser.add_argument("--vram-sampler", action="store_true",
+                        help="Opt-in external nvidia-smi memory.used sampler (target period "
+                             "0.9 s) across the full remote build+train command window, with "
+                             "honest coverage/max-interval summary lines; default off "
+                             "(pod-d448-l4 v2 envelope GO)")
     parser.add_argument("--eval-every", type=int, default=50, help="Print train metrics every N steps")
     parser.add_argument("--keep", action="store_true",
                         help="Download checkpoint.bin locally after the run (via Modal Volume)")

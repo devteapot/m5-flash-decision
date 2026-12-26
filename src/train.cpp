@@ -103,6 +103,13 @@ struct TrainArgs {
     // arm1_warmstart (src/warm_start.h). Optimizer state (AdamW m/v) stays
     // zeroed from init: a fresh optimizer over warm-started parameters.
     std::string init_from;
+    // pod-d448-l4 v2 envelope (lead GO v2): opt-in per-step VRAM sampling.
+    // When enabled, cudaMemGetInfo (total-free) is sampled after every
+    // optimizer step and the max-over-time is reported in the summary, plus
+    // an explicit final-metric finiteness check that forces a non-zero exit
+    // on NaN/Inf. Runtime flag only; default false is bit-identical: no extra
+    // device calls, no extra output, no exit-code change for existing runs.
+    bool vram_sample_steps = false;
 };
 
 std::vector<int> parse_periodic_save_steps(const std::string& text) {
@@ -427,6 +434,7 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
                 "--role-row-fallback is infer-only; train hard-rejects this flag");
         }
         else if (a == "--a1-pool") args.a1_pool = true;
+        else if (a == "--vram-sample-steps") args.vram_sample_steps = true;
         else if (a == "--init-from") args.init_from = next();
         else throw std::runtime_error("unknown arg: " + a);
     }
@@ -918,6 +926,9 @@ int main(int argc, char** argv) {
     bool have_best_checkpoint = false;
     int nonimprove_streak = 0;
     std::string stop_reason;
+    // Opt-in per-step VRAM sampling state (default-off flag; see TrainArgs).
+    float step_sampled_max_vram_mb = 0.0f;
+    long step_vram_samples = 0;
     const bool lr_schedule = args.lr_warmup > 0 || args.lr_final >= 0.0f ||
                              args.muon_lr_final >= 0.0f;
 
@@ -1005,6 +1016,15 @@ int main(int argc, char** argv) {
 
         total_examples += r.num_examples > 0 ? r.num_examples : B;
         step_idx++;
+
+        if (args.vram_sample_steps) {
+            // Read-only driver query; touches no RNG or model state, so
+            // same-seed runs stay bit-reproducible. Max-over-time across
+            // every step, not an end-of-run snapshot.
+            const float used_mb = model->peak_memory_mb();
+            if (used_mb > step_sampled_max_vram_mb) step_sampled_max_vram_mb = used_mb;
+            step_vram_samples++;
+        }
 
         if (!args.periodic_save_steps.empty() && should_periodic_save(args, step_idx)) {
             try {
@@ -1224,6 +1244,22 @@ int main(int argc, char** argv) {
     std::printf("d_model:          %d\n", cfg.d_model);
     std::printf("n_layers:         %d\n", cfg.n_layers);
     std::printf("brier_aux:        %.4f\n", args.brier_aux);
+
+    if (args.vram_sample_steps) {
+        std::printf("step_vram_samples: %ld\n", step_vram_samples);
+        std::printf("step_sampled_max_vram_mb: %.1f\n", step_sampled_max_vram_mb);
+        const bool finite_metrics =
+            std::isfinite(val_nll) && std::isfinite(val_brier) &&
+            std::isfinite(val_kl) && std::isfinite(val_acc) &&
+            std::isfinite(val_ece) && std::isfinite(latency_ms) &&
+            std::isfinite(training_seconds) && std::isfinite(total_seconds) &&
+            std::isfinite(peak_mb) && std::isfinite(step_sampled_max_vram_mb);
+        std::printf("finite_metrics_check: %s\n", finite_metrics ? "PASS" : "FAIL");
+        if (!finite_metrics) {
+            std::fprintf(stderr, "vram-sample mode: non-finite final metrics; failing closed\n");
+            final_exit_code = 1;
+        }
+    }
 
     delete model;
     return final_exit_code;
