@@ -72,6 +72,13 @@ struct TrainArgs {
     int d_ff = 512;
     float brier_aux = 0.0f;  // auxiliary Brier loss weight; 0 = off (spec default)
     ComputeDtype compute_dtype = ComputeDtype::FP32;  // runtime only; not checkpoint-bound
+    // Opt-in initial device capacity (lead-capacity-go-v1): --init-batch N sets
+    // ModelConfig::init_batch so a B=1 run reserves at B=1 while ensure_capacity
+    // still grows safely if a larger actual batch arrives. Default 32 preserves
+    // the incumbent reservation exactly (bit-identical default-off). Runtime-only:
+    // deliberately absent from checkpoint identity and layout (same pattern as
+    // the infer-side init_batch=1 opt-in).
+    int init_batch = 32;
     int max_steps = 0;  // 0 = no cap (time budget only); >0 enables bit-reproducible runs
     uint64_t seed = 42;
     // loop2/E4 (idea queue, calibration methods): post-hoc temperature scaling.
@@ -125,6 +132,7 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         else if (a == "--d-ff") args.d_ff = std::stoi(next());
         else if (a == "--brier-aux") args.brier_aux = std::stof(next());
         else if (a == "--compute-dtype") args.compute_dtype = parse_compute_dtype(next());
+        else if (a == "--init-batch") args.init_batch = std::stoi(next());
         else if (a == "--max-steps") args.max_steps = std::stoi(next());
         else if (a == "--seed") args.seed = std::stoull(next());
         else if (a == "--fit-temperature") args.fit_temperature = true;
@@ -148,6 +156,7 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
     if (args.seq_len < 0) throw std::runtime_error("--seq-len must be >= 0");
     if (args.brier_aux < 0.0f) throw std::runtime_error("--brier-aux must be >= 0");
     if (args.max_steps < 0) throw std::runtime_error("--max-steps must be >= 0");
+    if (args.init_batch < 1) throw std::runtime_error("--init-batch must be >= 1");
     if (!std::isfinite(args.lr) || args.lr <= 0.0f)
         throw std::runtime_error("--lr must be finite and > 0");
     if (!std::isfinite(args.muon_lr) || args.muon_lr <= 0.0f)
@@ -561,9 +570,15 @@ int main(int argc, char** argv) {
     cfg.muon_lr = args.muon_lr;
     cfg.compute_dtype = args.compute_dtype;
     cfg.a1_pool = args.a1_pool ? 1 : 0;
+    cfg.init_batch = args.init_batch;
 
     Model* model = create_model();
     model->init(cfg, args.seed);
+    if (args.init_batch != 32) {
+        // Opt-in path only: default-off output stays byte-identical.
+        std::printf("init_batch: %d (opt-in; ensure_capacity grows on demand)\n",
+                    args.init_batch);
+    }
     std::printf("role_image_sha256: %s\n", cfg.option_roles.role_image_sha256.c_str());
     std::printf("vocab_sha256: %s\n", cfg.vocab_sha256.c_str());
     std::printf("compute_dtype: %s\n", compute_dtype_name(cfg.compute_dtype));
