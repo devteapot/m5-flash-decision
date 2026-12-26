@@ -225,10 +225,19 @@ std::string raw_config_json(const RawConfig& c) {
 
 const char kSourceMetaSha[] = "e4ec9733b42d7fbdd6da86db1db48374e3d1bf904bc3e027766083ae92014cd5";
 const char kSourceVocabSha[] = "fb4e0399e85d833d01b53d5d59fb107fedb8e49a6b1b33704929082e6557c565";
-const char kTargetMetaSha[] = "452c5878bc322525c8b2f5a3067af5fa0ea6336f9178a900317447459a1dced1";
+// Target vocab/role/V1-identity are shared byte-identical constants across the
+// pinned Stage-2 target packs (synthetic2357 and ORDER_R1 v14-calls1-24); the
+// target META identity is per-source-pin below because each preserved
+// materialization was produced against its own pack meta.
 const char kTargetVocabSha[] = "7622e1e37e30d1866d3b4536a9e6c6d796791856522789dac5a9407e5799bdac";
 const char kTargetRoleSha[] = "05480afe1612f4204386d5dae0e01135c4e5668c51a2c078413bc782725ec10a";
 const char kTargetV1Identity[] = "50008313ed6640bd7ccd3d195cd81014d2a9f38b24856f2071bb16100303f874";
+// Byte cap for checkpoint reads (source input and output readback). Raised from
+// 64 MiB for the F1280 -> D320 bridge geometry: the pinned source is 107,480,400
+// bytes (80 + 26,870,080 * 4) and the pinned target output is 78,127,452 bytes
+// (92 + 19,531,840 * 4). Both stay far below this cap and are additionally bound
+// by exact SHA-256 pins, so the cap remains defense-in-depth only.
+const size_t kMaxCheckpointBytes = 128 * 1024 * 1024;
 
 struct SourcePin {
     const char* name;
@@ -240,6 +249,7 @@ struct SourcePin {
     int n_heads;
     int n_layers;
     int d_ff;
+    const char* target_meta_sha256;
     const char* target_layout_sha256;
     const char* target_identity_sha256;
 };
@@ -247,32 +257,57 @@ struct SourcePin {
 // Local header step and external global step are separate identities. Parameter
 // counts and all mapping totals are derived from the actual payloads below;
 // these pins bind only the reviewed source and target identities. The L8 entry
-// is a technical transfer unlock, not a matched efficacy control.
+// is a technical transfer unlock, not a matched efficacy control. Each pin also
+// binds the exact target pack meta it was materialized against: the D128/D256/L8
+// pins bind the synthetic2357 pack meta their preserved artifacts were produced
+// under, and the d320-f1280-best38912 pin binds the ORDER_R1 v14-calls1-24 pack
+// meta (1398c8c1...); the two packs share byte-identical vocab/role images, so
+// the vocab/role/V1-identity constants above are common to both.
 const SourcePin kSourcePins[] = {
     {"d256-best36864", 8192, 36864,
      "df6504dfd5fc78d8236d8c94a63b77b66e9e51fd82449ef9a96712d64d1cbce9",
      "06c8044fd57db633b7373aa4abde17100dba333b85220ca14e0ff954420938d5",
      256, 8, 4, 1024,
+     "452c5878bc322525c8b2f5a3067af5fa0ea6336f9178a900317447459a1dced1",
      "9bb4e46913aff7e09b95a1c8f01bf39765079812405ec0c69135876d251733fa",
      "45219d24ce885299a3b7081e2e441832880925c5b5b93726b3e1ca9105fa6cfa"},
     {"d256-l8-best32768", 4096, 36864,
      "196d795e36dc22e188a39d499d67c524fc537294f7ee76f85cd72daf4d6fc98b",
      "063e0f234ac74f241ad290faac01555e97ccae1502d35aa01ba560170ca14f86",
      256, 8, 8, 341,
+     "452c5878bc322525c8b2f5a3067af5fa0ea6336f9178a900317447459a1dced1",
      "9d4864bde686bfa73de2233aa6fc70aa95eea2a2937492300bc7f85f3342aa4c",
      "4880e9aa0969c3388cfd53890e21ef3775afb82c9f3f87829e99090a533c2546"},
     {"d128-best141312", 10240, 141312,
      "1a185d572cf33cad6713ff4a5a90887b2b91215f6fb4f797fbe2036d3b7fb47f",
      "fb6a196be0d2f762c67a4ba9634edb8715fbc95c5636d5acb994f738f15f0623",
      128, 4, 4, 512,
+     "452c5878bc322525c8b2f5a3067af5fa0ea6336f9178a900317447459a1dced1",
      "d1a7250e4fcae2913c24a2fd2e600509eaf882c80e10edf7f9b2d165ae82f504",
      "559c9c36ca1658a41cf16c27959a00c89f7188769844dbe62cb29ebf83d6c1d4"},
     {"d128-step36864", 36864, 36864,
      "3ad607cad9e25acc15c4c6aec1b4b9c13dca2486484b5abb18e46545c77b0a27",
      "6baec54bb7f68419a8e9baea70b42aa959004880f6eee82ef238650348816f2d",
      128, 4, 4, 512,
+     "452c5878bc322525c8b2f5a3067af5fa0ea6336f9178a900317447459a1dced1",
      "d1a7250e4fcae2913c24a2fd2e600509eaf882c80e10edf7f9b2d165ae82f504",
      "559c9c36ca1658a41cf16c27959a00c89f7188769844dbe62cb29ebf83d6c1d4"},
+    // F1280 -> D320 Stage-2 bridge init. Source is the job-1543163b best
+    // (header local step 2048, provenance global step 38912, val_lm_nll
+    // 4.339271455); the artifact directory name "best36864" reflects the run
+    // profile (continuation from global 36864), not the best step -- wire by
+    // SHA/provenance, never directory name. Target is the Stage-1 shape
+    // D320/H10/L10/F1280 on the ORDER_R1 v14-calls1-24 pack (V16384, k_max 8);
+    // layout/identity confirmed by CPU dump before pinning (19,531,840 target
+    // params). Technical transfer unlock only: transfer efficacy is UNPROVEN
+    // and no promotion claim is made.
+    {"d320-f1280-best38912", 2048, 38912,
+     "22c5d209cc74998ad547c3da328fdaa1666cf686fcb91931ad8db2523d5084d5",
+     "3d16f9f6ddb4f1b3b8a751158e312c9fa5c8004a2716dbb1329c50b3d9310f28",
+     320, 10, 10, 1280,
+     "1398c8c115c970778c89e90c5dbc81f9a5dd9b5155cd33c4f30690598a58a076",
+     "1c4fd456e959caebe34b7152cd554cec0d178692f9a62a81f9effeead711f043",
+     "18e48d4949653bebfce6c77cae7d7af219fa4295922231c6bfe3087da4a8fee0"},
 };
 
 uint64_t parse_source_step(const std::string& text) {
@@ -413,7 +448,8 @@ int main(int argc, char** argv) {
                           "source evidence");
         require_exact_pin(args.at("--expected-source-meta-sha256"), kSourceMetaSha, "source meta");
         require_exact_pin(args.at("--expected-source-vocab-sha256"), kSourceVocabSha, "source vocab");
-        require_exact_pin(args.at("--expected-target-meta-sha256"), kTargetMetaSha, "target meta");
+        require_exact_pin(args.at("--expected-target-meta-sha256"), source_pin.target_meta_sha256,
+                          "target meta");
         require_exact_pin(args.at("--expected-target-vocab-sha256"), kTargetVocabSha, "target vocab");
         require_exact_pin(args.at("--expected-target-role-image-sha256"), kTargetRoleSha, "target role");
         require_exact_pin(args.at("--expected-target-layout-sha256"), source_pin.target_layout_sha256,
@@ -424,7 +460,7 @@ int main(int argc, char** argv) {
         require_absent_output(args.at("--output"));
         require_absent_output(args.at("--report"));
 
-        const auto source_bytes = read_secure(args.at("--source-checkpoint"), 64 * 1024 * 1024).bytes;
+        const auto source_bytes = read_secure(args.at("--source-checkpoint"), kMaxCheckpointBytes).bytes;
         const auto source_evidence_bytes = read_secure(args.at("--source-evidence"), 4 * 1024 * 1024, true).bytes;
         const auto source_meta_bytes = read_secure(args.at("--source-meta"), 4 * 1024 * 1024).bytes;
         const auto source_vocab_bytes = read_secure(args.at("--source-vocab"), 16 * 1024 * 1024).bytes;
@@ -438,7 +474,7 @@ int main(int argc, char** argv) {
         const std::string target_meta_sha = option_roles_detail::sha256_hex(target_meta_bytes);
         require_exact_pin(source_sha, source_pin.sha256, "actual source checkpoint");
         require_exact_pin(source_meta_sha, kSourceMetaSha, "actual source meta");
-        require_exact_pin(target_meta_sha, kTargetMetaSha, "actual target meta");
+        require_exact_pin(target_meta_sha, source_pin.target_meta_sha256, "actual target meta");
 
         const auto source_vocab = rawlm_decision_adapter::parse_vocab_bytes(source_vocab_bytes);
         const auto target_vocab = rawlm_decision_adapter::parse_vocab_bytes(target_vocab_bytes);
@@ -598,14 +634,14 @@ int main(int argc, char** argv) {
         created.push_back(write_secure(args.at("--output"), result.bytes));
         created.push_back(write_secure(args.at("--report"), report_bytes));
 
-        if (read_secure(args.at("--source-checkpoint"), 64 * 1024 * 1024).bytes != source_bytes ||
+        if (read_secure(args.at("--source-checkpoint"), kMaxCheckpointBytes).bytes != source_bytes ||
             read_secure(args.at("--source-evidence"), 4 * 1024 * 1024, true).bytes != source_evidence_bytes ||
             read_secure(args.at("--source-meta"), 4 * 1024 * 1024).bytes != source_meta_bytes ||
             read_secure(args.at("--source-vocab"), 16 * 1024 * 1024).bytes != source_vocab_bytes ||
             read_secure(target_dir + "/meta.json", 4 * 1024 * 1024).bytes != target_meta_bytes ||
             read_secure(target_dir + "/vocab.json", 16 * 1024 * 1024).bytes != target_vocab_bytes)
             fail("an input artifact changed during adaptation");
-        const auto output_readback = read_secure(args.at("--output"), 64 * 1024 * 1024).bytes;
+        const auto output_readback = read_secure(args.at("--output"), kMaxCheckpointBytes).bytes;
         if (output_readback != result.bytes ||
             read_secure(args.at("--report"), 16 * 1024 * 1024).bytes != report_bytes)
             fail("created output/report changed before completion");

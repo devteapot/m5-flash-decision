@@ -31,6 +31,15 @@ D256_IDENTITY = "45219d24ce885299a3b7081e2e441832880925c5b5b93726b3e1ca9105fa6cf
 L8_LAYOUT = "9d4864bde686bfa73de2233aa6fc70aa95eea2a2937492300bc7f85f3342aa4c"
 L8_IDENTITY = "4880e9aa0969c3388cfd53890e21ef3775afb82c9f3f87829e99090a533c2546"
 L8_ROOT = Path("/home/carlid/dev/m5-rig/private/pod-arch-l8-unlock-20261225T0610Z")
+D320_LAYOUT = "1c4fd456e959caebe34b7152cd554cec0d178692f9a62a81f9effeead711f043"
+D320_IDENTITY = "18e48d4949653bebfce6c77cae7d7af219fa4295922231c6bfe3087da4a8fee0"
+# ORDER_R1 v14-calls1-24 pack: byte-identical vocab/role image to synthetic2357
+# but a distinct meta identity; the d320-f1280-best38912 pin binds this pack's
+# meta (per-pin target meta), while the D128/D256/L8 pins keep the synthetic2357
+# meta their preserved artifacts were materialized under.
+ORDER_R1_TARGET = Path("/home/carlid/dev/m5-rig/private/pod-arch-order-r1-pack-20261226T0203Z")
+ORDER_R1_META_SHA = "1398c8c115c970778c89e90c5dbc81f9a5dd9b5155cd33c4f30690598a58a076"
+F1280_ROOT = Path("/home/carlid/dev/m5-rig/private/pod-stage2-bridge-f1280-d320-20261226T063949Z")
 SSM_R = 32
 K_MAX = 8
 
@@ -91,6 +100,23 @@ ARMS = [
         "init_sha": "189143c73a0d9e4ec3c3e59179b9c1c310e3d68c037e7fdca68ef34c9b083225",
         "report_sha": "f0db6526b506fa2936bb5385d7a3113b137abccd46d82495973c6dd18a6b3822",
         "expected_blocks": 61,
+    },
+    {
+        "name": "d320-f1280-best38912",
+        "source": Path("/home/carlid/dev/m5-rig/artifacts/pod-oov-stage1-d320-f1280-best36864-lr1e5-20261225T1740Z/checkpoint-best.bin"),
+        "source_sha": "22c5d209cc74998ad547c3da328fdaa1666cf686fcb91931ad8db2523d5084d5",
+        "evidence": Path("/home/carlid/dev/m5-rig/logs/pod-oov-stage1-d320-f1280-best38912-1543163b-collection-20261226.json"),
+        "evidence_sha": "3d16f9f6ddb4f1b3b8a751158e312c9fa5c8004a2716dbb1329c50b3d9310f28",
+        "local_step": 2048, "global_step": 38912,
+        "d_model": 320, "n_heads": 10, "n_layers": 10, "d_ff": 1280,
+        "source_params": 26870080, "target_params": 19531840,
+        "layout": D320_LAYOUT, "identity": D320_IDENTITY,
+        "init_sha": "6c3217fd173ef6d06b45ba599749463c7b93c00d5353b4d253d7ee766b10b0e2",
+        "report_sha": "88784121325668bc51acd38dff8eb67b215077ac4d4d3c8fccac61fafac9fc3f",
+        "expected_blocks": 135,
+        "artifact_root": F1280_ROOT,
+        "target": ORDER_R1_TARGET,
+        "target_meta_sha": ORDER_R1_META_SHA,
     },
 ]
 for arm in ARMS:
@@ -171,7 +197,7 @@ def driver_argv(binary: Path, arm: dict, output: Path, report: Path,
         "--source-evidence": str(arm["evidence"]),
         "--source-meta": str(SOURCE_META),
         "--source-vocab": str(SOURCE_VOCAB),
-        "--target-data-dir": str(TARGET),
+        "--target-data-dir": str(arm.get("target", TARGET)),
         "--output": str(output),
         "--report": str(report),
         "--expected-source-name": arm["name"],
@@ -181,7 +207,7 @@ def driver_argv(binary: Path, arm: dict, output: Path, report: Path,
         "--expected-source-evidence-sha256": arm["evidence_sha"],
         "--expected-source-meta-sha256": SOURCE_META_SHA,
         "--expected-source-vocab-sha256": SOURCE_VOCAB_SHA,
-        "--expected-target-meta-sha256": TARGET_META_SHA,
+        "--expected-target-meta-sha256": arm.get("target_meta_sha", TARGET_META_SHA),
         "--expected-target-vocab-sha256": TARGET_VOCAB_SHA,
         "--expected-target-role-image-sha256": TARGET_ROLE_SHA,
         "--expected-target-layout-sha256": arm["layout"],
@@ -423,7 +449,7 @@ def verify_arm(arm: dict, control: bytes) -> dict:
 
     d = arm["d_model"]
     source_vocab = json.loads(read_private(SOURCE_VOCAB))
-    target_vocab = json.loads(read_private(TARGET / "vocab.json"))
+    target_vocab = json.loads(read_private(arm.get("target", TARGET) / "vocab.json"))
     assert set(source_vocab.values()) == set(range(len(source_vocab)))
     assert set(target_vocab.values()) == set(range(len(target_vocab)))
     target_by_id = {index: token for token, index in target_vocab.items()}
@@ -535,15 +561,16 @@ def main() -> int:
         os.chmod(work, 0o700)
         controls = {}
         control_identities = []
-        for d_model, heads, layers, ff, layout, identity, count in (
-            (128, 4, 4, 512, D128_LAYOUT, D128_IDENTITY, 3017856),
-            (256, 8, 4, 1024, D256_LAYOUT, D256_IDENTITY, 7837952),
-            (256, 8, 8, 341, L8_LAYOUT, L8_IDENTITY, 7249664),
+        for d_model, heads, layers, ff, layout, identity, count, target_dir in (
+            (128, 4, 4, 512, D128_LAYOUT, D128_IDENTITY, 3017856, TARGET),
+            (256, 8, 4, 1024, D256_LAYOUT, D256_IDENTITY, 7837952, TARGET),
+            (256, 8, 8, 341, L8_LAYOUT, L8_IDENTITY, 7249664, TARGET),
+            (320, 10, 10, 1280, D320_LAYOUT, D320_IDENTITY, 19531840, ORDER_R1_TARGET),
         ):
             outputs = [work / f"control-{d_model}-L{layers}-{suffix}.bin" for suffix in ("a", "b")]
             for binary, output in zip((args.init_dump, args.init_dump_second), outputs):
                 result = subprocess.run(
-                    [str(binary), str(TARGET), str(d_model), str(heads), str(layers), str(ff), str(output)],
+                    [str(binary), str(target_dir), str(d_model), str(heads), str(layers), str(ff), str(output)],
                     capture_output=True, text=True, timeout=180)
                 assert result.returncode == 0, result.stdout + result.stderr
                 assert f"num_params={count}" in result.stdout
@@ -623,6 +650,28 @@ def main() -> int:
             {"--source-evidence": str(treatment["evidence"])},
         ]
         negative_cases.extend((l8, overrides) for overrides in l8_negative_overrides)
+        f1280 = ARMS_BY_NAME["d320-f1280-best38912"]
+        f1280_negative_overrides = [
+            {"--expected-source-name": "d320-f1280-best36864"},
+            {"--expected-source-step": "2049"},
+            {"--expected-source-global-step": "38913"},
+            {"--expected-source-checkpoint-sha256": "0" * 64},
+            {"--expected-source-evidence-sha256": "0" * 64},
+            {"--expected-target-meta-sha256": TARGET_META_SHA},
+            {"--expected-target-layout-sha256": D256_LAYOUT},
+            {"--expected-target-identity-sha256": D256_IDENTITY},
+            {"--target-data-dir": str(TARGET)},
+            {"--source-checkpoint": str(treatment["source"])},
+            {"--source-evidence": str(treatment["evidence"])},
+        ]
+        negative_cases.extend((f1280, overrides) for overrides in f1280_negative_overrides)
+        d256_geometry_negative_overrides = [
+            {"--expected-target-meta-sha256": ORDER_R1_META_SHA},
+            {"--target-data-dir": str(ORDER_R1_TARGET)},
+            {"--expected-target-layout-sha256": D320_LAYOUT},
+            {"--expected-target-identity-sha256": D320_IDENTITY},
+        ]
+        negative_cases.extend((treatment, overrides) for overrides in d256_geometry_negative_overrides)
         for index, (arm, overrides) in enumerate(negative_cases):
             for suffix, binary in (("a", args.binary), ("b", args.binary_second)):
                 output = work / f"negative-{index}-{suffix}.bin"
@@ -631,6 +680,19 @@ def main() -> int:
                 assert result.returncode != 0, (index, suffix, result.stdout)
                 assert not output.exists() and not report.exists(), (index, suffix)
             negative_names.append(f"{arm['name']}:{next(iter(overrides))}")
+
+        # Parent-mode failure: output under a non-0700 parent must be rejected
+        # with no files created (new-geometry fail-closed control).
+        public_dir = work / "public"
+        public_dir.mkdir()
+        os.chmod(public_dir, 0o755)
+        for suffix, binary in (("a", args.binary), ("b", args.binary_second)):
+            output = public_dir / f"parent-mode-{suffix}.bin"
+            report = public_dir / f"parent-mode-{suffix}.json"
+            result = run_driver(binary, f1280, output, report)
+            assert result.returncode != 0, (suffix, result.stdout)
+            assert not output.exists() and not report.exists(), suffix
+        negative_names.append("d320-f1280-best38912:parent-mode-not-0700")
 
         legacy_v2 = read_private(ROOT / "work" / "d128-legacy-migration-v2.bin")
         assert legacy_v2 == read_private(d128["init"])
