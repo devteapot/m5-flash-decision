@@ -1209,6 +1209,8 @@ def validate_continuation_init(args):
 def validate_inputs(args):
     no_pack = args.self_test_only or args.shape_probe_only
     validate_run_profile(args)
+    if getattr(args, "eval_only", False) and not is_eval_only_profile(args):
+        raise ValueError("--eval-only requires an eval-only --run-profile")
     if is_eval_only_profile(args):
         spec = eval_only_init_spec(args)
         if not getattr(args, "eval_only", False):
