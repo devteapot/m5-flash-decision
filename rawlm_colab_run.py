@@ -90,11 +90,17 @@ SCALE_D320_L13_F886_PROFILE = "scale-d320-h10-l13-f886-cos49152"
 SCALE_D320_FROM_SCRATCH_PROFILES = frozenset((
     SCALE_D320_DEEP_WIDE_PROFILE, SCALE_D320_F1280_PROFILE,
     SCALE_D320_L13_F886_PROFILE))
+SCALE_D448_F1792_PROFILE = "scale-d448-h14-l10-f1792-cos49152"
+SCALE_D448_F1792_COS40960_PROFILE = "scale-d448-h14-l10-f1792-cos40960"
+SCALE_D448_FROM_SCRATCH_PROFILES = frozenset((
+    SCALE_D448_F1792_PROFILE, SCALE_D448_F1792_COS40960_PROFILE))
 COSINE_DECAY_FROM_SCRATCH_PROFILES = frozenset((
     SCALE_D320_DEEP_WIDE_PROFILE, SCALE_D320_F1280_PROFILE,
-    SCALE_D320_L13_F886_PROFILE))
+    SCALE_D320_L13_F886_PROFILE,
+    SCALE_D448_F1792_PROFILE, SCALE_D448_F1792_COS40960_PROFILE))
 SCALE_ALL_FROM_SCRATCH_PROFILES = frozenset((
-    *SCALE_D256_FROM_SCRATCH_PROFILES, *SCALE_D320_FROM_SCRATCH_PROFILES))
+    *SCALE_D256_FROM_SCRATCH_PROFILES, *SCALE_D320_FROM_SCRATCH_PROFILES,
+    *SCALE_D448_FROM_SCRATCH_PROFILES))
 # From-scratch FP32 T1024 D320 H10 L10 with zero-warmup cosine decay:
 # 2*V*D + L*(2*D + 4*D*D + 3*D*F) + D parameters.
 SCALE_D320_DEEP_WIDE_NUM_PARAMS = 17855680
@@ -110,6 +116,13 @@ SCALE_D320_F1280_CHECKPOINT_BYTES = (
 SCALE_D320_L13_F886_NUM_PARAMS = 26870080
 SCALE_D320_L13_F886_CHECKPOINT_BYTES = (
     CHECKPOINT_HEADER.size + SCALE_D320_L13_F886_NUM_PARAMS * 4)
+# Stage-1 scaled-parameter arm: D448/H14/L10/F1792 from-scratch cosine.
+# 2*16374*448 + 10*(2*448 + 4*448*448 + 3*448*1792) + 448 = 46,793,152
+# (+74.1% over the 26,870,080 incumbent). Head dim 448/14 = 32 (even, >= 2).
+# Checkpoint bytes = 80 + 4*46,793,152 = 187,172,688. Stage-2-incompatible.
+SCALE_D448_F1792_NUM_PARAMS = 46793152
+SCALE_D448_F1792_CHECKPOINT_BYTES = (
+    CHECKPOINT_HEADER.size + SCALE_D448_F1792_NUM_PARAMS * 4)
 
 # CPU-only eval-only package: deterministic checkpoint-validation path that
 # scores harvested L13/F886 checkpoints on the same validation split with
@@ -293,6 +306,8 @@ CHECKPOINT_NUM_PARAMS_BY_PROFILE = {
     SCALE_D320_DEEP_WIDE_PROFILE: SCALE_D320_DEEP_WIDE_NUM_PARAMS,
     SCALE_D320_F1280_PROFILE: SCALE_D320_F1280_NUM_PARAMS,
     SCALE_D320_L13_F886_PROFILE: SCALE_D320_L13_F886_NUM_PARAMS,
+    SCALE_D448_F1792_PROFILE: SCALE_D448_F1792_NUM_PARAMS,
+    SCALE_D448_F1792_COS40960_PROFILE: SCALE_D448_F1792_NUM_PARAMS,
     D320_BEST36864_LR1E5_PROFILE: SCALE_D320_DEEP_WIDE_NUM_PARAMS,
     D320_BEST38912_LR1E6_PROFILE: SCALE_D320_DEEP_WIDE_NUM_PARAMS,
     D320_F1280_BEST36864_LR1E5_PROFILE: SCALE_D320_F1280_NUM_PARAMS,
@@ -564,6 +579,28 @@ RUN_PROFILES[SCALE_D320_L13_F886_PROFILE] = {
     **RUN_PROFILES[SCALE_D320_F1280_PROFILE],
     "n_layers": 13,
     "d_ff": 886,
+}
+# CPU-only prereg proposal: Stage-1 scaled-parameter arm D448/H14/L10/F1792
+# from scratch (+74.1% params over the 26,870,080 F1280 incumbent). Every
+# schedule/data field matches the F1280 reference except d_model (448 vs 320),
+# n_heads (14 vs 10), and d_ff (1792 vs 1280). Cosine 3e-4 -> 3e-5, seed 44,
+# B1/T1024/FP32, eval-every 2048 with 2048 eval batches, val-rows 2048,
+# log-every 512, early-stop patience 2, pool 30000 s / exec 32400 s /
+# VRAM cap 14000 MiB. NO execution without probe PASS and a separate exact
+# lead conditional GO.
+RUN_PROFILES[SCALE_D448_F1792_PROFILE] = {
+    **RUN_PROFILES[SCALE_D320_F1280_PROFILE],
+    "d_model": 448,
+    "n_heads": 14,
+    "d_ff": 1792,
+}
+# Pre-pinned max-steps 40960 fallback variant: the ONLY allowed fallback if
+# the measured probe shows the full 49152 schedule cannot fit the caps.
+# Identical to the 49152 profile except max_steps/max_rows (40960 vs 49152).
+RUN_PROFILES[SCALE_D448_F1792_COS40960_PROFILE] = {
+    **RUN_PROFILES[SCALE_D448_F1792_PROFILE],
+    "max_steps": 40960,
+    "max_rows": 40960,
 }
 # Constant-LR continuation from only the verified D320 best36864 checkpoint.
 # Local optimizer/checkpoint steps restart at zero; global step and row start at
@@ -1657,6 +1694,34 @@ def verify_checkpoint_header(path, args, expected_step):
         raise RuntimeError(f"checkpoint payload size mismatch: {path}")
 
 
+def verify_checkpoint_bounded(path, expect_size, expect_sha256):
+    """Streaming checkpoint identity check with bounded host memory.
+
+    Reads the file in 8 MiB blocks via file_identity instead of loading the
+    whole payload into RAM like base.verify_checkpoint. Required for the
+    D448/H14/L10/F1792 checkpoint pair (187,172,688 bytes each) so harvest
+    peak host memory stays bounded regardless of checkpoint size.
+    """
+    try:
+        size, sha = file_identity(path)
+    except OSError as e:
+        print(f"CHECKPOINT VERIFY FAILED: cannot read {path}: {e}",
+              file=sys.stderr)
+        return False
+    mode = _mode(path)
+    print(f"local  size={size} sha256={sha} mode={mode:04o}")
+    print(f"remote size={expect_size} sha256={expect_sha256}")
+    if mode != 0o600:
+        print(f"CHECKPOINT VERIFY FAILED: mode {mode:04o} != 0600",
+              file=sys.stderr)
+        return False
+    if size == expect_size and sha == expect_sha256:
+        print("VERIFY OK: checkpoint bytes match the remote report")
+        return True
+    print("CHECKPOINT VERIFY FAILED: size/sha256 mismatch", file=sys.stderr)
+    return False
+
+
 def download_strict_checkpoints(args, records, expected_steps):
     parent = os.path.dirname(os.path.abspath(args.checkpoint_out))
     os.makedirs(parent, mode=0o700, exist_ok=False)
@@ -1670,7 +1735,7 @@ def download_strict_checkpoints(args, records, expected_steps):
         base.download_checkpoint(
             args.auth, args.session, temporary,
             remote_path=base.REMOTE_WORKDIR + "/" + name)
-        if not base.verify_checkpoint(temporary, size, sha):
+        if not verify_checkpoint_bounded(temporary, size, sha):
             raise RuntimeError(f"checkpoint byte identity failed: {name}")
         os.chmod(temporary, 0o600)
         verify_checkpoint_header(temporary, args, expected_steps[name])
@@ -2062,7 +2127,7 @@ def main(argv=None):
                 out_dir = os.path.dirname(os.path.abspath(args.checkpoint_out))
                 os.makedirs(out_dir, mode=0o700, exist_ok=True)
                 base.download_checkpoint(args.auth, args.session, args.checkpoint_out)
-                if not base.verify_checkpoint(args.checkpoint_out, size, sha):
+                if not verify_checkpoint_bounded(args.checkpoint_out, size, sha):
                     rc = 1
                 else:
                     os.chmod(args.checkpoint_out, 0o600)

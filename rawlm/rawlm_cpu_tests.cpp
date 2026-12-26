@@ -150,6 +150,35 @@ void test_scale_d320_l13_f886_layout() {
     CHECK(compute_layout(cfg).num_params == 17855680);
 }
 
+// The Stage-1 scaled-parameter arm: D448/H14/L10/F1792 from-scratch cosine.
+// 2*16374*448 + 10*(2*448 + 4*448*448 + 3*448*1792) + 448 = 46,793,152.
+// Head dim 448/14 = 32 (even, >= 2); checkpoint bytes = 80 + 4*46,793,152.
+void test_scale_d448_f1792_layout() {
+    Config cfg;
+    cfg.d_model = 448;
+    cfg.n_heads = 14;
+    cfg.n_layers = 10;
+    cfg.d_ff = 1792;
+    const Layout layout = compute_layout(cfg);
+    CHECK(layout.num_params == 46793152);
+    CHECK(attention_elements(1, 1024, 14) == 14680064);
+    CHECK(attention_elements(1, 1024, 14) * sizeof(float) == 58720256);
+    const auto params = initialize_host(cfg);
+    CHECK(params.size() == layout.num_params);
+    for (float x : params) CHECK(std::isfinite(x));
+    // The incumbent D320/H10/L10/F1280 shape is unchanged.
+    cfg.d_model = 320;
+    cfg.n_heads = 10;
+    cfg.d_ff = 1280;
+    CHECK(compute_layout(cfg).num_params == 26870080);
+    // The incumbent D128 shape is unchanged.
+    cfg.d_model = 128;
+    cfg.n_heads = 4;
+    cfg.n_layers = 4;
+    cfg.d_ff = 512;
+    CHECK(compute_layout(cfg).num_params == 5241472);
+}
+
 void test_pack_and_batches() {
     char path[] = "/tmp/rawlm-data-test-XXXXXX";
     CHECK(mkdtemp(path) != nullptr);
@@ -258,6 +287,7 @@ int main() {
     test_scale_d256_l4_layout();
     test_scale_d320_deep_wide_layout();
     test_scale_d320_l13_f886_layout();
+    test_scale_d448_f1792_layout();
     test_pack_and_batches();
     test_reference_loss_and_causality();
     test_checkpoint_paths();

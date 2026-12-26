@@ -283,6 +283,29 @@ void test_shape_probe_shape_guard() {
     auto l13_wrong_heads = l13f886;
     l13_wrong_heads.n_heads = 8;
     check(!shape_probe_supported(l13_wrong_heads), "L13 wrong head count rejected");
+
+    const Args d448f1792 = parse({"--shape-probe-only", "--batch-size", "1",
+        "--seq-len", "1024", "--d-model", "448", "--n-heads", "14",
+        "--n-layers", "10", "--d-ff", "1792"});
+    check(shape_probe_supported(d448f1792), "authorized D448/H14/L10/F1792 shape probe allowed");
+    auto d448_wrong_ff = d448f1792;
+    d448_wrong_ff.d_ff = 1280;
+    check(!shape_probe_supported(d448_wrong_ff), "D448 with F1280 rejected");
+    auto d448_wrong_layers = d448f1792;
+    d448_wrong_layers.n_layers = 13;
+    check(!shape_probe_supported(d448_wrong_layers), "D448 with L13 rejected");
+    auto d448_wrong_model = d448f1792;
+    d448_wrong_model.d_model = 320;
+    check(!shape_probe_supported(d448_wrong_model), "D448 wrong d-model rejected");
+    auto d448_wrong_heads = d448f1792;
+    d448_wrong_heads.n_heads = 10;
+    check(!shape_probe_supported(d448_wrong_heads), "D448 wrong head count rejected");
+    auto d448_wrong_batch = d448f1792;
+    d448_wrong_batch.batch_size = 2;
+    check(!shape_probe_supported(d448_wrong_batch), "D448 wrong batch rejected");
+    auto d448_wrong_seq = d448f1792;
+    d448_wrong_seq.seq_len = 512;
+    check(!shape_probe_supported(d448_wrong_seq), "D448 wrong sequence length rejected");
 }
 
 void test_zero_warmup_cosine_values() {
