@@ -4,11 +4,11 @@
 
 CPU-only preregistration and code preparation. This document does NOT authorize execution. No provider contact, no submit, no spend, no checkpoint init, no OD, no Stage-2 action is authorized. A separate exact lead GO is required before any execution, gated on a prior shape-probe PASS.
 
-Base: preserved HEAD `33ee9f591e454c1e178906e82e6a36458622a415` (chunked upload + skip-test guard + marker validation). Proposal HEAD: `42c354978f0fb579b1cc512d6d93368c31692432` (tree `a5a32bef1f4b94741159fcb019c437f5dfdc0d4b`).
+Base: preserved HEAD `33ee9f591e454c1e178906e82e6a36458622a415` (chunked upload + skip-test guard + marker validation). Code HEAD: `68d5387b4ccd8bbf8602afb46da25c90af8957d0` (tree `2ae45e7cbf3947f5272907b8116e78405ceef549`; contains all code/test changes: shape-probe allowlist, RUN_PROFILES registration, bounded harvest, probe step_seconds timing). This prereg document is added in a subsequent commit on top of the code HEAD.
 
 ## Evidence and target
 
-Read-only Stage-1 audit recommends D448/H14/L10/F1792, exactly 46,793,152 params (+74.1% over the 26,870,080 incumbent), estimated ~2.2 GiB VRAM, the only audited candidate fitting full cos49152 inside 30,000 s. Incumbent L10/F1280 best is 4.339271455@global38912; L13/F886 was an iso-param repartition and is not promoted.
+Read-only Stage-1 audit recommends D448/H14/L10/F1792, exactly 46,793,152 params (+74.1% over the 26,870,080 incumbent), estimated ~2.2 GiB VRAM, the only audited candidate fitting full cos49152 inside 30,000 s. Best val NLL achieved by the F1280 shape family is 4.339271455@global38912 (reached by the low-LR continuation branch off the from-scratch F1280 run; the from-scratch F1280 reference job 7cd74197 itself early-stopped at 40960 with best 4.367161866@36864). L13/F886 was an iso-param repartition and is not promoted.
 
 Verified from code, not prose:
 
@@ -25,12 +25,13 @@ D % H = 448 % 14 = 0; head dim = 448/14 = 32 (even, >= 2, RoPE-compatible)
 
 B1/T1024/FP32 and the incumbent data/eval estimand are unchanged.
 
-## Code changes (proposal HEAD 42c3549)
+## Code changes (code HEAD 68d5387)
 
 1. **Shape-probe allowlist** (`rawlm/rawlm_train.cpp`): added `d448f1792` condition (B1/T1024/D448/H14/L10/F1792) to `shape_probe_supported()`; updated the rejection message. All three prior shapes (D128/H4/L4/F512, D320/H10/L10/F1280, D320/H10/L13/F886) preserved.
-2. **RUN_PROFILES** (`rawlm_colab_run.py`): registered `scale-d448-h14-l10-f1792-cos49152` (default full) and `scale-d448-h14-l10-f1792-cos40960` (pre-pinned only fallback). Both inherit every schedule/data field from `scale-d320-h10-l10-f1280-cos49152` except `d_model` (448), `n_heads` (14), `d_ff` (1792); the 40960 variant additionally overrides `max_steps`/`max_rows` (40960). Chunked upload (32 MiB), `rawlm_skip_test`, `validate_pack`, `self_test`, `measure_vram`, input-marker behavior all preserved. Added to `SCALE_D448_FROM_SCRATCH_PROFILES`, `COSINE_DECAY_FROM_SCRATCH_PROFILES`, `SCALE_ALL_FROM_SCRATCH_PROFILES`, `EARLY_STOP_PROFILES`, `REPEAT_COMPARE_SKIP_PROFILES`, `CHECKPOINT_NUM_PARAMS_BY_PROFILE` (46,793,152 params / 187,172,688 bytes).
-3. **Bounded harvest** (`rawlm_colab_run.py`): added `verify_checkpoint_bounded()` using streaming `file_identity()` (8 MiB blocks) instead of `base.verify_checkpoint()` (whole-file `f.read()`). Applied in `download_strict_checkpoints()` (one checkpoint at a time, exact SHA/size/mode/readback) and the legacy single-checkpoint path. Prevents host-OOM on the 187,172,688-byte checkpoint pair.
-4. **No change** to model math, training semantics, data, seed, or eval estimand.
+2. **Probe step timing** (`rawlm/rawlm_train.cpp`): `run_shape_probe` now times one full training step (forward+loss+backward+AdamW) with `std::chrono::steady_clock` and reports `step_seconds` in the `SHAPE_PROBE_PASS` line and as a standalone marker, making the predeclared s/step selection rule measurable from probe output.
+3. **RUN_PROFILES** (`rawlm_colab_run.py`): registered `scale-d448-h14-l10-f1792-cos49152` (default full) and `scale-d448-h14-l10-f1792-cos40960` (pre-pinned only fallback). Both inherit every schedule/data field from `scale-d320-h10-l10-f1280-cos49152` except `d_model` (448), `n_heads` (14), `d_ff` (1792); the 40960 variant additionally overrides `max_steps`/`max_rows` (40960). Chunked upload (32 MiB), `rawlm_skip_test`, `validate_pack`, `self_test`, `measure_vram`, input-marker behavior all preserved. Added to `SCALE_D448_FROM_SCRATCH_PROFILES`, `COSINE_DECAY_FROM_SCRATCH_PROFILES`, `SCALE_ALL_FROM_SCRATCH_PROFILES`, `EARLY_STOP_PROFILES`, `REPEAT_COMPARE_SKIP_PROFILES`, `CHECKPOINT_NUM_PARAMS_BY_PROFILE` (46,793,152 params / 187,172,688 bytes).
+4. **Bounded harvest** (`rawlm_colab_run.py`): added `verify_checkpoint_bounded()` using streaming `file_identity()` (8 MiB blocks) instead of `base.verify_checkpoint()` (whole-file `f.read()`). Applied in `download_strict_checkpoints()` (one checkpoint at a time, exact SHA/size/mode/readback) and the legacy single-checkpoint path. Prevents host-OOM on the 187,172,688-byte checkpoint pair.
+5. **No change** to model math, training semantics, data, seed, or eval estimand.
 
 ## Fixed run identity
 
@@ -70,7 +71,7 @@ Proposed artifact roots (must remain absent until an exact GO; create once with 
 
 ### Job A: shape probe (must PASS before any full run)
 
-One actual-shape `--shape-probe-only` job on Colab T4 to measure s/step and peak VRAM. The probe executes one full forward+backward+AdamW step at the exact D448/H14/L10/F1792 shape and reports `SHAPE_PROBE_PASS` with `peak_vram_mib` from the VRAM sampler. Predeclared caps from the code: `--vram-cap-mb 14000`, exec timeout 900 s.
+One actual-shape `--shape-probe-only` job on Colab T4 to measure s/step and peak VRAM. The probe executes one full forward+backward+AdamW step at the exact D448/H14/L10/F1792 shape and reports `SHAPE_PROBE_PASS` with `step_seconds` (wall time of the full training step, measured via `std::chrono::steady_clock` around forward+loss+backward+AdamW) and `peak_vram_mib` from the VRAM sampler. Predeclared caps from the code: `--vram-cap-mb 14000`, exec timeout 900 s.
 
 ```text
 --rawlm --exec-timeout 900 --shape-probe-only --batch-size 1 --seq-len 1024 --d-model 448 --n-heads 14 --n-layers 10 --d-ff 1792 --lr 0.0003 --seed 44 --vram-cap-mb 14000
@@ -107,22 +108,22 @@ Fallback remote command SHA-256: `28568100f6d8b32f61616d59c9bc39ae42b71abf9bd4ee
 
 ## Selection rule (predeclared, measured-hardware, not seed/step shopping)
 
-Embed in the prereg and any future GO:
+Embed in the prereg and any future GO. The probe reports `step_seconds` (one full forward+loss+backward+AdamW step wall time) and `peak_vram_mib` in its `SHAPE_PROBE_PASS` output line; these are the measured values used below.
 
 1. **Full 49152** is allowed only if ALL of:
-   - measured probe s/step <= 0.46 s
-   - projected full schedule including evals <= 30000 s
-   - measured peak VRAM <= 14000 MiB
+   - measured probe `step_seconds` <= 0.46 s
+   - projected full schedule including evals <= 30000 s (projection: `step_seconds * max_steps + eval_overhead`, where eval overhead is estimated from the incumbent F1280 run's measured eval time per eval multiplied by the number of evals)
+   - measured probe `peak_vram_mib` <= 14000 MiB
 2. If 49152 does not fit, **full 40960** (the pre-pinned fallback) is allowed only if:
    - its projected schedule including evals <= 30000 s
-   - measured peak VRAM <= 14000 MiB
+   - measured probe `peak_vram_mib` <= 14000 MiB
 3. If neither fits: **NO full submit**; return ISSUES for lead ruling.
 
 No full submit before the probe PASS and the exact lead conditional GO. This is a predeclared measured-hardware rule, not seed/step shopping.
 
 ## CPU evidence
 
-Precommit CPU tests pass on proposal HEAD `42c3549`:
+Precommit CPU tests pass on code HEAD `68d5387`:
 
 - `rawlm_cpu_tests` (layout/init/reference/checkpoint-path, including the new D448/H14/L10/F1792 46,793,152-param guard and head-dim-32 check)
 - `rawlm_train_args_tests` (parser/schedule/shape-probe guards, including D448 probe authorization and 6 rejection mutants)
