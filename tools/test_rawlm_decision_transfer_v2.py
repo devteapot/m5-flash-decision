@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Independent real-artifact tests for the D256 Stage-2 V2 transfer driver."""
+"""Independent real-artifact tests for the Raw-LM -> decision V2 transfer driver.
+
+Covers the five legacy arms (D128/D256/L8/D320) plus the same-geometry
+D448/H14/L10/F1792 Stage-2 arm on the ORDER_R1 pack.
+"""
 from __future__ import annotations
 
 import argparse
@@ -40,6 +44,13 @@ D320_IDENTITY = "18e48d4949653bebfce6c77cae7d7af219fa4295922231c6bfe3087da4a8fee
 ORDER_R1_TARGET = Path("/home/carlid/dev/m5-rig/private/pod-arch-order-r1-pack-20261226T0203Z")
 ORDER_R1_META_SHA = "1398c8c115c970778c89e90c5dbc81f9a5dd9b5155cd33c4f30690598a58a076"
 F1280_ROOT = Path("/home/carlid/dev/m5-rig/private/pod-stage2-bridge-f1280-d320-20261226T063949Z")
+# Same-geometry D448/H14/L10/F1792 Stage-2 arm on the ORDER_R1 pack (the
+# approved non-OD Stage-2 pack used by pair arm C). Layout/V2 identity were
+# derived before pinning by the production CPU dump and this file's independent
+# Python geometry reimplementation, which agree exactly.
+D448_LAYOUT = "8fee689a18b0651e8a3785ec817e98c7faf8dc9127da75ee9c3c16959ab3aa23"
+D448_IDENTITY = "0beebd692f6431b439db72c86564a27d8688ed541b475702362eaeee2af2d036"
+D448_ROOT = Path("/home/carlid/dev/m5-rig/private/pod-d448-stage2")
 SSM_R = 32
 K_MAX = 8
 
@@ -115,6 +126,23 @@ ARMS = [
         "report_sha": "88784121325668bc51acd38dff8eb67b215077ac4d4d3c8fccac61fafac9fc3f",
         "expected_blocks": 135,
         "artifact_root": F1280_ROOT,
+        "target": ORDER_R1_TARGET,
+        "target_meta_sha": ORDER_R1_META_SHA,
+    },
+    {
+        "name": "d448-best36864",
+        "source": Path("/home/carlid/dev/m5-rig/artifacts/pod-stage1-scale-d448-h14-l10-f1792-cos40960-20261226T062203Z/checkpoint-best.bin"),
+        "source_sha": "5ad8ae3933dac3e381dc884c254e8cc330a8c9a0601acdeb479ccf273a7b9f4e",
+        "evidence": Path("/home/carlid/dev/m5-rig/logs/pod-stage1-scale-d448-best36864-0f7eaa65-collection-20261226.json"),
+        "evidence_sha": "f2343db1e6b2fd37f6481aa87e2bac9a0b3e6d4d65dab3154a11859cb77d4700",
+        "local_step": 36864, "global_step": 36864,
+        "d_model": 448, "n_heads": 14, "n_layers": 10, "d_ff": 1792,
+        "source_params": 46793152, "target_params": 35315392,
+        "layout": D448_LAYOUT, "identity": D448_IDENTITY,
+        "init_sha": "641e737a77158fc97e77bb5e0d4c48ea37941a6b07e657217eedb112ac016cf5",
+        "report_sha": "1761c50a7fa56362ee41d1ff9078760debbbf510fe14c932ca985476b0f5b41f",
+        "expected_blocks": 135,
+        "artifact_root": D448_ROOT,
         "target": ORDER_R1_TARGET,
         "target_meta_sha": ORDER_R1_META_SHA,
     },
@@ -566,6 +594,7 @@ def main() -> int:
             (256, 8, 4, 1024, D256_LAYOUT, D256_IDENTITY, 7837952, TARGET),
             (256, 8, 8, 341, L8_LAYOUT, L8_IDENTITY, 7249664, TARGET),
             (320, 10, 10, 1280, D320_LAYOUT, D320_IDENTITY, 19531840, ORDER_R1_TARGET),
+            (448, 14, 10, 1792, D448_LAYOUT, D448_IDENTITY, 35315392, ORDER_R1_TARGET),
         ):
             outputs = [work / f"control-{d_model}-L{layers}-{suffix}.bin" for suffix in ("a", "b")]
             for binary, output in zip((args.init_dump, args.init_dump_second), outputs):
@@ -665,6 +694,25 @@ def main() -> int:
             {"--source-evidence": str(treatment["evidence"])},
         ]
         negative_cases.extend((f1280, overrides) for overrides in f1280_negative_overrides)
+        d448 = ARMS_BY_NAME["d448-best36864"]
+        d448_negative_overrides = [
+            {"--expected-source-name": "d448-best36865"},
+            {"--expected-source-step": "36863"},
+            {"--expected-source-global-step": "36865"},
+            {"--expected-source-checkpoint-sha256": "0" * 64},
+            {"--expected-source-evidence-sha256": "0" * 64},
+            {"--expected-source-meta-sha256": "0" * 64},
+            {"--expected-source-vocab-sha256": "0" * 64},
+            {"--expected-target-meta-sha256": TARGET_META_SHA},
+            {"--expected-target-vocab-sha256": "0" * 64},
+            {"--expected-target-role-image-sha256": "0" * 64},
+            {"--expected-target-layout-sha256": D320_LAYOUT},
+            {"--expected-target-identity-sha256": D320_IDENTITY},
+            {"--target-data-dir": str(TARGET)},
+            {"--source-checkpoint": str(f1280["source"])},
+            {"--source-evidence": str(f1280["evidence"])},
+        ]
+        negative_cases.extend((d448, overrides) for overrides in d448_negative_overrides)
         d256_geometry_negative_overrides = [
             {"--expected-target-meta-sha256": ORDER_R1_META_SHA},
             {"--target-data-dir": str(ORDER_R1_TARGET)},
@@ -686,13 +734,35 @@ def main() -> int:
         public_dir = work / "public"
         public_dir.mkdir()
         os.chmod(public_dir, 0o755)
-        for suffix, binary in (("a", args.binary), ("b", args.binary_second)):
-            output = public_dir / f"parent-mode-{suffix}.bin"
-            report = public_dir / f"parent-mode-{suffix}.json"
-            result = run_driver(binary, f1280, output, report)
-            assert result.returncode != 0, (suffix, result.stdout)
-            assert not output.exists() and not report.exists(), suffix
-        negative_names.append("d320-f1280-best38912:parent-mode-not-0700")
+        for arm, tag in ((f1280, "d320-f1280-best38912"), (d448, "d448-best36864")):
+            for suffix, binary in (("a", args.binary), ("b", args.binary_second)):
+                output = public_dir / f"parent-mode-{tag}-{suffix}.bin"
+                report = public_dir / f"parent-mode-{tag}-{suffix}.json"
+                result = run_driver(binary, arm, output, report)
+                assert result.returncode != 0, (tag, suffix, result.stdout)
+                assert not output.exists() and not report.exists(), (tag, suffix)
+            negative_names.append(f"{tag}:parent-mode-not-0700")
+
+        # Truncated and trailing-byte source checkpoints must be rejected with
+        # no files created: the actual-SHA pin check fails before any output is
+        # written (new-geometry fail-closed control on the production path).
+        full_source = read_private(d448["source"])
+        for tag, mutated in (
+            ("source-truncated", full_source[: len(full_source) // 2]),
+            ("source-trailing-byte", full_source + b"\x00"),
+        ):
+            mutated_path = work / f"d448-{tag}.bin"
+            with open(mutated_path, "wb") as handle:
+                handle.write(mutated)
+            os.chmod(mutated_path, 0o600)
+            for suffix, binary in (("a", args.binary), ("b", args.binary_second)):
+                output = work / f"{tag}-{suffix}.bin"
+                report = work / f"{tag}-{suffix}.json"
+                result = run_driver(binary, d448, output, report,
+                                   {"--source-checkpoint": str(mutated_path)})
+                assert result.returncode != 0, (tag, suffix, result.stdout)
+                assert not output.exists() and not report.exists(), (tag, suffix)
+            negative_names.append(f"d448-best36864:{tag}")
 
         legacy_v2 = read_private(ROOT / "work" / "d128-legacy-migration-v2.bin")
         assert legacy_v2 == read_private(d128["init"])

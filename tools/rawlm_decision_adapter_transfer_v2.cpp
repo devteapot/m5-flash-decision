@@ -233,11 +233,13 @@ const char kTargetVocabSha[] = "7622e1e37e30d1866d3b4536a9e6c6d796791856522789da
 const char kTargetRoleSha[] = "05480afe1612f4204386d5dae0e01135c4e5668c51a2c078413bc782725ec10a";
 const char kTargetV1Identity[] = "50008313ed6640bd7ccd3d195cd81014d2a9f38b24856f2071bb16100303f874";
 // Byte cap for checkpoint reads (source input and output readback). Raised from
-// 64 MiB for the F1280 -> D320 bridge geometry: the pinned source is 107,480,400
-// bytes (80 + 26,870,080 * 4) and the pinned target output is 78,127,452 bytes
-// (92 + 19,531,840 * 4). Both stay far below this cap and are additionally bound
-// by exact SHA-256 pins, so the cap remains defense-in-depth only.
-const size_t kMaxCheckpointBytes = 128 * 1024 * 1024;
+// 64 MiB for the F1280 -> D320 bridge geometry (source 107,480,400 B, output
+// 78,127,452 B), then 128 -> 256 MiB for the same-geometry D448 Stage-2 source:
+// the pinned source is 187,172,688 bytes (80 + 46,793,152 * 4) and the pinned
+// target output is 141,261,660 bytes (92 + 35,315,392 * 4). Both stay far below
+// this cap and are additionally bound by exact SHA-256 pins, so the cap remains
+// defense-in-depth only.
+const size_t kMaxCheckpointBytes = 256 * 1024 * 1024;
 
 struct SourcePin {
     const char* name;
@@ -260,9 +262,10 @@ struct SourcePin {
 // is a technical transfer unlock, not a matched efficacy control. Each pin also
 // binds the exact target pack meta it was materialized against: the D128/D256/L8
 // pins bind the synthetic2357 pack meta their preserved artifacts were produced
-// under, and the d320-f1280-best38912 pin binds the ORDER_R1 v14-calls1-24 pack
-// meta (1398c8c1...); the two packs share byte-identical vocab/role images, so
-// the vocab/role/V1-identity constants above are common to both.
+// under, and the d320-f1280-best38912 and d448-best36864 pins bind the ORDER_R1
+// v14-calls1-24 pack meta (1398c8c1...); the packs share byte-identical
+// vocab/role images, so the vocab/role/V1-identity constants above are common
+// to both.
 const SourcePin kSourcePins[] = {
     {"d256-best36864", 8192, 36864,
      "df6504dfd5fc78d8236d8c94a63b77b66e9e51fd82449ef9a96712d64d1cbce9",
@@ -308,6 +311,24 @@ const SourcePin kSourcePins[] = {
      "1398c8c115c970778c89e90c5dbc81f9a5dd9b5155cd33c4f30690598a58a076",
      "1c4fd456e959caebe34b7152cd554cec0d178692f9a62a81f9effeead711f043",
      "18e48d4949653bebfce6c77cae7d7af219fa4295922231c6bfe3087da4a8fee0"},
+    // D448 same-geometry Stage-2 init. Source is the job-0f7eaa65 best from the
+    // from-scratch run profile scale-d448-h14-l10-f1792-cos40960 (header local
+    // step equals global step 36864, val_lm_nll 4.249984315; wire by SHA and
+    // provenance, never directory name). Target is the SAME geometry
+    // D448/H14/L10/F1792 on the ORDER_R1 v14-calls1-24 pack (V16384, k_max 8) --
+    // the approved non-OD Stage-2 pack used by pair arm C; no geometry mapping
+    // or cross-geometry init. Layout/identity confirmed before pinning by the
+    // production CPU dump and an independent Python reimplementation, which
+    // agree exactly (35,315,392 target params, 141,261,660 output bytes).
+    // Technical transfer unlock only: transfer efficacy is UNPROVEN and no
+    // promotion claim is made.
+    {"d448-best36864", 36864, 36864,
+     "5ad8ae3933dac3e381dc884c254e8cc330a8c9a0601acdeb479ccf273a7b9f4e",
+     "f2343db1e6b2fd37f6481aa87e2bac9a0b3e6d4d65dab3154a11859cb77d4700",
+     448, 14, 10, 1792,
+     "1398c8c115c970778c89e90c5dbc81f9a5dd9b5155cd33c4f30690598a58a076",
+     "8fee689a18b0651e8a3785ec817e98c7faf8dc9127da75ee9c3c16959ab3aa23",
+     "0beebd692f6431b439db72c86564a27d8688ed541b475702362eaeee2af2d036"},
 };
 
 uint64_t parse_source_step(const std::string& text) {
