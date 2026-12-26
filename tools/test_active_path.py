@@ -152,7 +152,15 @@ class ActivePathTest(unittest.TestCase):
             self.assertNotIn(legacy, src)
 
     def test_infer_initial_batch_capacity_contract(self):
-        """Source-level capacity contract; device allocation needs a GPU probe."""
+        """Source-level capacity contract; device allocation needs a GPU probe.
+
+        Updated for lead-capacity-go-v1: train.cpp gains an opt-in --init-batch N
+        (default 32 = incumbent). The former assertNotIn("init_batch", train) pin
+        is replaced by semantic assertions that the train-side opt-in (a) defaults
+        to the incumbent 32, (b) wires through ModelConfig::init_batch, and (c)
+        gates its capacity print on the non-default path so default-off output
+        stays byte-identical. infer.cpp behavior is unchanged.
+        """
         model_h = (REPO / "src" / "model.h").read_text()
         infer = (REPO / "src" / "infer.cpp").read_text()
         model = (REPO / "src" / "model.cu").read_text()
@@ -161,7 +169,13 @@ class ActivePathTest(unittest.TestCase):
         self.assertIn("cfg.init_batch = 1;", infer)
         self.assertIn("max_B_ = cfg.init_batch;", model)
         self.assertNotIn("max_B_ = 32;", model)
-        self.assertNotIn("init_batch", train)
+        # Train-side opt-in (lead-capacity-go-v1): default 32 = incumbent,
+        # wired through cfg.init_batch, print gated on non-default.
+        self.assertIn("int init_batch = 32;", train)
+        self.assertIn('a == "--init-batch"', train)
+        self.assertIn("cfg.init_batch = args.init_batch;", train)
+        self.assertIn("if (args.init_batch != 32)", train)
+        self.assertIn("--init-batch must be >= 1", train)
         self.assertIn('std::printf("init_batch: %d\\n", cfg.init_batch);', infer)
         self.assertIn('if (B < 1 || T < 1) fail("batch/sequence capacity must be positive");',
                       model)
