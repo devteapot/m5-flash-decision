@@ -58,6 +58,9 @@ struct Args {
     bool self_test = false;
     bool self_test_only = false;
     bool shape_probe_only = false;
+    bool eval_only = false;
+    uint64_t expect_header_step = 0;
+    bool expect_header_step_set = false;
     bool measure_vram = false;
     double vram_cap_mb = 14000.0;
 };
@@ -153,6 +156,11 @@ Args parse_args(int argc, char** argv) {
         else if (arg == "--self-test") args.self_test = true;
         else if (arg == "--self-test-only") { args.self_test = true; args.self_test_only = true; }
         else if (arg == "--shape-probe-only") args.shape_probe_only = true;
+        else if (arg == "--eval-only") args.eval_only = true;
+        else if (arg == "--expect-header-step") {
+            args.expect_header_step = parse_u64(next_value(argc, argv, i), "expect header step");
+            args.expect_header_step_set = true;
+        }
         else if (arg == "--measure-vram") args.measure_vram = true;
         else if (arg == "--vram-cap-mb") args.vram_cap_mb = parse_double(next_value(argc, argv, i), "VRAM cap");
         else fail("unknown argument: " + arg);
@@ -172,6 +180,25 @@ Args parse_args(int argc, char** argv) {
     if (args.vram_cap_mb <= 0.0) fail("VRAM cap must be positive");
     if (args.self_test_only && args.shape_probe_only)
         fail("--self-test-only and --shape-probe-only are mutually exclusive");
+    if (args.eval_only && (args.self_test_only || args.shape_probe_only))
+        fail("--eval-only is mutually exclusive with probe modes");
+    if (args.eval_only) {
+        if (args.init_from.empty())
+            fail("--eval-only requires --init-from checkpoint");
+        if (!args.expect_header_step_set)
+            fail("--eval-only requires --expect-header-step");
+        if (args.max_steps != 0 || args.start_row != 0 || args.init_global_step_set)
+            fail("--eval-only forbids training cursor options");
+        if (args.lr_final_set || args.early_stop_patience != 0 ||
+            args.init_best_val_nll_set)
+            fail("--eval-only forbids LR schedule and early-stop options");
+        if (args.save_every != 0 || args.unique_checkpoints)
+            fail("--eval-only forbids checkpoint writing options");
+        if (args.eval_batches <= 0)
+            fail("--eval-only requires positive --eval-batches");
+    }
+    if (args.expect_header_step_set && !args.eval_only)
+        fail("--expect-header-step requires --eval-only");
     const bool no_pack = args.self_test_only || args.shape_probe_only;
     if (!no_pack && args.data.empty()) fail("--data is required");
     if (!no_pack && !args.time_budget_set) fail("--time-budget is required");
@@ -552,6 +579,91 @@ LossResult evaluate(rawlm::CudaModel& model, const rawlm::Split& split,
     return total;
 }
 
+// Deterministic checkpoint-validation eval-only path. Loads the exact
+// checkpoint, runs the existing validation evaluator once, performs ZERO
+// optimizer/AdamW steps and ZERO weight updates, and never writes any
+// checkpoint. The input checkpoint is opened read-only and never modified.
+int run_eval_only(const Args& args) {
+    Config expected = config_from_args(args);
+    expected.max_seq_len = 1024;
+    rawlm::Pack pack(args.data, expected, 0, args.val_rows, args.validate_pack);
+    if (args.seq_len > pack.config.max_seq_len) fail("seq-len exceeds pack max_seq_len");
+    pack.config.d_model = args.d_model;
+    pack.config.n_heads = args.n_heads;
+    pack.config.n_layers = args.n_layers;
+    pack.config.d_ff = args.d_ff;
+    pack.config.max_seq_len = 1024;
+    pack.config.seed = args.seed;
+    pack.config.seed_set = true;
+    rawlm::validate_config(pack.config);
+    if (!args.vocab.empty()) {
+        std::ifstream vocab(args.vocab, std::ios::binary);
+        if (!vocab) fail("cannot read vocab file " + args.vocab);
+    }
+
+    const Layout layout = rawlm::compute_layout(pack.config);
+    std::cout << "eval_only: mode=deterministic-checkpoint-validation" << std::endl;
+    std::cout << "eval_only: init_from=" << args.init_from << std::endl;
+
+    // Load checkpoint read-only. load_checkpoint validates magic, version,
+    // all 11 architecture fields, seed, and parameter count.
+    uint64_t saved_step = 0;
+    const std::vector<float> params = load_checkpoint(
+        args.init_from, pack.config, layout, &saved_step);
+
+    // Fail-closed: header step must exactly match the predeclared expectation.
+    if (saved_step != args.expect_header_step)
+        fail("checkpoint header step mismatch: expected " +
+             std::to_string(args.expect_header_step) + " got " +
+             std::to_string(saved_step));
+
+    std::cout << "eval_only: header_step=" << saved_step
+              << " num_params=" << layout.num_params
+              << " seed=" << pack.config.seed << std::endl;
+    std::cout << "eval_only: architecture: V=" << pack.config.vocab_size
+              << " D=" << pack.config.d_model << " H=" << pack.config.n_heads
+              << " L=" << pack.config.n_layers << " F=" << pack.config.d_ff
+              << " T=" << args.seq_len << std::endl;
+
+    rawlm::VramSampler sampler;
+    if (args.measure_vram) sampler.start();
+    const auto started = std::chrono::steady_clock::now();
+    {
+        rawlm::CudaModel model(pack.config, args.batch_size, args.seq_len);
+        model.init(params);
+        // ZERO training steps: no set_batch on train, no forward on train,
+        // no loss(true), no backward, no adamw_step. Only validation forward.
+        const LossResult val = evaluate(model, pack.val, args.batch_size,
+                                        args.seq_len, args.allow_truncate,
+                                        args.eval_batches);
+        const double elapsed = std::chrono::duration<double>(
+            std::chrono::steady_clock::now() - started).count();
+        std::cout << std::setprecision(10)
+                  << "EVAL_ONLY_RESULT"
+                  << " header_step=" << saved_step
+                  << " val_lm_nll=" << val.val_lm_nll
+                  << " val_predicted_positions=" << val.predicted_positions
+                  << " val_row_final_ignored=" << val.row_final_ignored
+                  << " val_padding_ignored=" << val.padding_ignored
+                  << " eval_batches_requested=" << args.eval_batches
+                  << " val_rows=" << pack.val.rows
+                  << " elapsed_sec=" << elapsed
+                  << " optimizer_steps=0"
+                  << " weight_updates=0"
+                  << std::endl;
+        // Model destructor runs here; no checkpoint is written.
+    }
+    if (args.measure_vram) {
+        const double peak = sampler.finish();
+        if (peak <= 0.0) fail("VRAM sampler produced no valid nvidia-smi samples");
+        if (peak > args.vram_cap_mb)
+            fail("peak VRAM exceeds cap " + std::to_string(args.vram_cap_mb));
+        std::cout << "peak_vram_mb: " << peak << "\n";
+    }
+    std::cout << "EVAL_ONLY_PASS" << std::endl;
+    return 0;
+}
+
 int run_training(const Args& args) {
     Config expected = config_from_args(args);
     // The pack owns vocab/max sequence identity; model dimensions and seed are
@@ -849,6 +961,7 @@ int main(int argc, char** argv) {
         if (args.self_test) self_test();
         if (args.shape_probe_only) return run_shape_probe(args);
         if (args.self_test_only) return 0;
+        if (args.eval_only) return run_eval_only(args);
         return run_training(args);
     } catch (const std::exception& error) {
         std::cerr << "RAWLM_ERROR: " << error.what() << std::endl;

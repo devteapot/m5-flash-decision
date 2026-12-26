@@ -110,6 +110,29 @@ SCALE_D320_F1280_CHECKPOINT_BYTES = (
 SCALE_D320_L13_F886_NUM_PARAMS = 26870080
 SCALE_D320_L13_F886_CHECKPOINT_BYTES = (
     CHECKPOINT_HEADER.size + SCALE_D320_L13_F886_NUM_PARAMS * 4)
+
+# CPU-only eval-only package: deterministic checkpoint-validation path that
+# scores harvested L13/F886 checkpoints on the same validation split with
+# ZERO optimizer steps and ZERO weight updates. Not a training profile.
+# Execution requires a separate exact lead GO.
+EVAL_ONLY_L13_BEST_PROFILE = "eval-only-l13f886-best36864"
+EVAL_ONLY_L13_FINAL_PROFILE = "eval-only-l13f886-final40960"
+EVAL_ONLY_L13_BEST_HEADER_STEP = 36864
+EVAL_ONLY_L13_FINAL_HEADER_STEP = 40960
+EVAL_ONLY_L13_BEST_SHA256 = (
+    "3329bab1c902b46710980a4cf76280fcef3c053fb199c8faa6b1fc96646511d7")
+EVAL_ONLY_L13_FINAL_SHA256 = (
+    "27acceb61485b5015415aa4002026c32b7e69dfe793838046e1c9f9f3543f586")
+EVAL_ONLY_L13_BEST_PATH = (
+    "/home/carlid/dev/m5-rig/artifacts/"
+    "pod-oov-stage1-d320-h10-l13-f886-cos49152-20261225T2215Z/"
+    "checkpoint-best.bin")
+EVAL_ONLY_L13_FINAL_PATH = (
+    "/home/carlid/dev/m5-rig/artifacts/"
+    "pod-oov-stage1-d320-h10-l13-f886-cos49152-20261225T2215Z/"
+    "checkpoint.bin")
+EVAL_ONLY_PROFILES = frozenset((
+    EVAL_ONLY_L13_BEST_PROFILE, EVAL_ONLY_L13_FINAL_PROFILE))
 # CPU-only continuation proposal: the verified from-scratch best checkpoint has
 # identical local/global step 36864. Final step 40960 and every other init are forbidden.
 D320_BEST36864_LR1E5_PROFILE = "d320-best36864-lr1e5-8192"
@@ -750,6 +773,8 @@ def build_parser():
     parser.add_argument("--self-test", action="store_true")
     parser.add_argument("--self-test-only", action="store_true")
     parser.add_argument("--shape-probe-only", action="store_true")
+    parser.add_argument("--eval-only", action="store_true")
+    parser.add_argument("--expect-header-step", type=int, default=0)
     parser.add_argument("--measure-vram", action="store_true")
     parser.add_argument("--vram-cap-mb", type=float, default=14000.0)
     return parser
@@ -1372,6 +1397,32 @@ def build_run_command(args, data_path="rawlm_pack", vocab_path="rawlm_vocab.json
             "cmake --build build-rawlm -j$(nproc) && "
             "./build-rawlm/rawlm_train --self-test-only"
         )
+    elif getattr(args, "eval_only", False):
+        # Deterministic checkpoint-validation eval-only path. ZERO optimizer
+        # steps, ZERO weight updates, no checkpoint writing. The init checkpoint
+        # is opened read-only and never modified.
+        expect_step = getattr(args, "expect_header_step", 0)
+        command = (
+            f"cmake -S rawlm -B build-rawlm -DCMAKE_BUILD_TYPE=Release{arch_arg} && "
+            "cmake --build build-rawlm -j$(nproc) && "
+            f"./build-rawlm/rawlm_train --data {shlex.quote(data_path)} "
+            f"--vocab {shlex.quote(vocab_path)} "
+            f"--time-budget {args.time_budget} --batch-size {args.batch_size} "
+            f"--seq-len {args.seq_len} --d-model {args.d_model} "
+            f"--n-heads {args.n_heads} --n-layers {args.n_layers} "
+            f"--d-ff {args.d_ff} --seed {args.seed} "
+            f"--val-rows {args.val_rows} "
+            f"--eval-batches {args.eval_batches} "
+            f"--eval-only --init-from init.bin "
+            f"--expect-header-step {expect_step}"
+        )
+        if args.validate_pack:
+            command += " --validate-pack"
+        if args.measure_vram:
+            command += f" --measure-vram --vram-cap-mb {args.vram_cap_mb}"
+        command = ("python3 rawlm_verify_inputs.py "
+                   "--manifest rawlm_input_manifest.json --require-gpu "
+                   f"{shlex.quote(args.gpu)} && " + command)
     elif args.shape_probe_only:
         command = (
             f"cmake -S rawlm -B build-rawlm -DCMAKE_BUILD_TYPE=Release{arch_arg} && "

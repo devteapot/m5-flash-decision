@@ -308,6 +308,105 @@ void test_zero_warmup_cosine_values() {
           "cosine decays after midpoint");
 }
 
+void test_eval_only_parser_guards() {
+    // Valid eval-only invocation parses cleanly.
+    const Args valid = parse({"--data", "pack", "--time-budget", "300",
+        "--init-from", "ckpt.bin", "--eval-only",
+        "--expect-header-step", "36864",
+        "--batch-size", "1", "--seq-len", "1024",
+        "--d-model", "320", "--n-heads", "10",
+        "--n-layers", "13", "--d-ff", "886",
+        "--eval-batches", "2048", "--val-rows", "2048"});
+    check(valid.eval_only, "eval-only flag parses");
+    check(valid.expect_header_step_set && valid.expect_header_step == 36864,
+          "expect-header-step parses");
+    check(valid.init_from == "ckpt.bin", "eval-only init-from parses");
+
+    // eval-only requires --init-from.
+    reject([]() {
+        (void)parse({"--data", "pack", "--time-budget", "300",
+            "--eval-only", "--expect-header-step", "36864",
+            "--eval-batches", "2048"});
+    }, "eval-only without init-from rejected");
+
+    // eval-only requires --expect-header-step.
+    reject([]() {
+        (void)parse({"--data", "pack", "--time-budget", "300",
+            "--init-from", "ckpt.bin", "--eval-only",
+            "--eval-batches", "2048"});
+    }, "eval-only without expect-header-step rejected");
+
+    // eval-only forbids training cursor options.
+    reject([]() {
+        (void)parse({"--data", "pack", "--time-budget", "300",
+            "--init-from", "ckpt.bin", "--eval-only",
+            "--expect-header-step", "36864",
+            "--max-steps", "2048", "--eval-batches", "2048"});
+    }, "eval-only with max-steps rejected");
+    reject([]() {
+        (void)parse({"--data", "pack", "--time-budget", "300",
+            "--init-from", "ckpt.bin", "--eval-only",
+            "--expect-header-step", "36864",
+            "--start-row", "100", "--eval-batches", "2048"});
+    }, "eval-only with start-row rejected");
+    reject([]() {
+        (void)parse({"--data", "pack", "--time-budget", "300",
+            "--init-from", "ckpt.bin", "--eval-only",
+            "--expect-header-step", "36864",
+            "--init-global-step", "36864", "--start-row", "36864",
+            "--eval-batches", "2048"});
+    }, "eval-only with init-global-step rejected");
+
+    // eval-only forbids LR schedule and early-stop options.
+    reject([]() {
+        (void)parse({"--data", "pack", "--time-budget", "300",
+            "--init-from", "ckpt.bin", "--eval-only",
+            "--expect-header-step", "36864",
+            "--lr-final", "0.00003", "--max-steps", "2048",
+            "--eval-batches", "2048"});
+    }, "eval-only with lr-final rejected");
+    reject([]() {
+        (void)parse({"--data", "pack", "--time-budget", "300",
+            "--init-from", "ckpt.bin", "--eval-only",
+            "--expect-header-step", "36864",
+            "--early-stop-patience", "2", "--max-steps", "2048",
+            "--eval-every", "2048", "--unique-checkpoints",
+            "--eval-batches", "2048"});
+    }, "eval-only with early-stop rejected");
+
+    // eval-only forbids checkpoint writing options.
+    reject([]() {
+        (void)parse({"--data", "pack", "--time-budget", "300",
+            "--init-from", "ckpt.bin", "--eval-only",
+            "--expect-header-step", "36864",
+            "--save-every", "512", "--eval-batches", "2048"});
+    }, "eval-only with save-every rejected");
+    reject([]() {
+        (void)parse({"--data", "pack", "--time-budget", "300",
+            "--init-from", "ckpt.bin", "--eval-only",
+            "--expect-header-step", "36864",
+            "--unique-checkpoints", "--eval-batches", "2048"});
+    }, "eval-only with unique-checkpoints rejected");
+
+    // eval-only is mutually exclusive with probe modes.
+    reject([]() {
+        (void)parse({"--eval-only", "--self-test-only",
+            "--init-from", "ckpt.bin", "--expect-header-step", "1"});
+    }, "eval-only with self-test-only rejected");
+    reject([]() {
+        (void)parse({"--eval-only", "--shape-probe-only",
+            "--init-from", "ckpt.bin", "--expect-header-step", "1"});
+    }, "eval-only with shape-probe-only rejected");
+
+    // expect-header-step requires eval-only.
+    reject([]() {
+        (void)parse({"--data", "pack", "--time-budget", "300",
+            "--init-from", "ckpt.bin",
+            "--expect-header-step", "36864",
+            "--eval-batches", "2048"});
+    }, "expect-header-step without eval-only rejected");
+}
+
 }  // namespace
 
 int main() {
@@ -317,6 +416,7 @@ int main() {
     test_early_stop_parser_boundaries_and_overflow();
     test_shape_probe_shape_guard();
     test_zero_warmup_cosine_values();
+    test_eval_only_parser_guards();
     std::cout << "rawlm trainer parser/schedule CPU tests PASS\n";
     return 0;
 }
