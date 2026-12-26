@@ -521,6 +521,7 @@ int run_shape_probe(const Args& args) {
     double loss_value = 0.0;
     double adamw_max_delta = 0.0;
     double peak = 0.0;
+    double step_seconds = 0.0;
     size_t nonzero_grads = 0;
     rawlm::VramSampler sampler;
     sampler.start();
@@ -528,6 +529,9 @@ int run_shape_probe(const Args& args) {
         rawlm::CudaModel model(cfg, batch.batch, batch.seq_len);
         model.init(params);
         model.set_batch(batch);
+        // Time one full training step (forward+loss+backward+AdamW) so the
+        // probe reports a measured s/step for the predeclared selection rule.
+        const auto step_start = std::chrono::steady_clock::now();
         model.forward();
         const LossResult loss = model.loss(true);
         loss_value = loss.val_lm_nll;
@@ -539,6 +543,8 @@ int run_shape_probe(const Args& args) {
         }
         if (nonzero_grads == 0) fail("full-shape gradients are all zero");
         model.adamw_step(args.lr, 1);
+        const auto step_end = std::chrono::steady_clock::now();
+        step_seconds = std::chrono::duration<double>(step_end - step_start).count();
         const auto updated = model.params();
         for (size_t i = 0; i < updated.size(); ++i) {
             if (!std::isfinite(updated[i])) fail("nonfinite full-shape parameter");
@@ -555,15 +561,19 @@ int run_shape_probe(const Args& args) {
         fail("full-shape peak VRAM exceeds cap " + std::to_string(args.vram_cap_mb));
     if (!std::isfinite(loss_value) || loss_value <= 0.0)
         fail("invalid full-shape loss");
+    if (!std::isfinite(step_seconds) || step_seconds <= 0.0)
+        fail("invalid full-shape step timing");
     std::cout << std::setprecision(10) << "SHAPE_PROBE_PASS loss=" << loss_value
               << " nonzero_grads=" << nonzero_grads
               << " adamw_max_delta=" << adamw_max_delta
+              << " step_seconds=" << step_seconds
               << " peak_vram_mib=" << peak
               << " vram_cap_mib=" << args.vram_cap_mb
               << " samples=" << sampler.sample_count() << std::endl;
     std::cout << "peak_vram_mb: " << peak << "\n";
     std::cout << "peak_vram_mib: " << peak << "\n";
     std::cout << "vram_samples: " << sampler.sample_count() << "\n";
+    std::cout << "step_seconds: " << step_seconds << "\n";
     std::cout << "num_steps: 1\n";
     return 0;
 }
