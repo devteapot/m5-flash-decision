@@ -529,22 +529,25 @@ int run_shape_probe(const Args& args) {
         rawlm::CudaModel model(cfg, batch.batch, batch.seq_len);
         model.init(params);
         model.set_batch(batch);
-        // Time one full training step (forward+loss+backward+AdamW) so the
-        // probe reports a measured s/step for the predeclared selection rule.
+        // Time exactly one real training step (forward+loss+backward+AdamW).
+        // The gradient host round-trip below is probe-only validation that
+        // real training steps never perform, so it stays outside the timer.
         const auto step_start = std::chrono::steady_clock::now();
         model.forward();
         const LossResult loss = model.loss(true);
         loss_value = loss.val_lm_nll;
         model.backward();
+        model.adamw_step(args.lr, 1);
+        const auto step_end = std::chrono::steady_clock::now();
+        step_seconds = std::chrono::duration<double>(step_end - step_start).count();
+        // Probe-only gradient sanity check: full D2H round-trip + host scan.
+        // adamw_kernel reads but never writes grads, so they remain valid.
         const auto grads = model.grads();
         for (float grad : grads) {
             if (!std::isfinite(grad)) fail("nonfinite full-shape gradient");
             if (grad != 0.0f) ++nonzero_grads;
         }
         if (nonzero_grads == 0) fail("full-shape gradients are all zero");
-        model.adamw_step(args.lr, 1);
-        const auto step_end = std::chrono::steady_clock::now();
-        step_seconds = std::chrono::duration<double>(step_end - step_start).count();
         const auto updated = model.params();
         for (size_t i = 0; i < updated.size(); ++i) {
             if (!std::isfinite(updated[i])) fail("nonfinite full-shape parameter");
