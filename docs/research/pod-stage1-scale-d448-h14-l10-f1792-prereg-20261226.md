@@ -53,7 +53,9 @@ B1/T1024/FP32 and the incumbent data/eval estimand are unchanged.
 | Pool cap | 30000 s | 30000 s |
 | Exec cap | 32400 s | 32400 s |
 | VRAM cap | 14000 MiB | 14000 MiB |
-| CU cap | 20 | 20 |
+| CU cap (planning) | 20 (see note below) | 20 |
+
+**CU cap note (planning/post-hoc, not code-enforced):** The CU cap of 20 is a planning and post-hoc budget cap, not a launch-path code enforcement. No code in the launch path reads or enforces a CU limit. Derivation: exec timeout 32400 s at the measured Colab T4 CU rate (1 CU per ~3600 s of GPU wall time on the canonical pool) gives 32400/3600 = 9 CU worst-case per job; the planning cap of 20 provides headroom for probe + one full run + harvest overhead within the same session billing window. Post-hoc requirement: if actual measured CU consumption for any job exceeds 20, all later waves must stop pending lead ruling. The pool time-budget (30000 s) and exec timeout (32400 s) ARE code-enforced caps; the CU cap is not.
 
 The pack and vocab paths are unchanged from the accepted reference:
 
@@ -82,7 +84,7 @@ Probe remote command SHA-256: `e5b328b51b2033f3ffe8bf2f77dbe228b047f2c36e0c0580a
 
 ### Job B: from-scratch full run (only after probe PASS + exact lead conditional GO)
 
-Default max-steps 49152, seed 44, cosine 3e-4 -> 3e-5, B1/T1024/FP32, eval-every 2048 with 2048 eval batches, val-rows 2048, log-every 512, early-stop patience 2, pool time-budget 30000 s / exec timeout 32400 s / VRAM cap 14000 MiB / CU cap 20.
+Default max-steps 49152, seed 44, cosine 3e-4 -> 3e-5, B1/T1024/FP32, eval-every 2048 with 2048 eval batches, val-rows 2048, log-every 512, early-stop patience 2, pool time-budget 30000 s / exec timeout 32400 s / VRAM cap 14000 MiB (all code-enforced) / CU cap 20 (planning/post-hoc only, see note above).
 
 ```text
 --rawlm --exec-timeout 32400 --upload-chunk-mib 32 --run-profile scale-d448-h14-l10-f1792-cos49152 --run-tag scale-d448-h14-l10-f1792-cos49152-20261226T062203Z --rawlm-pack /mnt/ssd/m5-datasets/pod-oov-rawlm-pack-real-final-20261223 --rawlm-vocab /mnt/ssd/m5-datasets/pod-oov-s1-standard-20261223/candidate-amend2048-20261223/vocab.json --checkpoint-out /home/carlid/dev/m5-rig/artifacts/pod-stage1-scale-d448-h14-l10-f1792-cos49152-20261226T062203Z/checkpoint.bin --self-test --measure-vram --validate-pack --rawlm-skip-test --batch-size 1 --seq-len 1024 --d-model 448 --n-heads 14 --n-layers 10 --d-ff 1792 --lr 0.0003 --lr-final 0.00003 --seed 44 --max-steps 49152 --max-rows 49152 --val-rows 2048 --eval-every 2048 --eval-batches 2048 --log-every 512 --save-every 0 --unique-checkpoints --early-stop-patience 2 --vram-cap-mb 14000
