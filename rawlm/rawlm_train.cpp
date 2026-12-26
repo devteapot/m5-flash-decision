@@ -180,20 +180,29 @@ Args parse_args(int argc, char** argv) {
     if (args.vram_cap_mb <= 0.0) fail("VRAM cap must be positive");
     if (args.self_test_only && args.shape_probe_only)
         fail("--self-test-only and --shape-probe-only are mutually exclusive");
-    if (args.eval_only && (args.self_test_only || args.shape_probe_only))
-        fail("--eval-only is mutually exclusive with probe modes");
+    if (args.eval_only && (args.self_test_only || args.shape_probe_only || args.self_test))
+        fail("--eval-only is mutually exclusive with probe modes and --self-test");
     if (args.eval_only) {
         if (args.init_from.empty())
             fail("--eval-only requires --init-from checkpoint");
         if (!args.expect_header_step_set)
             fail("--eval-only requires --expect-header-step");
-        if (args.max_steps != 0 || args.start_row != 0 || args.init_global_step_set)
-            fail("--eval-only forbids training cursor options");
-        if (args.lr_final_set || args.early_stop_patience != 0 ||
-            args.init_best_val_nll_set)
-            fail("--eval-only forbids LR schedule and early-stop options");
-        if (args.save_every != 0 || args.unique_checkpoints)
-            fail("--eval-only forbids checkpoint writing options");
+        if (args.max_steps != 0)
+            fail("--eval-only forbids --max-steps");
+        if (args.start_row != 0)
+            fail("--eval-only forbids --start-row");
+        if (args.init_global_step_set)
+            fail("--eval-only forbids --init-global-step");
+        if (args.lr_final_set)
+            fail("--eval-only forbids --lr-final");
+        if (args.early_stop_patience != 0)
+            fail("--eval-only forbids --early-stop-patience");
+        if (args.init_best_val_nll_set)
+            fail("--eval-only forbids --init-best-val-nll");
+        if (args.save_every != 0)
+            fail("--eval-only forbids --save-every");
+        if (args.unique_checkpoints)
+            fail("--eval-only forbids --unique-checkpoints");
         if (args.eval_batches <= 0)
             fail("--eval-only requires positive --eval-batches");
     }

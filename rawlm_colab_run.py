@@ -123,6 +123,8 @@ EVAL_ONLY_L13_BEST_SHA256 = (
     "3329bab1c902b46710980a4cf76280fcef3c053fb199c8faa6b1fc96646511d7")
 EVAL_ONLY_L13_FINAL_SHA256 = (
     "27acceb61485b5015415aa4002026c32b7e69dfe793838046e1c9f9f3543f586")
+EVAL_ONLY_L13_BEST_BYTES = 107480400
+EVAL_ONLY_L13_FINAL_BYTES = 107480400
 EVAL_ONLY_L13_BEST_PATH = (
     "/home/carlid/dev/m5-rig/artifacts/"
     "pod-oov-stage1-d320-h10-l13-f886-cos49152-20261225T2215Z/"
@@ -807,6 +809,30 @@ def is_continuation_profile(args):
     return getattr(args, "run_profile", None) in CONTINUATION_PROFILES
 
 
+def is_eval_only_profile(args):
+    return getattr(args, "run_profile", None) in EVAL_ONLY_PROFILES
+
+
+def eval_only_init_spec(args):
+    """Pinned checkpoint identity for eval-only profiles."""
+    profile = getattr(args, "run_profile", None)
+    if profile == EVAL_ONLY_L13_BEST_PROFILE:
+        return {
+            "init_from": EVAL_ONLY_L13_BEST_PATH,
+            "sha256": EVAL_ONLY_L13_BEST_SHA256,
+            "header_step": EVAL_ONLY_L13_BEST_HEADER_STEP,
+            "bytes": EVAL_ONLY_L13_BEST_BYTES,
+        }
+    if profile == EVAL_ONLY_L13_FINAL_PROFILE:
+        return {
+            "init_from": EVAL_ONLY_L13_FINAL_PATH,
+            "sha256": EVAL_ONLY_L13_FINAL_SHA256,
+            "header_step": EVAL_ONLY_L13_FINAL_HEADER_STEP,
+            "bytes": EVAL_ONLY_L13_FINAL_BYTES,
+        }
+    raise ValueError(f"unknown eval-only profile: {profile}")
+
+
 def is_early_stop(args):
     return getattr(args, "early_stop_patience", 0) > 0
 
@@ -1183,6 +1209,31 @@ def validate_continuation_init(args):
 def validate_inputs(args):
     no_pack = args.self_test_only or args.shape_probe_only
     validate_run_profile(args)
+    if is_eval_only_profile(args):
+        spec = eval_only_init_spec(args)
+        if not getattr(args, "eval_only", False):
+            raise ValueError(f"{args.run_profile} requires --eval-only")
+        if args.init_from != spec["init_from"]:
+            raise ValueError(
+                f"{args.run_profile} requires exact init-from {spec['init_from']}")
+        if getattr(args, "expect_header_step", 0) != spec["header_step"]:
+            raise ValueError(
+                f"{args.run_profile} requires --expect-header-step {spec['header_step']}")
+        info = os.lstat(args.init_from)
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError("eval-only init checkpoint must be a regular non-symlink file")
+        if stat.S_IMODE(info.st_mode) != 0o600:
+            raise ValueError("eval-only init checkpoint mode must be 0600")
+        if info.st_size != spec["bytes"]:
+            raise ValueError(
+                f"eval-only init checkpoint size mismatch: {info.st_size} != {spec['bytes']}")
+        import hashlib
+        h = hashlib.sha256()
+        with open(args.init_from, "rb") as handle:
+            for chunk in iter(lambda: handle.read(1 << 20), b""):
+                h.update(chunk)
+        if h.hexdigest() != spec["sha256"]:
+            raise ValueError("eval-only init checkpoint SHA-256 mismatch")
     if args.self_test_only and args.shape_probe_only:
         raise ValueError("--self-test-only and --shape-probe-only are mutually exclusive")
     if not no_pack:
@@ -1261,7 +1312,8 @@ def validate_inputs(args):
         raise ValueError("no-pack probe modes do not take continuation or LR schedule options")
     if args.upload_chunk_mib < 0 or args.upload_chunk_mib > 48:
         raise ValueError("--upload-chunk-mib must be between 0 and 48")
-    if args.upload_chunk_mib and args.run_profile not in RUN_PROFILES:
+    if args.upload_chunk_mib and args.run_profile not in RUN_PROFILES \
+            and args.run_profile not in EVAL_ONLY_PROFILES:
         raise ValueError("--upload-chunk-mib requires a pinned Colab profile")
     if args.vram_cap_mb <= 0:
         raise ValueError("--vram-cap-mb must be positive")
@@ -1339,27 +1391,31 @@ def make_tarball(dest, args, entries=None):
             tar.add(os.path.abspath(args.rawlm_vocab), arcname="rawlm_vocab.json",
                     recursive=False)
             count += 1
-            if args.run_profile in RUN_PROFILES:
+            if args.run_profile in RUN_PROFILES or is_eval_only_profile(args):
                 if entries is None:
                     import rawlm_modal_volume as volume
                     entries, _pack_remote, _vocab_remote = volume.build_input_manifest(args)
-                init_spec = continuation_init_spec(args) if is_continuation_profile(args) else None
+                init_spec = (continuation_init_spec(args) if is_continuation_profile(args)
+                             else eval_only_init_spec(args) if is_eval_only_profile(args)
+                             else None)
                 manifest = {}
                 for entry in entries:
                     local = os.path.abspath(entry["local"])
-                    is_init = (is_continuation_profile(args)
+                    is_init = ((is_continuation_profile(args) or is_eval_only_profile(args))
                                and local == os.path.abspath(args.init_from))
                     relative = ("rawlm_vocab.json" if local == os.path.abspath(args.rawlm_vocab)
                                 else CONTINUATION_REMOTE_INIT if is_init
                                 else f"rawlm_pack/{os.path.basename(local)}")
-                    if is_init and (entry["bytes"] != init_spec["bytes"]
-                                    or entry["sha256"] != init_spec["sha256"]):
+                    if is_init and init_spec is not None and (
+                            entry["bytes"] != init_spec["bytes"]
+                            or entry["sha256"] != init_spec["sha256"]):
                         raise ValueError("pinned init.bin manifest identity mismatch")
                     if relative in manifest:
                         raise ValueError(f"duplicate remote input path: {relative}")
                     manifest[relative] = {"bytes": entry["bytes"], "sha256": entry["sha256"]}
-                if is_continuation_profile(args) and CONTINUATION_REMOTE_INIT not in manifest:
-                    raise ValueError("continuation manifest is missing init.bin")
+                if (is_continuation_profile(args) or is_eval_only_profile(args)) \
+                        and CONTINUATION_REMOTE_INIT not in manifest:
+                    raise ValueError("pinned profile manifest is missing init.bin")
                 payload = json.dumps(manifest, sort_keys=True,
                                      separators=(",", ":")).encode("utf-8")
                 info = tarfile.TarInfo("rawlm_input_manifest.json")
@@ -1882,7 +1938,8 @@ def main(argv=None):
     argv = sys.argv[1:] if argv is None else list(argv)
     parser = build_parser()
     args = parser.parse_args(argv)
-    if args.run_profile is not None and args.run_profile not in RUN_PROFILES:
+    if args.run_profile is not None and args.run_profile not in RUN_PROFILES \
+            and args.run_profile not in EVAL_ONLY_PROFILES:
         parser.error(f"unsupported Colab Raw-LM profile: {args.run_profile}")
     try:
         validate_inputs(args)

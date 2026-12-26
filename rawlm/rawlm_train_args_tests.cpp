@@ -336,7 +336,7 @@ void test_eval_only_parser_guards() {
             "--eval-batches", "2048"});
     }, "eval-only without expect-header-step rejected");
 
-    // eval-only forbids training cursor options.
+    // eval-only forbids training cursor options (each tested in isolation).
     reject([]() {
         (void)parse({"--data", "pack", "--time-budget", "300",
             "--init-from", "ckpt.bin", "--eval-only",
@@ -357,24 +357,35 @@ void test_eval_only_parser_guards() {
             "--eval-batches", "2048"});
     }, "eval-only with init-global-step rejected");
 
-    // eval-only forbids LR schedule and early-stop options.
+    // eval-only forbids LR schedule: --lr-final -1 sets lr_final_set=true
+    // without triggering the lr_final>=0 && max_steps<=0 guard, isolating
+    // the eval-only lr_final_set guard.
     reject([]() {
         (void)parse({"--data", "pack", "--time-budget", "300",
             "--init-from", "ckpt.bin", "--eval-only",
             "--expect-header-step", "36864",
-            "--lr-final", "0.00003", "--max-steps", "2048",
-            "--eval-batches", "2048"});
+            "--lr-final", "-1", "--eval-batches", "2048"});
     }, "eval-only with lr-final rejected");
+
+    // eval-only forbids early-stop: no --max-steps/--eval-every needed;
+    // the eval-only early_stop_patience guard fires before the early_stop
+    // validation block, isolating this guard.
     reject([]() {
         (void)parse({"--data", "pack", "--time-budget", "300",
             "--init-from", "ckpt.bin", "--eval-only",
             "--expect-header-step", "36864",
-            "--early-stop-patience", "2", "--max-steps", "2048",
-            "--eval-every", "2048", "--unique-checkpoints",
-            "--eval-batches", "2048"});
-    }, "eval-only with early-stop rejected");
+            "--early-stop-patience", "2", "--eval-batches", "2048"});
+    }, "eval-only with early-stop-patience rejected");
 
-    // eval-only forbids checkpoint writing options.
+    // eval-only forbids init-best-val-nll in isolation.
+    reject([]() {
+        (void)parse({"--data", "pack", "--time-budget", "300",
+            "--init-from", "ckpt.bin", "--eval-only",
+            "--expect-header-step", "36864",
+            "--init-best-val-nll", "4.5", "--eval-batches", "2048"});
+    }, "eval-only with init-best-val-nll rejected");
+
+    // eval-only forbids checkpoint writing options (each in isolation).
     reject([]() {
         (void)parse({"--data", "pack", "--time-budget", "300",
             "--init-from", "ckpt.bin", "--eval-only",
@@ -388,7 +399,9 @@ void test_eval_only_parser_guards() {
             "--unique-checkpoints", "--eval-batches", "2048"});
     }, "eval-only with unique-checkpoints rejected");
 
-    // eval-only is mutually exclusive with probe modes.
+    // eval-only is mutually exclusive with probe modes and --self-test.
+    // --self-test would run self_test() which calls loss(true)/backward/
+    // adamw_step/save_checkpoint, violating the zero-step guarantee.
     reject([]() {
         (void)parse({"--eval-only", "--self-test-only",
             "--init-from", "ckpt.bin", "--expect-header-step", "1"});
@@ -397,6 +410,12 @@ void test_eval_only_parser_guards() {
         (void)parse({"--eval-only", "--shape-probe-only",
             "--init-from", "ckpt.bin", "--expect-header-step", "1"});
     }, "eval-only with shape-probe-only rejected");
+    reject([]() {
+        (void)parse({"--data", "pack", "--time-budget", "300",
+            "--init-from", "ckpt.bin", "--eval-only", "--self-test",
+            "--expect-header-step", "36864",
+            "--eval-batches", "2048"});
+    }, "eval-only with self-test rejected");
 
     // expect-header-step requires eval-only.
     reject([]() {
