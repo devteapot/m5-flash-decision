@@ -744,6 +744,46 @@ def job_deadlines(budget: int):
                         pool_wall - time.time())
     return time.monotonic() + remaining, time.time() + remaining
 
+def wrap_with_vram_sampler(command: str) -> str:
+    """Wrap a remote command with an external nvidia-smi memory sampler.
+
+    Lead pre-GPU guard (private/lead-d448-bf16-go-v1/PRE-GPU-GUARDS.md SHA-256
+    304b13abddc7540691a8b36ee7fb1266d3ee53870e6cabe05496f901aed6b80e): sampled
+    max-over-time VRAM requires an external nvidia-smi memory sampler at least
+    once per second for the full job, in addition to the trainer's per-step
+    cudaMemGetInfo samples (train --vram-sample-every). This wrapper:
+      - fails fast (exit 3) when nvidia-smi is unavailable before any GPU work;
+      - samples memory.used about every 0.2 s plus query time (well under the
+        1 s minimum period) for the entire wrapped command, appending greppable
+        VRAM_SAMPLE lines to stdout (captured in the job log) and to
+        vram_samples.log in the remote workdir;
+      - prints VRAM_SAMPLER_ERROR lines and stops sampling if a query fails
+        (evidence of sampler failure; the track stops post-hoc per the guard);
+      - prints VRAM_SAMPLER_SUMMARY with the sample count and propagates the
+        wrapped command's exact exit code.
+    Default off; only applied when --vram-external-sampler is passed.
+    """
+    sampler = (
+        "command -v nvidia-smi >/dev/null 2>&1 || "
+        "{ echo VRAM_SAMPLER_ERROR no-nvidia-smi; exit 3; }; "
+        "rm -f vram_samples.log; "
+        "( while true; do "
+        "used=$(nvidia-smi --query-gpu=memory.used --format=csv,noheader,nounits "
+        "2>/dev/null); qrc=$?; "
+        "if [ $qrc -ne 0 ] || [ -z \"$used\" ]; then "
+        "echo VRAM_SAMPLER_ERROR query-failed; break; fi; "
+        "echo \"VRAM_SAMPLE t=$(date +%s.%N) used_mb=$used\" | tee -a vram_samples.log; "
+        "sleep 0.2; "
+        "done ) & sampler_pid=$!; "
+    )
+    teardown = (
+        "; rc=$?; kill $sampler_pid 2>/dev/null; wait $sampler_pid 2>/dev/null; "
+        "echo VRAM_SAMPLER_SUMMARY samples=$(wc -l < vram_samples.log "
+        "2>/dev/null || echo 0); exit $rc"
+    )
+    return sampler + "( " + command + " )" + teardown
+
+
 def build_command(args) -> str:
     arch = {"T4": "75", "L4": "89", "A100": "80", "H100": "90"}.get(args.gpu.upper())
     arch_arg = f" -DCMAKE_CUDA_ARCHITECTURES={arch}" if arch else ""
@@ -1334,6 +1374,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--train-args", default="")
     parser.add_argument("--compute-dtype", choices=("fp32", "bf16"), default=None,
                         help="Compute dtype for train or infer; default preserves the FP32 path")
+    parser.add_argument("--vram-external-sampler", action="store_true", default=False,
+                        help="Wrap the remote command with an external nvidia-smi "
+                             "memory sampler (~5 Hz, full job) writing greppable "
+                             "VRAM_SAMPLE lines to the job log plus a summary "
+                             "(lead pre-GPU guard 304b13ab); default off")
     parser.add_argument("--eval-every", type=int, default=50, help="Print train metrics every N steps")
     parser.add_argument("--keep", action="store_true",
                         help="Download checkpoint.bin locally after the run (via Modal Volume)")
@@ -1552,6 +1597,8 @@ def main():
     try:
         deadline, deadline_wall = job_deadlines(budget)
         command = build_command(args)
+        if getattr(args, "vram_external_sampler", False):
+            command = wrap_with_vram_sampler(command)
         import uuid
         run_tag = (time.strftime("%Y%m%d-%H%M%S", time.gmtime())
                    + "-" + uuid.uuid4().hex[:6])

@@ -84,6 +84,12 @@ struct TrainArgs {
     int d_ff = 512;
     float brier_aux = 0.0f;  // auxiliary Brier loss weight; 0 = off (spec default)
     ComputeDtype compute_dtype = ComputeDtype::FP32;  // runtime only; not checkpoint-bound
+    // Lead pre-GPU guard (private/lead-d448-bf16-go-v1/PRE-GPU-GUARDS.md SHA
+    // 304b13ab...): opt-in per-step cudaMemGetInfo VRAM sampling with
+    // max-over-time tracking, printed as greppable vram_sample lines plus
+    // vram_max_over_time_mb in the final summary. 0 = off (incumbent
+    // bit-identical). Measurement only: the query has no compute effect.
+    int vram_sample_every = 0;
     int max_steps = 0;  // 0 = no cap (time budget only); >0 enables bit-reproducible runs
     uint64_t seed = 42;
     // loop2/E4 (idea queue, calibration methods): post-hoc temperature scaling.
@@ -415,6 +421,7 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         else if (a == "--d-ff") args.d_ff = std::stoi(next());
         else if (a == "--brier-aux") args.brier_aux = std::stof(next());
         else if (a == "--compute-dtype") args.compute_dtype = parse_compute_dtype(next());
+        else if (a == "--vram-sample-every") args.vram_sample_every = std::stoi(next());
         else if (a == "--max-steps") args.max_steps = std::stoi(next());
         else if (a == "--seed") args.seed = std::stoull(next());
         else if (a == "--fit-temperature") args.fit_temperature = true;
@@ -438,6 +445,8 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
     if (args.seq_len < 0) throw std::runtime_error("--seq-len must be >= 0");
     if (args.brier_aux < 0.0f) throw std::runtime_error("--brier-aux must be >= 0");
     if (args.max_steps < 0) throw std::runtime_error("--max-steps must be >= 0");
+    if (args.vram_sample_every < 0)
+        throw std::runtime_error("--vram-sample-every must be >= 0");
     if (!std::isfinite(args.lr) || args.lr <= 0.0f)
         throw std::runtime_error("--lr must be finite and > 0");
     if (!std::isfinite(args.muon_lr) || args.muon_lr <= 0.0f)
@@ -901,6 +910,22 @@ int main(int argc, char** argv) {
                     option_roles_detail::checkpoint_identity_sha256(ckpt_context).c_str());
     }
 
+    // Lead pre-GPU guard 304b13ab: opt-in sampled max-over-time VRAM via the
+    // production peak_memory_mb() cudaMemGetInfo query. Measurement only;
+    // default off preserves the incumbent path bit-identically.
+    float vram_max_over_time_mb = 0.0f;
+    long vram_sample_count = 0;
+    auto sample_vram = [&](const std::string& tag) {
+        if (args.vram_sample_every <= 0) return;
+        const float mb = model->peak_memory_mb();
+        if (mb > vram_max_over_time_mb) vram_max_over_time_mb = mb;
+        vram_sample_count++;
+        std::printf("vram_sample %s used_mb=%.1f max_over_time_mb=%.1f\n",
+                    tag.c_str(), mb, vram_max_over_time_mb);
+        std::fflush(stdout);
+    };
+    sample_vram("after_init");
+
     // --- Training loop ---
     int B = args.batch_size;
     int k_max = meta.k_max;
@@ -1005,6 +1030,9 @@ int main(int argc, char** argv) {
 
         total_examples += r.num_examples > 0 ? r.num_examples : B;
         step_idx++;
+
+        if (args.vram_sample_every > 0 && step_idx % args.vram_sample_every == 0)
+            sample_vram("step=" + std::to_string(step_idx));
 
         if (!args.periodic_save_steps.empty() && should_periodic_save(args, step_idx)) {
             try {
@@ -1162,9 +1190,11 @@ int main(int argc, char** argv) {
     }
 
     // --- Batch-1 latency benchmark ---
+    sample_vram("final_eval");
     std::printf("latency benchmark: %d warmup + %d timed batch-1 forwards...\n",
                 kLatencyWarmup, kLatencyIters);
     double latency_ms = benchmark_latency_ms(model, val_data, T, k_max, pad_id);
+    sample_vram("latency_bench");
 
     // --- Save checkpoint ---
     try {
@@ -1177,6 +1207,7 @@ int main(int argc, char** argv) {
 
     double total_seconds = total_timer.elapsed();
     float peak_mb = model->peak_memory_mb();
+    sample_vram("end");
 
     double n = val.count > 0 ? (double)val.count : 1.0;
     double val_nll = val.nll / n;
@@ -1196,6 +1227,12 @@ int main(int argc, char** argv) {
     std::printf("training_seconds: %.1f\n", training_seconds);
     std::printf("total_seconds:    %.1f\n", total_seconds);
     std::printf("peak_vram_mb:     %.1f\n", peak_mb);
+    if (args.vram_sample_every > 0) {
+        std::printf("vram_sampler: per-step-cudaMemGetInfo every=%d\n",
+                    args.vram_sample_every);
+        std::printf("vram_samples: %ld\n", vram_sample_count);
+        std::printf("vram_max_over_time_mb: %.1f\n", vram_max_over_time_mb);
+    }
     std::printf("num_steps:        %d\n", step_idx);
     if (early_stop_enabled(args)) {
         std::printf("stop_reason:      %s\n", stop_reason.c_str());
