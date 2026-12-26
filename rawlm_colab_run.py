@@ -1212,6 +1212,17 @@ def validate_inputs(args):
     if getattr(args, "eval_only", False) and not is_eval_only_profile(args):
         raise ValueError("--eval-only requires an eval-only --run-profile")
     if is_eval_only_profile(args):
+        # C4 fail-closed pre-session scope guard: eval-only argv must include
+        # --rawlm-skip-test so the input set is exactly the pinned 10-file
+        # pack/vocab manifest plus init.bin (11 files / 873,518,548 B).
+        # The old argv without skip-test produced 15 files / 961,460,338 B
+        # (4 out-of-scope test-split files, 87,941,790 B) and must be rejected
+        # before any session call.
+        if not getattr(args, "rawlm_skip_test", False):
+            raise ValueError(
+                f"{args.run_profile} requires --rawlm-skip-test for pinned "
+                "11-file/873518548B input scope; old argv produced "
+                "15 files/961460338B with out-of-scope test split")
         spec = eval_only_init_spec(args)
         if not getattr(args, "eval_only", False):
             raise ValueError(f"{args.run_profile} requires --eval-only")
@@ -1835,12 +1846,15 @@ def validate_strict_run(result, args, references=None, upload=None):
     print(marker, flush=True)
 
 
-def validate_eval_only_run(result, args):
+def validate_eval_only_run(result, args, upload=None):
     """Validate eval-only run output: EVAL_ONLY_RESULT marker with exact
     header step, finite val NLL, full validation coverage, zero optimizer
-    steps. No training markers expected."""
+    steps. No training markers expected. When chunked upload was used,
+    also validate the chunk/assembly markers."""
     spec = eval_only_init_spec(args)
     lines = result.stdout.splitlines()
+    if upload is not None:
+        validate_chunked_upload_log(lines, upload)
     marker = None
     for line in lines:
         if line.startswith("EVAL_ONLY_RESULT"):
@@ -2012,7 +2026,7 @@ def main(argv=None):
         count = make_tarball(tarball_path, args, entries)
         print(f"packed {count} Raw-LM files ({os.path.getsize(tarball_path) / 1024:.0f} KB)", flush=True)
         base.ensure_session(args.auth, args.session, args.gpu)
-        if args.run_profile in RUN_PROFILES:
+        if args.run_profile in RUN_PROFILES or is_eval_only_profile(args):
             upload = upload_tarball_chunked(args, tarball_path)
         else:
             base.upload_tarball(args.auth, args.session, tarball_path)
@@ -2038,7 +2052,7 @@ def main(argv=None):
         if rc == 0 and args.run_profile is not None and not is_eval_only_profile(args):
             validate_strict_run(result, args, references, upload)
         elif rc == 0 and is_eval_only_profile(args):
-            validate_eval_only_run(result, args)
+            validate_eval_only_run(result, args, upload)
         elif rc == 0 and args.checkpoint_out:
             size, sha = base.parse_remote_checkpoint(result.stdout)
             if size is None or sha is None:
