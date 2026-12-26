@@ -308,6 +308,10 @@ def build_input_manifest(args):
         init_spec = common.continuation_init_spec(args)
         add(args.init_from, common.CONTINUATION_REMOTE_INIT,
             init_spec["bytes"], init_spec["sha256"])
+    elif common.is_eval_only_profile(args):
+        init_spec = common.eval_only_init_spec(args)
+        add(args.init_from, common.CONTINUATION_REMOTE_INIT,
+            init_spec["bytes"], init_spec["sha256"])
     return entries, pack_remote, vocab_remote
 
 

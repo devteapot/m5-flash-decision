@@ -1219,7 +1219,12 @@ def validate_inputs(args):
         if getattr(args, "expect_header_step", 0) != spec["header_step"]:
             raise ValueError(
                 f"{args.run_profile} requires --expect-header-step {spec['header_step']}")
-        info = os.lstat(args.init_from)
+        info = None
+        try:
+            info = os.lstat(args.init_from)
+        except OSError:
+            raise ValueError(
+                f"eval-only init checkpoint missing: {args.init_from}")
         if not stat.S_ISREG(info.st_mode):
             raise ValueError("eval-only init checkpoint must be a regular non-symlink file")
         if stat.S_IMODE(info.st_mode) != 0o600:
@@ -1828,6 +1833,43 @@ def validate_strict_run(result, args, references=None, upload=None):
     print(marker, flush=True)
 
 
+def validate_eval_only_run(result, args):
+    """Validate eval-only run output: EVAL_ONLY_RESULT marker with exact
+    header step, finite val NLL, full validation coverage, zero optimizer
+    steps. No training markers expected."""
+    spec = eval_only_init_spec(args)
+    lines = result.stdout.splitlines()
+    marker = None
+    for line in lines:
+        if line.startswith("EVAL_ONLY_RESULT"):
+            if marker is not None:
+                raise ValueError("duplicate EVAL_ONLY_RESULT marker")
+            marker = line
+    if marker is None:
+        raise ValueError("eval-only run missing EVAL_ONLY_RESULT marker")
+    if "EVAL_ONLY_PASS" not in lines:
+        raise ValueError("eval-only run missing EVAL_ONLY_PASS marker")
+    fields = dict(
+        token.split("=", 1) for token in marker.split()[1:] if "=" in token)
+    header_step = int(fields.get("header_step", -1))
+    if header_step != spec["header_step"]:
+        raise ValueError(
+            f"eval-only header_step {header_step} != expected {spec['header_step']}")
+    val_nll = float(fields.get("val_lm_nll", "nan"))
+    if not math.isfinite(val_nll) or val_nll <= 0:
+        raise ValueError(f"eval-only val_lm_nll invalid: {val_nll}")
+    if fields.get("optimizer_steps") != "0":
+        raise ValueError("eval-only optimizer_steps must be 0")
+    if fields.get("weight_updates") != "0":
+        raise ValueError("eval-only weight_updates must be 0")
+    predicted = int(fields.get("val_predicted_positions", 0))
+    if predicted <= 0:
+        raise ValueError("eval-only produced no predicted positions")
+    print(f"EVAL_ONLY_VALIDATED profile={args.run_profile} "
+          f"header_step={header_step} val_lm_nll={val_nll:.9f} "
+          f"predicted_positions={predicted}", flush=True)
+
+
 def file_identity(path):
     digest = hashlib.sha256()
     size = 0
@@ -1991,8 +2033,10 @@ def main(argv=None):
         if result.stderr:
             print(result.stderr, file=sys.stderr)
         rc = result.returncode
-        if rc == 0 and args.run_profile is not None:
+        if rc == 0 and args.run_profile is not None and not is_eval_only_profile(args):
             validate_strict_run(result, args, references, upload)
+        elif rc == 0 and is_eval_only_profile(args):
+            validate_eval_only_run(result, args)
         elif rc == 0 and args.checkpoint_out:
             size, sha = base.parse_remote_checkpoint(result.stdout)
             if size is None or sha is None:
