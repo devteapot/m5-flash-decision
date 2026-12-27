@@ -1,0 +1,231 @@
+#!/usr/bin/env python3
+"""Unit tests for NL1 Stage-0 package A tools (pod-nl-data-pmc).
+
+Run: python3 tools/nl1-stage0/test_nl1_stage0.py
+Fast tests use synthetic fixtures; the positive-control test loads the
+pinned OD reference read-only (eval-only denial use) and the pinned screen
+modules from this worktree.
+"""
+from __future__ import annotations
+
+import json
+import os
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+sys.dont_write_bytecode = True
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import nl1common as C
+
+
+class TestShinglePairs(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.measure, cls.external = C.load_pinned_screen_modules()
+
+    def test_hex_matches_pinned_token_shingles(self):
+        samples = [
+            "The quick brown fox jumps over the lazy dog near the river bank "
+            "while scientists measure every single variable carefully.",
+            "Short text.",
+            "",
+            "a " * 50,
+        ]
+        for text in samples:
+            tokens = self.measure.tokenize(text)
+            expected = set(self.measure._token_shingles(tokens))
+            got = {hexv for hexv, _u in C.shingle_pairs(tokens, self.measure)}
+            self.assertEqual(expected, got)
+
+    def test_u64_derivation_deterministic(self):
+        tokens = self.measure.tokenize("one two three four five six seven "
+                                       "eight nine ten eleven twelve thirteen")
+        first = [u for _h, u in C.shingle_pairs(tokens, self.measure)]
+        second = [u for _h, u in C.shingle_pairs(tokens, self.measure)]
+        self.assertEqual(first, second)
+        self.assertEqual(len(first), 2)  # 13 words -> 2 windows of 12
+
+
+class TestMatchFieldsChannels(unittest.TestCase):
+    """Channel semantics on a synthetic OD index (no real OD needed)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.measure, cls.external = C.load_pinned_screen_modules()
+
+    def _fake_od(self):
+        m, e = self.measure, self.external
+        field = ("Alpha beta gamma delta epsilon zeta eta theta iota kappa "
+                 "lambda mu")
+        stream = field + "\n" + "nu xi omicron pi rho sigma tau upsilon"
+        od = {
+            "exact_fields": {m.h128(m.norm(field))},
+            "exact_fields_np": {m.h128(e._norm_no_punct(field))},
+            "exact_streams": {m.h128(m.norm(stream))},
+            "exact_streams_np": {m.h128(e._norm_no_punct(stream))},
+            "text_shingles": set(m._token_shingles(m.tokenize(field))),
+            "stream_shingles": set(m._token_shingles(m.tokenize(stream))),
+        }
+        return od, field, stream
+
+    def test_all_six_channels_fire(self):
+        od, field, stream = self._fake_od()
+        matches, alpha = C.match_fields([field, "tau upsilon phi chi psi omega"],
+                                         self.measure, self.external, od)
+        # field matches exact_field/exact_field_np/shingle; the joined stream
+        # of the two fields is NOT the od stream, so stream channels stay off
+        self.assertIn("exact_field", matches)
+        self.assertIn("exact_field_np", matches)
+        self.assertIn("shingle", matches)
+        self.assertNotIn("exact_stream", matches)
+
+    def test_stream_channels_fire_on_exact_stream(self):
+        od, field, stream = self._fake_od()
+        parts = stream.split("\n")
+        matches, alpha = C.match_fields(parts, self.measure, self.external, od)
+        self.assertEqual(set(C.CHANNELS), matches)
+
+    def test_punctuation_insensitive_channel(self):
+        od, field, _stream = self._fake_od()
+        punctuated = field.replace(" ", " ,  ")
+        matches, _ = C.match_fields([punctuated], self.measure, self.external, od)
+        self.assertIn("exact_field_np", matches)
+        self.assertNotIn("exact_field", matches)
+
+    def test_no_match_on_unrelated(self):
+        od, _field, _stream = self._fake_od()
+        matches, alpha = C.match_fields(["completely unrelated words here "
+                                         "with no overlap whatsoever today"],
+                                         self.measure, self.external, od)
+        self.assertEqual(set(), matches)
+
+    def test_alpha_count(self):
+        od, _field, _stream = self._fake_od()
+        _m, alpha = C.match_fields(["one two three"], self.measure,
+                                   self.external, od)
+        self.assertEqual(3, alpha)
+
+
+class TestClosure(unittest.TestCase):
+    def test_union_find(self):
+        uf = C.UnionFind(4)
+        uf.union(0, 1)
+        uf.union(2, 3)
+        self.assertEqual(uf.find(0), uf.find(1))
+        self.assertNotEqual(uf.find(0), uf.find(2))
+        uf.union(1, 2)
+        self.assertEqual(uf.find(0), uf.find(3))
+
+    def test_jaccard(self):
+        self.assertEqual(1.0, C.jaccard({1, 2}, {1, 2}))
+        self.assertEqual(0.0, C.jaccard({1}, {2}))
+        self.assertEqual(0.0, C.jaccard(set(), {1}))
+        self.assertAlmostEqual(1 / 3, C.jaccard({1, 2}, {2, 3}))
+
+    def test_candidate_pairs_and_df_cap(self):
+        sketches = [[1, 2, 3], [1, 4, 5], [9, 9, 9], [1, 7, 8]]
+        pairs, stats = C.candidate_pairs(sketches, df_cap=200)
+        self.assertIn((0, 1), pairs)
+        self.assertIn((0, 3), pairs)
+        self.assertIn((1, 3), pairs)
+        self.assertNotIn((2, 0), pairs)
+        # df cap: value 1 appears in 3 units; cap 2 skips it
+        pairs2, stats2 = C.candidate_pairs(sketches, df_cap=2)
+        self.assertEqual([], pairs2)
+        self.assertEqual(1, stats2["sketch_values_skipped_df_cap"])
+
+    def test_closure_exact_and_near_dup(self):
+        # units 0,1 exact dup (same hash); 2 near-dup of 0 (jaccard 1.0 on
+        # shingles but different content hash); 3 unrelated
+        hashes = ["h0", "h0", "h2", "h3"]
+        shingle_sets = [{1, 2, 3}, {1, 2, 3}, {1, 2, 3}, {7, 8, 9}]
+        sketches = [C.bottom_k(sorted(s)) for s in shingle_sets]
+        uf, stats = C.closure_clusters(
+            4, hashes, sketches, lambda uid: shingle_sets[uid],
+            jaccard_threshold=0.8)
+        self.assertEqual(uf.find(0), uf.find(1))
+        self.assertEqual(uf.find(0), uf.find(2))
+        self.assertNotEqual(uf.find(0), uf.find(3))
+        self.assertEqual(1, stats["exact_dup_clusters"])
+
+    def test_propagate_transitive(self):
+        uf = C.UnionFind(4)
+        uf.union(0, 1)
+        uf.union(1, 2)
+        direct = {0: {"exact_field"}}
+        flagged_direct, flagged_transitive, stats = C.propagate_matches(uf, direct)
+        self.assertEqual({0}, flagged_direct)
+        self.assertEqual({1, 2}, flagged_transitive)
+        self.assertEqual(1, stats["clusters_with_direct_match"])
+        self.assertEqual(2, stats["units_flagged_transitive_only"])
+
+    def test_verdicts(self):
+        self.assertEqual(C.VERDICT_BLOCKED, C.verdict_for(1, 0, 0, True))
+        self.assertEqual(C.VERDICT_REVIEW, C.verdict_for(0, 1, 0, True))
+        self.assertEqual(C.VERDICT_REVIEW, C.verdict_for(0, 0, 1, True))
+        self.assertEqual(C.VERDICT_REVIEW, C.verdict_for(0, 0, 0, False))
+        self.assertEqual(C.VERDICT_PASS, C.verdict_for(0, 0, 0, True))
+
+
+class TestManifestBuilderFixture(unittest.TestCase):
+    def test_double_build_and_exclusion(self):
+        sys.path.insert(0, str(Path(__file__).resolve().parent))
+        import build_pmc_manifest as B
+        with tempfile.TemporaryDirectory() as tmp:
+            text_dir = Path(tmp) / "text"
+            text_dir.mkdir()
+            (text_dir / "b.txt").write_bytes(b"bravo content")
+            (text_dir / "a.txt").write_bytes(b"alpha content")
+            (text_dir / "c.txt").write_bytes(b"charlie content")
+            os.symlink(text_dir / "a.txt", text_dir / "link.txt")
+            import hashlib
+            excluded = {hashlib.sha256(b"charlie content").hexdigest()}
+            m1, s1 = B.build_once(text_dir, excluded)
+            m2, s2 = B.build_once(text_dir, excluded)
+            self.assertEqual(m1, m2)
+            self.assertEqual(1, s1["non_regular_entries"])  # the symlink
+            self.assertEqual(1, s1["excluded_files"])
+            self.assertEqual(2, s1["survivor_files"])
+            lines = [json.loads(l) for l in m1.decode().splitlines()]
+            self.assertEqual(["a.txt", "b.txt"],
+                             [os.path.basename(r["path"]) for r in lines])
+            for rec in lines:
+                self.assertEqual(
+                    rec["sha256"],
+                    hashlib.sha256((text_dir / os.path.basename(
+                        rec["path"])).read_bytes()).hexdigest())
+
+    def test_write_exclusive_immutable(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "f.json"
+            C.write_exclusive(path, b"one")
+            with self.assertRaises(FileExistsError):
+                C.write_exclusive(path, b"two")
+            self.assertEqual(b"one", path.read_bytes())
+            self.assertEqual("0o600", C.mode_of(path))
+
+
+class TestPositiveControlsWithPinnedOD(unittest.TestCase):
+    """Loads the pinned OD reference read-only (eval-only denial use)."""
+
+    def test_controls(self):
+        measure, external = C.load_pinned_screen_modules()
+        rows = C.load_od_rows()
+        od = C.build_od(measure, external, rows)
+        results = C.run_positive_controls(measure, external, od, rows)
+        self.assertTrue(results["six_channel_od_control"]["detected_all_six_channels"])
+        self.assertTrue(results["short_evidence_control"]["detected"])
+        self.assertTrue(results["exact_dup_closure_control"]["cluster_formed"])
+        near = results["near_dup_transitive_closure_control"]
+        self.assertTrue(near["near_dup_partner_flagged_transitively"])
+        self.assertTrue(near["partner_direct_channels_empty"])
+        self.assertTrue(near["negative_control_unflagged"])
+        for name, entry in results["near_dup_mechanics_control"].items():
+            self.assertEqual(entry["expected_clustered"], entry["clustered"], name)
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)

@@ -1,0 +1,637 @@
+#!/usr/bin/env python3
+"""Shared primitives for NL1 Stage-0 package A (CPU-only input manifests).
+
+Seat: pod-nl-data-pmc (branch rig/pod-nl-data-pmc). Authority:
+private/lead-newline-v1/PLAN.md (sha256 2704e130…) + AUTHORITY.md.
+
+Hard rules encoded here:
+  - OD reference (opendecisions.jsonl) is EVAL-ONLY, used solely as denial
+    structures to exclude contamination; never emitted, never training input.
+  - Reports are aggregate-only: no raw rows, IDs, text, tokens, per-unit
+    hashes, or shingles. Per-file manifests stay private (0700/0600 root).
+  - Fail-closed SHA pins on every input and tool module.
+  - Screen channel semantics are VERBATIM copies of the prior accepted
+    PMC survivor re-audit wrapper (logs/pod-corpora-pmc-cc0-5g-od-screen.py,
+    sha256 4d81423e…) so results are comparable channel-for-channel.
+"""
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import os
+import stat
+import subprocess
+from collections import Counter, defaultdict
+from pathlib import Path
+
+WT = Path(__file__).resolve().parents[2]  # this worktree root
+OD_MEASURE = WT / "evals" / "od-measure"
+
+# ---- fail-closed pins (verified before any use) ----------------------------
+OD_PATH = Path(
+    "/home/carlid/dev/m5-flash-decision/evals/phase0/.cache/"
+    "ff0b640be2b72c7d06d9d656a34ad6eed79ec7fe/opendecisions.jsonl")
+OD_SHA256 = "78614972006c5e5efbbfc121ce31e15cf576ef6c0cdf24a229b33d34d2bfcda6"
+OD_ROWS = 2352
+
+# Pinned screen modules (SHAs from the accepted survivor re-audit record
+# logs/pod-corpora-pmc-survivor-reaudit-od-screen-20261223.json sha 13dda8d6…)
+MODULE_SHA256 = {
+    "measure.py": "76714407be4ae150877b58160fcd6b0be973856d1000d8adddd2dd129f4de2ff",
+    "od_external_measure_compat.py": "2e3ed1f24757603e944755f503d46e6c1736c8fc13ba0267c5a7b4b48c50f26c",
+    "external_disjoint.py": "6898654d31d6aa36d54bb4d8089c68ab099c2bff8fe9653938e5f26c591eb447",
+}
+
+CHANNELS = ("exact_field", "exact_field_np", "exact_stream", "exact_stream_np",
+            "shingle", "stream_shingle")
+INSUFFICIENT_ALPHA = 24
+MAX_UNIT_BYTES = 64 * 1024 * 1024
+
+# Near-duplicate closure parameters (deterministic, documented in reports).
+NEARDUP_JACCARD = 0.8
+SKETCH_K = 16          # bottom-k uint64 shingle values per unit
+SKETCH_DF_CAP = 200    # skip sketch values seen in > cap units (boilerplate)
+MAX_CANDIDATE_PAIRS = 2_000_000
+
+VERDICT_PASS = "PASS__OD_DISJOINT_SCREEN_ONLY_NO_USE_AUTHORIZED"
+VERDICT_BLOCKED = "BLOCKED__STOP_FOR_LEAD_RULING"
+VERDICT_REVIEW = "REVIEW_REQUIRED__STOP_FOR_LEAD_RULING"
+
+
+class PinFailure(AssertionError):
+    pass
+
+
+def require(cond, msg):
+    if not cond:
+        raise PinFailure(msg)
+
+
+def sha_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def sha_file(path) -> str:
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def verified_file(path, expected_sha, what):
+    path = Path(path)
+    require(path.exists(), f"{what} absent: {path}")
+    actual = sha_file(path)
+    require(actual == expected_sha,
+            f"{what} sha mismatch: got {actual} pinned {expected_sha}")
+    return path
+
+
+def load_module(name, path):
+    spec = importlib.util.spec_from_file_location(name, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def load_pinned_screen_modules():
+    """Load the pinned OD screen modules from THIS worktree, SHA-verified."""
+    for name, expected in MODULE_SHA256.items():
+        verified_file(OD_MEASURE / name, expected, f"module {name}")
+    measure = load_module("nl1_od_measure_compat",
+                          OD_MEASURE / "od_external_measure_compat.py")
+    external = load_module("nl1_od_external", OD_MEASURE / "external_disjoint.py")
+    return measure, external
+
+
+def git_state(wt: Path):
+    head = subprocess.run(["git", "-C", str(wt), "rev-parse", "HEAD"],
+                          capture_output=True, text=True).stdout.strip()
+    dirty = subprocess.run(["git", "-C", str(wt), "status", "--porcelain"],
+                           capture_output=True, text=True).stdout.strip()
+    return {"head": head, "clean": dirty == ""}
+
+
+def write_exclusive(path, data: bytes) -> str:
+    """Immutable-name write: fails if the path exists. Mode 0600."""
+    path = Path(path)
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    with os.fdopen(fd, "wb") as handle:
+        handle.write(data)
+        handle.flush()
+        os.fsync(handle.fileno())
+    return sha_bytes(data)
+
+
+def write_json_exclusive(path, obj) -> str:
+    data = (json.dumps(obj, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    return write_exclusive(path, data)
+
+
+def mode_of(path) -> str:
+    return oct(stat.S_IMODE(os.lstat(path).st_mode))
+
+
+def permission_census(root: Path):
+    """Aggregate permission census (counts only) under a root."""
+    dirs = files = symlinks = other = 0
+    bad_dir_modes = Counter()
+    bad_file_modes = Counter()
+    for dirpath, dirnames, filenames in os.walk(root):
+        st = os.lstat(dirpath)
+        if stat.S_ISLNK(st.st_mode):
+            symlinks += 1
+            continue
+        if stat.S_ISDIR(st.st_mode):
+            dirs += 1
+            if stat.S_IMODE(st.st_mode) != 0o700:
+                bad_dir_modes[mode_of(dirpath)] += 1
+        else:
+            other += 1
+        for name in filenames:
+            p = Path(dirpath) / name
+            st = os.lstat(p)
+            if stat.S_ISLNK(st.st_mode):
+                symlinks += 1
+            elif stat.S_ISREG(st.st_mode):
+                files += 1
+                if stat.S_IMODE(st.st_mode) != 0o600:
+                    bad_file_modes[mode_of(p)] += 1
+            else:
+                other += 1
+    return {
+        "dirs": dirs, "regular_files": files, "symlinks": symlinks,
+        "other_types": other,
+        "dirs_not_0700": dict(bad_dir_modes),
+        "files_not_0600": dict(bad_file_modes),
+    }
+
+
+# ---------------------------------------------------------------------------
+# OD reference index — VERBATIM channel semantics from the accepted wrapper
+# (logs/pod-corpora-pmc-cc0-5g-od-screen.py sha 4d81423e…): build_od,
+# od_row_fields, text_values, match_fields. Do not modify channel logic.
+# ---------------------------------------------------------------------------
+
+def text_values(value):
+    if isinstance(value, str):
+        yield value
+    elif isinstance(value, dict):
+        for child in value.values():
+            yield from text_values(child)
+    elif isinstance(value, (list, tuple)):
+        for child in value:
+            yield from text_values(child)
+
+
+def od_row_fields(row, measure):
+    state, instructions, option_lines, _ = measure.row_parts(row)
+    base = [state, instructions, *option_lines]
+    extra = [*text_values(row.get("state")), *text_values(row.get("question"))]
+    targets = [*text_values({key: row.get(key) for key in
+                            ("expected", "labels", "trap_answer")})]
+    return base, extra, targets
+
+
+def load_od_rows():
+    verified_file(OD_PATH, OD_SHA256, "od reference")
+    rows = []
+    with OD_PATH.open("rb") as handle:
+        for line in handle:
+            if line.strip():
+                rows.append(json.loads(line))
+    require(len(rows) == OD_ROWS, f"OD rows {len(rows)} != {OD_ROWS}")
+    return rows
+
+
+def build_od(measure, external, rows):
+    index = external._ODIndex(rows, external.GENERIC_MAX)
+    od = {
+        "exact_fields": set(), "exact_fields_np": set(),
+        "exact_streams": set(), "exact_streams_np": set(),
+        "text_shingles": set(index.shingles),
+        "stream_shingles": set(index.stream_shingles),
+    }
+    for row in rows:
+        base, extra, targets = od_row_fields(row, measure)
+        for text in [*base, *extra, *targets]:
+            if not text:
+                continue
+            od["exact_fields"].add(measure.h128(measure.norm(text)))
+            od["exact_fields_np"].add(measure.h128(external._norm_no_punct(text)))
+            od["text_shingles"].update(
+                measure._token_shingles(measure.tokenize(text)))
+        stream = "\n".join([*base, *targets])
+        od["exact_streams"].add(measure.h128(measure.norm(stream)))
+        od["exact_streams_np"].add(
+            measure.h128(external._norm_no_punct(stream)))
+        od["stream_shingles"].update(
+            measure._token_shingles(measure.tokenize(stream)))
+    return od
+
+
+def match_fields(fields, measure, external, od):
+    """VERBATIM six-channel match (prior wrapper). Returns (matches, alpha)."""
+    matches = set()
+    for text in fields:
+        if measure.h128(measure.norm(text)) in od["exact_fields"]:
+            matches.add("exact_field")
+        if measure.h128(external._norm_no_punct(text)) in od["exact_fields_np"]:
+            matches.add("exact_field_np")
+    stream = "\n".join(fields)
+    if measure.h128(measure.norm(stream)) in od["exact_streams"]:
+        matches.add("exact_stream")
+    if measure.h128(external._norm_no_punct(stream)) in od["exact_streams_np"]:
+        matches.add("exact_stream_np")
+    text_shingles = set()
+    for text in fields:
+        text_shingles.update(measure._token_shingles(measure.tokenize(text)))
+    if text_shingles & od["text_shingles"]:
+        matches.add("shingle")
+    stream_tokens = measure.tokenize(stream)
+    if set(measure._token_shingles(stream_tokens)) & od["stream_shingles"]:
+        matches.add("stream_shingle")
+    alpha = sum(token.isalpha() for token in stream_tokens)
+    return matches, alpha
+
+
+def shingle_pairs(tokens, measure):
+    """Yield (hex, uint64) for each 12-token isalpha shingle.
+
+    hex is byte-identical to measure._token_shingles output (verified by
+    unit test); uint64 is the first 8 digest bytes, used ONLY for the
+    near-duplicate sketch (never for channel matching).
+    """
+    words = [t for t in tokens if t.isalpha()]
+    width = 12
+    for start in range(len(words) - width + 1):
+        digest = hashlib.blake2b(
+            " ".join(words[start:start + width]).encode("utf-8"),
+            digest_size=16).digest()
+        yield digest.hex(), int.from_bytes(digest[:8], "big")
+
+
+# ---------------------------------------------------------------------------
+# Exact / near-duplicate transitive closure
+# ---------------------------------------------------------------------------
+
+class UnionFind:
+    def __init__(self, n):
+        self.parent = list(range(n))
+        self.rank = [0] * n
+
+    def find(self, x):
+        parent = self.parent
+        while parent[x] != x:
+            parent[x] = parent[parent[x]]
+            x = parent[x]
+        return x
+
+    def union(self, a, b):
+        ra, rb = self.find(a), self.find(b)
+        if ra == rb:
+            return
+        if self.rank[ra] < self.rank[rb]:
+            ra, rb = rb, ra
+        self.parent[rb] = ra
+        if self.rank[ra] == self.rank[rb]:
+            self.rank[ra] += 1
+
+
+def bottom_k(values, k=SKETCH_K):
+    """Deterministic bottom-k sketch of uint64 shingle values."""
+    import heapq
+    return heapq.nsmallest(k, values)
+
+
+def candidate_pairs(sketches, df_cap=SKETCH_DF_CAP,
+                    max_pairs=MAX_CANDIDATE_PAIRS):
+    """Candidate near-dup pairs from bottom-k sketch inverted index.
+
+    sketches: list per unit of sorted uint64 sketch values.
+    Returns (pairs, stats) with aggregate-only stats. Pairs are emitted in
+    deterministic order (sorted) and capped at max_pairs (truncation is
+    recorded in stats and reported as a gap).
+    """
+    index = defaultdict(set)
+    for uid, sketch in enumerate(sketches):
+        for value in set(sketch):
+            index[value].add(uid)
+    df = Counter({v: len(lst) for v, lst in index.items()})
+    skipped_values = sum(1 for v, c in df.items() if c > df_cap)
+    pairs = set()
+    truncated = False
+    for value in sorted(index):
+        lst = sorted(index[value])
+        if len(lst) > df_cap:
+            continue
+        for i in range(len(lst)):
+            for j in range(i + 1, len(lst)):
+                a, b = lst[i], lst[j]
+                pairs.add((a, b) if a < b else (b, a))
+                if len(pairs) > max_pairs:
+                    truncated = True
+                    break
+            if truncated:
+                break
+        if truncated:
+            break
+    ordered = sorted(pairs)[:max_pairs]
+    stats = {
+        "sketch_values_indexed": len(index),
+        "sketch_values_skipped_df_cap": skipped_values,
+        "candidate_pairs": len(ordered),
+        "candidate_pairs_truncated": truncated,
+        "df_cap": df_cap,
+        "max_pairs_cap": max_pairs,
+    }
+    return ordered, stats
+
+
+def jaccard(set_a, set_b):
+    if not set_a or not set_b:
+        return 0.0
+    inter = len(set_a & set_b)
+    return inter / (len(set_a) + len(set_b) - inter)
+
+
+def closure_clusters(n_units, content_hashes, sketches, shingle_set_fn,
+                     jaccard_threshold=NEARDUP_JACCARD):
+    """Union-find over exact-dup (content hash) + near-dup (Jaccard) edges.
+
+    shingle_set_fn(uid) -> set of uint64 stream shingles (called only for
+    candidate units; implementations should cache).
+    Returns (uf, stats) with aggregate-only stats.
+    """
+    uf = UnionFind(n_units)
+    by_hash = defaultdict(list)
+    for uid, h in enumerate(content_hashes):
+        by_hash[h].append(uid)
+    exact_clusters = sum(1 for lst in by_hash.values() if len(lst) > 1)
+    exact_edges = 0
+    for lst in by_hash.values():
+        for other in lst[1:]:
+            uf.union(lst[0], other)
+            exact_edges += 1
+    pairs, cand_stats = candidate_pairs(sketches)
+    cache = {}
+
+    def shingles(uid):
+        if uid not in cache:
+            cache[uid] = shingle_set_fn(uid)
+        return cache[uid]
+
+    near_edges = 0
+    evaluated = 0
+    for a, b in pairs:
+        evaluated += 1
+        if uf.find(a) == uf.find(b):
+            continue
+        if jaccard(shingles(a), shingles(b)) >= jaccard_threshold:
+            uf.union(a, b)
+            near_edges += 1
+    cluster_sizes = Counter()
+    for uid in range(n_units):
+        cluster_sizes[uf.find(uid)] += 1
+    stats = {
+        "exact_dup_clusters": exact_clusters,
+        "exact_dup_edges": exact_edges,
+        "near_dup_edges": near_edges,
+        "candidate_pairs_evaluated": evaluated,
+        "jaccard_threshold": jaccard_threshold,
+        "units_with_cached_shingles": len(cache),
+        "cluster_count": len(cluster_sizes),
+        "largest_cluster_units": max(cluster_sizes.values()) if cluster_sizes else 0,
+        "multi_unit_clusters": sum(1 for c in cluster_sizes.values() if c > 1),
+        **cand_stats,
+    }
+    return uf, stats
+
+
+def propagate_matches(uf, direct_matches):
+    """Transitive closure: any cluster containing a direct match flags all.
+
+    direct_matches: dict uid -> set(channels).
+    Returns (flagged_direct, flagged_transitive_only, cluster_stats).
+    """
+    cluster_has_match = defaultdict(bool)
+    for uid in direct_matches:
+        cluster_has_match[uf.find(uid)] = True
+    flagged_direct = set(direct_matches)
+    flagged_transitive = set()
+    matched_clusters = set()
+    for uid in range(uf.n if hasattr(uf, "n") else len(uf.parent)):
+        root = uf.find(uid)
+        if cluster_has_match.get(root):
+            matched_clusters.add(root)
+            if uid not in flagged_direct:
+                flagged_transitive.add(uid)
+    stats = {
+        "clusters_with_direct_match": len(matched_clusters),
+        "units_flagged_direct": len(flagged_direct),
+        "units_flagged_transitive_only": len(flagged_transitive),
+    }
+    return flagged_direct, flagged_transitive, stats
+
+
+def verdict_for(matched_units, insufficient, unreadable, complete):
+    if matched_units:
+        return VERDICT_BLOCKED
+    if insufficient or unreadable or not complete:
+        return VERDICT_REVIEW
+    return VERDICT_PASS
+
+
+# ---------------------------------------------------------------------------
+# Positive controls (control universe only; never mixed into real counts)
+# ---------------------------------------------------------------------------
+
+_CONTROL_WORDS = (
+    "alpha bravo charlie delta echo foxtrot golf hotel india juliet kilo lima "
+    "mike november oscar papa quebec romeo sierra tango uniform victor whiskey "
+    "xray yankee zulu amber basil cedar daisy ember fern garnet hazel iris "
+    "jasper kvetch lotus maple nutmeg olive pebble quince rusty sage topaz "
+    "umber violet willow xenon yarrow zephyr".split())
+
+
+def _salad(rng, n_words):
+    return " ".join(rng.choice(_CONTROL_WORDS) for _ in range(n_words))
+
+
+def _edit_middle_word(text, nonce="qqzxw"):
+    """Replace the middle alphabetic word; breaks exact hashes and all
+    12-token shingle windows spanning that word."""
+    import re
+    matches = list(re.finditer(r"[A-Za-z]+", text))
+    require(matches, "control edit: no alphabetic word")
+    mid = matches[len(matches) // 2]
+    return text[:mid.start()] + nonce + text[mid.end():]
+
+
+def _unit_from_fields(fields, measure, external, od):
+    """In-memory control unit: direct channels, alpha, sketch, shingle set."""
+    stream = "\n".join(fields)
+    matches, alpha = match_fields(fields, measure, external, od)
+    tokens = measure.tokenize(stream)
+    hexset = set()
+    u64s = []
+    for hexv, u64 in shingle_pairs(tokens, measure):
+        hexset.add(hexv)
+        u64s.append(u64)
+    return {
+        "fields": fields,
+        "stream": stream,
+        "content_hash": sha_bytes(stream.encode("utf-8")),
+        "direct": matches,
+        "alpha": alpha,
+        "shingle_hex": hexset,
+        "shingle_u64": set(u64s),
+        "sketch": bottom_k(u64s),
+    }
+
+
+def run_positive_controls(measure, external, od, od_rows):
+    """All controls run on a synthetic control universe, separate from the
+    real input scan. Returns aggregate-only results (booleans + counts)."""
+    import random
+    results = {}
+
+    # Control 1: known-OD overlap detected on all six channels (verbatim
+    # prior-wrapper control).
+    examined = 0
+    control_row = None
+    for row in od_rows:
+        examined += 1
+        base, _, targets = od_row_fields(row, measure)
+        matches, _ = match_fields([*base, *targets], measure, external, od)
+        if set(CHANNELS).issubset(matches):
+            control_row = (base, targets)
+            break
+    require(control_row is not None,
+            "no OD positive control triggered every channel")
+    results["six_channel_od_control"] = {
+        "detected_all_six_channels": True,
+        "control_rows_examined": examined,
+    }
+
+    # Control 2: short-evidence (alpha < 24) detection.
+    _, short_alpha = match_fields(["x", "y"], measure, external, od)
+    require(short_alpha < INSUFFICIENT_ALPHA, "short evidence control failed")
+    results["short_evidence_control"] = {"detected": True}
+
+    # Control 3: exact-duplicate closure (identical bytes cluster and are
+    # treated identically).
+    base, targets = control_row
+    doc = "\n".join([*base, *targets])
+    u1 = _unit_from_fields([doc], measure, external, od)
+    u2 = _unit_from_fields([doc], measure, external, od)
+    require(u1["direct"] and u1["direct"] == u2["direct"],
+            "exact-dup control: identical units must match identically")
+    uf, _ = closure_clusters(
+        2, [u1["content_hash"], u2["content_hash"]],
+        [u1["sketch"], u2["sketch"]],
+        lambda uid: (u1 if uid == 0 else u2)["shingle_u64"])
+    require(uf.find(0) == uf.find(1), "exact-dup control: no cluster formed")
+    results["exact_dup_closure_control"] = {
+        "cluster_formed": True,
+        "identical_channel_verdicts": True,
+    }
+
+    # Control 4: near-duplicate TRANSITIVE closure. Unit A contains an OD
+    # field verbatim (direct match); unit B is a near-duplicate of A whose
+    # OD field is edited so B matches NO channel directly; closure must
+    # still flag B transitively. Unit C is an unrelated negative control.
+    chosen = None
+    for row in od_rows:
+        base, _, _ = od_row_fields(row, measure)
+        for field in base:
+            words = [t for t in measure.tokenize(field) if t.isalpha()]
+            if 12 <= len(words) <= 23:
+                chosen = field
+                break
+        if chosen:
+            break
+    require(chosen is not None, "near-dup control: no suitable OD field")
+    edited = _edit_middle_word(chosen)
+    seeds_tried = 0
+    control4 = None
+    for seed in range(1000):
+        seeds_tried += 1
+        rng = random.Random(20261227 + seed)
+        p1 = _salad(rng, 200)
+        p2 = _salad(rng, 200)
+        a = _unit_from_fields([p1, chosen, p2], measure, external, od)
+        b = _unit_from_fields([p1, edited, p2], measure, external, od)
+        if not a["direct"]:
+            continue
+        if b["direct"]:
+            continue
+        jac = jaccard(a["shingle_u64"], b["shingle_u64"])
+        if jac < NEARDUP_JACCARD:
+            continue
+        c = _unit_from_fields([_salad(rng, 200), _salad(rng, 200)],
+                              measure, external, od)
+        if c["direct"]:
+            continue
+        control4 = (a, b, c, jac)
+        break
+    require(control4 is not None, "near-dup control: construction failed")
+    a, b, c, jac = control4
+    units = [a, b, c]
+    uf, cstats = closure_clusters(
+        3, [u["content_hash"] for u in units],
+        [u["sketch"] for u in units],
+        lambda uid: units[uid]["shingle_u64"])
+    require(uf.find(0) == uf.find(1), "near-dup control: A/B not clustered")
+    require(uf.find(0) != uf.find(2), "near-dup control: negative control clustered")
+    direct = {0: a["direct"]}
+    flagged_direct, flagged_transitive, _ = propagate_matches(uf, direct)
+    require(1 in flagged_transitive and 1 not in flagged_direct,
+            "near-dup control: B not flagged transitively")
+    require(2 not in flagged_direct and 2 not in flagged_transitive,
+            "near-dup control: negative control flagged")
+    results["near_dup_transitive_closure_control"] = {
+        "direct_match_unit_flagged": True,
+        "near_dup_partner_flagged_transitively": True,
+        "partner_direct_channels_empty": True,
+        "negative_control_unflagged": True,
+        "measured_pair_jaccard": round(jac, 4),
+        "construction_seeds_tried": seeds_tried,
+    }
+
+    # Control 5: near-dup detection mechanics at several similarity levels
+    # (synthetic-only pairs; measures sketch recall + threshold behavior).
+    rng = random.Random(777)
+    base_words = [_salad(rng, 1) for _ in range(400)]
+    base_text = " ".join(base_words)
+
+    def variant(n_edits):
+        words = list(base_words)
+        for i in range(n_edits):
+            words[(i * 37 + 11) % len(words)] = "qqzxw"
+        return " ".join(words)
+
+    s_unit = _unit_from_fields([base_text], measure, external, od)
+    levels = {}
+    for name, n_edits in (("jaccard_1_edit", 1), ("jaccard_5_edits", 5),
+                          ("jaccard_40_edits", 40)):
+        v = _unit_from_fields([variant(n_edits)], measure, external, od)
+        jac = jaccard(s_unit["shingle_u64"], v["shingle_u64"])
+        units = [s_unit, v]
+        uf, _ = closure_clusters(
+            2, [u["content_hash"] for u in units],
+            [u["sketch"] for u in units],
+            lambda uid: units[uid]["shingle_u64"])
+        levels[name] = {
+            "measured_jaccard": round(jac, 4),
+            "clustered": uf.find(0) == uf.find(1),
+            "expected_clustered": jac >= NEARDUP_JACCARD,
+        }
+    for name, entry in levels.items():
+        require(entry["clustered"] == entry["expected_clustered"],
+                f"near-dup mechanics control failed at {name}")
+    results["near_dup_mechanics_control"] = levels
+    return results
