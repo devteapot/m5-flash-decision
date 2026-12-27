@@ -220,27 +220,49 @@ def _powers(base: int, n: int) -> np.ndarray:
     return out
 
 
-def rolling_window_hashes(tokens: np.ndarray, width: int) -> np.ndarray:
-    """h(i) = sum_{j<width} tokens[i+j] * B^(width-1-j) mod 2^64 for all
-    i in [0, L-width]. tokens: uint16 array. All arithmetic wraps mod 2^64
-    (uint64 two's-complement), matching the brute-force reference."""
+def iter_window_hash_blocks(tokens: np.ndarray, width: int,
+                            block: int = 1 << 23):
+    """Yields (start, h_block) for sliding window starts in [0, L-width].
+
+    h(i) = sum_{j<width} tokens[i+j] * B^(width-1-j) mod 2^64.
+    Blocks are stateless: for a block starting at a, with local slice
+    U[m] = tokens[a+m] and local prefix S'[k] = sum_{m<=k} U[m]*inv_b^m,
+    the identity h(a+k) = (S'[k+width-1] - S'[k-1]) * B^(width-1+k)
+    holds exactly (the a-dependence cancels because inv_b^m = inv_b^(a+m)
+    * B^a). Working memory is O(block + width). All arithmetic wraps
+    mod 2^64 (uint64 two's complement), matching the brute-force reference.
+    """
     L = tokens.size
-    if L < width:
-        return np.zeros(0, dtype=np.uint64)
-    inv_b = _mod_inverse_2_64(ROLL_B)
-    t = tokens.astype(np.uint64)
-    pow_inv = _powers(inv_b, L)
-    t *= pow_inv                      # t[m] = tokens[m] * inv_b^m
-    del pow_inv
-    s = np.cumsum(t)                  # s[k] = sum_{m<=k} t[m]
-    del t
     n_win = L - width + 1
-    diff = s[width - 1:] - np.concatenate(
-        (np.zeros(1, dtype=np.uint64), s[:L - width]))
-    del s
-    pow_b = _powers(ROLL_B, L)
-    h = diff * pow_b[width - 1:width - 1 + n_win]
-    return h
+    if n_win <= 0:
+        return
+    inv_b = _mod_inverse_2_64(ROLL_B)
+    b_w1 = pow(ROLL_B, width - 1, 1 << 64)
+    a = 0
+    while a < n_win:
+        b = min(a + block, n_win)
+        n = b - a
+        sl = tokens[a : b + width - 1]
+        q = sl.astype(np.uint64) * _powers(inv_b, sl.size)
+        s = np.cumsum(q)
+        del q, sl
+        diff = s[width - 1 : width - 1 + n] - np.concatenate(
+            (np.zeros(1, dtype=np.uint64), s[: n - 1]))
+        del s
+        h = diff * _powers(ROLL_B, n)
+        h *= np.uint64(b_w1)
+        del diff
+        yield a, h
+        a = b
+
+
+def rolling_window_hashes(tokens: np.ndarray, width: int,
+                          block: int = 1 << 23) -> np.ndarray:
+    """Full sliding-window hash array (convenience wrapper; tests)."""
+    parts = [h for _a, h in iter_window_hash_blocks(tokens, width, block)]
+    if not parts:
+        return np.zeros(0, dtype=np.uint64)
+    return np.concatenate(parts)
 
 
 def rolling_window_hashes_brute(tokens: list[int], width: int) -> list[int]:
@@ -255,16 +277,45 @@ def rolling_window_hashes_brute(tokens: list[int], width: int) -> list[int]:
 
 
 def self_test_rolling_hash() -> bool:
+    """Brute-force comparison, exercising MULTI-BLOCK paths (tiny block
+    size) as well as the default block size."""
     tokens = [((i * 7 + 3) % 65536) for i in range(600)]
     arr = np.array(tokens, dtype=np.uint16)
     for w in (64, 256):
-        fast = rolling_window_hashes(arr, w)
         slow = rolling_window_hashes_brute(tokens, w)
-        if fast.size != len(slow):
-            return False
-        if any(int(a) != b for a, b in zip(fast.tolist(), slow)):
-            return False
+        for block in (7, 1 << 23):
+            fast = rolling_window_hashes(arr, w, block=block)
+            if fast.size != len(slow):
+                return False
+            if any(int(a) != b for a, b in zip(fast.tolist(), slow)):
+                return False
     return True
+
+
+def sorted_unique_inplace(h: np.ndarray) -> np.ndarray:
+    """In-place sort + dedup of a uint64 array (bounded extra memory)."""
+    h.sort()
+    if h.size == 0:
+        return h
+    keep = np.empty(h.size, dtype=bool)
+    keep[0] = True
+    np.not_equal(h[1:], h[:-1], out=keep[1:])
+    return h[keep]
+
+
+def sorted_intersect_count(a: np.ndarray, b: np.ndarray,
+                           chunk: int = 1 << 26) -> int:
+    """Count of common values of two sorted-unique uint64 arrays, computed
+    in chunks (bounded extra memory)."""
+    if a.size == 0 or b.size == 0:
+        return 0
+    total = 0
+    for i in range(0, a.size, chunk):
+        c = a[i : i + chunk]
+        idx = np.searchsorted(b, c, side="left")
+        np.clip(idx, 0, b.size - 1, out=idx)
+        total += int(np.count_nonzero(b[idx] == c))
+    return total
 
 
 # ---------------------------------------------------------------------------
@@ -687,6 +738,10 @@ def main(argv=None) -> int:
           {"actual": od_ref_actual})
 
     # ---- 10. supplemental window-hash prevalence (non-blocking) --------------
+    # Free the large scan structures before the memory-bounded supplemental.
+    del band_index, cand_pairs, sigs, id64_cache
+    import gc
+    gc.collect()
     supp = {"skipped": bool(args.skip_supplemental)}
     if not args.skip_supplemental:
         st_ok = self_test_rolling_hash()
@@ -694,43 +749,45 @@ def main(argv=None) -> int:
         if not st_ok:
             check("supplemental_rolling_hash_self_test", False, "self-test failed")
             return _finish(args, checks, t0, "ISSUES")
-        check("supplemental_rolling_hash_self_test", True, "brute-force match")
+        check("supplemental_rolling_hash_self_test", True,
+              "brute-force match incl. multi-block paths")
+
+        def split_unique_hashes(pack_dir: str, split: str, width: int):
+            toks, lens = read_split_valid_tokens(pack_dir, split)
+            total = int(lens.sum())
+            bad = invalid_window_starts(lens, total, width)
+            del lens
+            parts = []
+            for a, h in iter_window_hash_blocks(toks, width):
+                parts.append(h[~bad[a : a + h.size]])
+            del toks, bad
+            h = (np.concatenate(parts) if parts
+                 else np.zeros(0, dtype=np.uint64))
+            del parts
+            return sorted_unique_inplace(h)
+
         for arm in ("nl1", "incumbent"):
             pack_dir = cfg["packs"][arm]["build-a"]
             arm_supp = {}
-            split_data = {}
-            for split in ("train", "val"):
-                toks, lens = read_split_valid_tokens(pack_dir, split)
-                split_data[split] = (toks, lens)
             for width in SUPPLEMENTAL_WIDTHS:
-                hashes = {}
-                for split in ("train", "val"):
-                    toks, lens = split_data[split]
-                    total = int(lens.sum())
-                    h = rolling_window_hashes(toks, width)
-                    bad = invalid_window_starts(lens, total, width)
-                    if bad.size != h.size:
-                        raise VerifyError("SUPPLEMENTAL_MASK_SHAPE",
-                                          f"{arm} W{width} {split}")
-                    h = h[~bad]
-                    hashes[split] = np.unique(h)
-                    del h, bad
-                shared = np.intersect1d(hashes["train"], hashes["val"],
-                                         assume_unique=True)
+                u_train = split_unique_hashes(pack_dir, "train", width)
+                u_val = split_unique_hashes(pack_dir, "val", width)
+                shared = sorted_intersect_count(u_train, u_val)
                 arm_supp[f"W{width}"] = {
-                    "train_distinct_windows": int(hashes["train"].size),
-                    "val_distinct_windows": int(hashes["val"].size),
-                    "distinct_shared_cross_split": int(shared.size),
+                    "train_distinct_windows": int(u_train.size),
+                    "val_distinct_windows": int(u_val.size),
+                    "distinct_shared_cross_split": shared,
                 }
-                del hashes, shared
+                del u_train, u_val
+                gc.collect()
             supp[arm] = arm_supp
-            del split_data
         supp["blocking"] = False
         supp["note"] = ("distinct sliding-window hash counts shared between "
                         "train and val over ALL valid row tokens of build-a; "
                         "informational prevalence of verbatim overlap below "
                         "the document-level declared threshold; the blocking "
-                        "isolation unit is the document-level group")
+                        "isolation unit is the document-level group; "
+                        "chunked rolling hash with O(block) working memory")
     check("supplemental_window_prevalence_reported", True, supp)
 
     # ---- verdict ---------------------------------------------------------------

@@ -176,6 +176,25 @@ class RollingHashTests(unittest.TestCase):
             self.assertEqual(fast.size, len(slow))
             self.assertEqual([int(x) for x in fast.tolist()], slow)
 
+    def test_multi_block_matches_single_block(self):
+        rng = np.random.default_rng(999)
+        tokens = rng.integers(0, 65536, size=5000, dtype=np.uint16)
+        for w in (64, 256):
+            single = V.rolling_window_hashes(tokens, w, block=1 << 23)
+            for block in (1, 7, 100, 1000):
+                multi = V.rolling_window_hashes(tokens, w, block=block)
+                self.assertTrue(np.array_equal(single, multi),
+                                f"w={w} block={block}")
+
+    def test_sorted_helpers(self):
+        a = np.array([5, 1, 3, 3, 2], dtype=np.uint64)
+        u = V.sorted_unique_inplace(a.copy())
+        self.assertEqual(u.tolist(), [1, 2, 3, 5])
+        b = np.array([0, 2, 4, 5, 9], dtype=np.uint64)
+        self.assertEqual(V.sorted_intersect_count(u, b), 2)  # {2, 5}
+        self.assertEqual(V.sorted_intersect_count(u, b, chunk=2), 2)
+        self.assertEqual(V.sorted_intersect_count(u, np.zeros(0, np.uint64)), 0)
+
     def test_short_input(self):
         toks = np.zeros(10, dtype=np.uint16)
         self.assertEqual(V.rolling_window_hashes(toks, 64).size, 0)
