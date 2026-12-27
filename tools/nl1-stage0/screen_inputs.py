@@ -507,7 +507,7 @@ def finish(args, report, verdict, flagged_direct, flagged_transitive,
             if split_of_uid is not None:
                 entry["split"] = split_of_uid[uid]
             flagged.append(entry)
-        data = b"".join(json.dumps(r, sort_keys=True).encode() + b"\n"
+        data = b"".join(json.dumps(r, sort_keys=True, ensure_ascii=False).encode("utf-8") + b"\n"
                         for r in flagged)
         flag_path = (Path(args.out).parent
                      / f"flagged-units-{args.pkg}-private.jsonl")

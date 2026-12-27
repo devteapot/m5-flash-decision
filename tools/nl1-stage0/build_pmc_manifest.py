@@ -129,7 +129,7 @@ def build_once(text_dir: Path, exclusion: set):
         survivor_bytes += size
         lines.append(json.dumps(
             {"path": str(path), "sha256": h, "bytes": size},
-            sort_keys=True) + "\n")
+            sort_keys=True, ensure_ascii=False) + "\n")
     manifest = "".join(lines).encode("utf-8")
     stats = {
         "raw_entries": len(names),

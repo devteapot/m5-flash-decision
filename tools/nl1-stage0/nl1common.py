@@ -127,7 +127,10 @@ def write_exclusive(path, data: bytes) -> str:
 
 
 def write_json_exclusive(path, obj) -> str:
-    data = (json.dumps(obj, indent=2, sort_keys=True) + "\n").encode("utf-8")
+    # ensure_ascii=False (raw UTF-8) per lead directive 2026-12-27: the C++
+    # side's \u decoding is not Unicode-safe, so interchange JSON must never
+    # carry \u escapes. ASCII-only content is byte-identical either way.
+    data = (json.dumps(obj, indent=2, sort_keys=True, ensure_ascii=False) + "\n").encode("utf-8")
     return write_exclusive(path, data)
 
 

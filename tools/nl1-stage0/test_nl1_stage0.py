@@ -290,6 +290,32 @@ class TestExitCodeSemantics(unittest.TestCase):
             self.assertEqual(2, rc)
 
 
+class TestRawUTF8Encoding(unittest.TestCase):
+    """Lead directive 2026-12-27: interchange JSON must be raw UTF-8
+    (ensure_ascii=False); C++ \\u decoding is not Unicode-safe."""
+
+    def test_write_json_exclusive_emits_raw_utf8(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "x.json"
+            C.write_json_exclusive(path, {"prose": "±2pp §3.2 — … ≥12", "n": 1})
+            raw = path.read_bytes()
+            self.assertNotIn(b"\\u", raw)
+            self.assertIn("±2pp §3.2 — … ≥12".encode("utf-8"), raw)
+            # round-trips through a standard JSON parser
+            self.assertEqual("±2pp §3.2 — … ≥12",
+                             json.loads(raw.decode("utf-8"))["prose"])
+
+    def test_ascii_content_byte_identical_under_both_settings(self):
+        import tempfile
+        obj = {"path": "/x/PMC1.1.txt", "sha256": "ab" * 32, "bytes": 10}
+        with tempfile.TemporaryDirectory() as tmp:
+            p1 = Path(tmp) / "a.json"
+            C.write_json_exclusive(p1, obj)
+            expected = (json.dumps(obj, indent=2, sort_keys=True) + "\n").encode()
+            self.assertEqual(expected, p1.read_bytes())
+
+
 class TestPositiveControlsWithPinnedOD(unittest.TestCase):
     """Loads the pinned OD reference read-only (eval-only denial use)."""
 

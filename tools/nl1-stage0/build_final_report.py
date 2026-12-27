@@ -209,6 +209,10 @@ def main(argv=None):
         "package_verdicts": {"pmc_cc0": pmc_verdict, "p0_25100": p0_verdict,
                              "standard_ebooks_reserve": eb_verdict},
         "aggregate_only_human_report": True,
+        "interchange_json_encoding": (
+            "ensure_ascii=False / raw UTF-8 in every interchange JSON per lead "
+            "directive 2026-12-27 (C++ \\u decoding is not Unicode-safe); "
+            "ASCII-only artifacts are byte-identical under either setting"),
         "od_reference": {
             "path": str(C.OD_PATH), "sha256": C.OD_SHA256, "rows": C.OD_ROWS,
             "role": "eval_only_never_training_input_denial_structures_only"},
@@ -320,6 +324,7 @@ def main(argv=None):
     A("OD reference (eval-only, denial structures only): sha256 `78614972…`, 2,352 rows.")
     A("All reports aggregate-only; per-file manifest is private (0700/0600). Worktree `%s` at `%s` (clean)."
       % (C.WT, C.git_state(C.WT)["head"][:12]))
+    A("Interchange JSON encoding: ensure_ascii=False / raw UTF-8 (lead directive 2026-12-27; C++ \\u decoding is not Unicode-safe).")
     A("")
     A("## 1. PMC-CC0 (tokenizer input) — %s" % pmc_verdict)
     A("")
