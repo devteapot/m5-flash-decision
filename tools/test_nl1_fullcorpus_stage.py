@@ -865,15 +865,20 @@ class TestUploadChunks(StageTestBase):
         ns.keep_session = False
         return ns
 
-    def _mocked_main(self, fail_part_index=None):
+    def _mocked_main(self, fail_part_index=None, parent_mode="ok"):
         """Run stage.main() full-run path with a fully mocked colab transport.
-        Uploads land in a fake /content tree; exec returns correct markers.
-        Returns (rc, uploads, remote_root, stdout, stderr)."""
+        Uploads land in a fake /content tree and NEVER create parents; only
+        the explicit parent exec may create the stage parent. Exec returns
+        correct markers. Returns (rc, uploads, remote_root, stdout, stderr,
+        operations)."""
         import colab_run
 
         remote_root = self.root / "fake_content"
         remote_root.mkdir(exist_ok=True)
+        stage_parent = remote_root / os.path.relpath(stage.REMOTE_STAGE_DIR,
+                                                      "/content")
         uploads = []
+        operations = []
 
         class R:
             def __init__(self, rc=0, stdout="", stderr=""):
@@ -886,6 +891,7 @@ class TestUploadChunks(StageTestBase):
             if op == "upload":
                 local, remote = argv[3], argv[4]
                 uploads.append((local, remote))
+                operations.append(("upload", remote))
                 if remote != colab_run.REMOTE_TARBALL:
                     part_counter["n"] += 1
                     if fail_part_index is not None and \
@@ -893,10 +899,25 @@ class TestUploadChunks(StageTestBase):
                         return R(1, "PUT https://x 413 Payload Too Large", "")
                 rel = os.path.relpath(remote, "/content")
                 dest = remote_root / rel
-                dest.parent.mkdir(parents=True, exist_ok=True)
-                shutil.copy(local, dest)
+                if not dest.parent.is_dir():
+                    return R(1, "PUT https://x 500 Server Error: "
+                                 "missing parent", "")
+                shutil.copy(local, dest)  # deliberately no parent auto-creation
                 return R(0, "[colab] Uploaded", "")
             if op == "exec":
+                runner = argv[argv.index("-f") + 1]
+                operations.append(("exec", os.path.basename(runner)))
+                runner_text = Path(runner).read_text()
+                if "STAGE_PARENT_READY" in runner_text:
+                    if parent_mode == "fail":
+                        return R(1, "parent stdout", "parent stderr")
+                    if parent_mode == "no_marker":
+                        return R(0, "marker omitted", "")
+                    if parent_mode != "missing_parent":
+                        stage_parent.mkdir(parents=True, exist_ok=True)
+                    marker = ("STAGE_PARENT_READY=" +
+                              stage.REMOTE_STAGE_DIR + "\n")
+                    return R(0, marker, "")
                 m = stage.verify_pack_dir(str(self.pack))
                 exp = stage.expected_markers(m)
                 out = "".join(f"{k}={v}\n" for k, v in exp.items())
@@ -915,11 +936,12 @@ class TestUploadChunks(StageTestBase):
                 contextlib.redirect_stdout(out_buf), \
                 contextlib.redirect_stderr(err_buf):
             rc = stage.main(self._main_ns())
-        return rc, uploads, remote_root, out_buf.getvalue(), err_buf.getvalue()
+        return (rc, uploads, remote_root, out_buf.getvalue(),
+                err_buf.getvalue(), operations)
 
     def test_main_full_run_upload_order_and_shipped_manifest(self):
         import colab_run
-        rc, uploads, remote_root, out, err = self._mocked_main()
+        rc, uploads, remote_root, out, err, operations = self._mocked_main()
         self.assertEqual(rc, 0, err)
         self.assertIn("LM_FULL_CORPUS_STAGE_OK", out)
         # repo tarball first, then every part in exact deterministic order
@@ -932,6 +954,17 @@ class TestUploadChunks(StageTestBase):
                         for job in jobs for p in job["parts"]]
         self.assertEqual([r for _l, r in uploads[1:]], want_remotes)
         self.assertEqual(len(uploads) - 1, sum(len(j["parts"]) for j in jobs))
+        # Repo upload, explicit parent creation, then every part upload.
+        self.assertEqual(operations[:3], [
+            ("upload", colab_run.REMOTE_TARBALL),
+            ("exec", "create_stage_parent.py"),
+            ("upload", want_remotes[0]),
+        ])
+        parent_op = operations.index(("exec", "create_stage_parent.py"))
+        self.assertTrue(all(
+            i > parent_op for i, op in enumerate(operations)
+            if op[0] == "upload" and op[1] != colab_run.REMOTE_TARBALL))
+        self.assertIn(f"stage parent ready: {stage.REMOTE_STAGE_DIR}", out)
         # the manifest shipped inside the repo tarball reconstructs the
         # landed parts byte-identically to fresh deterministic tarballs
         repo_tar = remote_root / os.path.relpath(colab_run.REMOTE_TARBALL,
@@ -952,13 +985,50 @@ class TestUploadChunks(StageTestBase):
                              Path(job["tar_path"]).read_bytes(), rec["name"])
 
     def test_main_part_upload_failure_returns_1_with_both_streams(self):
-        rc, uploads, _remote_root, _out, err = self._mocked_main(fail_part_index=2)
+        rc, uploads, _remote_root, _out, err, _operations = self._mocked_main(
+            fail_part_index=2)
         self.assertEqual(rc, 1)
         self.assertIn("--- colab stdout ---", err)
         self.assertIn("--- colab stderr ---", err)
         self.assertIn("413 Payload Too Large", err)
         # uploads stopped at the failed part (repo tarball + 1 ok part + fail)
         self.assertEqual(len(uploads), 3)
+
+    def test_main_parent_exec_failure_stops_before_part_uploads(self):
+        import colab_run
+        rc, uploads, _root, _out, err, operations = self._mocked_main(
+            parent_mode="fail")
+        self.assertEqual(rc, 1)
+        self.assertEqual([r for _l, r in uploads], [colab_run.REMOTE_TARBALL])
+        self.assertIn("stage parent creation fail-closed", err)
+        self.assertIn("parent stdout", err)
+        self.assertIn("parent stderr", err)
+        self.assertFalse(any(
+            op[0] == "upload" and op[1] != colab_run.REMOTE_TARBALL
+            for op in operations))
+
+    def test_main_parent_marker_missing_fails_closed(self):
+        import colab_run
+        rc, uploads, _root, _out, err, operations = self._mocked_main(
+            parent_mode="no_marker")
+        self.assertEqual(rc, 1)
+        self.assertEqual([r for _l, r in uploads], [colab_run.REMOTE_TARBALL])
+        self.assertIn("expected marker", err)
+        self.assertIn("present=False", err)
+        self.assertFalse(any(
+            op[0] == "upload" and op[1] != colab_run.REMOTE_TARBALL
+            for op in operations))
+
+    def test_main_missing_parent_upload_fails_without_mock_autocreate(self):
+        rc, uploads, remote_root, _out, err, _operations = self._mocked_main(
+            parent_mode="missing_parent")
+        self.assertEqual(rc, 1)
+        # Repo upload plus the first failed part; no later part is attempted.
+        self.assertEqual(len(uploads), 2)
+        self.assertIn("500 Server Error: missing parent", err)
+        stage_parent = remote_root / os.path.relpath(stage.REMOTE_STAGE_DIR,
+                                                      "/content")
+        self.assertFalse(stage_parent.exists())
 
 
 class TestDelegateShape(StageTestBase):

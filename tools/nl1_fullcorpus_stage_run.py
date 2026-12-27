@@ -683,6 +683,44 @@ def _report_upload_failure(what: str, up) -> None:
     print(up.stderr if up.stderr else "(empty)", file=sys.stderr)
 
 
+def _ensure_remote_stage_parent(auth, session, colab_run, tmpdir: str) -> int:
+    """Create and verify the remote part-upload parent before any part upload.
+
+    The canonical contents API does not create missing parents (a missing
+    parent reproduces HTTP 500). The remote exec must succeed AND print the
+    exact readiness marker after verifying a real directory; otherwise fail
+    closed with both process streams preserved. Returns 0 on success, 1 on
+    failure.
+    """
+    runner = os.path.join(tmpdir, "create_stage_parent.py")
+    with open(runner, "w") as f:
+        f.write(
+            "import os, stat\n"
+            f"path = {REMOTE_STAGE_DIR!r}\n"
+            "os.makedirs(path, exist_ok=True)\n"
+            "st = os.lstat(path)\n"
+            "if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):\n"
+            "    raise SystemExit('stage parent is not a real directory')\n"
+            "print('STAGE_PARENT_READY=' + path, flush=True)\n"
+        )
+    up = colab_run.run_colab(
+        auth, ["exec", "-s", session, "-f", runner, "--timeout", "60"],
+        timeout=120)
+    marker = f"STAGE_PARENT_READY={REMOTE_STAGE_DIR}"
+    marker_present = marker in (up.stdout or "").splitlines()
+    if up.returncode == 0 and marker_present:
+        print(f"stage parent ready: {REMOTE_STAGE_DIR}")
+        return 0
+    print(f"error: stage parent creation fail-closed (rc={up.returncode}, "
+          f"expected marker {marker!r}, present={marker_present})",
+          file=sys.stderr)
+    print("--- colab stdout ---", file=sys.stderr)
+    print(up.stdout if up.stdout else "(empty)", file=sys.stderr)
+    print("--- colab stderr ---", file=sys.stderr)
+    print(up.stderr if up.stderr else "(empty)", file=sys.stderr)
+    return 1
+
+
 def _print_stage_summary(manifest: dict, msha: str) -> None:
     """Print the deterministic staging summary (manifest + upload pins)."""
     print(f"stage manifest sha256={msha}")
@@ -1171,6 +1209,12 @@ def main(args) -> int:
         if up.returncode != 0:
             _report_upload_failure("repo tarball", up)
             return 1
+
+        # 6b. The contents API does not create missing remote parents. Create
+        #     and verify REMOTE_STAGE_DIR before ANY part upload, fail-closed.
+        rc = _ensure_remote_stage_parent(auth, session, colab_run, tmpdir)
+        if rc != 0:
+            return rc
 
         # 7. Per-shard tarball parts, cap-checked, uploaded via the canonical
         #    colab CLI in exact deterministic order (train shards by index,
