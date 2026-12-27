@@ -174,16 +174,50 @@ def canonical_vocab_bytes(vocab: dict) -> bytes:
     return json.dumps(vocab, ensure_ascii=False).encode("utf-8")
 
 
-def build_arms(train_rows: list[dict], fmt, f1) -> dict:
+def load_pinned_incumbent_arm(vocab_path: Path, expected_sha: str, fmt, f1) -> dict:
+    """Incumbent-control arm from a PINNED prebuilt vocab file (v2 rebuild).
+
+    The vocab bytes are SHA-verified fail-closed, loaded through the
+    production loader, and wrapped in the word-level incumbent tokenizer via
+    the same format_nl1.load_tokenizer_module path as every other arm.
+    """
+    verify_pinned_file(vocab_path, expected_sha, "incumbent vocab.json")
+    vocab = fmt.load_vocab_json(vocab_path)
+    if sha256_bytes(canonical_vocab_bytes(vocab)) != expected_sha:
+        raise ValueError("pinned incumbent vocab not in canonical producer form")
+    roles = fmt.build_option_roles(vocab, K_MAX)
+    fmt.validate_option_roles(roles, vocab, K_MAX)
+    tok = f1.load_tokenizer_module(INCUMBENT_MODULE, vocab)
+    if tok.vocab != vocab:
+        raise ValueError("incumbent tokenizer vocab != pinned vocab")
+    return {
+        "tokenizer": tok,
+        "vocab": vocab,
+        "vocab_sha256": expected_sha,
+        "vocab_path": str(vocab_path),
+        "role_image_sha256": roles["role_image_sha256"],
+        "vocab_size": len(vocab),
+        "module_path": str(INCUMBENT_MODULE),
+        "module_sha256": sha256_file(INCUMBENT_MODULE),
+        "module_commit": None,
+        "module_worktree_head": None,
+        "vocab_source": f"pinned prebuilt vocab {vocab_path} (SHA-verified)",
+    }
+
+
+def build_arms(train_rows: list[dict], fmt, f1,
+               incumbent_vocab_path: Path | None = None,
+               incumbent_vocab_sha: str | None = None) -> dict:
     """Construct both arms fail-closed.
 
     final-nl1: published reference module tools/nl_tokenizer.py @31b1f46
       (exact read-only worktree) + released final vocab build-a/vocab.json.
-    incumbent-control: freshly built incumbent word-level vocab
-      (fmt.build_vocab over the exact authorized TRAIN rows in file order,
-      include_option_roles=True, k_max=8 — no val/test text influences the
-      control vocab) + the word-level regex tokenizer behind the NL1
-      protocol (byte-exact incumbent producer semantics, OOV -> [UNK]).
+    incumbent-control: word-level regex tokenizer behind the NL1 protocol.
+      Default (v1): freshly built word-level vocab from the exact authorized
+      train rows (REJECTED for matched use by the comparability ruling; kept
+      as historical evidence). v2 rebuild: pinned prebuilt vocab loaded via
+      load_pinned_incumbent_arm (PMC od-token-counts-v1 + fmt.expand_vocab
+      @ target 16543).
 
     Both arms are loaded through the same format_nl1.load_tokenizer_module
     path so the scan/build code path is identical across arms.
@@ -223,6 +257,13 @@ def build_arms(train_rows: list[dict], fmt, f1) -> dict:
     }
 
     # --- incumbent-control arm ---------------------------------------------
+    if incumbent_vocab_path is not None:
+        if incumbent_vocab_sha is None:
+            raise ValueError("incumbent_vocab_sha required with vocab path")
+        arms["incumbent-control"] = load_pinned_incumbent_arm(
+            Path(incumbent_vocab_path), incumbent_vocab_sha, fmt, f1)
+        return arms
+
     inc_vocab = fmt.build_vocab(train_rows, include_option_roles=True,
                                  k_max=K_MAX)
     fmt._validate_od_vocab(inc_vocab)

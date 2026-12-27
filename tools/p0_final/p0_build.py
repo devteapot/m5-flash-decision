@@ -11,9 +11,16 @@ Arms:
   final-nl1         --tokenizer-module <read-only worktree>@31b1f46
                       tools/nl_tokenizer.py --vocab build-a/vocab.json
   incumbent-control --tokenizer-module tools/p0_final/
-                      incumbent_wordlevel_tokenizer.py --vocab <fresh
-                      control vocab.json materialized here in canonical
-                      producer form>
+                      incumbent_wordlevel_tokenizer.py --vocab <vocab.json>
+                      (v1: freshly built from train rows — REJECTED historical
+                      control; v2: pinned PMC-counts expand_vocab @16543 vocab)
+
+Modes:
+  v1 (default): original outputs (preserved evidence).
+  v2 (--tag v2 --only-arm incumbent-control --incumbent-vocab PATH
+      --incumbent-vocab-sha SHA): rebuilt control per
+      P0-COMPARABILITY-RULING-2026-12-27.md; outputs suffixed -v2; the
+      verified final-NL1 arm is not rebuilt.
 
 Fail-closed: any CLI failure, vocab-byte mismatch, meta invalidity, size
 mismatch, or byte-identity failure is recorded as a defect; no rows are
@@ -24,6 +31,7 @@ double-build report. Aggregate-only manifest content (SHAs/counts only).
 """
 from __future__ import annotations
 
+import argparse
 import json
 import subprocess
 import sys
@@ -59,40 +67,63 @@ def run_cli(argv: list[str], log_path: Path) -> tuple[int, str]:
 
 
 def main() -> int:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--tag", default="v1")
+    parser.add_argument("--only-arm", default=None)
+    parser.add_argument("--incumbent-vocab", default=None)
+    parser.add_argument("--incumbent-vocab-sha", default=None)
+    parser.add_argument("--scan-index", default=None,
+                        help="scan-index JSON path (default: reports/"
+                             "scan-index<suffix>.json)")
+    args = parser.parse_args()
+    tag = args.tag
+    sfx = "" if tag == "v1" else f"-{tag}"
+
     fmt, f1 = C.load_format_modules()
     head = C.git_head(C.REPO_ROOT)
     created = datetime.now(timezone.utc).isoformat()
 
-    # scan-index (from p0_scan.py) binds the reject-yield report SHAs
-    scan_index_path = C.EVIDENCE_ROOT / "reports" / "scan-index.json"
+    scan_index_path = Path(args.scan_index) if args.scan_index else (
+        C.EVIDENCE_ROOT / "reports" / f"scan-index{sfx}.json")
     scan_index = json.loads(scan_index_path.read_bytes().decode("utf-8"))
 
     all_rows = {split: C.read_items_jsonl(split) for split in C.SPLITS}
     train_rows = [row for _raw, row in all_rows["train"]]
-    arms = C.build_arms(train_rows, fmt, f1)
+    arms = C.build_arms(train_rows, fmt, f1,
+                        incumbent_vocab_path=(Path(args.incumbent_vocab)
+                                             if args.incumbent_vocab else None),
+                        incumbent_vocab_sha=args.incumbent_vocab_sha)
 
     packs_root = C.EVIDENCE_ROOT / "packs"
     logs_root = C.EVIDENCE_ROOT / "logs"
     manifests_dir = C.EVIDENCE_ROOT / "manifests"
 
-    # --- materialize the incumbent-control vocab (canonical producer form) --
+    # --- incumbent vocab materialization (v1 only; v2 uses the pinned file) --
     inc = arms["incumbent-control"]
-    inc_vocab_dir = packs_root / "incumbent-control"
-    inc_vocab_dir.mkdir(parents=True, exist_ok=True)
-    inc_vocab_path = inc_vocab_dir / "vocab.json"
-    vocab_bytes = C.canonical_vocab_bytes(inc["vocab"])
-    inc_vocab_path.write_bytes(vocab_bytes)
-    inc_vocab_sha = C.sha256_bytes(vocab_bytes)
-    if inc_vocab_sha != inc["vocab_sha256"]:
-        raise ValueError("incumbent vocab materialization SHA mismatch")
-    inc["vocab_path"] = str(inc_vocab_path)
-    # fail-closed reload through the production loader
-    reloaded = fmt.load_vocab_json(inc_vocab_path)
-    if reloaded != inc["vocab"]:
-        raise ValueError("incumbent vocab reload mismatch")
+    if tag == "v1":
+        inc_vocab_dir = packs_root / f"incumbent-control{sfx}"
+        inc_vocab_dir.mkdir(parents=True, exist_ok=True)
+        inc_vocab_path = inc_vocab_dir / "vocab.json"
+        if inc_vocab_path.exists():
+            raise SystemExit(f"refuse to overwrite existing: {inc_vocab_path}")
+        vocab_bytes = C.canonical_vocab_bytes(inc["vocab"])
+        inc_vocab_path.write_bytes(vocab_bytes)
+        inc_vocab_sha = C.sha256_bytes(vocab_bytes)
+        if inc_vocab_sha != inc["vocab_sha256"]:
+            raise ValueError("incumbent vocab materialization SHA mismatch")
+        inc["vocab_path"] = str(inc_vocab_path)
+        reloaded = fmt.load_vocab_json(inc_vocab_path)
+        if reloaded != inc["vocab"]:
+            raise ValueError("incumbent vocab reload mismatch")
+    else:
+        if not inc.get("vocab_path"):
+            raise SystemExit("v2 mode requires --incumbent-vocab (pinned file)")
+        C.verify_pinned_file(Path(inc["vocab_path"]), inc["vocab_sha256"],
+                             "pinned incumbent vocab")
 
     report = {
-        "schema": "p0-final-double-build-report-v1",
+        "schema": f"p0-final-double-build-report-{tag}-v1",
+        "tag": tag,
         "base_commit": C.BASE_COMMIT,
         "seat_head_commit": head,
         "created_utc": created,
@@ -101,13 +132,16 @@ def main() -> int:
         "eval_only": True,
         "eval_only_reason": ("authorized P0 rows carry no label fields "
                              "(key census in schema-compat-report.json); no "
-                             "target/outcome is fabricated"),
+                             "target/outcome is fabricated (label hold per "
+                             "comparability ruling)"),
+        "scan_index_path": str(scan_index_path),
+        "scan_index_sha256": C.sha256_file(scan_index_path),
         "incumbent_control_vocab": {
-            "path": str(inc_vocab_path),
-            "sha256": inc_vocab_sha,
+            "path": inc.get("vocab_path"),
+            "sha256": inc["vocab_sha256"],
             "vocab_size": inc["vocab_size"],
             "role_image_sha256": inc["role_image_sha256"],
-            "source": inc["vocab_source"],
+            "source": inc.get("vocab_source"),
         },
         "combos": {},
         "defects": [],
@@ -116,11 +150,12 @@ def main() -> int:
 
     format_nl1_path = C.OD_ADAPTER_DIR / "format_nl1.py"
     overall_ok = True
+    arm_list = [args.only_arm] if args.only_arm else list(C.ARMS)
 
-    for arm in C.ARMS:
+    for arm in arm_list:
         arm_info = arms[arm]
         for split in C.SPLITS:
-            combo_key = f"{arm}/{split}"
+            combo_key = f"{arm}{sfx}/{split}"
             input_path = C.INPUT_DIR / C.INPUTS[split]["file"]
             C.verify_pinned_file(input_path, C.INPUTS[split]["sha256"],
                                  f"items[{split}]")
@@ -139,11 +174,11 @@ def main() -> int:
             builds = {}
             combo_ok = True
             defect = None
-            for tag in ("build-1", "build-2"):
-                out_dir = packs_root / arm / split / tag
+            for build_tag in ("build-1", "build-2"):
+                out_dir = packs_root / f"{arm}{sfx}" / split / build_tag
                 if out_dir.exists():
                     raise ValueError(f"fresh-dir violation: {out_dir} exists")
-                log_path = logs_root / f"build-{arm}-{split}-{tag}.log"
+                log_path = logs_root / f"build-{arm}{sfx}-{split}-{build_tag}.log"
                 argv = base_argv + ["--out", str(out_dir)]
                 code, stderr = run_cli(argv, log_path)
                 entry = {"dir": str(out_dir), "exit_code": code,
@@ -155,11 +190,10 @@ def main() -> int:
                               f"{stderr.strip()[-300:]}")
                     entry["files"] = (shas_of_dir(out_dir)
                                       if out_dir.exists() else {})
-                    builds[tag] = entry
+                    builds[build_tag] = entry
                     break
                 files = shas_of_dir(out_dir)
                 entry["files"] = files
-                # fail-closed output checks
                 n = C.INPUTS[split]["rows"]
                 expected = {
                     f"{split}_tokens.bin": n * C.MAX_SEQ_LEN * 2,
@@ -199,7 +233,7 @@ def main() -> int:
                         "guard_intersection": meta.get("guard_intersection"),
                         "max_seq_len": meta.get("max_seq_len"),
                     }
-                builds[tag] = entry
+                builds[build_tag] = entry
             byte_identity = None
             if combo_ok and len(builds) == 2:
                 f1_files = builds["build-1"]["files"]
@@ -210,6 +244,7 @@ def main() -> int:
                     defect = "build-1/build-2 byte identity FAILED"
             combo = {
                 "arm": arm,
+                "tag": tag,
                 "split": split,
                 "input_path": str(input_path),
                 "input_sha256": C.INPUTS[split]["sha256"],
@@ -256,10 +291,9 @@ def main() -> int:
                 report["defects"].append(f"{combo_key}: {defect}")
             report["combos"][combo_key] = combo
 
-            # per-arm/per-split manifest
             manifest = dict(combo)
             manifest.update({
-                "schema": "p0-final-arm-split-manifest-v1",
+                "schema": f"p0-final-arm-split-manifest-{tag}-v1",
                 "base_commit": C.BASE_COMMIT,
                 "seat_head_commit": head,
                 "created_utc": created,
@@ -270,14 +304,18 @@ def main() -> int:
                 "aggregate_only": True,
                 "raw_text_or_ids_emitted": False,
             })
-            mpath = manifests_dir / f"manifest-{arm}-{split}.json"
+            mpath = manifests_dir / f"manifest-{arm}{sfx}-{split}.json"
+            if mpath.exists():
+                raise SystemExit(f"refuse to overwrite existing manifest: {mpath}")
             msha = C.write_json_aggregate(mpath, manifest)
             combo["manifest"] = {"path": str(mpath), "sha256": msha}
             print(f"{combo_key}: verdict={combo['verdict']} "
                   f"byte_identity={byte_identity}", file=sys.stderr)
 
     report["verdict"] = "PASS" if overall_ok else "ISSUES"
-    out = C.EVIDENCE_ROOT / "reports" / "double-build-report.json"
+    out = C.EVIDENCE_ROOT / "reports" / f"double-build-report{sfx}.json"
+    if out.exists():
+        raise SystemExit(f"refuse to overwrite existing report: {out}")
     sha = C.write_json_aggregate(out, report)
     print(json.dumps({"report": str(out), "sha256": sha,
                       "verdict": report["verdict"],
