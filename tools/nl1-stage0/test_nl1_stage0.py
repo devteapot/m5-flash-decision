@@ -252,6 +252,44 @@ class TestP0ContentFields(unittest.TestCase):
         self.assertIn("g", fields)
 
 
+class TestExitCodeSemantics(unittest.TestCase):
+    """Fail-closed process exit semantics: exit 0 ONLY on PASS."""
+
+    def test_finish_returns_verdict_code(self):
+        import tempfile
+        import screen_inputs as S
+        with tempfile.TemporaryDirectory() as tmp:
+            class A:
+                pass
+            a = A()
+            a.pkg = "p0"
+            a.out = str(Path(tmp) / "r1.json")
+            self.assertEqual(2, S.finish(a, {}, C.VERDICT_BLOCKED,
+                                         set(), set(), [], None))
+            a.out = str(Path(tmp) / "r2.json")
+            self.assertEqual(2, S.finish(a, {}, C.VERDICT_REVIEW,
+                                         set(), set(), [], None))
+            a.out = str(Path(tmp) / "r3.json")
+            self.assertEqual(0, S.finish(a, {}, C.VERDICT_PASS,
+                                         set(), set(), [], None))
+
+    def test_cmd_functions_return_finish_value(self):
+        import inspect
+        import screen_inputs as S
+        for fn in ("cmd_pmc", "cmd_p0", "cmd_ebooks"):
+            body = inspect.getsource(getattr(S, fn))
+            self.assertIn("return finish(", body,
+                          f"{fn} must propagate finish()'s exit code")
+
+    def test_main_gap_path_returns_2(self):
+        import tempfile
+        import screen_inputs as S
+        with tempfile.TemporaryDirectory() as tmp:
+            rc = S.main(["--pkg", "p0", "--items-dir", "/nonexistent-dir-xyz",
+                         "--out", str(Path(tmp) / "gap.json")])
+            self.assertEqual(2, rc)
+
+
 class TestPositiveControlsWithPinnedOD(unittest.TestCase):
     """Loads the pinned OD reference read-only (eval-only denial use)."""
 

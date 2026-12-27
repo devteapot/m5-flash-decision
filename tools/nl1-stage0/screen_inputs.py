@@ -287,8 +287,8 @@ def cmd_pmc(args):
             "symlink_survivor_view_used": False,
             "tool": tool_record(),
         })
-    finish(args, report, verdict, flagged_direct, flagged_transitive,
-           units, manifest_records)
+    return finish(args, report, verdict, flagged_direct, flagged_transitive,
+                  units, manifest_records)
 
 
 def p0_content_fields(row):
@@ -400,8 +400,8 @@ def cmd_p0(args):
             "p0_fields_mode": args.p0_fields,
             "tool": tool_record(),
         })
-    finish(args, report, verdict, flagged_direct, flagged_transitive,
-           units, None, split_of_uid=split_of_uid)
+    return finish(args, report, verdict, flagged_direct, flagged_transitive,
+                  units, None, split_of_uid=split_of_uid)
 
 
 def cmd_ebooks(args):
@@ -485,8 +485,8 @@ def cmd_ebooks(args):
                            "via pyarrow " + __import__("pyarrow").__version__),
             "tool": tool_record(),
         })
-    finish(args, report, verdict, flagged_direct, flagged_transitive,
-           units, None)
+    return finish(args, report, verdict, flagged_direct, flagged_transitive,
+                  units, None)
 
 
 def finish(args, report, verdict, flagged_direct, flagged_transitive,
