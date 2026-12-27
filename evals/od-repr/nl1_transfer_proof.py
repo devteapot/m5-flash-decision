@@ -568,7 +568,11 @@ def prove_cross_arm(binary: str, san_env: dict, arms: dict[str, dict],
 # Main proof driver
 # ---------------------------------------------------------------------------
 
-def run_proof(work_dir: Path, out_path: Path | None) -> dict:
+def run_proof(work_dir: Path, out_path: Path | None,
+              arms: dict[str, dict] | None = None) -> dict:
+    """Run the full proof matrix. `arms` overrides the default arm set
+    (incumbent-control + NL1 mock); the integration test passes the
+    pod-nl-tokenizer reference arm (published interface @ 42b37a7)."""
     work_dir.mkdir(parents=True, exist_ok=True)
     record: dict = {
         "schema": "nl1-transfer-proof-v2",
@@ -591,7 +595,7 @@ def run_proof(work_dir: Path, out_path: Path | None) -> dict:
         "builds": {},
         "verdict": "PENDING",
     }
-    arms = build_arm_vocabs()
+    arms = arms if arms is not None else build_arm_vocabs()
     for name in arms:
         record["arms"][name] = {"checks": {}}
 

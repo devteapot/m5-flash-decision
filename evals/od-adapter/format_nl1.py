@@ -49,10 +49,15 @@ final pod-nl-tokenizer module must implement it):
   module.build_tokenizer(vocab: dict | None = None) -> object with:
     .vocab                      dict[str, int] spelling -> id (specials 0-4)
     .base_tokenize(text)        list[str]  pinned regex pretokenization
-    .encode_base_token(tok)     list[int]  raises ValueError if unencodable
-    .spellings_of_base_token(tok) list[str] aligned with encode_base_token
     .encode_text(text)          list[int]
-    .spellings_of(text)         list[str]
+  Optional (test tooling): .encode_base_token(tok), .spellings_of_base_token(tok),
+    .spellings_of(text). Piece spellings are recoverable from the vocab
+    inverse map, so they are not required for formatting.
+
+Compatible reference implementation: pod-nl-tokenizer's tools/nl_tokenizer.py
+(commit 42b37a7) via evals/od-adapter/nl1_tokenizer_adapter.py — verified
+natively consumable (production parse_vocab/derive_roles reproduce its
+published vocab/role SHAs exactly; see test_nl1_tokenizer_integration.py).
 
 Usage (synthetic fixtures only; no OD rows):
   python3 evals/od-adapter/format_nl1.py --items items.jsonl --out data/ \
@@ -76,22 +81,29 @@ K_MAX = fmt.K_MAX
 PAD_ID, UNK_ID, CLS_ID, SEP_ID, DECIDE_ID = (
     fmt.PAD_ID, fmt.UNK_ID, fmt.CLS_ID, fmt.SEP_ID, fmt.DECIDE_ID)
 
-_PROTOCOL_ATTRS = (
-    "vocab", "base_tokenize", "encode_base_token", "spellings_of_base_token",
-    "encode_text", "spellings_of",
-)
+_PROTOCOL_REQUIRED = ("vocab", "base_tokenize", "encode_text")
+_PROTOCOL_OPTIONAL = ("encode_base_token", "spellings_of_base_token",
+                      "spellings_of")
 
 
 def validate_tokenizer_protocol(tok) -> None:
-    """Fail closed unless the object implements the tokenizer protocol."""
-    for attr in _PROTOCOL_ATTRS:
+    """Fail closed unless the object implements the tokenizer protocol.
+
+    Required: .vocab (dict), .base_tokenize(text), .encode_text(text).
+    Optional (used by test tooling when present): .encode_base_token,
+    .spellings_of_base_token, .spellings_of. Piece spellings are never
+    required for formatting: span lengths come from encode lengths and
+    spellings can always be recovered from the vocab inverse map (IDs are
+    unique and contiguous by _validate_od_vocab).
+    """
+    for attr in _PROTOCOL_REQUIRED:
         if not hasattr(tok, attr):
             raise ValueError(f"tokenizer protocol missing attribute {attr!r}")
     if not isinstance(tok.vocab, dict):
         raise ValueError("tokenizer protocol: vocab must be a dict")
     fmt._validate_od_vocab(tok.vocab)
-    for attr in _PROTOCOL_ATTRS[1:]:
-        if not callable(getattr(tok, attr)):
+    for attr in _PROTOCOL_REQUIRED[1:] + _PROTOCOL_OPTIONAL:
+        if hasattr(tok, attr) and not callable(getattr(tok, attr)):
             raise ValueError(f"tokenizer protocol: {attr!r} must be callable")
 
 
@@ -236,9 +248,12 @@ def a1_option_spans(item: dict, tok, ids: list[int], valid_len: int,
         if not opt["description"].startswith(prefix):
             raise ValueError("verbatim A1 spans: option ID/description prefix mismatch")
         description_text = opt["description"][len(prefix):]
-        line_len = len(tok.spellings_of(opt["description"]))
-        id_len = len(tok.spellings_of(str(opt["id"])))
-        description_len = len(tok.spellings_of(description_text))
+        # Piece counts come from encode lengths (spellings align 1:1 with
+        # IDs by protocol; spellings themselves are recoverable from the
+        # vocab inverse map and are not required by the protocol).
+        line_len = len(_text_ids(tok, opt["description"]))
+        id_len = len(_text_ids(tok, str(opt["id"])))
+        description_len = len(_text_ids(tok, description_text))
         if id_len + 1 + description_len != line_len:
             raise ValueError(
                 "verbatim A1 spans: option line does not decompose into "
