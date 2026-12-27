@@ -134,7 +134,8 @@ def scan_unit(fields, measure, external, od):
 def run_screen(units, measure, external, od, controls, unit_label,
                shingle_set_fn, extra_report=None):
     """units: list of dicts with keys content_hash, fields (or precomputed
-    direct/alpha/sketch). Returns aggregate report dict (no unit identifiers).
+    direct/alpha/sketch/n_shingles). Returns aggregate report dict (no unit
+    identifiers).
     """
     n = len(units)
     per_channel = Counter()
@@ -143,12 +144,18 @@ def run_screen(units, measure, external, od, controls, unit_label,
     unreadable = 0
     sketches = []
     content_hashes = []
+    sizes = []
     scanned = 0
     for uid, unit in enumerate(units):
+        if uid % 10000 == 0:
+            print(f"PROGRESS screen unit {uid}/{n} rss={C.rss_bytes()}",
+                  file=sys.stderr, flush=True)
+            C.memory_guard()
         if unit.get("unreadable"):
             unreadable += 1
             sketches.append([])
             content_hashes.append(unit["content_hash"])
+            sizes.append(0)
             continue
         matches = unit["direct"]
         alpha = unit["alpha"]
@@ -160,9 +167,14 @@ def run_screen(units, measure, external, od, controls, unit_label,
             insufficient += 1
         sketches.append(unit["sketch"])
         content_hashes.append(unit["content_hash"])
+        sizes.append(unit.get("n_shingles", 0))
     complete = (scanned + unreadable == n)
+    print(f"PROGRESS closure start units={n} rss={C.rss_bytes()}",
+          file=sys.stderr, flush=True)
     uf, closure_stats = C.closure_clusters(
-        n, content_hashes, sketches, shingle_set_fn)
+        n, content_hashes, sketches, shingle_set_fn, sizes=sizes)
+    print(f"PROGRESS closure done rss={C.rss_bytes()}", file=sys.stderr,
+          flush=True)
     flagged_direct, flagged_transitive, prop_stats = C.propagate_matches(
         uf, direct_matches)
     matched_units = len(flagged_direct) + len(flagged_transitive)
@@ -217,7 +229,11 @@ def cmd_pmc(args):
                   "manifest must not reference the symlink survivor view")
 
     units = []
-    for rec in manifest_records:
+    for idx, rec in enumerate(manifest_records):
+        if idx % 10000 == 0:
+            print(f"PROGRESS pmc pass1 {idx}/{len(manifest_records)} "
+                  f"rss={C.rss_bytes()}", file=sys.stderr, flush=True)
+            C.memory_guard()
         path = rec["path"]
         size = os.lstat(path).st_size
         if size != rec["bytes"] or size > C.MAX_UNIT_BYTES:
@@ -245,6 +261,7 @@ def cmd_pmc(args):
             "direct": matches,
             "alpha": alpha,
             "sketch": C.bottom_k(u64s),
+            "n_shingles": len(u64s),
         })
 
     def shingle_set_fn(uid):
@@ -349,6 +366,7 @@ def cmd_p0(args):
                     "direct": matches,
                     "alpha": alpha,
                     "sketch": C.bottom_k(u64s),
+                    "n_shingles": len(u64s),
                 })
                 stored_fields.append(fields)
                 split_of_uid.append(split)
@@ -421,6 +439,7 @@ def cmd_ebooks(args):
                             "content_hash": C.sha_bytes(text.encode("utf-8")),
                             "direct": matches, "alpha": alpha,
                             "sketch": C.bottom_k(u64s),
+                            "n_shingles": len(u64s),
                             "kind": "row",
                         })
                         stored.append(fields)
@@ -438,6 +457,7 @@ def cmd_ebooks(args):
                             "content_hash": C.sha_bytes(para.encode("utf-8")),
                             "direct": matches, "alpha": alpha,
                             "sketch": C.bottom_k(u64s),
+                            "n_shingles": len(u64s),
                             "kind": "paragraph",
                         })
                         stored.append([para])

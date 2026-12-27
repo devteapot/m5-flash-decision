@@ -358,12 +358,34 @@ def jaccard(set_a, set_b):
     return inter / (len(set_a) + len(set_b) - inter)
 
 
+def rss_bytes():
+    try:
+        with open("/proc/self/status") as f:
+            for line in f:
+                if line.startswith("VmRSS:"):
+                    return int(line.split()[1]) * 1024
+    except Exception:
+        pass
+    return 0
+
+
+def memory_guard(limit=7 * 1024 ** 3):
+    rss = rss_bytes()
+    if rss > limit:
+        raise PinFailure(f"memory guard tripped: rss {rss} > limit {limit}")
+
+
 def closure_clusters(n_units, content_hashes, sketches, shingle_set_fn,
-                     jaccard_threshold=NEARDUP_JACCARD):
+                     jaccard_threshold=NEARDUP_JACCARD, sizes=None,
+                     df_cap=SKETCH_DF_CAP, max_pairs=MAX_CANDIDATE_PAIRS,
+                     cache_max_units=1200, max_jaccard_evals=400000):
     """Union-find over exact-dup (content hash) + near-dup (Jaccard) edges.
 
     shingle_set_fn(uid) -> set of uint64 stream shingles (called only for
-    candidate units; implementations should cache).
+    candidate units; bounded cache, deterministic recompute on eviction).
+    sizes (optional): per-unit distinct shingle counts; enables the rigorous
+    size filter (Jaccard >= t implies min/max size ratio >= t), which skips
+    pairs that cannot reach the threshold without computing anything.
     Returns (uf, stats) with aggregate-only stats.
     """
     uf = UnionFind(n_units)
@@ -376,23 +398,43 @@ def closure_clusters(n_units, content_hashes, sketches, shingle_set_fn,
         for other in lst[1:]:
             uf.union(lst[0], other)
             exact_edges += 1
-    pairs, cand_stats = candidate_pairs(sketches)
+    pairs, cand_stats = candidate_pairs(sketches, df_cap=df_cap,
+                                        max_pairs=max_pairs)
     cache = {}
 
     def shingles(uid):
-        if uid not in cache:
-            cache[uid] = shingle_set_fn(uid)
-        return cache[uid]
+        s = cache.get(uid)
+        if s is None:
+            if len(cache) >= cache_max_units:
+                cache.clear()  # bounded memory; deterministic recompute
+            s = shingle_set_fn(uid)
+            cache[uid] = s
+        return s
 
     near_edges = 0
     evaluated = 0
+    size_filtered = 0
+    cache_peak = 0
     for a, b in pairs:
-        evaluated += 1
         if uf.find(a) == uf.find(b):
             continue
+        if sizes is not None:
+            sa, sb = sizes[a], sizes[b]
+            if sa == 0 or sb == 0:
+                size_filtered += 1
+                continue
+            if min(sa, sb) / max(sa, sb) < jaccard_threshold:
+                size_filtered += 1
+                continue
+        if evaluated >= max_jaccard_evals:
+            raise PinFailure(
+                f"jaccard evaluation cap {max_jaccard_evals} exceeded "
+                f"(candidate pairs {len(pairs)}); fail-closed GAP")
+        evaluated += 1
         if jaccard(shingles(a), shingles(b)) >= jaccard_threshold:
             uf.union(a, b)
             near_edges += 1
+        cache_peak = max(cache_peak, len(cache))
     cluster_sizes = Counter()
     for uid in range(n_units):
         cluster_sizes[uf.find(uid)] += 1
@@ -401,8 +443,11 @@ def closure_clusters(n_units, content_hashes, sketches, shingle_set_fn,
         "exact_dup_edges": exact_edges,
         "near_dup_edges": near_edges,
         "candidate_pairs_evaluated": evaluated,
+        "candidate_pairs_size_filtered": size_filtered,
         "jaccard_threshold": jaccard_threshold,
-        "units_with_cached_shingles": len(cache),
+        "jaccard_evaluation_cap": max_jaccard_evals,
+        "shingle_cache_max_units": cache_max_units,
+        "units_with_cached_shingles_peak": cache_peak,
         "cluster_count": len(cluster_sizes),
         "largest_cluster_units": max(cluster_sizes.values()) if cluster_sizes else 0,
         "multi_unit_clusters": sum(1 for c in cluster_sizes.values() if c > 1),

@@ -151,6 +151,19 @@ class TestClosure(unittest.TestCase):
         self.assertNotEqual(uf.find(0), uf.find(3))
         self.assertEqual(1, stats["exact_dup_clusters"])
 
+    def test_closure_size_filter_rigorous(self):
+        # sizes incompatible with J>=0.8 must be skipped without evaluation
+        hashes = ["h0", "h1"]
+        shingle_sets = [{1, 2, 3}, {1, 2, 3, 4, 5, 6, 7, 8, 9, 10}]
+        sketches = [C.bottom_k(sorted(s)) for s in shingle_sets]
+        sizes = [3, 10]  # min/max = 0.3 < 0.8 -> filtered
+        uf, stats = C.closure_clusters(
+            2, hashes, sketches, lambda uid: shingle_sets[uid],
+            jaccard_threshold=0.8, sizes=sizes)
+        self.assertNotEqual(uf.find(0), uf.find(1))
+        self.assertEqual(1, stats["candidate_pairs_size_filtered"])
+        self.assertEqual(0, stats["candidate_pairs_evaluated"])
+
     def test_propagate_transitive(self):
         uf = C.UnionFind(4)
         uf.union(0, 1)
