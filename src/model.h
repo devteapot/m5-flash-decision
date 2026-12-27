@@ -195,14 +195,16 @@ struct ModelConfig {
     // fill_host_params draws it LAST, so every incumbent parameter keeps its
     // bit-identical offset and init value.
     // Layout-affecting, unlike a1_pool: the mode is bound into checkpoint
-    // identity VIA num_params only (checkpoint_context_from_config derives
-    // num_params from param_init::compute_layout(cfg)); the identity
-    // fingerprint formula is unchanged and no header field is added (a format
-    // change would need separate review). decode_checkpoint fails closed on
-    // num_params mismatch, so decision-only and lm_mode checkpoints never
-    // cross-load under the same role+vocab identity. Host proofs only here:
-    // no driver sets this flag and any CUDA kernel wiring requires a separate
-    // lead-reviewed implementation seat.
+    // identity VIA num_params only. checkpoint_context_from_config RECEIVES
+    // num_params from its caller; the derivation happens at model init, which
+    // computes it from param_init::compute_layout(cfg) — future callers must
+    // preserve that layout-derived binding (lead ruling R5.1, 2026-12-27).
+    // The identity fingerprint formula is unchanged and no header field is
+    // added (a format change would need separate review). decode_checkpoint
+    // fails closed on num_params mismatch, so decision-only and lm_mode
+    // checkpoints never cross-load under the same role+vocab identity. Host
+    // proofs only here: no driver sets this flag and any CUDA kernel wiring
+    // requires a separate lead-reviewed implementation seat.
     int lm_mode = 0;
 
     int d_head() const { return d_model / n_heads; }

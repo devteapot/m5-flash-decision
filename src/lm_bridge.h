@@ -1,5 +1,5 @@
 #pragma once
-// lm_bridge.h — host-only Option A strip/attach checkpoint bridge
+// lm_bridge.h — host-only Option A STRIP checkpoint bridge
 // (pod-nl1-lm-design, lead Stage-1 ruling 2026-12-27; design+host proofs
 // only in this seat).
 //
@@ -16,8 +16,20 @@
 // context (num_params = base) and the lm_mode context (num_params = base +
 // d*V); only num_params differs.
 //
-// Bridge contract:
-//   strip (A2, the production Stage-1 -> Stage-2 direction):
+// Lead ruling R3 (2026-12-27, verdict 000-VERDICT.md SHA
+// 269ed69e085c9d22fbd9bfb0826eef4bbaab07f9b364dd8cdf523014ece56e69):
+//   - This production header exposes STRIP ONLY. The attach direction is
+//     VETOED from src/: it lives exclusively in the test-only fixture
+//     tools/lm_attach_fixture.h. No production binary may include or mint
+//     checkpoints through attach.
+//   - Stage-2 entry is EXCLUSIVELY strip -> reviewed decision context ->
+//     fresh-process --init-from at optimizer step 0.
+//   - Production strip takes the architecture from the REVIEWED TRANSFER
+//     MANIFEST (nl1-transfer-manifest-v2 pattern), not an arbitrary caller
+//     value; the Arch parameter exists for host proofs and manifest-bound
+//     callers only.
+//
+// Strip contract (A2, the production Stage-1 -> Stage-2 direction):
 //     1. Both contexts must belong to the SAME arm (identical role image,
 //        vocab sha, vocab size); only num_params may differ.
 //     2. Both contexts' num_params must match the production layouts derived
@@ -32,14 +44,6 @@
 //     5. The result is re-encoded under the reviewed DECISION context, so it
 //        loads through the normal identity-checked --init-from path
 //        (fresh-process, optimizer step0 per the 2026-12-27 lead ruling).
-//   attach (proof inverse / fixture constructor, NOT the production
-//     direction): decodes under the decision context, appends the draw-last
-//     init tail reproduced from an explicit seed via production
-//     fill_host_params(lm_mode=1), and re-encodes under the LM context.
-//     attach RE-INITIALIZES the LM head from the seed; it never recovers a
-//     previously trained tail. strip(attach(x, seed)) == x byte-identically
-//     for any decision checkpoint x, and attach(init_decision(seed), seed)
-//     == init_lm(seed) byte-identically (draw-last init consistency).
 //
 // Deliberate non-goals (recorded for lead review):
 //   - Optimizer state is NOT carried (checkpoints carry none; m/v zero at
@@ -141,6 +145,8 @@ inline void verify_contexts_vs_layouts(
 }
 
 // A2 strip: lm_mode checkpoint -> reviewed decision-context checkpoint.
+// Production callers MUST take `arch` from the reviewed transfer manifest
+// (lead ruling R3), never from an arbitrary caller value.
 inline BridgeResult strip_checkpoint(
         const std::vector<uint8_t>& source_bytes,
         const option_roles_detail::CheckpointContext& lm_ctx,
@@ -173,53 +179,6 @@ inline BridgeResult strip_checkpoint(
     result.bytes = option_roles_detail::encode_checkpoint(
         dec_ctx, dst_params.data(),
         (size_t)pair.dec.num_params * sizeof(float));
-    return result;
-}
-
-// Attach (proof inverse): decision checkpoint -> lm_mode checkpoint with the
-// draw-last init tail reproduced from an explicit seed. Re-initializes the
-// LM head; never recovers a trained tail.
-inline BridgeResult attach_checkpoint(
-        const std::vector<uint8_t>& source_bytes,
-        const option_roles_detail::CheckpointContext& dec_ctx,
-        const option_roles_detail::CheckpointContext& lm_ctx,
-        const Arch& arch, uint64_t seed) {
-    verify_same_arm(lm_ctx, dec_ctx);
-    const LayoutPair pair = derive_layouts(arch, dec_ctx.vocab_size);
-    verify_contexts_vs_layouts(lm_ctx, dec_ctx, pair, dec_ctx.vocab_size);
-
-    const auto payload =
-        option_roles_detail::decode_checkpoint(source_bytes, dec_ctx);
-    if (payload.legacy_raw || payload.legacy_role_only)
-        fail("legacy source checkpoints are not bridge eligible");
-    const float* src_params = (const float*)payload.data;
-
-    // Draw-last tail via the production init at the same seed: fill_host_params
-    // with lm_mode=1 draws every incumbent draw first (bit-identical sequence
-    // to lm_mode=0) and the LM head last, so the tail slice is exactly the
-    // draw-last continuation.
-    const ModelConfig cfg_lm = config_for(arch, dec_ctx.vocab_size, 1);
-    std::vector<float> init_lm;
-    param_init::fill_host_params(cfg_lm, pair.lm, seed, init_lm);
-
-    std::vector<float> dst_params((size_t)pair.lm.num_params, 0.0f);
-    std::memcpy(dst_params.data(), src_params,
-                (size_t)pair.dec.num_params * sizeof(float));
-    std::memcpy(dst_params.data() + pair.dec.num_params,
-                init_lm.data() + pair.dec.num_params,
-                (size_t)(pair.lm.num_params - pair.dec.num_params) *
-                    sizeof(float));
-
-    BridgeResult result;
-    result.num_params_src = dec_ctx.num_params;
-    result.num_params_dst = lm_ctx.num_params;
-    result.source_identity =
-        option_roles_detail::checkpoint_identity_sha256(dec_ctx);
-    result.target_identity =
-        option_roles_detail::checkpoint_identity_sha256(lm_ctx);
-    result.bytes = option_roles_detail::encode_checkpoint(
-        lm_ctx, dst_params.data(),
-        (size_t)pair.lm.num_params * sizeof(float));
     return result;
 }
 

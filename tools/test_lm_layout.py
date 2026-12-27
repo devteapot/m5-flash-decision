@@ -65,6 +65,10 @@ class TestLmLayout(unittest.TestCase):
                 self.assertIn("invalid lm_mode fail-closed=PASS", run.stdout)
                 self.assertIn("default-off-byte-identity=PASS", run.stdout)
                 self.assertIn("prefix-equality=PASS", run.stdout)
+                # Lead ruling R5.2: genuinely default-constructed ModelConfig
+                # coverage must be present in every build.
+                self.assertIn("fully-default ModelConfig seed=0", run.stdout)
+                self.assertIn("field-default", run.stdout)
 
 
 if __name__ == "__main__":

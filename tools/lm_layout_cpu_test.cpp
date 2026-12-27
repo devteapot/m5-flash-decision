@@ -2,11 +2,14 @@
 // lead Stage-1 ruling 2026-12-27; design+host proofs only).
 //
 // Proves, against the REAL shipping code (src/param_init.h + src/model.h):
-//   [1] default-off byte identity: lm_mode=0 (and a default-constructed
-//       config that never touches lm_mode) reproduces the incumbent layout
-//       offsets and init values bit-identically vs the verbatim pre-edit
-//       reference (tools/lm_mode_incumbent_reference.h, generated from
-//       src/param_init.h at base commit 28a8ab1e8b3bdf73d0ed782546d87a06c637c5ad).
+//   [1] default-off byte identity: a field-default config (every field
+//       assigned EXCEPT lm_mode, so the default member initializer applies),
+//       an explicit lm_mode=0 config, and a genuinely default-constructed
+//       ModelConfig (run_fully_default; lead ruling R5.2) each reproduce the
+//       incumbent layout offsets and init values bit-identically vs the
+//       verbatim pre-edit reference (tools/lm_mode_incumbent_reference.h,
+//       generated from src/param_init.h at base commit
+//       28a8ab1e8b3bdf73d0ed782546d87a06c637c5ad).
 //   [2] lm_mode=1 appends off_lm_head [d, V] exactly at the END
 //       (off_lm_head == base num_params, num_params == base + d*V) and the
 //       first base floats are bit-identical to the lm_mode=0 init at the same
@@ -71,6 +74,22 @@ static ModelConfig make_cfg(const Config& c, int lm_mode) {
     return cfg;
 }
 
+// Builds a config assigning every field EXCEPT lm_mode, so the default member
+// initializer (lm_mode = 0) applies — the genuinely-default lm_mode path
+// (lead ruling R5.2: the previous variant still assigned lm_mode via
+// make_cfg, overstating default coverage).
+static ModelConfig make_cfg_field_default(const Config& c) {
+    ModelConfig cfg;
+    cfg.vocab_size = c.V;
+    cfg.d_model = c.d;
+    cfg.n_heads = c.H;
+    cfg.n_layers = c.L;
+    cfg.d_ff = c.ff;
+    cfg.max_seq_len = c.T;
+    cfg.k_max = c.k_max;
+    return cfg;  // lm_mode never assigned
+}
+
 static void check_contiguous(const param_init::Layout& lay, const Config& c,
                              const std::string& tag) {
     const int d = c.d, ff = c.ff, V = c.V, L = c.L, k_max = c.k_max;
@@ -124,15 +143,20 @@ static void run_config(const Config& c, uint64_t seed) {
     std::vector<float> inc_params;
     lm_incumbent_reference::fill_host_params(cfg_ref, inc, seed, inc_params);
 
-    // [1] default-off byte identity, both via an explicit lm_mode=0 config and
-    // via a default-constructed config that never touches lm_mode.
+    // [1] default-off byte identity across two construction variants:
+    //   "field-default": every field assigned EXCEPT lm_mode (default member
+    //     initializer applies; lead ruling R5.2);
+    //   "explicit0": lm_mode assigned 0 explicitly.
+    // A genuinely default-constructed ModelConfig is covered separately in
+    // run_fully_default (once per seed).
     for (int variant = 0; variant < 2; variant++) {
-        ModelConfig cfg = make_cfg(c, 0);
-        if (variant == 1) cfg.lm_mode = 0;  // explicit; variant 0 leaves default
+        ModelConfig cfg =
+            (variant == 0) ? make_cfg_field_default(c) : make_cfg(c, 0);
         const param_init::Layout lay = param_init::compute_layout(cfg);
         std::vector<float> params;
         param_init::fill_host_params(cfg, lay, seed, params);
-        const std::string vt = tag + (variant == 0 ? " default" : " explicit0");
+        const std::string vt =
+            tag + (variant == 0 ? " field-default" : " explicit0");
         check(lay.num_params == inc.num_params, vt + ": num_params identical");
         check((int)params.size() == inc.num_params, vt + ": buffer size");
         check(lay.off_lm_head == -1, vt + ": off_lm_head -1 sentinel");
@@ -204,7 +228,55 @@ static void run_config(const Config& c, uint64_t seed) {
 
     std::cout << "config " << c.name << " seed=" << seed
               << ": base=" << lay_dec.num_params << " lm=" << lay_lm.num_params
+              << " variants=field-default+explicit0"
               << " default-off-byte-identity=PASS prefix-equality=PASS\n";
+}
+
+// [1c] Genuinely default-constructed ModelConfig (lead ruling R5.2): every
+// field at its default, lm_mode included (never assigned anywhere). The
+// shipping code must reproduce the incumbent reference bit-identically on
+// this config too.
+static void run_fully_default(uint64_t seed) {
+    const std::string tag = "fully-default seed=" + std::to_string(seed);
+    ModelConfig cfg;  // genuinely default-constructed; lm_mode never assigned
+    const lm_incumbent_reference::Layout inc =
+        lm_incumbent_reference::compute_layout(cfg);
+    std::vector<float> inc_params;
+    lm_incumbent_reference::fill_host_params(cfg, inc, seed, inc_params);
+
+    const param_init::Layout lay = param_init::compute_layout(cfg);
+    std::vector<float> params;
+    param_init::fill_host_params(cfg, lay, seed, params);
+
+    check(lay.num_params == inc.num_params, tag + ": num_params identical");
+    check((int)params.size() == inc.num_params, tag + ": buffer size");
+    check(lay.off_lm_head == -1, tag + ": off_lm_head -1 sentinel");
+    check(lay.off_tok_emb == inc.off_tok_emb &&
+          lay.off_ln_final == inc.off_ln_final &&
+          lay.off_head == inc.off_head && lay.off_mu == inc.off_mu &&
+          lay.off_tau == inc.off_tau &&
+          lay.off_ssm_wdown == inc.off_ssm_wdown &&
+          lay.off_ssm_Ud == inc.off_ssm_Ud &&
+          lay.off_ssm_Ub == inc.off_ssm_Ub &&
+          lay.off_ssm_Uc == inc.off_ssm_Uc,
+          tag + ": scalar offsets identical");
+    for (size_t l = 0; l < inc.off_ln1.size(); l++) {
+        check(lay.off_ln1[l] == inc.off_ln1[l] &&
+              lay.off_q[l] == inc.off_q[l] && lay.off_k[l] == inc.off_k[l] &&
+              lay.off_v[l] == inc.off_v[l] && lay.off_out[l] == inc.off_out[l] &&
+              lay.off_ln2[l] == inc.off_ln2[l] &&
+              lay.off_gate[l] == inc.off_gate[l] &&
+              lay.off_up[l] == inc.off_up[l] &&
+              lay.off_down[l] == inc.off_down[l] &&
+              lay.off_ssm_A[l] == inc.off_ssm_A[l] &&
+              lay.off_ssm_D[l] == inc.off_ssm_D[l],
+              tag + ": layer " + std::to_string(l) + " offsets identical");
+    }
+    check(bit_identical(params, 0, inc_params, 0, (size_t)inc.num_params),
+          tag + ": init values bit-identical to incumbent reference");
+    std::cout << "fully-default ModelConfig seed=" << seed
+              << ": num_params=" << lay.num_params
+              << " default-off-byte-identity=PASS\n";
 }
 
 // [4] invalid lm_mode must fail closed (param_init::fail exits with code 1).
@@ -264,6 +336,8 @@ int main() {
     for (const auto& c : configs)
         for (uint64_t seed : seeds)
             run_config(c, seed);
+    for (uint64_t seed : seeds)
+        run_fully_default(seed);
     run_invalid_lm_mode();
     std::cout << "LM_LAYOUT_CPU_TEST_OK checks=" << checks << "\n";
     return 0;

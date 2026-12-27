@@ -1,8 +1,12 @@
-// Hermetic CPU control for the Option A strip/attach checkpoint bridge
+// Hermetic CPU control for the Option A strip checkpoint bridge
 // (pod-nl1-lm-design, lead Stage-1 ruling 2026-12-27; design+host proofs
-// only). Exercises the REAL shipping code: src/lm_bridge.h on top of the
-// production encode/decode (src/option_roles.h) and production layout/init
-// (src/param_init.h). No CUDA compiler, GPU, provider, pool, or dataset.
+// only). Exercises the REAL shipping code: src/lm_bridge.h (strip only, per
+// lead ruling R3) on top of the production encode/decode (src/option_roles.h)
+// and production layout/init (src/param_init.h). The attach direction is
+// vetoed from src/ (R3) and lives only in the test-only fixture
+// tools/lm_attach_fixture.h, used here solely to construct lm_mode fixtures
+// and exercise strip round-trips. No CUDA compiler, GPU, provider, pool, or
+// dataset.
 //
 // Coverage:
 //   [1] strip round-trip: lm init checkpoint -> decision checkpoint whose
@@ -28,6 +32,7 @@
 // Run:   /tmp/lm_bridge_cpu_test
 
 #include "src/lm_bridge.h"
+#include "tools/lm_attach_fixture.h"
 
 #include <cstdint>
 #include <cstring>
@@ -171,7 +176,7 @@ int main() {
     // [3] attach(dec_init(seed), seed) == lm_init(seed) byte-identical.
     {
         const lm_bridge::BridgeResult attached =
-            lm_bridge::attach_checkpoint(dec_init_bytes, dec_ctx, lm_ctx, arch, seed);
+            lm_attach_fixture::attach_checkpoint(dec_init_bytes, dec_ctx, lm_ctx, arch, seed);
         check(attached.bytes == lm_init_bytes,
               "attach(dec_init, seed) == lm_init byte-identical (draw-last init)");
         check(attached.num_params_src == (uint64_t)base, "attach src num_params");
@@ -181,7 +186,7 @@ int main() {
     // [4] full round-trip on trained-shaped payloads.
     {
         const lm_bridge::BridgeResult attached =
-            lm_bridge::attach_checkpoint(dec_trained_bytes, dec_ctx, lm_ctx, arch, seed);
+            lm_attach_fixture::attach_checkpoint(dec_trained_bytes, dec_ctx, lm_ctx, arch, seed);
         check(lm_bridge::decode_status(attached.bytes, lm_ctx),
               "attach output decodes under lm context");
         check(!lm_bridge::decode_status(attached.bytes, dec_ctx),
@@ -205,7 +210,7 @@ int main() {
           }),
           "strip of a decision-num_params source must throw");
     check(throws([&] {
-              lm_bridge::attach_checkpoint(lm_init_bytes, dec_ctx, lm_ctx, arch, seed);
+              lm_attach_fixture::attach_checkpoint(lm_init_bytes, dec_ctx, lm_ctx, arch, seed);
           }),
           "attach of an lm-num_params source must throw");
 
@@ -238,7 +243,7 @@ int main() {
               }),
               "wrong decision num_params must throw");
         check(throws([&] {
-                  lm_bridge::attach_checkpoint(dec_init_bytes, dec_wrong, lm_ctx, arch, seed);
+                  lm_attach_fixture::attach_checkpoint(dec_init_bytes, dec_wrong, lm_ctx, arch, seed);
               }),
               "wrong decision num_params (attach) must throw");
     }
@@ -264,7 +269,7 @@ int main() {
           }),
           "mixed-arm context pair must throw");
     check(throws([&] {
-              lm_bridge::attach_checkpoint(dec_init_bytes, dec_ctx_b, lm_ctx, arch, seed);
+              lm_attach_fixture::attach_checkpoint(dec_init_bytes, dec_ctx_b, lm_ctx, arch, seed);
           }),
           "mixed-arm context pair (attach) must throw");
 
