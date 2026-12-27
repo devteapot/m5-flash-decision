@@ -260,13 +260,20 @@ struct LmDataset {
 //     PAD, and UNK labels; padding is never read as a label because t+1 <=
 //     len-1 stays inside the valid region)
 //   - at least one predicted position in the batch (zero-predicted rejected)
+//     UNLESS allow_zero_predicted=true (explicit opt-in, default false):
+//     then an all-len<2 batch is VALID and returns an empty list — every row
+//     was still visited and validated above (lens range, token range,
+//     PAD-right, span gate by the caller), and a len=1 row simply contributes
+//     zero predicted positions. Default false keeps the incumbent fail-closed
+//     behavior byte-identical for every existing caller.
 // Appends the flat positions b*T+t to `out` in ascending (b, t) order — the
 // fixed order every device reduction consumes. Throws std::runtime_error on
 // any violation; callers fail closed.
 // ---------------------------------------------------------------------------
 inline void build_lm_positions(const uint16_t* tokens, const int32_t* lens,
                                int B, int T, int vocab_size, int pad_id,
-                               int unk_id, std::vector<int32_t>& out) {
+                               int unk_id, std::vector<int32_t>& out,
+                               bool allow_zero_predicted = false) {
     out.clear();
     if (B < 1 || T < 1) fail("batch/seq_len must be positive");
     for (int b = 0; b < B; b++) {
@@ -303,7 +310,7 @@ inline void build_lm_positions(const uint16_t* tokens, const int32_t* lens,
             out.push_back((int32_t)((size_t)b * T + t));
         }
     }
-    if (out.empty())
+    if (out.empty() && !allow_zero_predicted)
         fail("zero predicted positions in batch (every row has len < 2)");
 }
 

@@ -2905,7 +2905,10 @@ public:
     // Host-side LM input validation + predicted-position list build.
     // Fail-closed on: lens range, token range (full batch incl. padding),
     // PAD-right structure, PAD/UNK/out-of-range labels at predicted
-    // positions, zero-predicted batches (lm_data::build_lm_positions). Then
+    // positions, zero-predicted batches (lm_data::build_lm_positions) —
+    // unless config.lm_allow_zero_predicted=1 (explicit opt-in), where a
+    // valid all-len<2 batch returns an EMPTY position list after every row
+    // was still visited and validated here. Then
     // the narrow grammar gate (lm_data::lm_span_guard_row_allowed with
     // lm_mode_active=true) bypasses ONLY the decision-span grammar check —
     // validate_sequence_spans ignores its k argument (passed 0; no ks are
@@ -2919,7 +2922,9 @@ public:
         }
         try {
             lm_data::build_lm_positions(tokens, lens, B, T, config.vocab_size,
-                                        config.pad_id, config.unk_id, positions);
+                                        config.pad_id, config.unk_id, positions,
+                                        /*allow_zero_predicted=*/
+                                        config.lm_allow_zero_predicted != 0);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "model error: %s\n", e.what());
             std::exit(1);
@@ -2948,6 +2953,14 @@ public:
 
     // Common LM entry prologue: mode gate, host validation, capacity, input
     // + position uploads, error-flag reset, trunk forward. Returns P.
+    // Opt-in zero-predicted batch (config.lm_allow_zero_predicted=1 only):
+    // every row was visited and validated by validate_lm_inputs above, the
+    // position list is legitimately empty, and the entry SKIPS capacity,
+    // uploads, and the trunk forward entirely, returning P=0 so the caller
+    // reports a zero contribution (loss 0 / predicted 0) without any
+    // forward/backward work. Default-off: build_lm_positions already failed
+    // closed on an empty list, so P==0 is unreachable without the opt-in
+    // (defense-in-depth gate below fails closed if it ever happened).
     int lm_entry_prologue(const uint16_t* tokens, const int32_t* lens,
                           int B, int T, bool train_mode) {
         std::string gate_err;
@@ -2965,6 +2978,16 @@ public:
         std::vector<int32_t> positions;
         validate_lm_inputs(tokens, lens, B, T, positions);
         const int P = (int)positions.size();
+        if (P == 0) {
+            if (config.lm_allow_zero_predicted == 0) {
+                std::fprintf(stderr,
+                             "model error: zero predicted positions reached the "
+                             "LM entry prologue without the "
+                             "lm_allow_zero_predicted opt-in (fail closed)\n");
+                std::exit(1);
+            }
+            return 0;
+        }
         ensure_capacity(B, T);
         CUDA_CHECK(cudaMemcpyAsync(d_lm_positions_, positions.data(),
                                    (size_t)P * sizeof(int32_t),
@@ -3003,6 +3026,12 @@ public:
                                  int batch, int seq_len) override {
         const int B = batch, T = seq_len;
         const int P = lm_entry_prologue(tokens, lens, B, T, /*train_mode=*/true);
+        if (P == 0) {
+            // Opt-in zero-position draw: validated above, no forward/backward
+            // ran; report the zero contribution (the driver counts the
+            // scheduled step and skips the optimizer for this draw).
+            return LmBatchResult{};
+        }
         forward_lm_head_chunks(P);  // per-position lse/CE + batch loss reduce
         // Token-weighted gradient scale: inv_m = 1/M folded into g at
         // formation (predeclared device order; the host reference scales the
@@ -3017,6 +3046,11 @@ public:
                               int batch, int seq_len) override {
         const int B = batch, T = seq_len;
         const int P = lm_entry_prologue(tokens, lens, B, T, /*train_mode=*/false);
+        if (P == 0) {
+            // Opt-in zero-predicted batch: every row validated, zero
+            // contribution to both the loss numerator and the denominator.
+            return LmBatchResult{};
+        }
         forward_lm_head_chunks(P);
         return lm_entry_epilogue(P);
     }

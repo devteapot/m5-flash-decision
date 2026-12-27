@@ -133,7 +133,10 @@ public:
 private:
     // Real host LM forward: predicted positions via the production
     // fail-closed helper; loss via lm_head::reference on embedding-row
-    // hidden states with the production W_lm tail.
+    // hidden states with the production W_lm tail. Mirrors CudaModel's
+    // opt-in zero-predicted handling (config.lm_allow_zero_predicted): an
+    // all-len<2 batch is validated by build_lm_positions and then no-ops
+    // with a zero contribution instead of failing closed.
     LmBatchResult lm_forward_host(const uint16_t* tokens, const int32_t* lens,
                                   int B, int T) {
         std::string err;
@@ -144,10 +147,25 @@ private:
         std::vector<int32_t> positions;
         try {
             lm_data::build_lm_positions(tokens, lens, B, T, config.vocab_size,
-                                        config.pad_id, config.unk_id, positions);
+                                        config.pad_id, config.unk_id, positions,
+                                        /*allow_zero_predicted=*/
+                                        config.lm_allow_zero_predicted != 0);
         } catch (const std::exception& e) {
             std::fprintf(stderr, "model error: %s\n", e.what());
             std::exit(1);
+        }
+        if (positions.empty()) {
+            // Opt-in zero-predicted batch: every row was validated above;
+            // skip the loss computation entirely (lm_head::reference would
+            // fail closed on an empty position list) and report 0/0.
+            if (config.lm_allow_zero_predicted == 0) {
+                std::fprintf(stderr, "model error: zero predicted positions "
+                             "without the lm_allow_zero_predicted opt-in "
+                             "(fail closed)\n");
+                std::exit(1);
+            }
+            std::printf("FAKE_LM_EVENT zero_predicted_noop batch=%d\n", B);
+            return LmBatchResult{};
         }
         const int d = config.d_model, V = config.vocab_size;
         // Hidden rows: production token-embedding row of the token at each

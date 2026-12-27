@@ -214,6 +214,19 @@ struct ModelConfig {
     // requires a separate lead-reviewed implementation seat.
     int lm_mode = 0;
 
+    // Opt-in valid zero-predicted LM row handling (pod-nl1-fullcorpus-fix,
+    // lead assignment private/lead-nl1-fullcorpus-fix-v1). 0 = incumbent
+    // fail-closed behavior (default; byte-identical: an all-len<2 LM batch
+    // is rejected by lm_data::build_lm_positions). 1 = a valid len=1 row is
+    // accepted as a zero-predicted row: it contributes zero to both the loss
+    // numerator and the predicted-position denominator, every row is still
+    // visited and validated, and a zero-position train draw is a counted
+    // no-op (RNG draw consumed, scheduled step counted, forward/backward/
+    // optimizer skipped). Runtime-only: deliberately absent from checkpoint
+    // identity and layout (same pattern as init_batch); checkpoint_context_
+    // from_config binds only vocab_size/num_params/role+vocab sha256.
+    int lm_allow_zero_predicted = 0;
+
     int d_head() const { return d_model / n_heads; }
 
     // Parameter count comes from param_init::compute_layout in model init:

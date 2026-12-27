@@ -108,6 +108,21 @@ struct TrainArgs {
     // reports corpus token-weighted val_lm_nll + host-derived perplexity.
     // Decision-only flags are rejected in LM mode (fail closed).
     int lm_mode = 0;
+    // Opt-in valid zero-predicted LM row handling (pod-nl1-fullcorpus-fix,
+    // lead assignment private/lead-nl1-fullcorpus-fix-v1/ASSIGNMENT.md).
+    // 0 = incumbent fail-closed behavior (default; byte-identical output and
+    // semantics: an all-len<2 LM batch is rejected). 1 = valid len=1 rows are
+    // accepted as zero-predicted rows: eval visits and validates EVERY val
+    // row, a zero-position row contributes zero to both the loss numerator
+    // and the predicted-position denominator (corpus token-weighted metric
+    // preserved), zero-predicted row counts are reported, and eval fails if
+    // the TOTAL predicted count is zero; a zero-position train draw consumes
+    // its scheduled RNG draw and counts the scheduled step but skips
+    // forward/backward/optimizer, with prominent markers and disclosed no-op
+    // counts. LM-mode-only flag: rejected when --lm-mode 0. Runtime-only
+    // (ModelConfig::lm_allow_zero_predicted; absent from checkpoint identity
+    // and layout).
+    int lm_allow_zero_predicted = 0;
 };
 
 void parse_args(int argc, char** argv, TrainArgs& args) {
@@ -157,6 +172,8 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         else if (a == "--a1-pool") args.a1_pool = true;
         else if (a == "--init-from") args.init_from = next();
         else if (a == "--lm-mode") args.lm_mode = std::stoi(next());
+        else if (a == "--lm-allow-zero-predicted")
+            args.lm_allow_zero_predicted = std::stoi(next());
         else throw std::runtime_error("unknown arg: " + a);
     }
     if (!args.time_budget_set)
@@ -170,6 +187,9 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
     if (args.init_batch < 1) throw std::runtime_error("--init-batch must be >= 1");
     if (args.lm_mode != 0 && args.lm_mode != 1)
         throw std::runtime_error("--lm-mode must be exactly 0 or 1");
+    if (args.lm_allow_zero_predicted != 0 && args.lm_allow_zero_predicted != 1)
+        throw std::runtime_error(
+            "--lm-allow-zero-predicted must be exactly 0 or 1");
     if (!std::isfinite(args.lr) || args.lr <= 0.0f)
         throw std::runtime_error("--lr must be finite and > 0");
     if (!std::isfinite(args.muon_lr) || args.muon_lr <= 0.0f)
@@ -600,12 +620,20 @@ int run_lm_training(const TrainArgs& args) {
     cfg.muon_lr = args.muon_lr;
     cfg.compute_dtype = args.compute_dtype;
     cfg.init_batch = args.init_batch;
+    cfg.lm_allow_zero_predicted = args.lm_allow_zero_predicted;
 
     Model* model = create_model();
     model->init(cfg, args.seed);
     if (args.init_batch != 32) {
         std::printf("init_batch: %d (opt-in; ensure_capacity grows on demand)\n",
                     args.init_batch);
+    }
+    if (args.lm_allow_zero_predicted == 1) {
+        std::printf("lm_allow_zero_predicted: 1 (opt-in; valid len=1 rows are "
+                    "zero-predicted rows: eval visits and validates every val "
+                    "row, a zero-position row contributes 0 to both the loss "
+                    "numerator and the predicted denominator, and a "
+                    "zero-position train draw is a counted no-op)\n");
     }
     std::printf("role_image_sha256: %s\n", cfg.option_roles.role_image_sha256.c_str());
     std::printf("vocab_sha256: %s\n", cfg.vocab_sha256.c_str());
@@ -635,6 +663,10 @@ int run_lm_training(const TrainArgs& args) {
     int step_idx = 0;
     long long total_predicted = 0;
     double total_loss_sum = 0.0;
+    // Opt-in zero-predicted accounting (disclosed no-op counts; all zero and
+    // unprinted when --lm-allow-zero-predicted is off).
+    long long zero_position_draws = 0;
+    long long zero_position_rows_train = 0;
     const bool lr_schedule = args.lr_warmup > 0 || args.lr_final >= 0.0f ||
                              args.muon_lr_final >= 0.0f;
 
@@ -653,6 +685,15 @@ int run_lm_training(const TrainArgs& args) {
             load_lm_example(train_data, idx, T, pad_id, batch_tokens.data(),
                             batch_lens.data(), b);
         }
+        // Driver-side per-draw accounting (no output effect when the opt-in
+        // is off): zero-position row count and the expected predicted-position
+        // count (sum of max(0, len-1) per row) for the consistency check.
+        int zero_pos_rows = 0;
+        long long expected_predicted = 0;
+        for (int b = 0; b < B; b++) {
+            if (batch_lens[b] < 2) zero_pos_rows++;
+            else expected_predicted += batch_lens[b] - 1;
+        }
 
         float step_lr = args.lr;
         float step_muon_lr = args.muon_lr;
@@ -666,6 +707,43 @@ int run_lm_training(const TrainArgs& args) {
         model->zero_grad();
         const LmBatchResult r = model->train_lm_batch(
             batch_tokens.data(), batch_lens.data(), B, T);
+        if (args.lm_allow_zero_predicted == 1 &&
+            (long long)r.predicted != expected_predicted) {
+            std::fprintf(stderr, "train error: LM predicted-count mismatch "
+                         "(model=%lld driver=%lld) under the zero-predicted "
+                         "opt-in (fail closed)\n",
+                         (long long)r.predicted, expected_predicted);
+            delete model;
+            return 1;
+        }
+        if (r.predicted == 0) {
+            // Zero-position draw. Only reachable with the explicit opt-in
+            // (default-off the model fails closed inside train_lm_batch);
+            // fail closed here too if a model ever returns 0 without it.
+            if (args.lm_allow_zero_predicted != 1) {
+                std::fprintf(stderr, "train error: model returned zero "
+                             "predicted positions without the "
+                             "--lm-allow-zero-predicted opt-in (fail closed)\n");
+                delete model;
+                return 1;
+            }
+            // Preferred deterministic semantics (lead assignment): the
+            // scheduled RNG draw was consumed above, the scheduled step is
+            // counted, and forward/backward/optimizer are SKIPPED (the model
+            // no-oped after full validation; the optimizer step is skipped
+            // here). No resample, drop, remap, reorder, or silent masking:
+            // prominent marker + disclosed counters.
+            zero_position_draws++;
+            zero_position_rows_train += zero_pos_rows;
+            step_idx++;
+            std::printf("step %d (%.1fs): ZERO-POSITION draw no-op #%lld "
+                        "(rows=%d; RNG draw consumed, step counted, "
+                        "forward/backward/optimizer skipped)\n",
+                        step_idx, train_timer.elapsed(), zero_position_draws,
+                        zero_pos_rows);
+            std::fflush(stdout);
+            continue;
+        }
         model->step(step_lr);
 
         total_predicted += (long long)r.predicted;
@@ -697,15 +775,34 @@ int run_lm_training(const TrainArgs& args) {
                 std::min(N, num_batches * B));
     double eval_loss_sum = 0.0;
     long long eval_predicted = 0;
+    // Opt-in zero-predicted accounting (unprinted when the opt-in is off).
+    long long eval_zero_predicted_rows = 0;
+    long long eval_rows_visited = 0;
     for (int bi = 0; bi < num_batches; bi++) {
         const int bsz = std::min(B, N - bi * B);
-        for (int b = 0; b < bsz; b++)
+        int zero_pos_rows = 0;
+        long long expected_predicted = 0;
+        for (int b = 0; b < bsz; b++) {
             load_lm_example(val_data, bi * B + b, T, pad_id,
                             batch_tokens.data(), batch_lens.data(), b);
+            if (batch_lens[b] < 2) zero_pos_rows++;
+            else expected_predicted += batch_lens[b] - 1;
+        }
         const LmBatchResult r = model->eval_lm_nll(
             batch_tokens.data(), batch_lens.data(), bsz, T);
+        if (args.lm_allow_zero_predicted == 1 &&
+            (long long)r.predicted != expected_predicted) {
+            std::fprintf(stderr, "eval error: LM predicted-count mismatch "
+                         "(model=%lld driver=%lld) under the zero-predicted "
+                         "opt-in (fail closed)\n",
+                         (long long)r.predicted, expected_predicted);
+            delete model;
+            return 1;
+        }
         eval_loss_sum += r.loss_sum;      // fixed batch order
         eval_predicted += (long long)r.predicted;
+        eval_zero_predicted_rows += zero_pos_rows;
+        eval_rows_visited += bsz;
     }
     if (eval_predicted <= 0) {
         std::fprintf(stderr, "eval error: zero predicted positions across the "
@@ -715,6 +812,14 @@ int run_lm_training(const TrainArgs& args) {
     }
     const double val_lm_nll = eval_loss_sum / (double)eval_predicted;
     const double val_lm_ppl = std::exp(val_lm_nll);
+    if (args.lm_allow_zero_predicted == 1) {
+        std::printf("eval_zero_predicted: visited %lld val rows in %d batches; "
+                    "zero-predicted rows=%lld (each contributed 0 to both the "
+                    "loss numerator and the predicted denominator); total "
+                    "predicted=%lld\n",
+                    eval_rows_visited, num_batches, eval_zero_predicted_rows,
+                    eval_predicted);
+    }
 
     // --- Save checkpoint (identity binds the layout-derived num_params,
     // which includes the off_lm_head tail in LM mode) ---
@@ -733,6 +838,11 @@ int run_lm_training(const TrainArgs& args) {
     std::printf("val_lm_nll:       %.6f\n", val_lm_nll);
     std::printf("val_lm_ppl:       %.6f\n", val_lm_ppl);
     std::printf("val_predicted:    %lld\n", eval_predicted);
+    if (args.lm_allow_zero_predicted == 1) {
+        std::printf("val_zero_predicted_rows: %lld\n", eval_zero_predicted_rows);
+        std::printf("train_zero_position_draws: %lld\n", zero_position_draws);
+        std::printf("train_zero_position_rows: %lld\n", zero_position_rows_train);
+    }
     std::printf("training_seconds: %.1f\n", training_seconds);
     std::printf("total_seconds:    %.1f\n", total_seconds);
     std::printf("peak_vram_mb:     %.1f\n", peak_mb);
@@ -813,6 +923,12 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "data error: meta.json declares "
                      "lm_mode_required=1 (LM pack) but --lm-mode was not "
                      "passed; the decision entry rejects LM packs\n");
+        return 1;
+    }
+    if (args.lm_mode == 0 && args.lm_allow_zero_predicted != 0) {
+        std::fprintf(stderr, "arg error: --lm-allow-zero-predicted is an "
+                     "LM-path-only opt-in; it requires --lm-mode 1 (the "
+                     "decision path is unchanged)\n");
         return 1;
     }
     if (args.lm_mode == 1) return run_lm_training(args);

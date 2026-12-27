@@ -53,6 +53,60 @@ INFER_SRC = REPO / "tools" / "lm_infer_driver_cpu_test.cpp"
 
 ARCH = ["--d-model", "16", "--n-heads", "4", "--n-layers", "2", "--d-ff", "32"]
 
+M64 = (1 << 64) - 1
+
+
+class _Rng:
+    """Exact Python mirror of src/common.h Rng (xorshift64*) so tests can
+    simulate the driver's deterministic draw schedule for RNG/step accounting.
+    """
+
+    def __init__(self, seed):
+        self.state = (seed if seed else 0x9E3779B97F4A7C15) & M64
+
+    def next_u64(self):
+        s = self.state
+        s = (s ^ (s >> 12)) & M64
+        s = (s ^ ((s << 25) & M64)) & M64
+        s = (s ^ (s >> 27)) & M64
+        self.state = s
+        return (s * 0x2545F4914F6CDD1D) & M64
+
+    def next_int(self, n):
+        return self.next_u64() % n
+
+
+T_FIX = 8   # fixture pack max_seq_len (tools/lm_pack_fixture_gen.cpp)
+PAD = 0     # fixture pack pad_token
+
+
+def _row(tokens):
+    """One PAD-right fixture row; valid-region tokens must be 2..63 (not the
+    pad 0 / unk 1 specials) and length in [1, T_FIX]."""
+    assert 1 <= len(tokens) <= T_FIX
+    assert all(2 <= t < 64 for t in tokens)
+    return list(tokens) + [PAD] * (T_FIX - len(tokens))
+
+
+def _write_split(pack, split, rows):
+    toks, lens = [], []
+    for r in rows:
+        toks.extend(_row(r))
+        lens.append(len(r))
+    (pack / f"{split}_tokens.bin").write_bytes(
+        struct.pack(f"<{len(toks)}H", *toks))
+    (pack / f"{split}_len.bin").write_bytes(
+        struct.pack(f"<{len(lens)}i", *lens))
+
+
+def _write_split_raw(pack, split, rows_full, lens):
+    """Raw split writer for malformed-negative fixtures (no validation)."""
+    toks = [t for r in rows_full for t in r]
+    (pack / f"{split}_tokens.bin").write_bytes(
+        struct.pack(f"<{len(toks)}H", *toks))
+    (pack / f"{split}_len.bin").write_bytes(
+        struct.pack(f"<{len(lens)}i", *lens))
+
 
 def _cxx():
     return os.environ.get("CXX", "g++")
@@ -94,6 +148,18 @@ class TestLmDriver(unittest.TestCase):
         return [str(self.train), "--data", str(data), "--time-budget", "60",
                 "--max-steps", "3", "--batch-size", "2", *ARCH,
                 "--seed", "42", "--output", str(out), *extra]
+
+    def _train_argv_z(self, data, out, batch, max_steps, *extra):
+        return [str(self.train), "--data", str(data), "--time-budget", "60",
+                "--max-steps", str(max_steps), "--batch-size", str(batch),
+                *ARCH, "--seed", "42", "--output", str(out), *extra]
+
+    def _make_pack(self, name, train_rows, val_rows):
+        pack = Path(self.tmp.name) / name
+        shutil.copytree(self.lm_pack, pack)
+        _write_split(pack, "train", train_rows)
+        _write_split(pack, "val", val_rows)
+        return pack
 
     def test_01_lm_path_runs_and_aggregates_token_weighted(self):
         out = Path(self.tmp.name) / "lm_ckpt.bin"
@@ -253,6 +319,251 @@ class TestLmDriver(unittest.TestCase):
             self.assertIn(line, r.stdout)
         self.assertNotIn("val_lm_nll", r.stdout)
         self.assertNotIn("lm_mode:          1", r.stdout)
+
+    # ----- opt-in valid zero-predicted LM rows (lead assignment fix 1) -----
+
+    def test_10_zero_predicted_flag_gates(self):
+        out = Path(self.tmp.name) / "x.bin"
+        for bad in ("2", "-1", "abc"):
+            r = _run([str(self.train), "--data", str(self.lm_pack),
+                      "--lm-mode", "1", "--lm-allow-zero-predicted", bad,
+                      "--time-budget", "60"])
+            self.assertEqual(r.returncode, 1, f"--lm-allow-zero-predicted {bad}")
+            self.assertIn("arg error", r.stderr)
+        # LM-path-only opt-in rejected on the decision path
+        r = _run(self._train_argv(self.dec_pack, out,
+                                  "--lm-allow-zero-predicted", "1"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("LM-path-only opt-in", r.stderr)
+
+    def test_11_mixed_len1_eval_full_corpus_equivalence(self):
+        # val lengths [1, 1, 3, 5, 2, 1, 4]: zero-predicted rows at indices
+        # 0, 1, 5; with B=2 the FIRST eval batch is all-len1 (the exact crash
+        # shape the opt-in fixes); the last row is len=4 so every proper
+        # prefix metric differs from the full-corpus metric.
+        val_rows = [[2], [3], [4, 5, 6], [7, 8, 9, 10, 11], [12, 13],
+                    [14], [15, 16, 17, 18]]
+        train_rows = [[20, 21], [22, 23, 24], [25, 26, 27, 28]]
+        pack = self._make_pack("mixed_pack", train_rows, val_rows)
+        lens = [len(r) for r in val_rows]
+        n = len(val_rows)
+        total_predicted = sum(max(0, l - 1) for l in lens)
+        zero_rows = sum(1 for l in lens if l < 2)
+        self.assertEqual((total_predicted, zero_rows), (10, 3))
+
+        printed_by_tag = {}
+        for tag, batch in (("b1", 1), ("b2", 2), ("b8", 8)):
+            out = Path(self.tmp.name) / f"mixed_{tag}.bin"
+            r = _run(self._train_argv_z(pack, out, batch, 2, "--lm-mode", "1",
+                                         "--lm-allow-zero-predicted", "1",
+                                         "--eval-every", "1"))
+            self.assertEqual(r.returncode, 0, f"{tag}: {r.stderr}")
+            events = re.findall(
+                r"FAKE_LM_EVENT eval_lm_nll steps=\d+ batch=\d+ predicted=(\d+) "
+                r"loss_sum=([0-9.eE+-]+)", r.stdout)
+            # every eval batch visited, in fixed order
+            self.assertEqual(len(events), (n + batch - 1) // batch,
+                             f"{tag}: {r.stdout}")
+            total_sum = sum(float(s) for _, s in events)
+            total_cnt = sum(int(p) for p, _ in events)
+            self.assertEqual(total_cnt, total_predicted, f"{tag}")
+            m = re.search(r"val_lm_nll:\s+([0-9.]+)", r.stdout)
+            printed = float(m.group(1))
+            # printed metric == independent recomputation over the COMPLETE
+            # event stream (full corpus, never a prefix)
+            self.assertAlmostEqual(printed, total_sum / total_cnt, places=5,
+                                   msg=f"{tag}: {r.stdout}")
+            mz = re.search(r"val_zero_predicted_rows:\s+(\d+)", r.stdout)
+            self.assertEqual(int(mz.group(1)), zero_rows, f"{tag}")
+            mc = re.search(r"val_predicted:\s+(\d+)", r.stdout)
+            self.assertEqual(int(mc.group(1)), total_predicted, f"{tag}")
+            printed_by_tag[tag] = printed
+            if tag == "b1":
+                # B=1: every val row is its own batch -> per-row visitation
+                # proof, with zero-predicted rows present as predicted=0
+                # events contributing 0/0.
+                self.assertEqual(len(events), n)
+                zero_events = [(p, s) for p, s in events if int(p) == 0]
+                self.assertEqual(len(zero_events), zero_rows)
+                for _, s in zero_events:
+                    self.assertEqual(float(s), 0.0)
+                # not a prefix metric: every proper prefix recomputation
+                # (with nonzero predicted count) differs from the full value
+                full = total_sum / total_cnt
+                for k in range(1, n):
+                    ps = sum(float(s) for _, s in events[:k])
+                    pc = sum(int(p) for p, _ in events[:k])
+                    if pc > 0:
+                        self.assertGreater(abs(full - ps / pc), 1e-9,
+                                           f"prefix {k} must differ")
+        # batching-independent: identical corpus metric across batch sizes
+        # (B=1 per-row, B=2 with an all-len1 batch, B=8 single full batch)
+        self.assertAlmostEqual(printed_by_tag["b1"], printed_by_tag["b2"],
+                               places=5)
+        self.assertAlmostEqual(printed_by_tag["b1"], printed_by_tag["b8"],
+                               places=5)
+
+        # default-off on the same mixed pack still fails closed (the crash
+        # shape the opt-in fixes): all-len1 batch (B=2) and len=1 row (B=1)
+        for batch in (2, 1):
+            r = _run(self._train_argv_z(pack, Path(self.tmp.name) /
+                                         f"mixed_off{batch}.bin", batch, 2,
+                                         "--lm-mode", "1"))
+            self.assertNotEqual(r.returncode, 0, f"default-off B={batch}")
+            self.assertIn("zero predicted positions", r.stderr)
+
+    def test_12_all_len1_splits_under_opt_in(self):
+        out = Path(self.tmp.name) / "x.bin"
+        # all-len1 VAL split: every row visited+validated, total predicted == 0
+        # -> the driver fails closed (fail if total predicted is zero)
+        pack = self._make_pack("alllen1_val_pack",
+                               [[20, 21], [22, 23, 24]],
+                               [[2], [3], [4], [5]])
+        r = _run(self._train_argv_z(pack, out, 2, 2, "--lm-mode", "1",
+                                     "--lm-allow-zero-predicted", "1"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("zero predicted positions across the val split",
+                      r.stderr)
+        # all-len1 TRAIN split: every draw is a counted no-op; the optimizer
+        # never runs; the run still completes and evaluates normally
+        pack2 = self._make_pack("alllen1_train_pack",
+                                [[2], [3], [4]],
+                                [[20, 21, 22], [23, 24]])
+        r = _run(self._train_argv_z(pack2, Path(self.tmp.name) / "y.bin", 1, 4,
+                                     "--lm-mode", "1",
+                                     "--lm-allow-zero-predicted", "1",
+                                     "--eval-every", "1"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout.count("ZERO-POSITION draw no-op"), 4)
+        m = re.search(r"num_steps:\s+(\d+)", r.stdout)
+        self.assertEqual(int(m.group(1)), 4)
+        m = re.search(r"train_zero_position_draws:\s+(\d+)", r.stdout)
+        self.assertEqual(int(m.group(1)), 4)
+        m = re.search(r"train_zero_position_rows:\s+(\d+)", r.stdout)
+        self.assertEqual(int(m.group(1)), 4)
+        m = re.search(r"train_predicted:\s+(\d+)", r.stdout)
+        self.assertEqual(int(m.group(1)), 0)
+        self.assertEqual(r.stdout.count("FAKE_EVENT step"), 0)
+
+    def test_13_zero_position_train_draws_rng_accounting(self):
+        # train lengths [2, 1, 3, 1, 4, 1]: len=1 rows at indices 1, 3, 5
+        train_rows = [[20, 21], [22], [23, 24, 25], [26],
+                      [27, 28, 29, 30], [31]]
+        train_lens = [len(r) for r in train_rows]
+        val_rows = [[40, 41, 42], [43, 44], [45, 46, 47, 48]]
+        pack = self._make_pack("rng_pack", train_rows, val_rows)
+        n_train = len(train_rows)
+        max_steps, batch, seed = 16, 1, 42
+
+        # Exact mirror of the driver's draw schedule: Rng(seed+1), B draws
+        # per scheduled step, in order.
+        rng = _Rng(seed + 1)
+        draws = [[rng.next_int(n_train) for _ in range(batch)]
+                 for _ in range(max_steps)]
+        noop_steps = [i for i, d in enumerate(draws)
+                      if all(train_lens[idx] < 2 for idx in d)]
+        self.assertTrue(noop_steps, "fixture must yield zero-position draws")
+        step_predicted = {}
+        for i, d in enumerate(draws):
+            if i in noop_steps:
+                continue
+            step_predicted[i + 1] = sum(max(0, train_lens[idx] - 1)
+                                         for idx in d)
+
+        out = Path(self.tmp.name) / "rng.bin"
+        r = _run(self._train_argv_z(pack, out, batch, max_steps, "--lm-mode", "1",
+                                     "--lm-allow-zero-predicted", "1",
+                                     "--eval-every", "1", "--seed", str(seed)))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # every scheduled step called the model entry (visited + validated)
+        self.assertEqual(r.stdout.count("FAKE_LM_EVENT train_lm_batch"),
+                         max_steps)
+        # no-op markers == simulated zero-position draws, in step order,
+        # sequentially numbered, one zero-position row each (B=1)
+        markers = re.findall(
+            r"step (\d+) \([0-9.]+s\): ZERO-POSITION draw no-op #(\d+) "
+            r"\(rows=(\d+)", r.stdout)
+        self.assertEqual(len(markers), len(noop_steps))
+        self.assertEqual([int(m[0]) for m in markers],
+                         [i + 1 for i in noop_steps])
+        for k, m in enumerate(markers):
+            self.assertEqual(int(m[1]), k + 1)
+            self.assertEqual(int(m[2]), batch)
+        # optimizer ran exactly max_steps - noops times (skipped on no-ops)
+        self.assertEqual(r.stdout.count("FAKE_EVENT step"),
+                         max_steps - len(noop_steps))
+        # per-step printed predicted counts match the simulated draws exactly
+        # (this also pins the Python Rng mirror against the C++ Rng)
+        printed = {int(s): int(p) for s, p in re.findall(
+            r"step (\d+) \([0-9.]+s\): train_lm_nll=[0-9.]+ "
+            r"train_predicted=(\d+)", r.stdout)}
+        self.assertEqual(printed, step_predicted)
+        # disclosed totals
+        m = re.search(r"num_steps:\s+(\d+)", r.stdout)
+        self.assertEqual(int(m.group(1)), max_steps)
+        m = re.search(r"train_zero_position_draws:\s+(\d+)", r.stdout)
+        self.assertEqual(int(m.group(1)), len(noop_steps))
+        m = re.search(r"train_zero_position_rows:\s+(\d+)", r.stdout)
+        self.assertEqual(int(m.group(1)), len(noop_steps) * batch)
+        m = re.search(r"train_predicted:\s+(\d+)", r.stdout)
+        self.assertEqual(int(m.group(1)), sum(step_predicted.values()))
+        # default-off on the same fixture still crashes on the first
+        # zero-position draw (fail-closed default preserved)
+        r = _run(self._train_argv_z(pack, Path(self.tmp.name) / "rng_off.bin",
+                                     batch, max_steps, "--lm-mode", "1",
+                                     "--seed", str(seed)))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("zero predicted positions", r.stderr)
+
+    def test_14_malformed_negatives_under_opt_in(self):
+        out = Path(self.tmp.name) / "x.bin"
+        train_rows = [[20, 21], [22, 23, 24]]
+        base_val = [[40, 41, 42], [43, 44]]
+
+        def run_case(name, rows_full, lens, expect):
+            pack = Path(self.tmp.name) / name
+            shutil.copytree(self.lm_pack, pack)
+            _write_split(pack, "train", train_rows)
+            _write_split_raw(pack, "val", rows_full, lens)
+            r = _run(self._train_argv_z(pack, out, 2, 1, "--lm-mode", "1",
+                                         "--lm-allow-zero-predicted", "1"))
+            self.assertNotEqual(r.returncode, 0, f"{name}: {r.stdout}")
+            self.assertIn(expect, r.stderr, f"{name}: {r.stderr}")
+
+        pad_row = lambda toks: list(toks) + [PAD] * (T_FIX - len(toks))
+        # len=0 (load-time fail-closed)
+        run_case("bad_len0", [pad_row([40]), pad_row([41, 42])], [0, 2],
+                 "out of range")
+        # len>T (load-time)
+        run_case("bad_lenT", [pad_row([40, 41, 42]), pad_row([43, 44])],
+                 [9, 2], "out of range")
+        # token >= vocab in the valid region (load-time)
+        run_case("bad_tok", [pad_row([40, 64]), pad_row([41, 42])], [2, 2],
+                 "vocab_size")
+        # non-PAD token in the padding region (load-time)
+        run_case("bad_pad", [pad_row([40, 41, 5]), pad_row([42, 43])], [2, 2],
+                 "PAD-right")
+        # PAD label at a predicted position (batch-time, load passes)
+        run_case("bad_padlabel", [pad_row([40, 0]), pad_row([41, 42])],
+                 [2, 2], "invalid LM label")
+        # UNK label at a predicted position (batch-time, load passes)
+        run_case("bad_unklabel", [pad_row([40, 1]), pad_row([41, 42])],
+                 [2, 2], "invalid LM label")
+        # sanity: the well-formed base val split runs clean under the opt-in
+        pack = self._make_pack("good_pack", train_rows, base_val)
+        r = _run(self._train_argv_z(pack, out, 2, 1, "--lm-mode", "1",
+                                     "--lm-allow-zero-predicted", "1"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+
+    def test_15_default_off_output_identity(self):
+        # flag off on a clean LM pack: no new output lines, incumbent shape
+        out = Path(self.tmp.name) / "off.bin"
+        r = _run(self._train_argv(self.lm_pack, out, "--lm-mode", "1"))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for absent in ("val_zero_predicted_rows", "train_zero_position_draws",
+                       "train_zero_position_rows", "ZERO-POSITION",
+                       "lm_allow_zero_predicted", "eval_zero_predicted"):
+            self.assertNotIn(absent, r.stdout)
 
 
 if __name__ == "__main__":
