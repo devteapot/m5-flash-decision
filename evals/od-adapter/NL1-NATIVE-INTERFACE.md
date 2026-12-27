@@ -1,0 +1,172 @@
+# NL1 native file/interface requirements (Stage-0 package D, seat pod-nl-native)
+
+Status: PUBLISHED for pod-nl-tokenizer (package C) and lead review. All
+requirements below are proven against the CURRENT native sources by
+evals/od-adapter/test_format_nl1.py and evals/od-repr/nl1_transfer_proof.py
+(152 checks, both arms x {plain, ASan/UBSan}); source SHA256s are pinned
+below. **CUDA changes required: NONE** (proof in §6). If the final tokenizer
+interface cannot meet a requirement, STOP and route to lead — do not expand
+scope into kernel changes.
+
+Source pins (sha256 of file bytes at the package-D commit, branch
+rig/pod-nl-native):
+
+| File | SHA256 | Role |
+|---|---|---|
+| src/model.cu | 22bdb9f7439e8b47f032ea1605ca6cea76c767543bee0ae37114fd57ee9aaffa | kernels, validate_inputs, load |
+| src/option_roles.h | 1166f06c0c59dc8caa54829e8e80784b177cd50214c255070bf3906e0894f938 | vocab/role/checkpoint contracts |
+| src/common.h | 180d3a92a82621f0eec0e60f37fc886e654ae643dc8283f3b44d4db3cbfce0ad | meta/dataset loaders, strict pre-flight |
+| src/param_init.h | f7b32be39907c74a0907938c9db07911dd991bfa68d776af4652c3518a458fbe | param layout + deterministic init |
+| src/model.h | 049b17eac51f2181d340f07553d018326ef76d5cd9b6dedfcaa58afb2c97c2b0 | ModelConfig, kOptionPoolMaxK=16 (:13) |
+| src/train.cpp | 4acf9003a20121b312d88faa2a99d8890145f761c3538ddf654cdd0282a5c6fb | --init-from (:592-601), --strict-seq-len (:530-560) |
+| src/infer.cpp | ef3a77968448f008e54ef62fa48ed34de671e739ad3bf94eba13d923a6448731 | probs emission (:392-407), --strict-seq-len (:270+) |
+| src/warm_start.h | cac825d62269bdef5edacc7b149ff787972cda5cddfa1113f0cd949d80f84a1f | append-only expansion (not needed for identical-vocab transfer) |
+| evals/od-adapter/format.py | f043c57c35a1433f4a6386d6f337deb346d8505bc0330ed07b052d197ff11a9e | incumbent producer (unmodified) |
+| evals/od-adapter/parse_infer.py | 9eef6fafef808c3ca282ae52d77ebad4332273a829b482f764738ae143ffe3c0 | parser (unmodified) |
+| evals/od-adapter/adapter.py | d132442dffd06a52dac3adaf489e10e40356cfb45eb93fccecbd3c6eecf4c42d | label-index adapter (unmodified) |
+| tasks/phase1/gen.py | aa2e0e784315ba809246c9e23f42452ea5b8f26dc550ab84f79dfb90025f93f7 | role contract owner |
+
+## 1. vocab.json (consumed by src/common.h load_meta :421-427 + src/option_roles.h parse_vocab :237-253)
+
+- Flat JSON object `{token_spelling: int_id}`; duplicate keys rejected
+  (validate_unique_keys); IDs unique, non-negative, **contiguous from 0**;
+  `vocab_size <= 65536` (uint16 token interface).
+- **Specials IDs 0-4 with exact spellings**: `[PAD]`=0, `[UNK]`=1, `[CLS]`=2,
+  `[SEP]`=3, `[DECIDE]`=4 (enforced by format.py `_validate_od_vocab` and the
+  role contract; native parse_vocab enforces contiguity, load_roles enforces
+  sep/decide ids).
+- **Role-required bare spellings must exist** (src/option_roles.h
+  derive_roles :511-531; tasks/phase1/gen.py build_option_roles :174-216):
+  `option`, `:`, and `1`..`k_max` (k_max=8); numeric table needs at least one
+  of `-`, `.`, or an all-ASCII-digit spelling (derive_roles collects every
+  token whose spelling is `-`, `.`, or `[0-9]+` — numeric_spelling :255-260).
+- **FORCE_ATOMIC apply semantics (producer-side requirement)**: the apply
+  must emit each role spelling as a single atomic token when a base token
+  equals it exactly, and must NEVER emit a bare role spelling as a piece of a
+  longer base token. This preserves the option-header span guard semantics
+  (see §4). Proven equivalent in test_format_nl1.py
+  (TestSpanGuardEquivalence).
+- File bytes are hashed verbatim at load (`vocab_sha256 = sha256(file bytes)`,
+  common.h:425) and written raw UTF-8 (`ensure_ascii=False`): the native
+  minimal JSON parser replaces non-ASCII `\u` escapes with `?`
+  (format.py:1127 comment). **Byte-fallback entries should use ASCII-safe
+  spellings** (mock uses `<0x00>`..`<0xFF>`); sentinel-namespaced mid-word
+  pieces must use a namespace prefix that cannot collide with bare role
+  spellings (mock uses `##`).
+- Target size <= 16384 + 256 + specials (PLAN §2); contiguous IDs <= 65536.
+
+## 2. meta.json (consumed by src/common.h load_meta :376-430)
+
+Required root fields (strict 32-bit ints): `vocab_size`, `max_seq_len`
+([1,65535]), `k_max`, `sep_id`, `decide_id`, `pad_id` (aliases
+`sep_token/sep_id/sep` etc.); optional `cls_id`, `unk_id`, `num_train`,
+`num_val`. Plus `option_roles` — an object that must match
+`derive_roles(vocab.json)` **field-by-field** (load_roles
+option_roles.h:568-603; fail-closed except the pinned legacy V=162
+identity). Emitted by format.py `build_metadata`/`build_option_roles`
+(byte-compatible canonical JSON; Python and C++ role_image_sha256 agree —
+proven in nl1_transfer_proof.py check P1 for both arms).
+
+## 3. Binary dataset files (consumed by src/common.h Dataset::load :457-541)
+
+- `{split}_tokens.bin` uint16 LE, flat `[N * max_seq_len]`, PAD-right;
+  `{split}_len.bin` int32 LE `[N]` (valid length, `[DECIDE]` at len-1);
+  `{split}_k.bin` int32 LE `[N]` (K in [1, k_max]);
+  `{split}_target.bin` float32 LE `[N * k_max]` (first K sum to 1, zero
+  beyond K); `{split}_outcome.bin` int32 LE `[N]` in [0, K).
+  Eval-only splits omit target/outcome (load requires them absent).
+- A1 row layout: `[CLS] state [SEP] instructions [SEP] (option_line [SEP])*K
+  [DECIDE]`; device readout runs with `--a1-pool 1` (ModelConfig.a1_pool,
+  model.h:155) — position-indexed post-SEP spans, span j -> option j.
+- **Strict sequence length**: format-time overflow is a hard error with NO
+  truncation (format_nl1.py has no truncation flag; PLAN §4). At runtime use
+  `--strict-seq-len` (train.cpp:530-560, infer.cpp:270+) so any overlong row
+  or missing `[DECIDE]` exits 1 instead of silently truncating
+  (default drivers truncate: infer.cpp:186, train.cpp:286).
+
+## 4. Tokenizer apply protocol (producer-side; owned by pod-nl-tokenizer)
+
+`format_nl1.py` loads a module exposing `build_tokenizer(vocab=None)` ->
+object with: `.vocab` (dict), `.base_tokenize(text)` (pinned regex
+pretokenization, byte-identical to format.py `tokenize` input),
+`.encode_base_token(tok)` (list[int]; must raise on unencodable input —
+fail-closed, never silent UNK), `.spellings_of_base_token(tok)`,
+`.encode_text(text)`, `.spellings_of(text)`.
+
+Required semantics (all proven in test_format_nl1.py):
+- Pinned regex pretokenization `[a-z0-9]+|[^\sa-z0-9]` over `text.lower()`.
+- Deterministic greedy longest-match per base token; fallback chain
+  subword piece -> single char -> UTF-8 byte; **[UNK] unreachable by
+  construction** with an explicit assertion (all 256 byte values present as
+  atomic fallback entries).
+- Sentinel-namespaced mid-word pieces (continuation pieces carry a namespace
+  prefix) so mid-word pieces never collide with bare role spellings.
+- FORCE_ATOMIC role spellings (§1): bare role spellings appear in the output
+  exactly where the incumbent word-level tokenizer emits them. Consequence
+  (proven): producer-level guard decisions are exactly equivalent to the
+  incumbent line, and the native piece-level guard
+  (validate_sequence_spans option_roles.h:658-697, run unconditionally in
+  CudaModel::validate_inputs model.cu:2280-2340) accepts every emitted row —
+  a piece-level candidate implies a base-level candidate.
+- Known characterized divergence (fail-closed direction only, documented in
+  test_format_nl1.py test_native_piece_guard_subset_relation): prose like
+  `option xy : z` (multi-piece word between keyword and colon) or well-formed
+  sequential pre-SEP headers is rejected by the producer's base-token guard
+  but would pass the native piece-level scan. The producer rejects first, so
+  no such row is ever emitted; in A1 mode the device ignores pre-SEP content
+  for pooling anyway (model.cu:861-893).
+
+## 5. Checkpoint / transfer interface (rawLM -> decision)
+
+- Format (option_roles.h:730-856): 92-byte header — magic `M5CKPT1\0` (:730),
+  u32 fingerprint_size=64, 64-char identity =
+  `sha256("m5-checkpoint-identity-v1\n" + role_image_sha256 + "\n" +
+  vocab_sha256)` (:769-775), u64 num_params, u64 payload_bytes, then exactly
+  `num_params` float32 LE. Decode fails closed on identity, num_params,
+  payload-size, truncation, or trailing bytes (:822-856).
+- **Identical Stage-1/Stage-2 vocab within each arm** (NL1 plan): transfer is
+  the `--init-from` identity-checked load (train.cpp:592-601) — decode under
+  the same context, params verbatim; no vocab expansion needed
+  (warm_start.h append-only expansion is for growing vocabs only).
+- **Optimizer-state reset semantics**: the file carries no optimizer state
+  (payload size exactness enforced at decode, option_roles.h:851-854); m/v
+  are zeroed at model init (model.cu:2087-2089); `load()` copies params only
+  (model.cu:3047-3054); train.cpp constructs a fresh model before
+  `--init-from`; `adam_step_` is a zero-initialized host member
+  (model.cu:1819). Proven in nl1_transfer_proof.py check O1.
+- **Proven gap**: the format binds NO step field and NO architecture tag
+  beyond num_params. Step equality is enforced at the transfer-manifest
+  layer (nl1_transfer_proof.py verify_transfer_manifest, check N4
+  fail-closed). If lead wants the format itself to bind step/architecture,
+  that is a format change requiring separate review — flagged, not done here.
+- Fail-closed negatives proven (both arms, plain + ASan/UBSan): vocab
+  mismatch, role mismatch (ctx- and meta-level), geometry mismatch
+  (num_params, truncation, trailing byte, wrong d_model), cross-arm decode
+  both directions, raw/legacy payload rejection, step-pin mismatch.
+
+## 6. CUDA changes: NONE required (proof)
+
+- The A1 readout kernel is token-ID-agnostic: option_pool_kernel A1 mode
+  (model.cu:855-893) derives spans purely from `sep_id`/`decide_id` and
+  position indexing; every span token is pooled; no kernel reads token
+  spellings.
+- Role tables are derived host-side from vocab.json (derive_roles
+  option_roles.h:511-531) and passed to the device as ID tables
+  (OptionRoleView); the numeric mask is ID-based (:605-652).
+- Padded-K readout zeroes probs beyond K (model.cu:796-810); infer emission
+  prints only k < K (infer.cpp:392-407) — unchanged by vocabulary content.
+- Vocab size only enters via `vocab_size <= 65536` and the embedding layout
+  (param_init.h compute_layout :67-123) — both vocab-agnostic.
+- Therefore a new vocabulary + role image + checkpoint identity requires no
+  kernel, launcher, or driver change; only data files (vocab.json, meta.json,
+  binaries) and argv pins (`--a1-pool 1`, `--strict-seq-len`, T/B/steps).
+
+## 7. Mock fixture status
+
+evals/od-adapter/nl1_mock_tokenizer.py is a MOCK implementing this interface
+(synthetic corpus, deterministic char-BPE, `##` sentinel namespace, `<0xXX>`
+byte spellings, FORCE_ATOMIC role spellings). It exists so package D is
+test-complete before the final tokenizer lands. When pod-nl-tokenizer
+publishes its final module: swap `--tokenizer-module`, re-run
+evals/od-adapter/test_format_nl1.py and evals/od-repr/nl1_transfer_proof.py,
+rehash all inputs, and route the integrated independent review.
