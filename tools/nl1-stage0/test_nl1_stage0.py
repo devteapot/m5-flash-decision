@@ -385,5 +385,97 @@ class TestPositiveControlsWithPinnedOD(unittest.TestCase):
             self.assertEqual(entry["expected_clustered"], entry["clustered"], name)
 
 
+class TestP0QuarantineBuildHelpers(unittest.TestCase):
+    """Pure-helper tests for p0_quarantine_build.py (synthetic data only)."""
+
+    def test_overlap_accounting_exact(self):
+        import p0_quarantine_build as Q
+        sets = {"direct": {1, 2, 3, 4}, "transitive_only": {3, 5},
+                "insufficient_alpha_lt_24": {4, 5, 6}}
+        accounting, union = Q.overlap_accounting(sets)
+        self.assertEqual(accounting["sizes"],
+                         {"direct": 4, "insufficient_alpha_lt_24": 3,
+                          "transitive_only": 2})
+        self.assertEqual(accounting["pairwise_overlaps"]
+                         ["direct&insufficient_alpha_lt_24"], 1)
+        self.assertEqual(accounting["pairwise_overlaps"]
+                         ["direct&transitive_only"], 1)
+        self.assertEqual(accounting["pairwise_overlaps"]
+                         ["insufficient_alpha_lt_24&transitive_only"], 1)
+        self.assertEqual(accounting["triple_overlap_first3"], 0)
+        self.assertEqual(accounting["union"], 6)
+        self.assertEqual(union, {1, 2, 3, 4, 5, 6})
+
+    def test_group_leak_census(self):
+        import p0_quarantine_build as Q
+        units = [{"group": "a", "split": "train"},
+                 {"group": "a", "split": "train"},
+                 {"group": "b", "split": "val"},
+                 {"group": "c", "split": "test"},
+                 {"group": "c", "split": "train"}]
+        leaks, distinct = Q.group_leak_census(units)
+        self.assertEqual(leaks, 1)  # group c spans test+train
+        self.assertEqual(distinct, 3)
+        clean = [u for u in units if u["group"] != "c"]
+        leaks2, distinct2 = Q.group_leak_census(clean)
+        self.assertEqual((leaks2, distinct2), (0, 2))
+
+    def test_component_cross_split_census(self):
+        import p0_quarantine_build as Q
+        uf = C.UnionFind(4)
+        uf.union(0, 1)  # component {0,1}
+        uf.union(2, 3)  # component {2,3}
+        units = [{"uid": 0, "split": "train"}, {"uid": 1, "split": "val"},
+                 {"uid": 2, "split": "test"}, {"uid": 3, "split": "test"}]
+        self.assertEqual(Q.component_cross_split_census(units, uf), 1)
+        same = [{"uid": 0, "split": "train"}, {"uid": 1, "split": "train"},
+                {"uid": 2, "split": "test"}, {"uid": 3, "split": "test"}]
+        self.assertEqual(Q.component_cross_split_census(same, uf), 0)
+
+    def test_row_census_flags(self):
+        import p0_quarantine_build as Q
+        # raw UTF-8 row, no JSON control chars: no \u escapes expected
+        row = {"state": "caf\u00e9", "question": {"instructions": "x\u2028y"}}
+        raw = json.dumps(row, ensure_ascii=False).encode("utf-8") + b"\n"
+        flags = Q.row_census_flags(row, raw)
+        self.assertTrue(flags["non_ascii_raw_bytes"])
+        self.assertFalse(flags["json_u_escape_in_raw_line"])
+        self.assertFalse(flags["u0001"])
+        self.assertTrue(flags["u2028"])
+        self.assertFalse(flags["u2029"])
+        self.assertFalse(flags["lone_surrogate"])
+        # U+0001 is a JSON control char: spec-mandated \u escape in raw JSON
+        row3 = {"state": "a\u0001b"}
+        raw3 = json.dumps(row3, ensure_ascii=False).encode("utf-8") + b"\n"
+        flags3 = Q.row_census_flags(row3, raw3)
+        self.assertTrue(flags3["u0001"])
+        self.assertTrue(flags3["json_u_escape_in_raw_line"])
+        self.assertFalse(flags3["u0002"])
+        self.assertFalse(flags3["u0003"])
+        # lone surrogate via JSON escape + raw \u escape census
+        raw2 = b'{"state": "\\ud800"}\n'
+        row2 = json.loads(raw2)
+        flags2 = Q.row_census_flags(row2, raw2)
+        self.assertTrue(flags2["lone_surrogate"])
+        self.assertTrue(flags2["json_u_escape_in_raw_line"])
+        self.assertFalse(flags2["non_ascii_raw_bytes"])
+
+    def test_positive_controls_under_empty_norm_fix(self):
+        # The fixed re-screen runs controls with empty_norm_fix=True on the
+        # fixed index; they must all still fire (loads pinned OD read-only).
+        measure, external = C.load_pinned_screen_modules()
+        rows = C.load_od_rows()
+        od_fixed = C.build_od(measure, external, rows, empty_norm_fix=True)
+        results = C.run_positive_controls(measure, external, od_fixed, rows,
+                                          empty_norm_fix=True)
+        self.assertTrue(
+            results["six_channel_od_control"]["detected_all_six_channels"])
+        self.assertTrue(results["short_evidence_control"]["detected"])
+        self.assertTrue(results["exact_dup_closure_control"]["cluster_formed"])
+        near = results["near_dup_transitive_closure_control"]
+        self.assertTrue(near["near_dup_partner_flagged_transitively"])
+        self.assertTrue(near["negative_control_unflagged"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
