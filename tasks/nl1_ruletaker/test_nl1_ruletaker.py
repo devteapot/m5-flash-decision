@@ -184,5 +184,77 @@ class TestProver(unittest.TestCase):
         self.assertEqual(r.status, STATUS_AMBIGUOUS)
 
 
+class TestConversion(unittest.TestCase):
+    def _q(self, qid, text, label, strategy="proof"):
+        return {"id": f"RB-{qid}", "text": text, "label": label,
+                "meta": {"Qid": qid, "strategy": strategy, "QDep": 1}}
+
+    def _rb(self, rid="RB-1"):
+        return {"id": rid, "context": "Zee is glim."}
+
+    def test_one_hot(self):
+        from convert import one_hot
+        self.assertEqual(one_hot(0, 2), [1.0, 0.0])
+        self.assertEqual(one_hot(2, 3), [0.0, 0.0, 1.0])
+
+    def test_cwa_item_mapping(self):
+        from convert import build_item, one_hot
+        q = self._q("Q1", "Zee is glim.", True)
+        it = build_item(q, "Zee is glim.", self._rb(), "depth-0", "train",
+                        "cwa", "1", one_hot(0, 2), 0, "official-cwa")
+        self.assertEqual(it["id"], "rt-RB-Q1")
+        self.assertEqual(it["state"], "Zee is glim.")
+        self.assertEqual(it["question"]["type"], "choice")
+        self.assertEqual(it["question"]["criteria"], {"1": "true", "2": "false"})
+        self.assertEqual(it["labels"], ["1", "2"])
+        self.assertEqual(it["expected"], "1")
+        self.assertEqual(it["target"], [1.0, 0.0])
+        self.assertEqual(it["outcome"], 0)
+        self.assertEqual(it["provenance"]["label_provenance"], "official-cwa")
+        self.assertEqual(it["provenance"]["rulebase_id"], "RB-1")
+        self.assertTrue(it["question"]["instructions"].endswith("Zee is glim."))
+        q2 = self._q("Q2", "Zee is tor.", False)
+        it2 = build_item(q2, "Zee is glim.", self._rb(), "depth-0", "train",
+                         "cwa", "2", one_hot(1, 2), 1, "official-cwa")
+        self.assertEqual((it2["expected"], it2["outcome"], it2["target"]),
+                         ("2", 1, [0.0, 1.0]))
+
+    def test_owa_item_mapping(self):
+        from convert import build_item, one_hot
+        q = self._q("Q1", "Zee is glim.", True)
+        for owa, exp, outcome in (("true", "1", 0), ("false", "2", 1),
+                                  ("unknown", "3", 2)):
+            it = build_item(q, "Zee is glim.", self._rb(), "depth-0", "train",
+                            "owa", exp, one_hot(outcome, 3), outcome,
+                            "derived-owa-v1")
+            self.assertEqual(it["question"]["criteria"],
+                             {"1": "true", "2": "false", "3": "unknown"})
+            self.assertEqual(it["labels"], ["1", "2", "3"])
+            self.assertEqual((it["expected"], it["outcome"]), (exp, outcome))
+            self.assertEqual(sum(it["target"]), 1.0)
+            self.assertEqual(it["provenance"]["label_provenance"],
+                             "derived-owa-v1")
+
+    def test_split_determinism_and_ratio(self):
+        from convert import assign_splits
+        ids = [f"RB-{i}" for i in range(1000)]
+        a = assign_splits(ids)
+        b = assign_splits(list(reversed(ids)))
+        self.assertEqual(a, b)                       # order-independent
+        counts = {"train": 0, "val": 0, "test": 0}
+        for v in a.values():
+            counts[v] += 1
+        self.assertEqual(counts, {"train": 800, "val": 100, "test": 100})
+        self.assertEqual(set(a.keys()), set(ids))
+
+    def test_serialize_byte_identity(self):
+        from convert import build_item, one_hot, serialize_items
+        q = self._q("Q1", "Zee is glim.", True)
+        items = [build_item(q, "Zee is glim.", self._rb(), "depth-0", "train",
+                            "cwa", "1", one_hot(0, 2), 0, "official-cwa")]
+        self.assertEqual(serialize_items(items), serialize_items(items))
+        self.assertEqual(serialize_items(items), serialize_items(list(items)))
+
+
 if __name__ == "__main__":
     unittest.main()
