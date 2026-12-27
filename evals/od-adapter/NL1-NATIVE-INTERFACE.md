@@ -133,12 +133,22 @@ Required semantics (all proven in test_format_nl1.py):
   are zeroed at model init (model.cu:2087-2089); `load()` copies params only
   (model.cu:3047-3054); train.cpp constructs a fresh model before
   `--init-from`; `adam_step_` is a zero-initialized host member
-  (model.cu:1819). Proven in nl1_transfer_proof.py check O1.
-- **Proven gap**: the format binds NO step field and NO architecture tag
-  beyond num_params. Step equality is enforced at the transfer-manifest
-  layer (nl1_transfer_proof.py verify_transfer_manifest, check N4
-  fail-closed). If lead wants the format itself to bind step/architecture,
-  that is a format change requiring separate review — flagged, not done here.
+  (model.cu:1819). Proven in nl1_transfer_proof.py check O1 and in
+  evals/od-repr/test_nl1_fresh_load.py (driver-level event-order proof
+  through the real train.cpp main + source anchors).
+- **Lead ruling 2026-12-27 (G1/G3), implemented**: manifests bind source
+  job, step, architecture and the exact checkpoint SHA — **no format
+  change** (schema `nl1-transfer-manifest-v2`, verified fail-closed in
+  nl1_transfer_proof.py checks N4/N4b/N4c/N4d). Stage-2 init-from is
+  **fresh-process only, optimizer step0; stepped-load/resume forbidden** —
+  proven by test_nl1_fresh_load.py: init-from load occurs exactly once at
+  steps=0 before the first step; the only other load site (train.cpp:709)
+  is the post-loop best-checkpoint restore (after the last step, no steps
+  follow); any resume-like argv is rejected by parse_args ("unknown arg").
+- **Remaining format-level note**: the checkpoint format itself still binds
+  no step/architecture fields (option_roles.h:730-856) — per the ruling
+  these bindings live at the manifest layer only; any future format change
+  would require separate review.
 - Fail-closed negatives proven (both arms, plain + ASan/UBSan): vocab
   mismatch, role mismatch (ctx- and meta-level), geometry mismatch
   (num_params, truncation, trailing byte, wrong d_model), cross-arm decode

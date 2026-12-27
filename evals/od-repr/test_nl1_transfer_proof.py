@@ -43,54 +43,76 @@ class TestLayoutReplica(unittest.TestCase):
 
 
 class TestTransferManifest(unittest.TestCase):
-    """N4: manifest-layer step pin fails closed (native format binds no
-    step field — proven gap recorded in the proof record)."""
+    """N4 family: manifest-layer bindings fail closed (lead G1 ruling:
+    source job, step, architecture, exact checkpoint SHA; no format change).
+    The native format binds none of these — proven gap G1, ruled to stay at
+    the manifest layer."""
 
     def _manifest(self) -> dict:
         return proof.build_transfer_manifest(
-            "nl1-mock", "stage1-rawlm", "a" * 64, "b" * 64, "c" * 64,
-            "d" * 64, 1000, proof.STAGE1_STEPS_PIN)
+            "nl1-mock", "stage1-rawlm", "job-abc-123", "a" * 64, "b" * 64,
+            "c" * 64, "d" * 64, 1000, proof.STAGE1_STEPS_PIN,
+            proof.TRANSFER_ARCHITECTURE)
 
-    def test_matching_pin_passes(self):
-        m = self._manifest()
-        proof.verify_transfer_manifest(
-            m, expected_arm="nl1-mock", expected_stage="stage1-rawlm",
-            expected_step=proof.STAGE1_STEPS_PIN,
-            expected_ckpt_sha256="a" * 64, expected_identity="b" * 64)
+    def _verify(self, m: dict, **overrides) -> None:
+        kwargs = dict(expected_arm="nl1-mock", expected_stage="stage1-rawlm",
+                      expected_source_job="job-abc-123",
+                      expected_step=proof.STAGE1_STEPS_PIN,
+                      expected_architecture=proof.TRANSFER_ARCHITECTURE,
+                      expected_ckpt_sha256="a" * 64, expected_identity="b" * 64)
+        kwargs.update(overrides)
+        proof.verify_transfer_manifest(m, **kwargs)
+
+    def test_matching_pins_pass(self):
+        self._verify(self._manifest())
 
     def test_step_mismatch_fails_closed(self):
-        m = self._manifest()
         with self.assertRaises(ValueError) as ctx:
-            proof.verify_transfer_manifest(
-                m, expected_arm="nl1-mock", expected_stage="stage1-rawlm",
-                expected_step=proof.STAGE1_STEPS_PIN + 1,
-                expected_ckpt_sha256="a" * 64, expected_identity="b" * 64)
+            self._verify(self._manifest(),
+                         expected_step=proof.STAGE1_STEPS_PIN + 1)
         self.assertIn("STEP MISMATCH", str(ctx.exception))
 
-    def test_identity_mismatch_fails_closed(self):
-        m = self._manifest()
+    def test_source_job_mismatch_fails_closed(self):
+        with self.assertRaises(ValueError) as ctx:
+            self._verify(self._manifest(), expected_source_job="job-other")
+        self.assertIn("SOURCE JOB MISMATCH", str(ctx.exception))
+
+    def test_architecture_mismatch_fails_closed(self):
+        bad = dict(proof.TRANSFER_ARCHITECTURE)
+        bad["n_layers"] = bad["n_layers"] + 1
+        with self.assertRaises(ValueError) as ctx:
+            self._verify(self._manifest(), expected_architecture=bad)
+        self.assertIn("ARCHITECTURE MISMATCH", str(ctx.exception))
+
+    def test_checkpoint_sha_mismatch_fails_closed(self):
         with self.assertRaises(ValueError):
-            proof.verify_transfer_manifest(
-                m, expected_arm="nl1-mock", expected_stage="stage1-rawlm",
-                expected_step=proof.STAGE1_STEPS_PIN,
-                expected_ckpt_sha256="a" * 64, expected_identity="e" * 64)
+            self._verify(self._manifest(), expected_ckpt_sha256="e" * 64)
+
+    def test_identity_mismatch_fails_closed(self):
+        with self.assertRaises(ValueError):
+            self._verify(self._manifest(), expected_identity="e" * 64)
 
     def test_optimizer_state_must_be_fresh(self):
         m = self._manifest()
         m["optimizer_state"] = "carried"
         with self.assertRaises(ValueError):
-            proof.verify_transfer_manifest(
-                m, expected_arm="nl1-mock", expected_stage="stage1-rawlm",
-                expected_step=proof.STAGE1_STEPS_PIN,
-                expected_ckpt_sha256="a" * 64, expected_identity="b" * 64)
+            self._verify(m)
+
+    def test_init_from_policy_must_be_fresh_process(self):
+        m = self._manifest()
+        m["init_from_policy"] = "stepped_load_allowed"
+        with self.assertRaises(ValueError):
+            self._verify(m)
+
+    def test_stepped_load_must_be_forbidden(self):
+        m = self._manifest()
+        m["stepped_load_resume_forbidden"] = False
+        with self.assertRaises(ValueError):
+            self._verify(m)
 
     def test_arm_mismatch_fails_closed(self):
-        m = self._manifest()
         with self.assertRaises(ValueError):
-            proof.verify_transfer_manifest(
-                m, expected_arm="incumbent-control", expected_stage="stage1-rawlm",
-                expected_step=proof.STAGE1_STEPS_PIN,
-                expected_ckpt_sha256="a" * 64, expected_identity="b" * 64)
+            self._verify(self._manifest(), expected_arm="incumbent-control")
 
 
 class TestFullProof(unittest.TestCase):

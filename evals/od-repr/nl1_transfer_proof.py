@@ -84,6 +84,14 @@ ARCH_ARGS = [str(ARCH["d_model"]), str(ARCH["n_heads"]),
 SEEDS = [101, 202, 303]  # preregistered seed policy (PLAN.md §2)
 STAGE1_STEPS_PIN = 40960  # planning cap (PLAN.md §6); manifest-layer pin only
 SSM_R = 32
+# Architecture pin bound into every transfer manifest (lead G1 ruling).
+# max_seq_len and compute_dtype are runtime-only (absent from the parameter
+# layout and checkpoint identity) but are experiment-level pins.
+TRANSFER_ARCHITECTURE = {
+    "d_model": ARCH["d_model"], "n_heads": ARCH["n_heads"],
+    "n_layers": ARCH["n_layers"], "d_ff": ARCH["d_ff"],
+    "k_max": K_MAX, "max_seq_len": 1024, "compute_dtype": "FP32",
+}
 
 OPTIMIZER_RESET_CITATIONS = {
     "m_v_zeroed_at_init": "src/model.cu:2087-2089 (cudaMemset d_m_/d_v_ 0 at CudaModel::init)",
@@ -241,48 +249,73 @@ def build_arm_vocabs() -> dict[str, dict]:
 # Transfer manifest (manifest-layer step pin; native format binds no step)
 # ---------------------------------------------------------------------------
 
-def build_transfer_manifest(arm: str, stage: str, ckpt_sha256: str,
-                            identity: str, vocab_sha256: str,
+def build_transfer_manifest(arm: str, stage: str, source_job: str,
+                            ckpt_sha256: str, identity: str, vocab_sha256: str,
                             role_image_sha256: str, num_params: int,
-                            step: int) -> dict:
+                            step: int, architecture: dict) -> dict:
+    """Transfer manifest template per lead G1 ruling (2026-12-27): manifests
+    must bind source job, step, architecture and the exact checkpoint SHA.
+    The native checkpoint format is unchanged (no format change ruling); all
+    four bindings live at this manifest layer and are verified fail-closed."""
     return {
-        "schema": "nl1-transfer-manifest-v1",
+        "schema": "nl1-transfer-manifest-v2",
         "arm": arm,
         "stage": stage,
+        "source_job": source_job,
         "checkpoint_sha256": ckpt_sha256,
         "checkpoint_identity_sha256": identity,
         "vocab_sha256": vocab_sha256,
         "role_image_sha256": role_image_sha256,
         "num_params": num_params,
         "step": step,
+        "architecture": dict(architecture),
         "optimizer_state": "fresh_optimizer",
+        "init_from_policy": "fresh_process_only_optimizer_step0",
+        "stepped_load_resume_forbidden": True,
         "optimizer_reset_citations": OPTIMIZER_RESET_CITATIONS,
         "native_format_binds_step": False,
         "native_format_binds_optimizer_state": False,
+        "native_format_binds_architecture": False,
     }
 
 
 def verify_transfer_manifest(manifest: dict, *, expected_arm: str,
-                             expected_stage: str, expected_step: int,
+                             expected_stage: str, expected_source_job: str,
+                             expected_step: int, expected_architecture: dict,
                              expected_ckpt_sha256: str,
                              expected_identity: str) -> None:
-    """Fail-closed manifest verification incl. the step pin (N4)."""
-    if manifest.get("schema") != "nl1-transfer-manifest-v1":
+    """Fail-closed manifest verification: source job, step, architecture and
+    exact checkpoint SHA bindings (lead G1 ruling), plus identity and the
+    fresh-optimizer policy (G3)."""
+    if manifest.get("schema") != "nl1-transfer-manifest-v2":
         raise ValueError("transfer manifest: bad schema")
     if manifest.get("arm") != expected_arm:
         raise ValueError(f"transfer manifest: arm mismatch {manifest.get('arm')!r}")
     if manifest.get("stage") != expected_stage:
         raise ValueError(f"transfer manifest: stage mismatch {manifest.get('stage')!r}")
+    if manifest.get("source_job") != expected_source_job:
+        raise ValueError(
+            f"transfer manifest: SOURCE JOB MISMATCH got {manifest.get('source_job')!r} "
+            f"expected {expected_source_job!r} (fail closed)")
     if manifest.get("step") != expected_step:
         raise ValueError(
             f"transfer manifest: STEP MISMATCH got {manifest.get('step')!r} "
             f"expected {expected_step} (fail closed)")
+    if manifest.get("architecture") != dict(expected_architecture):
+        raise ValueError(
+            f"transfer manifest: ARCHITECTURE MISMATCH got "
+            f"{manifest.get('architecture')!r} expected {dict(expected_architecture)!r} "
+            f"(fail closed)")
     if manifest.get("checkpoint_sha256") != expected_ckpt_sha256:
         raise ValueError("transfer manifest: checkpoint sha mismatch")
     if manifest.get("checkpoint_identity_sha256") != expected_identity:
         raise ValueError("transfer manifest: identity mismatch")
     if manifest.get("optimizer_state") != "fresh_optimizer":
         raise ValueError("transfer manifest: optimizer state must be fresh_optimizer")
+    if manifest.get("init_from_policy") != "fresh_process_only_optimizer_step0":
+        raise ValueError("transfer manifest: init-from policy must be fresh-process only")
+    if manifest.get("stepped_load_resume_forbidden") is not True:
+        raise ValueError("transfer manifest: stepped-load/resume must be forbidden")
 
 
 # ---------------------------------------------------------------------------
@@ -401,30 +434,50 @@ def prove_arm(binary: str, san_env: dict, arm_name: str, arm: dict,
           and len(bytes_a) == 92 + num_params * 4,
           {"citations": OPTIMIZER_RESET_CITATIONS})
 
-    # Stage-2 transfer manifest with step pin (N4 target)
+    # Stage-2 transfer manifest binding source job, step, architecture and
+    # the exact checkpoint SHA (lead G1 ruling; no native format change).
+    source_job = f"synthetic-stage1-{arm_name}-seed{seeds[0]}"
     manifest = build_transfer_manifest(
-        arm_name, "stage1-rawlm", ckpt_sha, identity_py, vocab_sha, role_sha_py,
-        num_params, STAGE1_STEPS_PIN)
+        arm_name, "stage1-rawlm", source_job, ckpt_sha, identity_py, vocab_sha,
+        role_sha_py, num_params, STAGE1_STEPS_PIN, TRANSFER_ARCHITECTURE)
     record["arms"][arm_name]["transfer_manifest"] = {
         k: v for k, v in manifest.items() if k != "optimizer_reset_citations"}
 
-    # N4: step mismatch fails closed at the manifest layer
-    try:
-        verify_transfer_manifest(manifest, expected_arm=arm_name,
-                                 expected_stage="stage1-rawlm",
-                                 expected_step=STAGE1_STEPS_PIN + 1,
-                                 expected_ckpt_sha256=ckpt_sha,
-                                 expected_identity=identity_py)
-        check("N4_step_mismatch_fail_closed", False, {"detail": "no raise"})
-    except ValueError as e:
-        check("N4_step_mismatch_fail_closed", "STEP MISMATCH" in str(e),
-              {"error": str(e)[:120]})
+    # N4: step / source-job / architecture mismatches fail closed at the
+    # manifest layer (the native format binds none of these — gap G1, ruled
+    # 2026-12-27: manifest-layer binding, no format change).
+    def expect_manifest_reject(name: str, **overrides) -> None:
+        kwargs = dict(expected_arm=arm_name, expected_stage="stage1-rawlm",
+                      expected_source_job=source_job,
+                      expected_step=STAGE1_STEPS_PIN,
+                      expected_architecture=TRANSFER_ARCHITECTURE,
+                      expected_ckpt_sha256=ckpt_sha,
+                      expected_identity=identity_py)
+        kwargs.update(overrides)
+        try:
+            verify_transfer_manifest(manifest, **kwargs)
+            check(name, False, {"detail": "no raise"})
+        except ValueError as e:
+            check(name, True, {"error": str(e)[:120]})
+
+    expect_manifest_reject("N4_step_mismatch_fail_closed",
+                           expected_step=STAGE1_STEPS_PIN + 1)
+    expect_manifest_reject("N4b_source_job_mismatch_fail_closed",
+                           expected_source_job="some-other-job")
+    bad_arch = dict(TRANSFER_ARCHITECTURE)
+    bad_arch["d_model"] = bad_arch["d_model"] + 1
+    expect_manifest_reject("N4c_architecture_mismatch_fail_closed",
+                           expected_architecture=bad_arch)
+    expect_manifest_reject("N4d_checkpoint_sha_mismatch_fail_closed",
+                           expected_ckpt_sha256="0" * 64)
     verify_transfer_manifest(manifest, expected_arm=arm_name,
                              expected_stage="stage1-rawlm",
+                             expected_source_job=source_job,
                              expected_step=STAGE1_STEPS_PIN,
+                             expected_architecture=TRANSFER_ARCHITECTURE,
                              expected_ckpt_sha256=ckpt_sha,
                              expected_identity=identity_py)
-    check("N4_step_match_passes", True)
+    check("N4_all_pins_match_passes", True)
 
     # N1/N2/N3/N5/N6: decode-ctx negatives (exit 3 = rejected = pass)
     def expect_rejected(name: str, args: list[str]) -> None:
@@ -518,13 +571,19 @@ def prove_cross_arm(binary: str, san_env: dict, arms: dict[str, dict],
 def run_proof(work_dir: Path, out_path: Path | None) -> dict:
     work_dir.mkdir(parents=True, exist_ok=True)
     record: dict = {
-        "schema": "nl1-transfer-proof-v1",
+        "schema": "nl1-transfer-proof-v2",
         "aggregate_only": True,
         "raw_rows_ids_or_token_strings_in_report": False,
         "arch": ARCH,
         "k_max": K_MAX,
         "seeds": SEEDS,
         "stage1_steps_pin": STAGE1_STEPS_PIN,
+        "transfer_architecture_pin": TRANSFER_ARCHITECTURE,
+        "lead_ruling_2026_12_27": (
+            "G1: manifests bind source job, step, architecture, exact checkpoint "
+            "SHA; no format change. G3: Stage-2 init-from fresh-process only, "
+            "optimizer step0; stepped-load/resume forbidden (CPU fresh-load "
+            "test: evals/od-repr/test_nl1_fresh_load.py)."),
         "harness_source": str(HARNESS_SRC.relative_to(REPO)),
         "harness_source_sha256": hashlib.sha256(HARNESS_SRC.read_bytes()).hexdigest(),
         "arms": {},
