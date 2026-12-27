@@ -187,6 +187,24 @@ struct ModelConfig {
     // Runtime-only: deliberately absent from checkpoint identity and layout.
     int init_batch = 32;
 
+    // Option A auxiliary LM head gate (pod-nl1-lm-design, lead Stage-1 ruling
+    // 2026-12-27; design+host proofs only in this seat). 0 = incumbent
+    // decision-only layout (default; byte-identical offsets, init draws, and
+    // checkpoints). 1 = param_init::compute_layout appends off_lm_head
+    // [d_model, vocab_size] at the END of the parameter layout and
+    // fill_host_params draws it LAST, so every incumbent parameter keeps its
+    // bit-identical offset and init value.
+    // Layout-affecting, unlike a1_pool: the mode is bound into checkpoint
+    // identity VIA num_params only (checkpoint_context_from_config derives
+    // num_params from param_init::compute_layout(cfg)); the identity
+    // fingerprint formula is unchanged and no header field is added (a format
+    // change would need separate review). decode_checkpoint fails closed on
+    // num_params mismatch, so decision-only and lm_mode checkpoints never
+    // cross-load under the same role+vocab identity. Host proofs only here:
+    // no driver sets this flag and any CUDA kernel wiring requires a separate
+    // lead-reviewed implementation seat.
+    int lm_mode = 0;
+
     int d_head() const { return d_model / n_heads; }
 
     // Parameter count comes from param_init::compute_layout in model init:
