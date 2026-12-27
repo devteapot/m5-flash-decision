@@ -125,15 +125,17 @@ def main() -> int:
             "g10_domain_violation_chars": domain_bad_chars,
         }
         # hard compatibility requirements
+        total_options = sum(k * v for k, v in kdist.items())
         if options_ok != len(rows) or extract_ok != len(rows):
             report["compatible"] = False
             report["defects"].append(f"{split}: options/extract not total")
         if any(k < 1 or k > C.K_MAX for k in kdist):
             report["compatible"] = False
             report["defects"].append(f"{split}: K outside [1,{C.K_MAX}]")
-        if prefix_ok != sum(kdist.values()):
+        if prefix_ok != total_options:
             report["compatible"] = False
             report["defects"].append(f"{split}: option description prefix broken")
+        split_report["total_options"] = total_options
         if domain_bad_rows:
             report["compatible"] = False
             report["defects"].append(
