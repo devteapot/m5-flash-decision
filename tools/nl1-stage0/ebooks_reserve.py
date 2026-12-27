@@ -257,7 +257,7 @@ def main(argv=None):
         })
         report_sha = C.write_json_exclusive(
             out_dir / "ebooks-reserve-report.json", report)
-        print("STAGE", json.dumps({
+        print("STAGE", C.dumps({
             "stage": "ebooks-reserve-done", "status": report["status"],
             "report_sha256": report_sha, "rows": total_rows}))
         return 0
@@ -267,7 +267,7 @@ def main(argv=None):
         report["generated_utc"] = now_utc()
         report_sha = C.write_json_exclusive(
             out_dir / "ebooks-reserve-report.json", report)
-        print("STAGE", json.dumps({"stage": "ebooks-reserve-gap",
+        print("STAGE", C.dumps({"stage": "ebooks-reserve-gap",
                                    "error": str(exc),
                                    "report_sha256": report_sha}))
         return 2

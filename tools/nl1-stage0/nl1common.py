@@ -72,6 +72,14 @@ def sha_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def dumps(obj, **kwargs):
+    """JSON serialization defaulting to ensure_ascii=False (raw UTF-8) per
+    lead directive 2026-12-27: every package JSON writer must not emit \\u
+    escapes (C++ \\u decoding is not Unicode-safe)."""
+    kwargs.setdefault("ensure_ascii", False)
+    return json.dumps(obj, **kwargs)
+
+
 def sha_file(path) -> str:
     h = hashlib.sha256()
     with open(path, "rb") as f:
@@ -136,6 +144,16 @@ def write_json_exclusive(path, obj) -> str:
 
 def mode_of(path) -> str:
     return oct(stat.S_IMODE(os.lstat(path).st_mode))
+
+
+def iter_lf_lines(data: bytes):
+    """Yield lines from bytes with binary file-iteration semantics: splits
+    ONLY on b"\\n". U+2028/U+2029 inside JSON string values are valid and
+    must not split records (str.splitlines() would; rig-jsonl-lint forbids
+    it). Safe replacement per lead DATA-RULING-2026-12-27."""
+    import io
+    for line in io.BytesIO(data):
+        yield line
 
 
 def permission_census(root: Path):
@@ -210,7 +228,12 @@ def load_od_rows():
     return rows
 
 
-def build_od(measure, external, rows):
+def build_od(measure, external, rows, empty_norm_fix=False):
+    """OD denial index. empty_norm_fix=True (lead DATA-RULING-2026-12-27, P0
+    quarantine build): degenerate empty normalization is fixed uniformly on
+    the index side — fields/streams whose normalized form is empty are NOT
+    added, so h128('') can never match. Default False preserves the verbatim
+    accepted-wrapper semantics (PMC replay comparability at c76f596)."""
     index = external._ODIndex(rows, external.GENERIC_MAX)
     od = {
         "exact_fields": set(), "exact_fields_np": set(),
@@ -223,31 +246,46 @@ def build_od(measure, external, rows):
         for text in [*base, *extra, *targets]:
             if not text:
                 continue
-            od["exact_fields"].add(measure.h128(measure.norm(text)))
-            od["exact_fields_np"].add(measure.h128(external._norm_no_punct(text)))
+            n = measure.norm(text)
+            np = external._norm_no_punct(text)
+            if n or not empty_norm_fix:
+                od["exact_fields"].add(measure.h128(n))
+            if np or not empty_norm_fix:
+                od["exact_fields_np"].add(measure.h128(np))
             od["text_shingles"].update(
                 measure._token_shingles(measure.tokenize(text)))
         stream = "\n".join([*base, *targets])
-        od["exact_streams"].add(measure.h128(measure.norm(stream)))
-        od["exact_streams_np"].add(
-            measure.h128(external._norm_no_punct(stream)))
+        sn = measure.norm(stream)
+        snp = external._norm_no_punct(stream)
+        if sn or not empty_norm_fix:
+            od["exact_streams"].add(measure.h128(sn))
+        if snp or not empty_norm_fix:
+            od["exact_streams_np"].add(measure.h128(snp))
         od["stream_shingles"].update(
             measure._token_shingles(measure.tokenize(stream)))
     return od
 
 
-def match_fields(fields, measure, external, od):
-    """VERBATIM six-channel match (prior wrapper). Returns (matches, alpha)."""
+def match_fields(fields, measure, external, od, empty_norm_fix=False):
+    """VERBATIM six-channel match (prior wrapper) with optional
+    empty_norm_fix=True (lead DATA-RULING-2026-12-27): on the candidate side,
+    fields/streams whose normalized form is empty are skipped, so they cannot
+    match h128(''). Nonempty short matches are NOT waived. Default False
+    preserves the verbatim accepted-wrapper semantics."""
     matches = set()
     for text in fields:
-        if measure.h128(measure.norm(text)) in od["exact_fields"]:
+        n = measure.norm(text)
+        if (n or not empty_norm_fix) and measure.h128(n) in od["exact_fields"]:
             matches.add("exact_field")
-        if measure.h128(external._norm_no_punct(text)) in od["exact_fields_np"]:
+        np = external._norm_no_punct(text)
+        if (np or not empty_norm_fix) and measure.h128(np) in od["exact_fields_np"]:
             matches.add("exact_field_np")
     stream = "\n".join(fields)
-    if measure.h128(measure.norm(stream)) in od["exact_streams"]:
+    sn = measure.norm(stream)
+    if (sn or not empty_norm_fix) and measure.h128(sn) in od["exact_streams"]:
         matches.add("exact_stream")
-    if measure.h128(external._norm_no_punct(stream)) in od["exact_streams_np"]:
+    snp = external._norm_no_punct(stream)
+    if (snp or not empty_norm_fix) and measure.h128(snp) in od["exact_streams_np"]:
         matches.add("exact_stream_np")
     text_shingles = set()
     for text in fields:
@@ -683,3 +721,84 @@ def run_positive_controls(measure, external, od, od_rows):
                 f"near-dup mechanics control failed at {name}")
     results["near_dup_mechanics_control"] = levels
     return results
+
+
+def run_empty_norm_fix_controls(measure, external, od_rows):
+    """Positive controls for the degenerate empty-normalization fix (lead
+    DATA-RULING-2026-12-27, P0 quarantine build). Aggregate-only.
+
+    Proves: (1) the unfixed index really contained the degenerate h128('')
+    entry (characterization of the defect); (2) punctuation/whitespace-only
+    candidate fields matched under the unfixed semantics but do NOT match
+    under the fix (both sides fixed uniformly); (3) nonempty short exact
+    matches are NOT waived — a verbatim OD field of 1..11 alpha tokens still
+    matches under the fix; (4) the six-channel OD control still fires under
+    the fix; (5) short-evidence detection is unchanged."""
+    od_unfixed = build_od(measure, external, od_rows, empty_norm_fix=False)
+    od_fixed = build_od(measure, external, od_rows, empty_norm_fix=True)
+    h_empty = measure.h128("")
+    degenerate_present_unfixed = (h_empty in od_unfixed["exact_fields_np"]
+                                  or h_empty in od_unfixed["exact_fields"])
+    degenerate_absent_fixed = (h_empty not in od_fixed["exact_fields_np"]
+                               and h_empty not in od_fixed["exact_fields"]
+                               and h_empty not in od_fixed["exact_streams_np"]
+                               and h_empty not in od_fixed["exact_streams"])
+    require(degenerate_present_unfixed,
+            "empty-norm control: unfixed index lacks h128('') (defect not reproduced)")
+    require(degenerate_absent_fixed,
+            "empty-norm control: fixed index still contains h128('')")
+
+    # (2) degenerate candidates: matched unfixed, clean under fix
+    degenerate_fields = ["—", "***", "   ", "…"]
+    m_unfixed, _ = match_fields(degenerate_fields, measure, external,
+                                od_unfixed, empty_norm_fix=False)
+    m_fixed, _ = match_fields(degenerate_fields, measure, external,
+                              od_fixed, empty_norm_fix=True)
+    require(m_unfixed, "empty-norm control: degenerate fields did not match unfixed")
+    require(not m_fixed, "empty-norm control: degenerate fields still match under fix")
+
+    # (3) nonempty short match is NOT waived: verbatim OD field, 1..11 alpha tokens
+    short_field = None
+    for row in od_rows:
+        base, _, _ = od_row_fields(row, measure)
+        for field in base:
+            words = [t for t in measure.tokenize(field) if t.isalpha()]
+            if 1 <= len(words) <= 11 and measure.norm(field) and \
+                    external._norm_no_punct(field):
+                short_field = field
+                break
+        if short_field is not None:
+            break
+    require(short_field is not None, "empty-norm control: no short OD field found")
+    m_short, _ = match_fields([short_field], measure, external, od_fixed,
+                              empty_norm_fix=True)
+    require(m_short, "empty-norm control: nonempty short match was waived under fix")
+
+    # (4) six-channel OD control still fires under the fix
+    examined = 0
+    six_ok = False
+    for row in od_rows:
+        examined += 1
+        base, _, targets = od_row_fields(row, measure)
+        matches, _ = match_fields([*base, *targets], measure, external,
+                                  od_fixed, empty_norm_fix=True)
+        if set(CHANNELS).issubset(matches):
+            six_ok = True
+            break
+    require(six_ok, "empty-norm control: six-channel OD control failed under fix")
+
+    # (5) short-evidence detection unchanged
+    _, short_alpha = match_fields(["x", "y"], measure, external, od_fixed,
+                                 empty_norm_fix=True)
+    require(short_alpha < INSUFFICIENT_ALPHA,
+            "empty-norm control: short-evidence detection changed")
+    return {
+        "degenerate_h128_empty_present_unfixed": degenerate_present_unfixed,
+        "degenerate_h128_empty_absent_fixed": degenerate_absent_fixed,
+        "degenerate_candidates_matched_unfixed": sorted(m_unfixed),
+        "degenerate_candidates_matched_fixed": sorted(m_fixed),
+        "nonempty_short_match_still_detected_under_fix": sorted(m_short),
+        "six_channel_control_under_fix": six_ok,
+        "six_channel_control_rows_examined": examined,
+        "short_evidence_control_under_fix": True,
+    }

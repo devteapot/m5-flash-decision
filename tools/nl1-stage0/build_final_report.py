@@ -330,7 +330,7 @@ def main(argv=None):
     A("")
     A("- REGULAR-FILE source manifest built from the raw snapshot + quarantine exclusion list")
     A("  (symlink survivor view NOT used): `pmc-source-manifest.jsonl` sha256 `%s`" % (manifest_sha or "")[:24] + "…")
-    A("- Counts: %s" % json.dumps(pmc_manifest.get("counts", {})))
+    A("- Counts: %s" % C.dumps(pmc_manifest.get("counts", {})))
     A("- Cross-checks vs derived manifest `66087d77…`, raw manifest `8f82a5fc…`, exclusion `8bcf057d…`: all true; double-build byte identity: %s"
       % pmc_manifest.get("double_build_byte_identity"))
     A("- License: raw 81,053/81,053 CC0, derived 77,812/77,812 CC0, ETag/MD5 provenance verified; permissions 0700/0600 clean.")
@@ -341,7 +341,7 @@ def main(argv=None):
              pmc_screen.get("units_unreadable"), pmc_screen.get("units_insufficient_evidence_alpha_lt_24"),
              pmc_screen.get("direct_matched_units"), pmc_screen.get("per_channel_direct_matched_unit_counts"),
              pmc_screen.get("transitively_flagged_units_no_direct_match")))
-        A("  closure: %s" % json.dumps(pmc_screen.get("closure", {})))
+        A("  closure: %s" % C.dumps(pmc_screen.get("closure", {})))
         A("  positive controls: six-channel OD control detected, short-evidence detected, exact-dup closure, near-dup transitive closure (partner flagged with empty direct channels), mechanics controls, negative control — all PASS.")
         A("  report sha256: `%s`" % artifacts.get("screen-pmc-report.json", {}).get("sha256", ""))
     A("")
@@ -349,10 +349,10 @@ def main(argv=None):
     A("")
     A("- Pack meta `1484d297ba…` + source_data_manifest `0db01833…` verified; all 17 pack file pins match.")
     A("- Exact clean source rows located: train/val/test items JSONL sha256 `67b2c3af…`/`2cc82937…`/`a813b905…`")
-    A("  (%s) with per-row SHA maps verified row-by-row." % json.dumps(p0_verify.get("source_rows", {}).get("split_rows", {})))
+    A("  (%s) with per-row SHA maps verified row-by-row." % C.dumps(p0_verify.get("source_rows", {}).get("split_rows", {})))
     A("- DOUBLE-BUILD of reproduce_pinned_plan (producer `48a4c791…`): 2 runs byte-identical, equal to pinned items SHAs and on-disk files; all 8 plan checks true.")
     A("- Deterministic group splits: salt 21, counts %s, %d distinct group IDs, %d components, 0 group/component/cross-split leaks (11 leak channels all zero)."
-      % (json.dumps(p0_verify.get("group_splits", {}).get("split_counts", {})),
+      % (C.dumps(p0_verify.get("group_splits", {}).get("split_counts", {})),
          p0_verify.get("group_splits", {}).get("distinct_group_ids", 0),
          p0_verify.get("group_splits", {}).get("components", 0)))
     A("- Upstream: DecisionBank pin `fbeee677…`, 6 shards verified, license allowlist exact-labels only (apache-2.0/mit/cc0-1.0/cc-by-4.0/cc-by-3.0): 261,561 total rows → 72,509 allowed; LLM-labeled rows (e.g. 'written with Qwen3.8-27B') excluded by exact-label filter.")
@@ -389,7 +389,7 @@ def main(argv=None):
 
     md_path = ev / "INPUT-MANIFEST.md"
     md_sha = C.write_exclusive(md_path, ("\n".join(lines) + "\n").encode("utf-8"))
-    print("STAGE", json.dumps({"stage": "final-report-done", "overall": overall,
+    print("STAGE", C.dumps({"stage": "final-report-done", "overall": overall,
                                "json_sha256": json_sha, "md_sha256": md_sha,
                                "json": str(json_path), "md": str(md_path)}))
     return 0

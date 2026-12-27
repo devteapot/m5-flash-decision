@@ -209,7 +209,7 @@ def main(argv=None):
             },
         })
         sha = C.write_json_exclusive(args.out, result)
-        print("STAGE", json.dumps({"stage": "diagnosis-done", "pkg": args.pkg,
+        print("STAGE", C.dumps({"stage": "diagnosis-done", "pkg": args.pkg,
                                    "out": str(args.out), "sha256": sha,
                                    "units_with_any_exact_field_match":
                                        result["units_with_any_exact_field_match"],

@@ -202,7 +202,8 @@ class TestManifestBuilderFixture(unittest.TestCase):
             self.assertEqual(1, s1["non_regular_entries"])  # the symlink
             self.assertEqual(1, s1["excluded_files"])
             self.assertEqual(2, s1["survivor_files"])
-            lines = [json.loads(l) for l in m1.decode().splitlines()]
+            lines = [json.loads(l.decode("utf-8")) for l in C.iter_lf_lines(m1)
+                     if l.strip()]
             self.assertEqual(["a.txt", "b.txt"],
                              [os.path.basename(r["path"]) for r in lines])
             for rec in lines:
@@ -314,6 +315,55 @@ class TestRawUTF8Encoding(unittest.TestCase):
             C.write_json_exclusive(p1, obj)
             expected = (json.dumps(obj, indent=2, sort_keys=True) + "\n").encode()
             self.assertEqual(expected, p1.read_bytes())
+
+
+class TestIterLFLinesU2028U2029(unittest.TestCase):
+    """rig-jsonl-lint / DATA-RULING-2026-12-27: LF-only iteration must keep
+    JSON records containing literal U+2028/U+2029 intact."""
+
+    def test_u2028_u2029_inside_json_string_preserved(self):
+        rec1 = {"path": "/x/a\u2028b\u2029c.txt", "sha256": "ab" * 32, "bytes": 7}
+        rec2 = {"path": "/x/d.txt", "sha256": "cd" * 32, "bytes": 3}
+        payload = ((json.dumps(rec1, ensure_ascii=False) + "\n")
+                   + (json.dumps(rec2, ensure_ascii=False) + "\n")).encode("utf-8")
+        lines = [json.loads(l.decode("utf-8")) for l in C.iter_lf_lines(payload)
+                 if l.strip()]
+        self.assertEqual(2, len(lines))
+        self.assertEqual("/x/a\u2028b\u2029c.txt", lines[0]["path"])
+        self.assertEqual("/x/d.txt", lines[1]["path"])
+
+    def test_trailing_newline_and_blank_lines(self):
+        payload = b'{"a":1}\n\n{"b":2}\n'
+        lines = [l for l in C.iter_lf_lines(payload) if l.strip()]
+        self.assertEqual(2, len(lines))
+
+
+class TestEmptyNormFixControls(unittest.TestCase):
+    """Lead DATA-RULING-2026-12-27 P0 quarantine build: degenerate empty
+    normalization fixed uniformly on both sides; nonempty short matches not
+    waived. Loads the pinned OD reference read-only (eval-only denial use)."""
+
+    def test_empty_norm_fix_controls(self):
+        measure, external = C.load_pinned_screen_modules()
+        rows = C.load_od_rows()
+        results = C.run_empty_norm_fix_controls(measure, external, rows)
+        self.assertTrue(results["degenerate_h128_empty_present_unfixed"])
+        self.assertTrue(results["degenerate_h128_empty_absent_fixed"])
+        self.assertTrue(results["degenerate_candidates_matched_unfixed"])
+        self.assertEqual([], results["degenerate_candidates_matched_fixed"])
+        self.assertTrue(results["nonempty_short_match_still_detected_under_fix"])
+        self.assertTrue(results["six_channel_control_under_fix"])
+        self.assertTrue(results["short_evidence_control_under_fix"])
+
+    def test_default_semantics_unchanged_without_fix(self):
+        # empty_norm_fix=False must reproduce the verbatim wrapper behavior:
+        # degenerate candidates still match when h128('') is in the index.
+        measure, external = C.load_pinned_screen_modules()
+        rows = C.load_od_rows()
+        od = C.build_od(measure, external, rows, empty_norm_fix=False)
+        matches, _ = C.match_fields(["—", "***"], measure, external, od,
+                                    empty_norm_fix=False)
+        self.assertTrue(matches)  # degenerate match still possible (old semantics)
 
 
 class TestPositiveControlsWithPinnedOD(unittest.TestCase):

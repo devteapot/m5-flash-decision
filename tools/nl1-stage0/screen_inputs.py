@@ -507,7 +507,7 @@ def finish(args, report, verdict, flagged_direct, flagged_transitive,
             if split_of_uid is not None:
                 entry["split"] = split_of_uid[uid]
             flagged.append(entry)
-        data = b"".join(json.dumps(r, sort_keys=True, ensure_ascii=False).encode("utf-8") + b"\n"
+        data = b"".join(C.dumps(r, sort_keys=True, ensure_ascii=False).encode("utf-8") + b"\n"
                         for r in flagged)
         flag_path = (Path(args.out).parent
                      / f"flagged-units-{args.pkg}-private.jsonl")
@@ -516,7 +516,7 @@ def finish(args, report, verdict, flagged_direct, flagged_transitive,
             "path": str(flag_path), "sha256": sha, "count": len(flagged),
             "visibility": "private_evidence_root_only"}
     out_sha = C.write_json_exclusive(args.out, report)
-    print("STAGE", json.dumps({"stage": "screen-done", "verdict": verdict,
+    print("STAGE", C.dumps({"stage": "screen-done", "verdict": verdict,
                                "out": str(args.out), "sha256": out_sha}))
     return 0 if verdict == C.VERDICT_PASS else 2
 
@@ -556,7 +556,7 @@ def main(argv=None):
             "tool": tool_record(),
         }
         out_sha = C.write_json_exclusive(args.out, report)
-        print("STAGE", json.dumps({"stage": "screen-gap", "error": str(exc),
+        print("STAGE", C.dumps({"stage": "screen-gap", "error": str(exc),
                                    "out": str(args.out), "sha256": out_sha}))
         return 2
 

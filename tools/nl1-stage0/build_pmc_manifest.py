@@ -127,7 +127,7 @@ def build_once(text_dir: Path, exclusion: set):
             continue
         survivor_pairs.append((h, size))
         survivor_bytes += size
-        lines.append(json.dumps(
+        lines.append(C.dumps(
             {"path": str(path), "sha256": h, "bytes": size},
             sort_keys=True, ensure_ascii=False) + "\n")
     manifest = "".join(lines).encode("utf-8")
@@ -157,6 +157,10 @@ def main(argv=None):
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out-dir", required=True, type=Path)
+    parser.add_argument("--identity-reference", default=None,
+                        help="SHA-256 the rebuilt manifest must byte-match "
+                             "(lead DATA-RULING-2026-12-27 PMC correction 3); "
+                             "recorded as a proof in the report")
     args = parser.parse_args(argv)
     out_dir = args.out_dir
     out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -212,8 +216,13 @@ def main(argv=None):
         C.require(derived_bytes == EXPECTED_SURVIVOR_BYTES,
                   "derived bytes mismatch")
         # per-record filename mapping (text_key basename) with sha+bytes
+        # LF-only iteration (rig-jsonl-lint: str.splitlines() would split
+        # valid U+2028/U+2029 inside JSON strings)
         survivor_by_name = {}
-        for line in manifest_a.decode().splitlines():
+        for raw_line in C.iter_lf_lines(manifest_a):
+            line = raw_line.decode("utf-8").strip()
+            if not line:
+                continue
             rec = json.loads(line)
             survivor_by_name[os.path.basename(rec["path"])] = rec
         mapping_ok = 0
@@ -275,6 +284,20 @@ def main(argv=None):
         # ---- write immutable outputs ----
         manifest_path = out_dir / "pmc-source-manifest.jsonl"
         manifest_sha = C.write_exclusive(manifest_path, manifest_a)
+        identity_proof = None
+        if args.identity_reference:
+            C.require(manifest_sha == args.identity_reference,
+                      f"rebuilt manifest sha {manifest_sha} != reference "
+                      f"{args.identity_reference} (byte change would require "
+                      f"a new full OD screen per DATA-RULING-2026-12-27)")
+            identity_proof = {
+                "reference_sha256": args.identity_reference,
+                "rebuilt_sha256": manifest_sha,
+                "byte_identity": True,
+                "note": ("rebuild after splitlines-lint fix produced "
+                         "byte-identical manifest; no byte change, so the "
+                         "existing full OD screen stands per ruling"),
+            }
         script = Path(__file__).resolve()
         report.update({
             "status": "PASS__REGULAR_FILE_MANIFEST_BUILT",
@@ -320,6 +343,7 @@ def main(argv=None):
             "manifest": {"path": str(manifest_path), "sha256": manifest_sha,
                          "bytes": len(manifest_a),
                          "records": stats_a["survivor_files"]},
+            "identity_proof": identity_proof,
             "tool": {
                 "script": str(script),
                 "script_sha256": C.sha_file(script),
@@ -332,7 +356,7 @@ def main(argv=None):
         })
         report_sha = C.write_json_exclusive(
             out_dir / "pmc-manifest-report.json", report)
-        print("STAGE", json.dumps({
+        print("STAGE", C.dumps({
             "stage": "manifest-done", "status": report["status"],
             "manifest_sha256": manifest_sha, "report_sha256": report_sha,
             "survivor_files": stats_a["survivor_files"],
@@ -344,7 +368,7 @@ def main(argv=None):
         report["generated_utc"] = now_utc()
         report_sha = C.write_json_exclusive(
             out_dir / "pmc-manifest-report.json", report)
-        print("STAGE", json.dumps({"stage": "manifest-gap", "error": str(exc),
+        print("STAGE", C.dumps({"stage": "manifest-gap", "error": str(exc),
                                    "report_sha256": report_sha}))
         return 2
 

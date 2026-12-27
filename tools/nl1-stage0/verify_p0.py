@@ -109,11 +109,11 @@ def reproduce_once(armcommon, abb, producer, db):
         abb.reproduce_pinned_plan(None, producer, db,
                                   armcommon.DECISIONBANK_SHARD_DIR)
     C.require(all(checks.values()),
-              "plan checks failed: " + json.dumps(
+              "plan checks failed: " + C.dumps(
                   {k: v for k, v in checks.items() if not v}))
     payloads = {}
     for split in ("train", "val", "test"):
-        data = b"".join((json.dumps(it, ensure_ascii=False) + "\n").encode("utf-8")
+        data = b"".join((C.dumps(it, ensure_ascii=False) + "\n").encode("utf-8")
                         for it in items[split])
         payloads[split] = data
         C.require(C.sha_bytes(data) == ITEMS_SHA[split],
@@ -241,7 +241,7 @@ def main(argv=None):
         C.require(comp_leaks == 0, f"component cross-split leaks: {comp_leaks}")
         leaks = plan1["leaks"]
         C.require(not any(leaks.values()),
-                  "producer leak checks nonzero: " + json.dumps(leaks))
+                  "producer leak checks nonzero: " + C.dumps(leaks))
         # license filter aggregate counts (labels from fixed allowlist vocab)
         stream, _license_counts, stats_fn = db.stream_filtered_rows(
             armcommon.DECISIONBANK_SHARD_DIR)
@@ -342,7 +342,7 @@ def main(argv=None):
         })
         report_sha = C.write_json_exclusive(
             out_dir / "p0-verify-report.json", report)
-        print("STAGE", json.dumps({
+        print("STAGE", C.dumps({
             "stage": "p0-verify-done", "status": report["status"],
             "report_sha256": report_sha}))
         return 0
@@ -352,7 +352,7 @@ def main(argv=None):
         report["generated_utc"] = now_utc()
         report_sha = C.write_json_exclusive(
             out_dir / "p0-verify-report.json", report)
-        print("STAGE", json.dumps({"stage": "p0-verify-gap", "error": str(exc),
+        print("STAGE", C.dumps({"stage": "p0-verify-gap", "error": str(exc),
                                    "report_sha256": report_sha}))
         return 2
 
