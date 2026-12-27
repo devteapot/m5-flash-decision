@@ -710,6 +710,164 @@ def build_tokenizer(vocab=None, k_max: int = K_MAX_DEFAULT,
 
 
 # ---------------------------------------------------------------------------
+# Lead ruling (intersection row mask, A1-only): reference-guard helpers
+# ---------------------------------------------------------------------------
+def _vocab_and_roles(vocab_or_tok, k_max: int):
+    """Duck-typed (robust across importlib module instances, which is how
+    pod-nl-native's format_nl1.py loads this module): accept any object with
+    a dict `.vocab`, or a plain vocab dict. Roles are always re-derived from
+    vocab+k_max (never trusted from the object)."""
+    vocab = getattr(vocab_or_tok, "vocab", None)
+    if isinstance(vocab, dict):
+        return vocab, derive_roles(vocab, k_max)
+    if isinstance(vocab_or_tok, dict):
+        return vocab_or_tok, derive_roles(vocab_or_tok, k_max)
+    raise ValueError("expected a tokenizer object with .vocab or a vocab dict")
+
+
+def _as_tokenizer(vocab_or_tok, k_max: int):
+    """Duck-typed tokenizer resolution for helpers that must encode."""
+    if isinstance(getattr(vocab_or_tok, "vocab", None), dict) and \
+            callable(getattr(vocab_or_tok, "encode_token", None)):
+        return vocab_or_tok
+    if isinstance(vocab_or_tok, dict):
+        return NlTokenizer(vocab_or_tok, k_max=k_max)
+    raise ValueError("expected a tokenizer object or a vocab dict")
+
+
+def _reference_encode_text(text: str, vocab: dict) -> list[int]:
+    """Word-level reference encoding: FORCE_ATOMIC role spellings map to their
+    vocab IDs; every other base token maps to [UNK] (mirrors the incumbent
+    word-level line's role-table behavior exactly; UNK is in no role table).
+    Pure pinned regex (byte-identical to format.py tokenize)."""
+    if not isinstance(text, str):
+        raise TypeError("text must be a str")
+    unk = vocab["[UNK]"]
+    out = []
+    for t in TOKEN_RE.findall(text.lower()):
+        if t in FORCE_ATOMIC:
+            if t not in vocab:
+                raise ValueError(f"FORCE_ATOMIC spelling {t!r} missing from vocab")
+            out.append(vocab[t])
+        else:
+            out.append(unk)
+    return out
+
+
+def _a1_row_ids(encode, state_text, instructions_text, option_texts, vocab):
+    """A1 row layout mirror of format_nl1.format_a1_row / format.py:
+    [CLS] state [SEP] instructions [SEP] (option [SEP])*K [DECIDE]."""
+    cls_id, sep_id, dec_id = vocab["[CLS]"], vocab["[SEP]"], vocab["[DECIDE]"]
+    ids = [cls_id]
+    ids.extend(encode(state_text))
+    ids.append(sep_id)
+    ids.extend(encode(instructions_text))
+    ids.append(sep_id)
+    for opt in option_texts:
+        ids.extend(encode(opt))
+        ids.append(sep_id)
+    ids.append(dec_id)
+    return ids
+
+
+def reference_row_mask(state_text: str, instructions_text: str,
+                       option_texts, vocab_or_tok,
+                       k_max: int = K_MAX_DEFAULT) -> bool:
+    """Word-level reference guard mask (lead ruling: intersection row mask,
+    A1-only). Returns True iff the word-level reference line would ACCEPT
+    this A1 row:
+
+      (a) incumbent producer guard — the any-candidate rule on STATE base
+          tokens, mirroring format.py validate_a1_state_for_option_roles
+          (reject when an "option" token is followed by ":", an option
+          number 1..k_max, or has ":" two positions later); and
+      (b) the production runtime guard — validate_sequence_spans over the
+          word-level reference encoding of the full A1 row (role spellings
+          -> role IDs, all other base tokens -> [UNK]).
+
+    NL1 must reject every row for which this returns False (intersection row
+    mask; no prose escaping, no fallback acceptance). Raises ValueError on
+    degraded vocabs or out-of-domain input (namespace chars / surrogates —
+    fail-closed)."""
+    vocab, roles = _vocab_and_roles(vocab_or_tok, k_max)
+    if not isinstance(state_text, str) or not isinstance(instructions_text, str):
+        raise TypeError("state/instructions must be str")
+    option_texts = list(option_texts)
+    _check_text(state_text, "state text")
+    _check_text(instructions_text, "instructions text")
+    for opt in option_texts:
+        if not isinstance(opt, str):
+            raise TypeError("option texts must be str")
+        _check_text(opt, "option text")
+    # (a) producer-level any-candidate rule on state base tokens
+    number_tokens = frozenset(str(k) for k in range(1, k_max + 1))
+    tokens = TOKEN_RE.findall(state_text.lower())
+    for index, token in enumerate(tokens):
+        if token != "option":
+            continue
+        nxt = tokens[index + 1] if index + 1 < len(tokens) else None
+        aft = tokens[index + 2] if index + 2 < len(tokens) else None
+        if nxt == ":" or nxt in number_tokens or aft == ":":
+            return False
+    # (b) runtime span guard over the word-level reference encoding
+    row = _a1_row_ids(lambda t: _reference_encode_text(t, vocab),
+                      state_text, instructions_text, option_texts, vocab)
+    ok, _err = py_validate_sequence_spans(roles, row, k_max)
+    return bool(ok)
+
+
+def intersection_row_mask(state_text: str, instructions_text: str,
+                          option_texts, tok,
+                          k_max: int = K_MAX_DEFAULT) -> bool:
+    """Full intersection row mask (lead ruling, A1-only): True iff BOTH the
+    word-level reference guard (reference_row_mask) and the NL1 piece-level
+    guard (production validate_sequence_spans over the NL1 encoding of the
+    same A1 row) accept the row. Drop-in for format_nl1.py: reject the row
+    when this returns False. Raises ValueError on unencodable input
+    (fail-closed). Duck-typed: accepts any tokenizer object exposing .vocab
+    and .encode_text (robust across importlib module instances)."""
+    if not isinstance(getattr(tok, "vocab", None), dict) or \
+            not callable(getattr(tok, "encode_text", None)):
+        raise ValueError("intersection_row_mask requires a tokenizer object "
+                         "with .vocab and .encode_text")
+    if not reference_row_mask(state_text, instructions_text, option_texts,
+                             tok, k_max):
+        return False
+    vocab, roles = _vocab_and_roles(tok, k_max)
+    row = _a1_row_ids(tok.encode_text, state_text, instructions_text,
+                     option_texts, vocab)
+    ok, _err = py_validate_sequence_spans(roles, row, k_max)
+    return bool(ok)
+
+
+def numeric_mask_complete(text: str, vocab_or_tok,
+                          k_max: int = K_MAX_DEFAULT) -> bool:
+    """Fail-closed numeric-mask helper. Returns True iff every numeric-
+    spelling base token in text (spellings "-", ".", or ASCII [0-9]+) encodes
+    entirely to numeric_value_ids members — i.e. is mask-readable exactly
+    like the incumbent word-level line. Under this vocab, multi-digit numeric
+    runs emit sentinel-namespaced pieces (not mask-numeric), so this returns
+    False for any text containing a multi-digit numeric base token; single-
+    char numerics ("-", ".", "0".."9") are atomic and mask-numeric. Consumers
+    that rely on the numeric mask must reject rows where this is False (or
+    the model must parse numerics piece-level — see interface spec §7).
+    Raises ValueError on unencodable input (fail-closed)."""
+    vocab, roles = _vocab_and_roles(vocab_or_tok, k_max)
+    if not isinstance(text, str):
+        raise TypeError("text must be a str")
+    _check_text(text, "text")  # fail-closed on namespace chars / surrogates
+    tok = _as_tokenizer(vocab_or_tok, k_max)
+    numeric_ids = set(roles["numeric_value_ids"])
+    for t in TOKEN_RE.findall(text.lower()):
+        if not _is_numeric_spelling(t):
+            continue
+        for tid in tok.encode_token(t):
+            if tid not in numeric_ids:
+                return False
+    return True
+
+
+# ---------------------------------------------------------------------------
 # Python mirror of production validate_sequence_spans (src/option_roles.h)
 # ---------------------------------------------------------------------------
 def py_validate_sequence_spans(roles: dict, tokens: list[int], k: int):

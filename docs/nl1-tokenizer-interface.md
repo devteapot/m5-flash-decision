@@ -170,31 +170,36 @@ double-build byte identity required).
 
 ## 7. Known behavioral differences vs the incumbent word-level tokenizer
 
-1. **Span-guard permissive divergence (ISSUES item for lead ruling).**
-   `validate_sequence_spans` inspects fixed ID offsets (t+1, t+2). When a
-   non-role base token emitting ≥2 IDs sits between an option keyword and a
-   following colon/number inside that 2-token lookahead (prose patterns like
-   `option <multi-ID-word> :` or `option 01 :`), the word-level reference
-   fails closed (malformed header) while this tokenizer accepts the row
-   (device-side fallback semantics apply). Verified properties: the divergence
-   is **strictly one-directional** (we never reject a row the reference
-   accepts; 0 counterexamples in 3000 random prose cases); the role-table ID
-   subsequence is identical on every input; detected-header sequences are
-   identical (no false headers, no masked real headers); canonical formatted
-   rows (headers = adjacent role tokens) are **exactly** equivalent incl OOV
-   words. Error-message position indices legitimately differ (ID-space
-   positions). Mitigations for lead/package-D ruling: formatter-level escaping
-   of the word `option` in prose, package-A screening of `option … :` prose
-   patterns, or explicit acceptance of device-fallback semantics for such rows
-   in both arms. Tests: `test_span_permissive_divergence_documented`,
-   `test_span_safety_direction_never_stricter`,
-   `test_span_role_subsequence_identical_to_reference`.
-2. **Numeric mask:** multi-digit numeric base tokens (e.g. `25`) decompose
-   into namespaced pieces and are NOT in `numeric_value_ids` (unlike the
-   incumbent word-level vocab, which had multi-digit entries). Single digits
-   `0-9`, `-`, `.` ARE bare numeric entries (IDs 7–18). Model-side numeric
-   value parsing for multi-digit numbers must not rely on the numeric mask
-   (package D/model ruling needed if numeric tasks require it).
+1. **Span-guard divergence — RESOLVED by lead ruling (intersection row
+   mask).** Lead ruled: NL1 must also run the word-level reference guard and
+   reject every row it rejects; no prose escaping, no fallback acceptance;
+   A1-only. Implemented as `reference_row_mask` / `intersection_row_mask`
+   (see §10) — cross-checked against the real incumbent producer function
+   (`format.py validate_a1_state_for_option_roles`) and the production C++
+   `validate_sequence_spans` on 22 states incl. all numeric header forms:
+   full agreement. The characterized permissive divergence (prose
+   `option <multi-ID-word> :` etc.) is now closed at format time by the
+   intersection mask; pod-nl-native wires the helper into `format_nl1.py`
+   (integration snippet in §10). Error-message position indices still
+   legitimately differ (ID-space positions); role-ID subsequence and
+   detected-header sequences remain identical on every input.
+2. **Numeric mask (characterized + fail-closed helper published).**
+   Multi-digit numeric base tokens (e.g. `25`, `14` in `3.14`) decompose into
+   sentinel-namespaced pieces and are NOT in `numeric_value_ids`; single-char
+   numerics `-`, `.`, `0`–`9` ARE atomic mask-numeric entries (IDs 7–18), so
+   `-5` and `0.5` are fully mask-readable while `25` and `3.14` are not.
+   Proven lossless: every numeric form round-trips exactly through
+   ID→spelling→text decoding (piece-level parser can reconstruct any number;
+   tests in `tools/test_nl_tokenizer.py` `NumericParsingTest`). Fail-closed
+   helper `numeric_mask_complete(text, tok)` returns False for any text
+   containing a multi-digit numeric base token — mask-dependent consumers
+   must reject such rows (or the model must parse numerics piece-level).
+   Noncanonical numeric headers (`option 25 : x`, `option 01 : x`,
+   `option 3.14 : x`, …) are rejected by the reference mask exactly like the
+   incumbent line (ground-truthed against the real incumbent producer
+   function). Making multi-digit numerics mask-readable would require a vocab
+   redesign (bare numeric entry class → changes role images) — flagged for
+   lead; NOT done, needs a separate ruling.
 3. **Pretokenization stays producer-side** (Python Unicode lower + `\s`); see
    §3.
 
@@ -282,3 +287,63 @@ In `evals/od-adapter/test_format_nl1.py` (their package-D commit ee93046):
 - End-to-end: their `format_nl1.py` CLI with `--tokenizer-module` = this file + `--vocab` = fixture vocab.json built 24 synthetic items; all A1 binary invariants hold (CLS first, DECIDE at len−1, PAD-right, seps == k+2, targets sum to 1); production C++ `validate_sequence_spans` (ASan/UBSan harness, production `load_roles` on their emitted vocab.json/meta.json): **SPAN PASS on all 24 emitted rows** — the native guard accepts every row this tokenizer + their formatter emit.
 
 Evidence: `swap-in-compat.md` + `swap-in-proof.json` in the evidence root.
+
+## 10. Lead-ruling helpers: intersection row mask + numeric fail-closed (A1-only)
+
+Published in `tools/nl_tokenizer.py` (ruling: "use the intersection row mask —
+NL1 must also run the word-level reference guard and reject every row it
+rejects; no prose escaping or fallback acceptance. A1-only."):
+
+```python
+reference_row_mask(state_text, instructions_text, option_texts,
+                   vocab_or_tok, k_max=8) -> bool
+# True iff the WORD-LEVEL REFERENCE line would accept this A1 row:
+#   (a) incumbent producer guard — any-candidate rule on STATE base tokens
+#       (mirror of format.py validate_a1_state_for_option_roles), and
+#   (b) production validate_sequence_spans over the word-level reference
+#       encoding of the full A1 row (role spellings -> role IDs, else [UNK]).
+# Raises ValueError on out-of-domain input (namespace chars/surrogates) or
+# degraded vocab (fail-closed).
+
+intersection_row_mask(state_text, instructions_text, option_texts,
+                      tok, k_max=8) -> bool
+# True iff BOTH reference_row_mask AND the NL1 piece-level guard
+# (validate_sequence_spans over the NL1 encoding of the same A1 row) accept.
+# This is the complete intersection row mask in one call.
+
+numeric_mask_complete(text, vocab_or_tok, k_max=8) -> bool
+# Fail-closed numeric helper: True iff every numeric-spelling base token
+# encodes entirely to numeric_value_ids members. False for any text with a
+# multi-digit numeric run (pieces are not mask-numeric under this vocab).
+```
+
+A1 row layout mirrored by the helpers (same as `format_nl1.format_a1_row`):
+`[CLS] state [SEP] instructions [SEP] (option [SEP])*K [DECIDE]`. Both guards
+scan only the pre-first-SEP state segment, so the mask is invariant to
+instructions/options content (tested) — A1-only scope as ruled.
+
+**Integration for pod-nl-native `format_nl1.py`** (their edit at swap-in):
+after assembling a row in `format_a1_row`/`build_split`, reject when the
+intersection mask rejects:
+
+```python
+mod = <the loaded tokenizer module>          # --tokenizer-module
+state_txt = fmt.state_text(item["state"])
+instr_txt = str(item["question"]["instructions"])
+opt_txts  = [o["description"] for o in fmt.options(item["question"])]
+if not mod.intersection_row_mask(state_txt, instr_txt, opt_txts, tok, k_max):
+    raise ValueError(f"item {item.get('id','?')}: intersection row mask rejects "
+                     "(word-level reference guard or NL1 piece guard)")
+# optional, for mask-dependent numeric consumers:
+if not all(mod.numeric_mask_complete(t, tok, k_max)
+           for t in [state_txt, instr_txt, *opt_txts]):
+    raise ValueError("numeric mask incomplete (multi-digit numeric present)")
+```
+
+Verified: mask agrees with the real incumbent producer function AND the
+production C++ runtime guard on 22 states (incl. `option 25 : x`,
+`option 01 : x`, `option 3.14 : x`, `option -5 : x`, `option 0.5 : x` —
+ground truth in `tools/test_nl_tokenizer.py` `ReferenceMaskTest`); the
+intersection mask rejects the characterized permissive-divergence rows
+(`option xy : z`) that the piece-level guard alone accepts; numeric round-trip
+is lossless for multi-digit/decimal/negative forms.

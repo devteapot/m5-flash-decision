@@ -1069,5 +1069,277 @@ class ProtocolTest(FixtureMixin, unittest.TestCase):
             nt.byte_spelling(-1)
 
 
+# ---------------------------------------------------------------------------
+# 10. Lead ruling: intersection row mask (reference guard) + numeric parsing
+# ---------------------------------------------------------------------------
+class ReferenceMaskTest(FixtureMixin, unittest.TestCase):
+    """Lead ruling: NL1 must also run the word-level reference guard and
+    reject every row it rejects (intersection row mask, A1-only, no prose
+    escaping / fallback acceptance). Helpers: reference_row_mask,
+    intersection_row_mask (tools/nl_tokenizer.py)."""
+
+    def _mask(self, state, instructions="pick one .", options=("alpha .", "beta .")):
+        return nt.reference_row_mask(state, instructions, list(options),
+                                     self.tok, K_MAX)
+
+    def test_reference_mask_accepts_canonical_rows(self):
+        ok_states = [
+            "the widget hums softly",
+            "the zqxjkv blorptastic widget",           # OOV words
+            "café 日本語 🚀 option",                     # unicode + bare keyword
+            "the option widget hums",                   # keyword, no candidate
+            "options: are fine",                        # plural, not keyword
+            "a5 option",                                # digit inside word
+            "no headers here at all .",
+        ]
+        for state in ok_states:
+            self.assertTrue(self._mask(state), state)
+        # well-formed sequential headers in the OPTIONS area (post-first-SEP)
+        # are outside both guards' scan scope (A1-only, pre-SEP state scan)
+        self.assertTrue(self._mask("the widget hums .", "pick one .",
+                                   ("option 1 : alpha .", "option 2 : beta .")))
+
+    def test_reference_mask_rejects_every_word_level_rejection(self):
+        reject_states = [
+            "option xy : z",                            # after_next colon
+            "pick the option 5 widget",                 # next is option number
+            "the option: chosen",                       # next is colon
+            "option 9 : noncanonical",                  # after_next colon
+            "option 01 : x",                            # noncanonical number
+            "option 25 : x",                            # multi-digit number
+            "option : x",                               # next is colon
+            "option 1 : a option 3 : b",                # nonsequential
+            "option 1 : a option 2 : b",                # well-formed pre-SEP
+            "the option 1 : first option 2 : second",   # well-formed pre-SEP
+        ]
+        for state in reject_states:
+            self.assertFalse(self._mask(state), state)
+
+    def test_reference_mask_crosscheck_vs_real_incumbent_and_cpp(self):
+        """Independent cross-check: producer part vs the REAL incumbent
+        format.py validate_a1_state_for_option_roles; runtime part vs the
+        PRODUCTION C++ validate_sequence_spans (harness) on the word-level
+        reference encoding of the same A1 row."""
+        fmt = load_module("_nl_tok_fmt_mask", FORMAT_PATH)
+        harness = compile_cpp_harness(self._tmp / "nl_tok_harness")
+        if harness is None:
+            self.skipTest("no working C++ toolchain")
+        states = ["the widget hums softly", "option xy : z", "pick the option 5 widget",
+                  "the option: chosen", "option 9 : noncanonical", "option 01 : x",
+                  "option 25 : x", "option : x", "option 1 : a option 3 : b",
+                  "option 1 : a option 2 : b", "café 日本語 🚀 option",
+                  "the zqxjkv blorptastic widget", "options: are fine",
+                  "option 123 : x", "option 1234 : x", "option -5 : x",
+                  "option - 5 : x", "option 0.5 : x", "option 5 : x",
+                  "option 10 : x", "option 100 : x", "option 3.14 : x"]
+        instructions, options = "pick one .", ["alpha .", "beta ."]
+        # runtime part expectations via production C++ on reference rows
+        cases = []
+        for state in states:
+            row = nt._a1_row_ids(lambda t: nt._reference_encode_text(t, self.vocab),
+                                 state, instructions, options, self.vocab)
+            ok, err = nt.py_validate_sequence_spans(self.roles, row, K_MAX)
+            cases.append({"ids": row, "k": K_MAX, "expect_ok": ok,
+                          "expect_error": err})
+        cases_path = self._tmp / "ref_mask_cases.jsonl"
+        with open(cases_path, "w", encoding="utf-8") as h:
+            for c in cases:
+                h.write(json.dumps(c, ensure_ascii=False) + "\n")
+        r = subprocess.run([str(harness), "span",
+                            str(self._tmp / "fixture" / "vocab.json"),
+                            str(self._tmp / "fixture" / "meta.json"),
+                            str(cases_path)],
+                           capture_output=True, text=True, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        # full mask vs independent composition (real incumbent producer + C++)
+        for state, case in zip(states, cases):
+            item = {"id": "g", "state": state,
+                    "question": {"type": "noul", "instructions": instructions,
+                                 "criteria": {"true": "t", "false": "f"}},
+                    "labels": ["no", "yes"]}
+            try:
+                fmt.validate_a1_state_for_option_roles(item, k_max=K_MAX)
+                producer_ok = True
+            except ValueError:
+                producer_ok = False
+            expected = producer_ok and case["expect_ok"]
+            self.assertEqual(self._mask(state), expected,
+                             f"mask mismatch for {state!r}")
+
+    def test_intersection_mask_closes_the_permissive_divergence(self):
+        """The ruled intersection mask rejects rows the piece-level guard
+        alone would accept (the characterized permissive divergence)."""
+        state = "option xy : z"
+        instructions, options = "pick one .", ["alpha ."]
+        # piece-level guard alone accepts this row with the real encoder
+        row = nt._a1_row_ids(self.tok.encode_text, state, instructions,
+                             options, self.vocab)
+        piece_ok, _ = nt.py_validate_sequence_spans(self.roles, row, K_MAX)
+        ref_ok = nt.reference_row_mask(state, instructions, options,
+                                       self.tok, K_MAX)
+        inter_ok = nt.intersection_row_mask(state, instructions, options,
+                                            self.tok, K_MAX)
+        self.assertFalse(ref_ok)
+        self.assertFalse(inter_ok)
+        self.assertEqual(inter_ok, ref_ok and piece_ok)
+        # canonical rows pass the full intersection
+        self.assertTrue(nt.intersection_row_mask(
+            "the widget hums softly", instructions, options, self.tok, K_MAX))
+
+    def test_helpers_robust_across_importlib_module_instances(self):
+        """pod-nl-native loads this module via importlib under a different
+        module name, creating a SECOND module instance; helpers must be
+        duck-typed so objects built by one instance work with helpers called
+        through the other (regression test for an isinstance-based failure)."""
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "_nl1_tokenizer_module", REPO / "tools" / "nl_tokenizer.py")
+        other = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(other)
+        self.assertIsNot(other.NlTokenizer, nt.NlTokenizer)  # distinct classes
+        tok_other = other.build_tokenizer(dict(self.vocab))   # built by instance A
+        # helpers called through instance B (this module) must accept it
+        self.assertTrue(nt.intersection_row_mask(
+            "the widget hums softly", "pick one .", ["alpha ."],
+            tok_other, K_MAX))
+        self.assertFalse(nt.intersection_row_mask(
+            "option xy : z", "pick one .", ["alpha ."], tok_other, K_MAX))
+        self.assertTrue(nt.reference_row_mask(
+            "the widget hums softly", "pick one .", ["alpha ."],
+            tok_other, K_MAX))
+        self.assertFalse(nt.numeric_mask_complete("25", tok_other, K_MAX))
+        self.assertTrue(nt.numeric_mask_complete("-5", tok_other, K_MAX))
+        # and the reverse direction
+        tok_here = nt.build_tokenizer(dict(self.vocab))
+        self.assertTrue(other.intersection_row_mask(
+            "the widget hums softly", "pick one .", ["alpha ."],
+            tok_here, K_MAX))
+        with self.assertRaises(ValueError):
+            nt.intersection_row_mask("x", "y", [], object(), K_MAX)
+
+    def test_mask_scope_is_a1_pre_sep_state(self):
+        """A1-only: both guards scan the pre-first-SEP state segment; the
+        mask is invariant to instructions/options content."""
+        state = "option xy : z"
+        base = self._mask(state, "pick one .", ("alpha .",))
+        for instructions, options in [("x", ()), ("option 9 : y", ("option 3 : z",)),
+                                      ("", ("a", "b", "c"))]:
+            self.assertEqual(self._mask(state, instructions, options), base)
+        # fail-closed on degraded vocab / bad input types
+        with self.assertRaises(ValueError):
+            nt.reference_row_mask("x", "y", [], {"[PAD]": 0}, K_MAX)
+        with self.assertRaises(TypeError):
+            nt.reference_row_mask(123, "y", [], self.tok, K_MAX)
+
+
+class NumericParsingTest(FixtureMixin, unittest.TestCase):
+    """Lead ruling: multi-digit / decimal / negative numeric parsing tests
+    (or fail-closed) before final vocab. Proves (a) lossless piece-level
+    decodability of every numeric form, (b) exact numeric-mask membership
+    characterization, (c) the fail-closed numeric_mask_complete helper."""
+
+    MULTI_DIGIT = ["0", "7", "10", "25", "100", "2549", "123456", "007", "42"]
+    DECIMALS = ["3.14", "0.5", "1.07", "0.72", "10.25", "0.0", "100.001"]
+    NEGATIVES = ["-5", "-12", "-0.13", "-3.14", "-100", "-0"]
+
+    def _decode_base_token(self, tok_id_list, id_to_spelling):
+        """Reference piece-level decoder: ID -> spelling -> surface text.
+        Proves the encoding is lossless (a piece-level numeric parser can
+        reconstruct any numeric string exactly)."""
+        out = []
+        for tid in tok_id_list:
+            s = id_to_spelling[tid]
+            cls = nt.classify_spelling(s)
+            if cls in ("special", "atomic"):
+                out.append(s)
+            elif cls == "single":
+                out.append(s[len(nt.MID):])
+            elif cls == "mid":
+                out.append(s[len(nt.MID):])
+            elif cls == "end":
+                out.append(s[:-1])
+            elif cls == "byte":
+                out.append(chr(int(s[len(nt.BYTE_NS):], 16)))
+            else:
+                raise AssertionError(cls)
+        return "".join(out)
+
+    def test_numeric_roundtrip_lossless(self):
+        id_to_spelling = {v: k for k, v in self.vocab.items()}
+        battery = (self.MULTI_DIGIT + self.DECIMALS + self.NEGATIVES
+                   + ["value 25 plus 3.14 minus -0.13 .", "x25y", "1,000"])
+        for text in battery:
+            ids1 = self.tok.encode_text(text)
+            ids2 = self.tok.encode_text(text)
+            self.assertEqual(ids1, ids2, repr(text))
+            self.assertNotIn(self.tok.unk_id, ids1, repr(text))
+            # per-base-token lossless round-trip through spellings
+            for base in self.tok.base_tokenize(text):
+                ids = self.tok.encode_base_token(base)
+                spellings = self.tok.spellings_of_base_token(base)
+                self.assertEqual(len(ids), len(spellings))
+                decoded = self._decode_base_token(ids, id_to_spelling)
+                self.assertEqual(decoded, base,
+                                 f"lossy encode of {base!r} in {text!r}")
+
+    def test_numeric_mask_membership_characterization(self):
+        """Exact characterization: single-char numerics ('-', '.', '0'..'9')
+        are atomic and mask-numeric; multi-digit runs emit namespaced pieces
+        and are NOT mask-numeric under this vocab."""
+        numeric_ids = set(self.roles["numeric_value_ids"])
+        self.assertEqual(numeric_ids,
+                         {self.vocab[s] for s in ["-", "."] +
+                          [str(d) for d in range(10)]})
+        for text, expected_complete in [
+                ("5", True), ("-", True), (".", True), ("-5", True),
+                ("0.5", True), ("-0.5", True), ("7 . 3", True),
+                ("25", False), ("3.14", False), ("-0.13", False),
+                ("100", False), ("10.25", False), ("value 25 .", False),
+                ("no numerics here", True)]:
+            got = nt.numeric_mask_complete(text, self.tok, K_MAX)
+            self.assertEqual(got, expected_complete,
+                             f"numeric_mask_complete({text!r})")
+            # and the raw membership check agrees
+            for base in self.tok.base_tokenize(text):
+                if nt._is_numeric_spelling(base):
+                    ids = self.tok.encode_base_token(base)
+                    all_mask = all(i in numeric_ids for i in ids)
+                    self.assertEqual(all_mask, expected_complete or
+                                     not nt._is_numeric_spelling(base) or
+                                     len(base) == 1, f"{base!r} in {text!r}")
+
+    def test_numeric_mask_complete_fail_closed(self):
+        with self.assertRaises(ValueError):
+            nt.numeric_mask_complete("a\x01b", self.tok, K_MAX)
+        with self.assertRaises(TypeError):
+            nt.numeric_mask_complete(123, self.tok, K_MAX)
+        # degraded vocab (byte entries removed, re-indexed) -> load fails closed
+        degraded = {k: v for k, v in self.vocab.items()
+                    if nt.classify_spelling(k) != "byte"}
+        degraded = {k: i for i, k in enumerate(
+            sorted(degraded, key=degraded.get))}
+        with self.assertRaises(ValueError):
+            nt.NlTokenizer(degraded, K_MAX, vocab_target=len(degraded))
+
+    def test_noncanonical_numeric_headers_rejected_by_reference_mask(self):
+        """Noncanonical option numbers that form guard candidates fail closed
+        under the reference mask (ground truth: real incumbent producer
+        function — see crosscheck test)."""
+        for state in ["option 25 : x", "option 01 : x", "option 3.14 : x",
+                      "option 123 : x", "option 1234 : x", "option 5 : x",
+                      "option 10 : x", "option 100 : x"]:
+            self.assertFalse(nt.reference_row_mask(
+                state, "pick one .", ["alpha ."], self.tok, K_MAX), state)
+
+    def test_numeric_header_forms_the_word_level_line_accepts(self):
+        """Characterization (ground truth: real incumbent producer function,
+        crosschecked below): these forms are NOT guard candidates on the
+        word-level line either, so the reference mask accepts them — the mask
+        mirrors the incumbent exactly, it does not invent new rejections."""
+        for state in ["option -5 : x", "option - 5 : x", "option 0.5 : x"]:
+            self.assertTrue(nt.reference_row_mask(
+                state, "pick one .", ["alpha ."], self.tok, K_MAX), state)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
