@@ -20,6 +20,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import nl1common as C
 
+PUBLISH_QUARANTINE_REPORT = Path(
+    "/home/carlid/dev/m5-rig/private/pod-nl-data-pmc-v1/p0-quarantine/"
+    "p0-quarantine-report.json")
+
 
 class TestShinglePairs(unittest.TestCase):
     @classmethod
@@ -475,6 +479,187 @@ class TestP0QuarantineBuildHelpers(unittest.TestCase):
         near = results["near_dup_transitive_closure_control"]
         self.assertTrue(near["near_dup_partner_flagged_transitively"])
         self.assertTrue(near["negative_control_unflagged"])
+
+
+class TestPublishP0Remaining(unittest.TestCase):
+    """Helpers for publish_p0_remaining.py (P0-REMAINING-USE-RULING-2026-12-27
+    persistent double-build manifest). Synthetic data unless noted."""
+
+    def _synthetic_items_dir(self, tmp):
+        """Three split files with known lines; returns (dir, pins, lines)."""
+        import hashlib
+        d = Path(tmp) / "items"
+        d.mkdir()
+        pins = {}
+        lines = {}
+        for split, rows in (("test", [b'{"group":"g1","state":"a"}\n',
+                                      b'{"group":"g2","state":"b"}\n']),
+                            ("train", [b'{"group":"g1","state":"c"}\n',
+                                       b'{"group":"g3","state":"d"}\n',
+                                       b'{"group":"g4","state":"e"}\n']),
+                            ("val", [b'{"group":"g5","state":"f"}\n'])):
+            fname = f"{split}-items.jsonl"
+            data = b"".join(rows)
+            (d / fname).write_bytes(data)
+            pins[split] = (fname, hashlib.sha256(data).hexdigest())
+            lines[split] = rows
+        return d, pins, lines
+
+    def test_load_units_light_order_and_hashes(self):
+        import tempfile
+        import publish_p0_remaining as P
+        with tempfile.TemporaryDirectory() as tmp:
+            d, pins, lines = self._synthetic_items_dir(tmp)
+            # EXPECTED_TOTAL_UNITS is 25100; patch for the synthetic size
+            orig = P.EXPECTED_TOTAL_UNITS
+            P.EXPECTED_TOTAL_UNITS = 6
+            try:
+                units = P.load_units_light(d, pins=pins)
+            finally:
+                P.EXPECTED_TOTAL_UNITS = orig
+            self.assertEqual(len(units), 6)
+            # cmd_p0 order: test, train, val
+            self.assertEqual([u["split"] for u in units],
+                             ["test", "test", "train", "train", "train", "val"])
+            self.assertEqual([u["ordinal"] for u in units], list(range(6)))
+            for u in units:
+                self.assertEqual(u["content_hash"], C.sha_bytes(u["raw"]))
+            self.assertEqual(units[0]["group"], "g1")
+
+    def test_load_units_light_rejects_blank_lines(self):
+        import tempfile
+        import publish_p0_remaining as P
+        with tempfile.TemporaryDirectory() as tmp:
+            d, pins, _ = self._synthetic_items_dir(tmp)
+            # inject a blank line into the test file and re-pin
+            data = (d / "test-items.jsonl").read_bytes() + b"\n"
+            (d / "test-items.jsonl").write_bytes(data)
+            import hashlib
+            pins["test"] = ("test-items.jsonl", hashlib.sha256(data).hexdigest())
+            orig = P.EXPECTED_TOTAL_UNITS
+            P.EXPECTED_TOTAL_UNITS = 6
+            try:
+                with self.assertRaises(C.PinFailure):
+                    P.load_units_light(d, pins=pins)
+            finally:
+                P.EXPECTED_TOTAL_UNITS = orig
+
+    def test_path_a_and_fresh_materialize_agree(self):
+        import tempfile
+        import publish_p0_remaining as P
+        with tempfile.TemporaryDirectory() as tmp:
+            d, pins, lines = self._synthetic_items_dir(tmp)
+            orig = P.EXPECTED_TOTAL_UNITS
+            P.EXPECTED_TOTAL_UNITS = 6
+            try:
+                units = P.load_units_light(d, pins=pins)
+            finally:
+                P.EXPECTED_TOTAL_UNITS = orig
+            excl = {1, 3}  # exclude test line 2 and train line 1 (ordinals)
+            bytes_a, kept_a = P.path_a_materialize(units, excl)
+            bytes_b, kept_b, total = P.materialize_fresh(
+                d, excl, pins=pins, expected_total=6)
+            self.assertEqual(total, 6)
+            self.assertEqual(kept_a, kept_b)
+            self.assertEqual(bytes_a, bytes_b)
+            self.assertEqual(kept_a["test"], [0])
+            self.assertEqual(kept_a["train"], [2, 4])
+            self.assertEqual(kept_a["val"], [5])
+            self.assertEqual(bytes_a["test"], lines["test"][0])
+            self.assertEqual(bytes_a["train"],
+                             lines["train"][0] + lines["train"][2])
+            self.assertEqual(bytes_a["val"], lines["val"][0])
+
+    def test_read_exclusions_aggregate_checks(self):
+        import tempfile
+        from collections import Counter as _C
+        import publish_p0_remaining as P
+        # Build a synthetic exclusions record with EXACTLY the expected
+        # aggregate shape: direct 6869 (272 of them also insufficient),
+        # transitive_only 42, insufficient 1883, overlap 272, per-split
+        # test 1146 / train 6790 / val 586, total 8522.
+        # direct-only 6597 + double 272 + insuff-only 1611 + trans 42 = 8522
+        plan = []
+        plan += [("test", ["direct"])] * 1000
+        plan += [("test", ["direct", "insufficient_alpha_lt_24"])] * 146
+        plan += [("train", ["direct"])] * 5097
+        plan += [("train", ["direct", "insufficient_alpha_lt_24"])] * 126
+        plan += [("train", ["insufficient_alpha_lt_24"])] * 1525
+        plan += [("train", ["transitive_only"])] * 42
+        plan += [("val", ["direct"])] * 500
+        plan += [("val", ["insufficient_alpha_lt_24"])] * 86
+        tc = _C()
+        ps = _C()
+        ov = 0
+        for split, cats in plan:
+            ps[split] += 1
+            for c in cats:
+                tc[c] += 1
+            if len(cats) == 2:
+                ov += 1
+        self.assertEqual(tc["direct"], 6869)
+        self.assertEqual(tc["transitive_only"], 42)
+        self.assertEqual(tc["insufficient_alpha_lt_24"], 1883)
+        self.assertEqual(ov, 272)
+        self.assertEqual(dict(ps), {"test": 1146, "train": 6790, "val": 586})
+        entries = [{"unit_ordinal": i, "split": split, "categories": list(cats)}
+                   for i, (split, cats) in enumerate(plan)]
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "excl.jsonl"
+            p.write_bytes(b"".join(
+                C.dumps(e, sort_keys=True).encode() + b"\n" for e in entries))
+            out_entries, excl_set, stats = P.read_exclusions(p)
+            self.assertEqual(len(out_entries), 8522)
+            self.assertEqual(len(excl_set), 8522)
+            self.assertEqual(stats["tag_counts"], P.EXPECTED_TAG_COUNTS)
+            self.assertEqual(stats["direct_insufficient_overlap"], 272)
+            self.assertEqual(stats["per_split"], P.EXPECTED_EXCLUDED_PER_SPLIT)
+
+    def test_read_exclusions_rejects_bad_arithmetic(self):
+        import tempfile
+        import publish_p0_remaining as P
+        with tempfile.TemporaryDirectory() as tmp:
+            p = Path(tmp) / "excl.jsonl"
+            p.write_bytes(b'{"unit_ordinal": 0, "split": "test", "categories": ["direct"]}\n')
+            with self.assertRaises(C.PinFailure):
+                P.read_exclusions(p)
+
+    def test_verify_published_file_chain(self):
+        import tempfile
+        import publish_p0_remaining as P
+        with tempfile.TemporaryDirectory() as tmp:
+            d, pins, lines = self._synthetic_items_dir(tmp)
+            orig = P.EXPECTED_TOTAL_UNITS
+            P.EXPECTED_TOTAL_UNITS = 6
+            try:
+                units = P.load_units_light(d, pins=pins)
+            finally:
+                P.EXPECTED_TOTAL_UNITS = orig
+            excl = {1, 3}
+            bytes_a, kept_a = P.path_a_materialize(units, excl)
+            out = Path(tmp) / "out"
+            out.mkdir(mode=0o700)
+            target = {"rows": 1, "bytes": len(bytes_a["test"]),
+                      "sha256": C.sha_bytes(bytes_a["test"])}
+            f = out / "remaining-test-items.jsonl"
+            f.write_bytes(bytes_a["test"])
+            os.chmod(f, 0o600)
+            info = P.verify_published_file(f, "test", target, units,
+                                           kept_a["test"])
+            self.assertTrue(info["order_chain_verified"])
+            self.assertEqual(info["rows"], 1)
+            # tamper: wrong content must fail the chain
+            f.write_bytes(lines["test"][1])
+            os.chmod(f, 0o600)
+            with self.assertRaises(C.PinFailure):
+                P.verify_published_file(f, "test", target, units, kept_a["test"])
+
+    @unittest.skipUnless(PUBLISH_QUARANTINE_REPORT.exists(),
+                         "seat quarantine report not present")
+    def test_targets_match_quarantine_report(self):
+        import publish_p0_remaining as P
+        result = P.check_targets_against_quarantine_report()
+        self.assertTrue(result["targets_match_quarantine_report"])
 
 
 if __name__ == "__main__":
