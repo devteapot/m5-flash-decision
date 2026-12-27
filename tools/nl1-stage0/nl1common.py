@@ -557,10 +557,11 @@ def _edit_middle_word(text, nonce="qqzxw"):
     return text[:mid.start()] + nonce + text[mid.end():]
 
 
-def _unit_from_fields(fields, measure, external, od):
+def _unit_from_fields(fields, measure, external, od, empty_norm_fix=False):
     """In-memory control unit: direct channels, alpha, sketch, shingle set."""
     stream = "\n".join(fields)
-    matches, alpha = match_fields(fields, measure, external, od)
+    matches, alpha = match_fields(fields, measure, external, od,
+                                 empty_norm_fix=empty_norm_fix)
     tokens = measure.tokenize(stream)
     hexset = set()
     u64s = []
@@ -579,7 +580,7 @@ def _unit_from_fields(fields, measure, external, od):
     }
 
 
-def run_positive_controls(measure, external, od, od_rows):
+def run_positive_controls(measure, external, od, od_rows, empty_norm_fix=False):
     """All controls run on a synthetic control universe, separate from the
     real input scan. Returns aggregate-only results (booleans + counts)."""
     import random
@@ -592,7 +593,8 @@ def run_positive_controls(measure, external, od, od_rows):
     for row in od_rows:
         examined += 1
         base, _, targets = od_row_fields(row, measure)
-        matches, _ = match_fields([*base, *targets], measure, external, od)
+        matches, _ = match_fields([*base, *targets], measure, external, od,
+                                  empty_norm_fix=empty_norm_fix)
         if set(CHANNELS).issubset(matches):
             control_row = (base, targets)
             break
@@ -604,7 +606,8 @@ def run_positive_controls(measure, external, od, od_rows):
     }
 
     # Control 2: short-evidence (alpha < 24) detection.
-    _, short_alpha = match_fields(["x", "y"], measure, external, od)
+    _, short_alpha = match_fields(["x", "y"], measure, external, od,
+                                  empty_norm_fix=empty_norm_fix)
     require(short_alpha < INSUFFICIENT_ALPHA, "short evidence control failed")
     results["short_evidence_control"] = {"detected": True}
 
@@ -612,8 +615,10 @@ def run_positive_controls(measure, external, od, od_rows):
     # treated identically).
     base, targets = control_row
     doc = "\n".join([*base, *targets])
-    u1 = _unit_from_fields([doc], measure, external, od)
-    u2 = _unit_from_fields([doc], measure, external, od)
+    u1 = _unit_from_fields([doc], measure, external, od,
+                           empty_norm_fix=empty_norm_fix)
+    u2 = _unit_from_fields([doc], measure, external, od,
+                           empty_norm_fix=empty_norm_fix)
     require(u1["direct"] and u1["direct"] == u2["direct"],
             "exact-dup control: identical units must match identically")
     uf, _ = closure_clusters(
@@ -649,8 +654,10 @@ def run_positive_controls(measure, external, od, od_rows):
         rng = random.Random(20261227 + seed)
         p1 = _salad(rng, 200)
         p2 = _salad(rng, 200)
-        a = _unit_from_fields([p1, chosen, p2], measure, external, od)
-        b = _unit_from_fields([p1, edited, p2], measure, external, od)
+        a = _unit_from_fields([p1, chosen, p2], measure, external, od,
+                              empty_norm_fix=empty_norm_fix)
+        b = _unit_from_fields([p1, edited, p2], measure, external, od,
+                              empty_norm_fix=empty_norm_fix)
         if not a["direct"]:
             continue
         if b["direct"]:
@@ -659,7 +666,8 @@ def run_positive_controls(measure, external, od, od_rows):
         if jac < NEARDUP_JACCARD:
             continue
         c = _unit_from_fields([_salad(rng, 200), _salad(rng, 200)],
-                              measure, external, od)
+                              measure, external, od,
+                              empty_norm_fix=empty_norm_fix)
         if c["direct"]:
             continue
         control4 = (a, b, c, jac)
@@ -700,11 +708,13 @@ def run_positive_controls(measure, external, od, od_rows):
             words[(i * 37 + 11) % len(words)] = "qqzxw"
         return " ".join(words)
 
-    s_unit = _unit_from_fields([base_text], measure, external, od)
+    s_unit = _unit_from_fields([base_text], measure, external, od,
+                               empty_norm_fix=empty_norm_fix)
     levels = {}
     for name, n_edits in (("jaccard_1_edit", 1), ("jaccard_5_edits", 5),
                           ("jaccard_40_edits", 40)):
-        v = _unit_from_fields([variant(n_edits)], measure, external, od)
+        v = _unit_from_fields([variant(n_edits)], measure, external, od,
+                              empty_norm_fix=empty_norm_fix)
         jac = jaccard(s_unit["shingle_u64"], v["shingle_u64"])
         units = [s_unit, v]
         uf, _ = closure_clusters(
