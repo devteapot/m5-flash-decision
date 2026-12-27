@@ -19,6 +19,23 @@ train/val data in exact deterministic order (train shard-000 then shard-001
 ..., row order within each shard unchanged; val is shard-000) by byte-exact
 concatenation. Default runner behavior is unchanged; Modal is untouched.
 
+Chunked upload (pod-nl1-upload-chunks, lead assignment
+private/lead-nl1-upload-chunks-v1): the canonical colab CLI
+(`colab upload`) base64-encodes the WHOLE file into a single PUT
+(colab_cli ContentsClient.upload), and a 355529302 B whole-shard tarball PUT
+failed twice (private/lead-nl1-upload-chunks-v1/failed-1117763e.log,
+failed-f17087c1.log) while 16/64/128 MiB single PUTs all passed with remote
+SHA verification (private/lead-nl1-stage1-checkpoint-fix-v1/colab-
+diagnostics/SUMMARY.txt). Each deterministic shard tarball is therefore split
+locally into ordered part files of at most UPLOAD_CHUNK_BYTES (64MiB =
+67108864 B), every part is uploaded via the canonical colab CLI with per-part
+and whole-tar cap checks, and the VM runner remotely concatenates the parts
+in exact index order into a temporary tar OUTSIDE the extracted shard dir,
+verifying per-part size+sha256 AND the whole-tar size+sha256 against the
+manifest pins BEFORE any extraction. Missing, extra, corrupt, duplicate, or
+misordered parts all fail closed. On any upload failure BOTH process stdout
+and stderr are printed (the CLI reports the real error on stdout).
+
 Fail-closed verification (local AND remote, same code path):
   - pack dir / shard dirs / files are regular, non-symlink, 0700/0600;
   - shard set is exactly train-shard-000..N-1 contiguous + val-shard-000
@@ -28,8 +45,13 @@ Fail-closed verification (local AND remote, same code path):
   - meta.json / vocab.json byte-identical across ALL shards (arm identity);
   - row counts exact (len bytes = rows*4, tokens bytes = rows*T*2);
   - report.json (when present) cross-checked field-by-field (shards, pins);
-  - every upload (repo tarball, each shard tarball) <= 768MiB cap, checked
-    locally before upload;
+  - every upload (repo tarball, each shard tarball part) <= 768MiB cap, checked
+    locally before upload; each shard tarball part additionally <=
+    UPLOAD_CHUNK_BYTES (64MiB) per-part cap;
+  - remote reconstruction verifies the exact part set (missing/extra/
+    duplicate/misnamed fail closed), each part's size+sha256 against its
+    manifest pin while streaming in exact index order, and the reconstructed
+    whole-tar size+sha256 against its manifest pin BEFORE extraction;
   - remote assembly re-verifies every extracted byte against the manifest,
     assembles by deterministic concatenation, re-verifies the assembled
     size+sha256+row counts, and prints markers the local side compares
@@ -52,6 +74,8 @@ import sys
 import tarfile
 
 CAP_BYTES = 768 * 1024 * 1024  # 768MiB per-upload cap (805306368 bytes)
+UPLOAD_CHUNK_BYTES = 64 * 1024 * 1024  # 67108864 B per uploaded shard-tar part
+PART_INDEX_DIGITS = 5  # part names: {shard}.part-{index:05d}
 MANIFEST_SCHEMA = "nl1-fullcorpus-stage-manifest-v1"
 REPORT_SCHEMA = "nl1-stage1-lm-pack-build-v1"
 SHARD_DIR_RE = re.compile(r"^(train|val)-shard-(\d{3})$")
@@ -384,6 +408,305 @@ def check_upload_cap(path: str, cap: int = CAP_BYTES) -> None:
                          "(fail closed; do not raise the cap without lead approval)")
 
 
+def chunk_plan(total_bytes: int, chunk_bytes: int = UPLOAD_CHUNK_BYTES) -> list:
+    """Ordered part sizes splitting total_bytes into parts of at most
+    chunk_bytes. Exact multiples yield NO empty trailing part; a remainder
+    yields one final short part. Pure function (no I/O). Fail closed on
+    invalid input."""
+    if not isinstance(total_bytes, int) or isinstance(total_bytes, bool) \
+            or total_bytes < 1:
+        raise StageError(f"chunk plan needs a positive byte count, got "
+                         f"{total_bytes!r} (fail closed)")
+    if not isinstance(chunk_bytes, int) or isinstance(chunk_bytes, bool) \
+            or chunk_bytes < 1:
+        raise StageError(f"chunk plan needs a positive chunk size, got "
+                         f"{chunk_bytes!r} (fail closed)")
+    sizes = []
+    remaining = total_bytes
+    while remaining > 0:
+        take = min(chunk_bytes, remaining)
+        sizes.append(take)
+        remaining -= take
+    return sizes
+
+
+def part_name(shard: str, index: int) -> str:
+    """Canonical ordered part file name for one shard tarball part."""
+    return f"{shard}.part-{index:0{PART_INDEX_DIGITS}d}"
+
+
+def check_part_cap(path: str, cap: int = UPLOAD_CHUNK_BYTES) -> None:
+    """Fail closed if an upload part exceeds the per-part chunk cap."""
+    size = os.path.getsize(path)
+    if size > cap:
+        raise StageError(f"upload part {path} is {size} bytes > per-part chunk "
+                         f"cap {cap} (fail closed)")
+
+
+def compute_upload_plan(manifest: dict, work_dir: str, write_parts: bool = False,
+                        chunk_bytes: int = UPLOAD_CHUNK_BYTES) -> list:
+    """Build every shard's existing deterministic tarball in work_dir, split
+    each into ordered <= chunk_bytes part files, and pin the whole-tar
+    size+sha256 plus the per-part size+sha256 plan into each shard record's
+    manifest "upload" metadata (no local paths are serialized). Returns the
+    local upload jobs in exact deterministic order (train shards by index,
+    then val). No network. Deterministic: same pack -> same pins.
+
+    The whole-tar 768MiB cap (check_upload_cap) and the per-part chunk cap
+    (check_part_cap) are both enforced fail-closed here and again in main()
+    before every upload.
+    """
+    pack_dir = manifest.get("pack_dir")
+    if not pack_dir:
+        raise StageError("manifest lacks pack_dir (fail closed)")
+    os.makedirs(work_dir, exist_ok=True)
+    parts_dir = os.path.join(work_dir, "parts")
+    if write_parts:
+        os.makedirs(parts_dir, exist_ok=True)
+        os.chmod(parts_dir, 0o700)
+    jobs = []
+    for split in SPLITS:
+        for rec in manifest["splits"][split]["shards"]:
+            name = rec["dir"]
+            shard_dir = os.path.join(pack_dir, name)
+            tar_path = os.path.join(work_dir, f"{name}.tar.gz")
+            size = build_shard_tarball(shard_dir, tar_path)
+            check_upload_cap(tar_path)  # existing 768MiB whole-tar cap
+            tsha = sha256_file(tar_path)
+            sizes = chunk_plan(size, chunk_bytes)
+            parts = []
+            with open(tar_path, "rb") as fi:
+                for index, want in enumerate(sizes):
+                    data = fi.read(want)
+                    if len(data) != want:
+                        raise StageError(f"short read splitting {name} part "
+                                         f"{index} (fail closed)")
+                    prec = {"index": index, "name": part_name(name, index),
+                            "bytes": want, "sha256": sha256_bytes(data)}
+                    if write_parts:
+                        ppath = os.path.join(parts_dir, prec["name"])
+                        with open(ppath, "wb") as fo:
+                            fo.write(data)
+                        os.chmod(ppath, 0o600)
+                        check_part_cap(ppath, chunk_bytes)
+                        prec["path"] = ppath
+                    parts.append(prec)
+                if fi.read(1):
+                    raise StageError(f"trailing bytes after last part of {name} "
+                                     "(fail closed)")
+            rec["upload"] = {
+                "chunk_bytes": chunk_bytes,
+                "tarball": {"bytes": size, "sha256": tsha},
+                "parts": [{k: p[k] for k in ("index", "name", "bytes", "sha256")}
+                          for p in parts],
+            }
+            jobs.append({"shard": name, "split": split, "tar_path": tar_path,
+                         "tar_bytes": size, "tar_sha256": tsha, "parts": parts})
+    return jobs
+
+
+def _load_stage_manifest(manifest_path: str) -> dict:
+    with open(manifest_path, "rb") as f:
+        manifest = json.loads(f.read().decode("utf-8"))
+    if manifest.get("schema") != MANIFEST_SCHEMA:
+        raise StageError(f"manifest schema {manifest.get('schema')!r} != "
+                         f"{MANIFEST_SCHEMA!r}")
+    return manifest
+
+
+def _validated_upload_meta(rec: dict, cap_bytes: int) -> dict:
+    """Fail-closed validation of one shard record's manifest upload metadata."""
+    name = rec["dir"]
+    up = rec.get("upload")
+    if not isinstance(up, dict):
+        raise StageError(f"shard {name} lacks upload metadata in the manifest "
+                         "(fail closed)")
+    chunk_bytes = up.get("chunk_bytes")
+    if not isinstance(chunk_bytes, int) or isinstance(chunk_bytes, bool) \
+            or chunk_bytes < 1:
+        raise StageError(f"shard {name} upload chunk_bytes invalid (fail closed)")
+    tar = up.get("tarball")
+    if not isinstance(tar, dict):
+        raise StageError(f"shard {name} upload tarball pin missing (fail closed)")
+    tar_bytes, tar_sha = tar.get("bytes"), tar.get("sha256")
+    if not isinstance(tar_bytes, int) or isinstance(tar_bytes, bool) \
+            or tar_bytes < 1:
+        raise StageError(f"shard {name} upload tarball bytes invalid (fail closed)")
+    if not isinstance(tar_sha, str) or not re.fullmatch(r"[0-9a-f]{64}", tar_sha):
+        raise StageError(f"shard {name} upload tarball sha256 invalid (fail closed)")
+    if tar_bytes > cap_bytes:
+        raise StageError(f"shard {name} tarball {tar_bytes} bytes > cap "
+                         f"{cap_bytes} (fail closed)")
+    parts = up.get("parts")
+    if not isinstance(parts, list) or not parts:
+        raise StageError(f"shard {name} upload parts missing/empty (fail closed)")
+    seen_names = set()
+    total = 0
+    for position, p in enumerate(parts):
+        if not isinstance(p, dict):
+            raise StageError(f"shard {name} upload part {position} invalid "
+                             "(fail closed)")
+        if p.get("index") != position:
+            raise StageError(f"shard {name} upload parts misordered at position "
+                             f"{position} (fail closed)")
+        if p.get("name") != part_name(name, position):
+            raise StageError(f"shard {name} upload part {position} name "
+                             f"{p.get('name')!r} != canonical (fail closed)")
+        if p["name"] in seen_names:
+            raise StageError(f"shard {name} duplicate upload part name "
+                             f"{p['name']!r} (fail closed)")
+        seen_names.add(p["name"])
+        pbytes, psha = p.get("bytes"), p.get("sha256")
+        if not isinstance(pbytes, int) or isinstance(pbytes, bool) \
+                or pbytes < 1 or pbytes > chunk_bytes:
+            raise StageError(f"shard {name} upload part {position} bytes "
+                             f"{pbytes!r} outside 1..{chunk_bytes} (fail closed)")
+        if not isinstance(psha, str) or not re.fullmatch(r"[0-9a-f]{64}", psha):
+            raise StageError(f"shard {name} upload part {position} sha256 "
+                             "invalid (fail closed)")
+        total += pbytes
+    if total != tar_bytes:
+        raise StageError(f"shard {name} upload parts sum {total} != tarball "
+                         f"bytes {tar_bytes} (fail closed)")
+    if len(parts) != len(chunk_plan(tar_bytes, chunk_bytes)):
+        raise StageError(f"shard {name} upload part count != chunk plan "
+                         "(fail closed)")
+    return up
+
+
+def reconstruct_shard_tarballs(stage_dir: str, manifest_path: str) -> list:
+    """Remotely (or locally, in tests) reconstruct every shard tarball from
+    its uploaded part files, fail-closed, BEFORE any extraction.
+
+    stage_dir holds the flat uploaded part files; the reconstructed temporary
+    tars are written to stage_dir/{shard}.tar.gz, OUTSIDE the extracted shard
+    dir the caller uses. For each shard in exact manifest order (train shards
+    by index, then val):
+      - the directory listing must contain exactly the expected part set
+        (missing, extra, duplicate-index, or misnamed parts fail closed;
+        stale same-name tarballs are overwritten);
+      - parts are streamed in exact index order, each part's size+sha256
+        verified against its manifest pin (corrupt/misordered parts fail
+        closed), and concatenated into the temporary tar;
+      - the reconstructed whole-tar size+sha256 is verified against the
+        manifest pin BEFORE the caller extracts anything.
+    Returns [{"name", "tar_path", "part_paths"}, ...] in manifest order.
+    """
+    manifest = _load_stage_manifest(manifest_path)
+    cap_bytes = manifest.get("cap_bytes")
+    if not isinstance(cap_bytes, int) or cap_bytes < 1:
+        raise StageError("manifest cap_bytes missing/invalid (fail closed)")
+    st = os.lstat(stage_dir)
+    if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        raise StageError("stage dir is not a real directory (fail closed)")
+    ordered = []
+    for split in SPLITS:
+        for rec in manifest["splits"][split]["shards"]:
+            ordered.append(rec)
+    ups = {rec["dir"]: _validated_upload_meta(rec, cap_bytes) for rec in ordered}
+    expected_parts = {p["name"] for up in ups.values() for p in up["parts"]}
+    expected_tars = {f"{name}.tar.gz" for name in ups}
+
+    # Exact part-set check on the directory listing (fail closed).
+    got = sorted(os.listdir(stage_dir))
+    part_re = re.compile(r"^(?P<shard>.+)\.part-(?P<idx>\d+)$")
+    seen = {}
+    for entry in got:
+        if entry in expected_parts or entry in expected_tars:
+            if entry in expected_parts:
+                seen[entry] = True
+            continue
+        m = part_re.match(entry)
+        if m and m.group("shard") in ups:
+            idx = int(m.group("idx"))
+            canonical = part_name(m.group("shard"), idx)
+            if canonical in expected_parts:
+                raise StageError(f"duplicate/misnamed upload part {entry!r} "
+                                 f"(canonical name is {canonical!r}, fail closed)")
+            raise StageError(f"extra upload part {entry!r} not in the manifest "
+                             "plan (fail closed)")
+        raise StageError(f"unexpected entry in stage dir {entry!r} (fail closed)")
+    missing = sorted(expected_parts - set(seen))
+    if missing:
+        raise StageError(f"missing upload parts (fail closed): {missing}")
+
+    # Reconstruct each shard tarball in exact manifest order.
+    out = []
+    for rec in ordered:
+        name = rec["dir"]
+        up = ups[name]
+        tar_path = os.path.join(stage_dir, f"{name}.tar.gz")
+        tmp_path = tar_path + ".tmp"
+        h = hashlib.sha256()
+        total = 0
+        part_paths = []
+        with open(tmp_path, "wb") as fo:
+            for p in up["parts"]:
+                ppath = os.path.join(stage_dir, p["name"])
+                part_paths.append(ppath)
+                pst = os.lstat(ppath)
+                if not stat.S_ISREG(pst.st_mode) or stat.S_ISLNK(pst.st_mode):
+                    raise StageError(f"upload part {p['name']} is not a regular "
+                                     "file (symlink/reject, fail closed)")
+                ph = hashlib.sha256()
+                ptotal = 0
+                with open(ppath, "rb") as fi:
+                    for chunk in iter(lambda: fi.read(1 << 20), b""):
+                        fo.write(chunk)
+                        ph.update(chunk)
+                        h.update(chunk)
+                        ptotal += len(chunk)
+                        total += len(chunk)
+                if ptotal != p["bytes"] or ph.hexdigest() != p["sha256"]:
+                    raise StageError(f"upload part {p['name']} size/sha256 "
+                                     f"{ptotal}/{ph.hexdigest()} != manifest pin "
+                                     f"{p['bytes']}/{p['sha256']} (corrupt or "
+                                     "misordered part, fail closed)")
+        if total != up["tarball"]["bytes"] or \
+                h.hexdigest() != up["tarball"]["sha256"]:
+            raise StageError(f"reconstructed {name} tarball size/sha256 "
+                             f"{total}/{h.hexdigest()} != manifest pin "
+                             f"{up['tarball']['bytes']}/{up['tarball']['sha256']} "
+                             "(fail closed BEFORE extraction)")
+        os.replace(tmp_path, tar_path)
+        out.append({"name": name, "tar_path": tar_path, "part_paths": part_paths})
+    return out
+
+
+def _report_upload_failure(what: str, up) -> None:
+    """Print BOTH process streams on upload failure: the canonical colab CLI
+    frequently reports the real error on stdout while stderr stays empty."""
+    print(f"error: {what} upload failed (rc={up.returncode})", file=sys.stderr)
+    print("--- colab stdout ---", file=sys.stderr)
+    print(up.stdout if up.stdout else "(empty)", file=sys.stderr)
+    print("--- colab stderr ---", file=sys.stderr)
+    print(up.stderr if up.stderr else "(empty)", file=sys.stderr)
+
+
+def _print_stage_summary(manifest: dict, msha: str) -> None:
+    """Print the deterministic staging summary (manifest + upload pins)."""
+    print(f"stage manifest sha256={msha}")
+    print(f"stage meta_sha256={manifest['meta_sha256']}")
+    print(f"stage vocab_sha256={manifest['vocab_sha256']}")
+    for split in SPLITS:
+        sm = manifest["splits"][split]
+        print(f"stage {split}: shards="
+              f"{[r['dir'] for r in sm['shards']]} rows_total={sm['rows_total']}")
+        for fname, rec in sorted(sm["assembled"].items()):
+            print(f"stage assembled {fname}: bytes={rec['bytes']} "
+                  f"sha256={rec['sha256']}")
+        for rec in sm["shards"]:
+            up = rec.get("upload")
+            if up:
+                print(f"stage shard {rec['dir']}: tarball bytes="
+                      f"{up['tarball']['bytes']} sha256={up['tarball']['sha256']} "
+                      f"parts={len(up['parts'])} chunk_bytes={up['chunk_bytes']}")
+                for p in up["parts"]:
+                    print(f"stage shard {rec['dir']} part {p['index']}: "
+                          f"name={p['name']} bytes={p['bytes']} "
+                          f"sha256={p['sha256']}")
+
+
 def _verify_extracted_shard(stage_src: str, rec: dict,
                             manifest: dict) -> str:
     """Verify one extracted shard dir against the manifest; return its path.
@@ -567,7 +890,7 @@ import hashlib, os, shutil, subprocess, sys, tarfile
 
 WORKDIR = {workdir!r}
 REPO_TARBALL = {repo_tarball!r}
-SHARD_TARBALLS = {shard_tarballs!r}
+STAGE_DIR = {stage_dir!r}
 MANIFEST_REL = {manifest_rel!r}
 STAGE_SRC = {stage_src!r}
 DATA_DIR = {data_dir!r}
@@ -583,20 +906,35 @@ os.remove(REPO_TARBALL)
 os.chdir(WORKDIR)
 print("extracted repo to", WORKDIR, flush=True)
 
-os.makedirs(STAGE_SRC, exist_ok=True)
-for remote_path, name in SHARD_TARBALLS:
-    with tarfile.open(remote_path) as t:
-        t.extractall(STAGE_SRC, filter="data")
-    os.remove(remote_path)
-    print("extracted shard tarball", name, flush=True)
-
 sys.path.insert(0, os.path.join(WORKDIR, "tools"))
 import nl1_fullcorpus_stage_run as stage
 
+MANIFEST_PATH = os.path.join(WORKDIR, MANIFEST_REL)
+
+# Reconstruct every shard tarball from its uploaded parts, fail-closed:
+# exact part set, per-part size+sha256 against manifest pins, concatenation
+# in exact index order, whole-tar size+sha256 verified BEFORE any extraction.
+# The temporary tars live in STAGE_DIR, OUTSIDE the extracted shard dir.
 try:
-    record = stage.assemble_stage(STAGE_SRC,
-                                  os.path.join(WORKDIR, MANIFEST_REL),
-                                  DATA_DIR)
+    reconstructed = stage.reconstruct_shard_tarballs(STAGE_DIR, MANIFEST_PATH)
+except stage.StageError as e:
+    print("STAGE_ERROR=" + str(e), flush=True)
+    sys.exit(1)
+for rec in reconstructed:
+    print("reconstructed shard tarball " + rec["name"] + " from "
+          + str(len(rec["part_paths"])) + " parts", flush=True)
+
+os.makedirs(STAGE_SRC, exist_ok=True)
+for rec in reconstructed:
+    with tarfile.open(rec["tar_path"]) as t:
+        t.extractall(STAGE_SRC, filter="data")
+    os.remove(rec["tar_path"])
+    for part_path in rec["part_paths"]:
+        os.remove(part_path)
+    print("extracted shard tarball " + rec["name"], flush=True)
+
+try:
+    record = stage.assemble_stage(STAGE_SRC, MANIFEST_PATH, DATA_DIR)
 except stage.StageError as e:
     print("STAGE_ERROR=" + str(e), flush=True)
     sys.exit(1)
@@ -748,34 +1086,36 @@ def main(args) -> int:
     except StageError as e:
         print(f"error: pack verification failed: {e}", file=sys.stderr)
         return 2
-    mbytes = manifest_bytes(manifest)
-    msha = sha256_bytes(mbytes)
-    print(f"stage manifest sha256={msha}")
-    print(f"stage meta_sha256={manifest['meta_sha256']}")
-    print(f"stage vocab_sha256={manifest['vocab_sha256']}")
-    for split in SPLITS:
-        sm = manifest["splits"][split]
-        print(f"stage {split}: shards="
-              f"{[r['dir'] for r in sm['shards']]} rows_total={sm['rows_total']}")
-        for fname, rec in sorted(sm["assembled"].items()):
-            print(f"stage assembled {fname}: bytes={rec['bytes']} "
-                  f"sha256={rec['sha256']}")
 
     # 2. Manifest-only mode: pure local verification + manifest emit for
-    #    review; no session, no upload, no GPU, no worktree guards.
+    #    review; no session, no upload, no GPU, no worktree guards. The
+    #    deterministic upload plan (whole-tar + per-part pins) is computed
+    #    locally so the emitted manifest is byte-identical to a full run's.
     if getattr(args, "stage_manifest_only", None):
-        out_path = os.path.abspath(args.stage_manifest_only)
+        tmpdir = tempfile.mkdtemp(prefix="nl1_fullcorpus_stage_manifest_")
         try:
-            written_sha = write_manifest(manifest, out_path)
-        except OSError as e:
-            print(f"error: cannot write manifest: {e}", file=sys.stderr)
-            return 2
-        assert written_sha == msha
-        head = subprocess.run(["git", "-C", worktree, "rev-parse", "HEAD"],
-                              capture_output=True, text=True).stdout.strip()
-        print(f"LM_FULL_CORPUS_STAGE_MANIFEST_OK path={out_path} sha256={msha} "
-              f"head={head}")
-        return 0
+            try:
+                compute_upload_plan(manifest, tmpdir, write_parts=False)
+            except StageError as e:
+                print(f"error: upload plan failed: {e}", file=sys.stderr)
+                return 2
+            mbytes = manifest_bytes(manifest)
+            msha = sha256_bytes(mbytes)
+            _print_stage_summary(manifest, msha)
+            out_path = os.path.abspath(args.stage_manifest_only)
+            try:
+                written_sha = write_manifest(manifest, out_path)
+            except OSError as e:
+                print(f"error: cannot write manifest: {e}", file=sys.stderr)
+                return 2
+            assert written_sha == msha
+            head = subprocess.run(["git", "-C", worktree, "rev-parse", "HEAD"],
+                                  capture_output=True, text=True).stdout.strip()
+            print(f"LM_FULL_CORPUS_STAGE_MANIFEST_OK path={out_path} "
+                  f"sha256={msha} head={head}")
+            return 0
+        finally:
+            subprocess.run(["rm", "-rf", tmpdir], check=False)
 
     # 3. Full-run guards: unambiguous data source + clean-commit identity.
     guard = _data_dir_guard(worktree)
@@ -792,7 +1132,19 @@ def main(args) -> int:
     auth = args.auth
     session = args.session
     try:
-        # 4. Repo tarball: FILE_PATHS + this delegate + the manifest.
+        # 4. Deterministic shard tarballs split into ordered <=64MiB parts,
+        #    cap-checked, with whole-tar + per-part pins bound into the
+        #    manifest BEFORE it is serialized and shipped.
+        try:
+            jobs = compute_upload_plan(manifest, tmpdir, write_parts=True)
+        except StageError as e:
+            print(f"error: upload plan failed: {e}", file=sys.stderr)
+            return 2
+        mbytes = manifest_bytes(manifest)
+        msha = sha256_bytes(mbytes)
+        _print_stage_summary(manifest, msha)
+
+        # 5. Repo tarball: FILE_PATHS + this delegate + the manifest.
         repo_tar = os.path.join(tmpdir, "repo.tar.gz")
         entries = []
         for rel in colab_run.FILE_PATHS:
@@ -811,46 +1163,46 @@ def main(args) -> int:
         check_upload_cap(repo_tar)
         print(f"packed repo tarball ({size} bytes) sha256={sha256_file(repo_tar)}")
 
-        # 5. Session + repo upload.
+        # 6. Session + repo upload.
         colab_run.ensure_session(auth, session, args.gpu)
         print("uploading repo tarball...")
         up = colab_run.run_colab(auth, ["upload", "-s", session, repo_tar,
                                         colab_run.REMOTE_TARBALL], timeout=900)
         if up.returncode != 0:
-            print(f"error: repo tarball upload failed: {up.stderr.strip()}",
-                  file=sys.stderr)
+            _report_upload_failure("repo tarball", up)
             return 1
 
-        # 6. Per-shard deterministic tarballs, cap-checked, uploaded in
-        #    exact deterministic order (train shards by index, then val).
-        shard_uploads = []
-        for split in SPLITS:
-            for rec in manifest["splits"][split]["shards"]:
-                name = rec["dir"]
-                shard_dir = os.path.join(pack_dir, name)
-                tar_path = os.path.join(tmpdir, f"{name}.tar.gz")
-                size = build_shard_tarball(shard_dir, tar_path)
-                check_upload_cap(tar_path)
-                tsha = sha256_file(tar_path)
-                print(f"stage shard {name}: tarball bytes={size} sha256={tsha}")
-                remote = f"{REMOTE_STAGE_DIR}/{name}.tar.gz"
-                print(f"uploading shard {name} ({size} bytes)...")
+        # 7. Per-shard tarball parts, cap-checked, uploaded via the canonical
+        #    colab CLI in exact deterministic order (train shards by index,
+        #    then val; parts by ascending index within each shard).
+        for job in jobs:
+            name = job["shard"]
+            for part in job["parts"]:
+                part_path = part["path"]
+                try:
+                    check_part_cap(part_path)  # 64MiB per-part cap
+                    check_upload_cap(part_path)  # existing 768MiB cap
+                except StageError as e:
+                    print(f"error: {e}", file=sys.stderr)
+                    return 2
+                remote = f"{REMOTE_STAGE_DIR}/{part['name']}"
+                print(f"uploading shard {name} part {part['name']} "
+                      f"({part['bytes']} bytes)...")
                 up = colab_run.run_colab(auth, ["upload", "-s", session,
-                                                tar_path, remote], timeout=1800)
+                                                part_path, remote], timeout=900)
                 if up.returncode != 0:
-                    print(f"error: shard {name} upload failed: "
-                          f"{up.stderr.strip()}", file=sys.stderr)
+                    _report_upload_failure(
+                        f"shard {name} part {part['name']}", up)
                     return 1
-                shard_uploads.append((remote, name))
 
-        # 7. VM runner: verify + assemble + canonical build/train.
+        # 8. VM runner: reconstruct + verify + assemble + canonical build/train.
         run_cmd = colab_run.build_run_command(args)
         stage_src = colab_run.REMOTE_WORKDIR + "/.stage_src"
         data_dir = colab_run.REMOTE_WORKDIR + "/data"
         runner_src = VM_RUNNER_TEMPLATE.format(
             workdir=colab_run.REMOTE_WORKDIR,
             repo_tarball=colab_run.REMOTE_TARBALL,
-            shard_tarballs=shard_uploads,
+            stage_dir=REMOTE_STAGE_DIR,
             manifest_rel=MANIFEST_ARCNAME,
             stage_src=stage_src,
             data_dir=data_dir,
@@ -870,7 +1222,7 @@ def main(args) -> int:
             print(result.stderr, file=sys.stderr)
         rc = result.returncode
 
-        # 8. Local/remote byte identity: every remote assembly marker must
+        # 9. Local/remote byte identity: every remote assembly marker must
         #    equal the locally computed expectation from the manifest.
         if rc == 0:
             markers = _parse_stage_markers(result.stdout)
@@ -891,7 +1243,7 @@ def main(args) -> int:
                     print(f"LM_FULL_CORPUS_STAGE_OK head={head} "
                           f"manifest_sha256={msha} markers_verified="
                           f"{len(expected)}")
-        # 9. Optional checkpoint retention must finish BEFORE the finally
+        # 10. Optional checkpoint retention must finish BEFORE the finally
         #    block stops the session. Missing/mismatched markers fail closed.
         if rc == 0 and getattr(args, "checkpoint_out", None):
             rc = _retain_checkpoint(args, colab_run, auth, session, result.stdout)

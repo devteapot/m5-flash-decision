@@ -13,6 +13,14 @@ OD/PMC/external data):
   - missing / extra / corrupt / misordered / duplicate negatives, fail-closed
   - arm meta/vocab identity across shards
   - report.json cross-check (corruption/tamper detector)
+  - chunked shard-tarball upload (UPLOAD_CHUNK_BYTES=64MiB parts): chunk-plan
+    exact-multiple/remainder boundaries, real-shard plan (NL1 train000
+    355529302 B => 6 parts, train001 99121301 B => 2, val000 50805708 B => 1),
+    per-part cap enforcement, split+reconstruct byte identity (double
+    reconstruction), exact ordered parts, missing/extra/corrupt/duplicate/
+    misordered part negatives fail-closed, manifest upload-pin tamper
+    negatives, full parts->reconstruct->extract->assemble pipeline, and
+    upload-failure reporting of BOTH process streams
   - delegate shape: import-safe without colab_run (VM-safe), colab_run.py
     --help lists the opt-in flags (rig-argv-preflight discovery), and the
     manifest-only CLI mode works end-to-end with no session/GPU.
@@ -21,7 +29,9 @@ Run from the repo root: python3 tools/test_nl1_fullcorpus_stage.py
 """
 
 import ast
+import contextlib
 import hashlib
+import io
 import json
 import os
 import shutil
@@ -32,6 +42,7 @@ import sys
 import tarfile
 import tempfile
 import unittest
+from unittest import mock
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
@@ -436,6 +447,520 @@ class TestAssemble(StageTestBase):
         expect_fail("preexisting_data_dir", pre_data=True)
 
 
+class TestUploadChunks(StageTestBase):
+    """Chunked shard-tarball upload (64MiB ordered parts) + fail-closed remote
+    reconstruction. Host-only: no Colab, no GPU, no network. The production
+    chunk size is stage.UPLOAD_CHUNK_BYTES (67108864); tests override it with
+    a small chunk so multi-part ordering/boundary logic is exercised on the
+    tiny synthetic pack."""
+
+    CHUNK = 64  # test chunk size (production default: 64MiB)
+
+    def setUp(self):
+        super().setUp()
+        self.manifest = stage.verify_pack_dir(str(self.pack))
+        self.work = self.root / "plan_work"
+        self.jobs = stage.compute_upload_plan(
+            self.manifest, str(self.work), write_parts=True,
+            chunk_bytes=self.CHUNK)
+        self.manifest_path = self.root / "upload_manifest.json"
+        stage.write_manifest(self.manifest, str(self.manifest_path))
+        # Simulated remote stage dir: flat part files exactly as the canonical
+        # colab CLI would leave them, created in REVERSE order to prove the
+        # reconstruction order comes from the manifest pins, not the listing.
+        self.parts_dir = self.root / "remote_parts"
+        self.parts_dir.mkdir()
+        os.chmod(self.parts_dir, 0o700)
+        for job in reversed(self.jobs):
+            for part in reversed(job["parts"]):
+                dst = self.parts_dir / part["name"]
+                shutil.copy(part["path"], dst)
+                os.chmod(dst, 0o600)
+
+    def _stage_copy(self, name):
+        """Pristine copy of the simulated remote part dir for one case."""
+        dst = self.root / name
+        shutil.copytree(self.parts_dir, dst)
+        for dirpath, dirnames, filenames in os.walk(dst):
+            os.chmod(dirpath, 0o700)
+            for f in filenames:
+                os.chmod(os.path.join(dirpath, f), 0o600)
+        return dst
+
+    # -- chunk plan boundaries (pure) --------------------------------------
+
+    def test_chunk_plan_boundaries(self):
+        C = stage.UPLOAD_CHUNK_BYTES
+        self.assertEqual(C, 64 * 1024 * 1024)
+        self.assertEqual(C, 67108864)
+        # exact multiples: NO empty trailing part
+        self.assertEqual(stage.chunk_plan(C), [C])
+        self.assertEqual(stage.chunk_plan(2 * C), [C, C])
+        self.assertEqual(stage.chunk_plan(3 * C), [C, C, C])
+        # remainder: one short final part
+        self.assertEqual(stage.chunk_plan(C + 1), [C, 1])
+        self.assertEqual(stage.chunk_plan(2 * C + 7), [C, C, 7])
+        self.assertEqual(stage.chunk_plan(1), [1])
+        self.assertEqual(stage.chunk_plan(C - 1), [C - 1])
+        # invalid input fails closed
+        for bad in (0, -5, "x", True, 1.5):
+            with self.assertRaises(stage.StageError):
+                stage.chunk_plan(bad)
+        for bad_chunk in (0, -1, "x", True):
+            with self.assertRaises(stage.StageError):
+                stage.chunk_plan(10, bad_chunk)
+
+    def test_real_shard_chunk_plan_pure(self):
+        """Mission-pinned real NL1 shard tarball sizes -> 64MiB part counts:
+        train000 355529302 B => 6 parts, train001 99121301 B => 2,
+        val000 50805708 B => 1."""
+        C = stage.UPLOAD_CHUNK_BYTES
+        self.assertEqual(stage.chunk_plan(355529302), [C] * 5 + [19984982])
+        self.assertEqual(len(stage.chunk_plan(355529302)), 6)
+        self.assertEqual(stage.chunk_plan(99121301), [C, 32012437])
+        self.assertEqual(len(stage.chunk_plan(99121301)), 2)
+        self.assertEqual(stage.chunk_plan(50805708), [50805708])
+        self.assertEqual(len(stage.chunk_plan(50805708)), 1)
+
+    REAL_PACK = Path(
+        "/home/carlid/dev/m5-rig/private/pod-nl1-stage1-evidence/packs/nl1/build-a")
+    REAL_TAR_BYTES = {"train-shard-000": 355529302, "train-shard-001": 99121301,
+                      "val-shard-000": 50805708}
+    REAL_PART_COUNTS = {"train-shard-000": 6, "train-shard-001": 2,
+                        "val-shard-000": 1}
+    # train-shard-000 tarball sha256 pinned from the failed-run log
+    # (private/lead-nl1-upload-chunks-v1/failed-1117763e.log) at base 79deeb2.
+    REAL_TRAIN000_TAR_SHA = (
+        "5b4a289c37415a0593d6566ee5f6104c1f462d4153cd259e064cc09897fbedf1")
+
+    @unittest.skipUnless(REAL_PACK.is_dir(), "real NL1 pack not on this host")
+    def test_real_shard_chunk_plan_integration(self):
+        """Build the REAL deterministic shard tarballs at production chunk
+        size and pin sizes, part counts, per-part caps, and the train000
+        tarball sha from the failure log."""
+        manifest = stage.verify_pack_dir(str(self.REAL_PACK))
+        work = self.root / "real_plan_work"
+        jobs = stage.compute_upload_plan(manifest, str(work), write_parts=False)
+        by_name = {j["shard"]: j for j in jobs}
+        self.assertEqual(set(by_name), set(self.REAL_TAR_BYTES))
+        for name, want_bytes in self.REAL_TAR_BYTES.items():
+            job = by_name[name]
+            self.assertEqual(job["tar_bytes"], want_bytes, name)
+            self.assertEqual(len(job["parts"]), self.REAL_PART_COUNTS[name], name)
+            self.assertEqual([p["bytes"] for p in job["parts"]],
+                             stage.chunk_plan(want_bytes), name)
+            for p in job["parts"]:
+                self.assertLessEqual(p["bytes"], stage.UPLOAD_CHUNK_BYTES)
+                self.assertRegex(p["sha256"], r"^[0-9a-f]{64}$")
+            rec = next(r for split in ("train", "val")
+                       for r in manifest["splits"][split]["shards"]
+                       if r["dir"] == name)
+            self.assertEqual(rec["upload"]["chunk_bytes"], 67108864)
+            self.assertEqual(rec["upload"]["tarball"]["bytes"], want_bytes)
+        self.assertEqual(by_name["train-shard-000"]["tar_sha256"],
+                         self.REAL_TRAIN000_TAR_SHA)
+        # whole-tar 768MiB cap still holds for every real shard tarball
+        for job in jobs:
+            stage.check_upload_cap(job["tar_path"])
+
+    # -- split boundaries at file level ------------------------------------
+
+    def test_split_exact_multiple_and_remainder_file_level(self):
+        probe_manifest = stage.verify_pack_dir(str(self.pack))
+        probe = stage.compute_upload_plan(
+            probe_manifest, str(self.root / "probe_work"), write_parts=False,
+            chunk_bytes=1 << 20)
+        tar_bytes = probe[0]["tar_bytes"]  # train-shard-000 deterministic tar
+        self.assertEqual(tar_bytes % 2, 0,
+                         "synthetic tarball must be even-sized for this test")
+        half = tar_bytes // 2
+
+        def plan_with(chunk, tag):
+            m = stage.verify_pack_dir(str(self.pack))
+            jobs = stage.compute_upload_plan(
+                m, str(self.root / tag), write_parts=True, chunk_bytes=chunk)
+            return m, jobs
+
+        # exact multiple: two full parts, no empty trailing part
+        m2, jobs2 = plan_with(half, "bw_exact")
+        sizes = [p["bytes"] for p in jobs2[0]["parts"]]
+        self.assertEqual(sizes, [half, half])
+        self.assertEqual(sizes, stage.chunk_plan(tar_bytes, half))
+        self._assert_roundtrip(m2, jobs2, "bw_exact")
+        # remainder: short final part
+        m3, jobs3 = plan_with(half + 1, "bw_rem")
+        sizes3 = [p["bytes"] for p in jobs3[0]["parts"]]
+        self.assertEqual(sizes3, stage.chunk_plan(tar_bytes, half + 1))
+        self.assertEqual(sizes3, [half + 1, tar_bytes - half - 1])
+        self.assertLess(sizes3[-1], half + 1)
+        self._assert_roundtrip(m3, jobs3, "bw_rem")
+
+    def _assert_roundtrip(self, manifest, jobs, tag):
+        """Stage the written parts flat, reconstruct, compare byte identity."""
+        mpath = self.root / f"{tag}_manifest.json"
+        stage.write_manifest(manifest, str(mpath))
+        src = self.root / f"{tag}_stage"
+        src.mkdir()
+        os.chmod(src, 0o700)
+        for job in jobs:
+            for part in job["parts"]:
+                shutil.copy(part["path"], src / part["name"])
+                os.chmod(src / part["name"], 0o600)
+        recs = stage.reconstruct_shard_tarballs(str(src), str(mpath))
+        self.assertEqual([r["name"] for r in recs], [j["shard"] for j in jobs])
+        for rec, job in zip(recs, jobs):
+            self.assertEqual(Path(rec["tar_path"]).read_bytes(),
+                             Path(job["tar_path"]).read_bytes(), rec["name"])
+
+    # -- caps ----------------------------------------------------------------
+
+    def test_per_chunk_cap(self):
+        big = self.root / "big.bin"
+        with open(big, "wb") as f:
+            f.truncate(stage.UPLOAD_CHUNK_BYTES)  # sparse: instant
+        stage.check_part_cap(str(big))  # exactly at the cap passes
+        stage.check_upload_cap(str(big))  # and under the 768MiB cap
+        with open(big, "wb") as f:
+            f.truncate(stage.UPLOAD_CHUNK_BYTES + 1)
+        with self.assertRaises(stage.StageError):
+            stage.check_part_cap(str(big))
+        stage.check_upload_cap(str(big))  # still under 768MiB
+        with open(big, "wb") as f:
+            f.truncate(stage.CAP_BYTES + 1)
+        with self.assertRaises(stage.StageError):
+            stage.check_upload_cap(str(big))
+        # the computed plan never exceeds the chunk cap
+        for job in self.jobs:
+            for p in job["parts"]:
+                self.assertLessEqual(p["bytes"], self.CHUNK)
+                stage.check_part_cap(p["path"], self.CHUNK)
+
+    def test_default_chunk_plan_single_part_for_small_shards(self):
+        m = stage.verify_pack_dir(str(self.pack))
+        jobs = stage.compute_upload_plan(m, str(self.root / "default_work"),
+                                         write_parts=False)
+        for job in jobs:
+            self.assertEqual(len(job["parts"]), 1)  # synthetic tars << 64MiB
+            self.assertEqual(job["parts"][0]["bytes"], job["tar_bytes"])
+        for split in ("train", "val"):
+            for rec in m["splits"][split]["shards"]:
+                self.assertEqual(rec["upload"]["chunk_bytes"], 67108864)
+
+    # -- manifest upload metadata --------------------------------------------
+
+    def test_upload_manifest_metadata_shape_and_determinism(self):
+        for split in ("train", "val"):
+            for rec in self.manifest["splits"][split]["shards"]:
+                up = rec["upload"]
+                self.assertEqual(up["chunk_bytes"], self.CHUNK)
+                parts = up["parts"]
+                self.assertEqual([p["index"] for p in parts],
+                                 list(range(len(parts))))
+                self.assertEqual([p["name"] for p in parts],
+                                 [stage.part_name(rec["dir"], i)
+                                  for i in range(len(parts))])
+                self.assertEqual(sum(p["bytes"] for p in parts),
+                                 up["tarball"]["bytes"])
+                self.assertEqual(len(parts),
+                                 len(stage.chunk_plan(up["tarball"]["bytes"],
+                                                      self.CHUNK)))
+                for p in parts:
+                    self.assertLessEqual(p["bytes"], self.CHUNK)
+                    self.assertRegex(p["sha256"], r"^[0-9a-f]{64}$")
+        # no local work paths serialized into the shipped manifest
+        mbytes = stage.manifest_bytes(self.manifest)
+        self.assertNotIn(str(self.work).encode(), mbytes)
+        # determinism: same pack + same work dir -> same manifest bytes
+        m2 = stage.verify_pack_dir(str(self.pack))
+        stage.compute_upload_plan(m2, str(self.work), write_parts=True,
+                                  chunk_bytes=self.CHUNK)
+        self.assertEqual(stage.manifest_bytes(m2), mbytes)
+
+    # -- reconstruction positives --------------------------------------------
+
+    def test_reconstruction_byte_identity_and_exact_order(self):
+        src = self._stage_copy("pos_roundtrip")
+        recs = stage.reconstruct_shard_tarballs(str(src), str(self.manifest_path))
+        self.assertEqual([r["name"] for r in recs],
+                         [j["shard"] for j in self.jobs])
+        for rec, job in zip(recs, self.jobs):
+            # temporary tar lives in the stage dir, OUTSIDE any extraction dir
+            self.assertEqual(os.path.dirname(rec["tar_path"]), str(src))
+            got = Path(rec["tar_path"]).read_bytes()
+            # byte identity with the original deterministic tarball
+            self.assertEqual(got, Path(job["tar_path"]).read_bytes(), rec["name"])
+            # exact index order: ascending-index part concatenation
+            ordered = b"".join(Path(p["path"]).read_bytes()
+                               for p in job["parts"])
+            self.assertEqual(got, ordered, rec["name"])
+            self.assertEqual(len(rec["part_paths"]), len(job["parts"]))
+
+    def test_double_reconstruction_byte_identity(self):
+        src = self._stage_copy("pos_double")
+        recs1 = stage.reconstruct_shard_tarballs(str(src), str(self.manifest_path))
+        first = {r["name"]: Path(r["tar_path"]).read_bytes() for r in recs1}
+        # second call on the same dir (stale same-name tars allowed/overwritten)
+        recs2 = stage.reconstruct_shard_tarballs(str(src), str(self.manifest_path))
+        for rec, job in zip(recs2, self.jobs):
+            got = Path(rec["tar_path"]).read_bytes()
+            self.assertEqual(got, first[rec["name"]], rec["name"])
+            self.assertEqual(got, Path(job["tar_path"]).read_bytes(), rec["name"])
+
+    def test_full_pipeline_parts_to_assembled(self):
+        """parts -> reconstruct -> extract -> assemble_stage end to end:
+        rows/order/arm identity/perms preserved through the chunked path."""
+        src = self._stage_copy("pos_pipeline")
+        recs = stage.reconstruct_shard_tarballs(str(src), str(self.manifest_path))
+        stage_src = self.root / "pipeline_stage_src"
+        stage_src.mkdir()
+        os.chmod(stage_src, 0o700)
+        for rec in recs:
+            with tarfile.open(rec["tar_path"]) as t:
+                t.extractall(stage_src, filter="data")
+            os.remove(rec["tar_path"])
+            for pp in rec["part_paths"]:
+                os.remove(pp)
+        data = self.root / "pipeline_data"
+        record = stage.assemble_stage(str(stage_src), str(self.manifest_path),
+                                      str(data))
+        markers = dict(record["markers"])
+        expected = stage.expected_markers(self.manifest)
+        self.assertEqual({k: str(v) for k, v in markers.items()},
+                         {k: str(v) for k, v in expected.items()})
+        self.assertEqual((data / "train_tokens.bin").read_bytes(),
+                         _concat_bytes(self.pack, "train", "tokens", (0, 1)))
+        self.assertEqual((data / "train_len.bin").read_bytes(),
+                         _concat_bytes(self.pack, "train", "len", (0, 1)))
+        self.assertEqual((data / "meta.json").read_bytes(), _meta_bytes())
+        self.assertEqual((data / "vocab.json").read_bytes(), VOCAB_BYTES)
+        self.assertEqual(stat.S_IMODE(data.stat().st_mode), 0o700)
+        for name in os.listdir(data):
+            self.assertEqual(stat.S_IMODE((data / name).stat().st_mode), 0o600,
+                             name)
+
+    # -- reconstruction negatives (stage dir) ---------------------------------
+
+    def test_reconstruct_stage_dir_negatives(self):
+        job0 = self.jobs[0]
+        shard = job0["shard"]
+        p0 = job0["parts"][0]["name"]
+        p1 = job0["parts"][1]["name"]
+        idx1 = job0["parts"][1]["index"]
+
+        def expect_fail(name, mutate):
+            with self.subTest(case=name):
+                src = self._stage_copy(f"neg_{name}")
+                mutate(src)
+                with self.assertRaises(stage.StageError):
+                    stage.reconstruct_shard_tarballs(str(src),
+                                                     str(self.manifest_path))
+
+        expect_fail("missing_part", lambda s: (s / p0).unlink())
+        expect_fail("extra_part_beyond_plan",
+                    lambda s: (s / f"{shard}.part-00999").write_bytes(b"x"))
+        expect_fail("unexpected_entry",
+                    lambda s: (s / "junk.bin").write_bytes(b"x"))
+
+        def corrupt(s):
+            f = s / p0
+            data = bytearray(f.read_bytes())
+            data[0] ^= 0xFF
+            f.write_bytes(bytes(data))
+            os.chmod(f, 0o600)
+        expect_fail("corrupt_part", corrupt)
+
+        def duplicate(s):
+            # same index as p1 under different (unpadded) name
+            (s / f"{shard}.part-{idx1}").write_bytes((s / p1).read_bytes())
+            os.chmod(s / f"{shard}.part-{idx1}", 0o600)
+        expect_fail("duplicate_index_different_padding", duplicate)
+
+        def misordered(s):
+            a = (s / p0).read_bytes()
+            b = (s / p1).read_bytes()
+            (s / p0).write_bytes(b)
+            (s / p1).write_bytes(a)
+            os.chmod(s / p0, 0o600)
+            os.chmod(s / p1, 0o600)
+        expect_fail("misordered_part_contents", misordered)
+
+        def symlink_part(s):
+            (s / p0).unlink()
+            os.symlink(s / p1, s / p0)
+        expect_fail("symlink_part", symlink_part)
+
+    # -- reconstruction negatives (manifest pins) ------------------------------
+
+    def test_reconstruct_manifest_pin_negatives(self):
+        def expect_fail(name, mutate):
+            with self.subTest(case=name):
+                m = json.loads(stage.manifest_bytes(self.manifest))
+                mutate(m)
+                mpath = self.root / f"tm_{name}.json"
+                mpath.write_bytes(json.dumps(m, sort_keys=True).encode())
+                src = self._stage_copy(f"tm_src_{name}")
+                with self.assertRaises(stage.StageError):
+                    stage.reconstruct_shard_tarballs(str(src), str(mpath))
+
+        expect_fail("missing_upload_meta",
+                    lambda m: m["splits"]["train"]["shards"][0].pop("upload"))
+        expect_fail("tampered_whole_tar_sha",
+                    lambda m: m["splits"]["train"]["shards"][0]["upload"]
+                    ["tarball"].update(sha256="0" * 64))
+        expect_fail("tampered_whole_tar_bytes",
+                    lambda m: m["splits"]["train"]["shards"][0]["upload"]
+                    ["tarball"].update(bytes=1))
+
+        def swap_part_pins(m):
+            parts = m["splits"]["train"]["shards"][0]["upload"]["parts"]
+            parts[0], parts[1] = parts[1], parts[0]
+        expect_fail("misordered_part_pins", swap_part_pins)
+
+        expect_fail("noncanonical_part_name",
+                    lambda m: m["splits"]["train"]["shards"][0]["upload"]
+                    ["parts"][0].update(name="evil"))
+        expect_fail("part_over_chunk_cap",
+                    lambda m: m["splits"]["train"]["shards"][0]["upload"]
+                    ["parts"][0].update(
+                        bytes=m["splits"]["train"]["shards"][0]["upload"]
+                        ["chunk_bytes"] + 1))
+        expect_fail("part_sha_tampered",
+                    lambda m: m["splits"]["train"]["shards"][0]["upload"]
+                    ["parts"][0].update(sha256="0" * 64))
+
+    # -- upload failure reporting ----------------------------------------------
+
+    def test_upload_failure_prints_both_streams(self):
+        class FakeUp:
+            returncode = 1
+            stdout = "PUT https://content-colab.googleapis.com 413 Payload Too Large"
+            stderr = ""
+        err = io.StringIO()
+        with contextlib.redirect_stderr(err):
+            stage._report_upload_failure("shard train-shard-000 part x", FakeUp())
+        out = err.getvalue()
+        self.assertIn("--- colab stdout ---", out)
+        self.assertIn("--- colab stderr ---", out)
+        self.assertIn("413 Payload Too Large", out)  # stdout content printed
+        self.assertIn("(empty)", out)  # empty stderr still reported
+
+    # -- main() full-run upload loop with a mocked transport --------------------
+
+    def _main_ns(self):
+        class NS:
+            pass
+        ns = NS()
+        ns.lm_full_corpus_stage = str(self.pack)
+        ns.lm_device_probe = False
+        ns.infer = ns.build_only = ns.eval_only = False
+        ns.role_row_fallback = ns.a1_pool = ns.strict_seq_len = False
+        ns.probe_out = None
+        ns.stage_manifest_only = None
+        ns.checkpoint_out = None
+        ns.time_budget = 60.0
+        ns.auth = "adc"
+        ns.session = "test-session"
+        ns.gpu = "T4"
+        ns.exec_timeout = 60
+        ns.keep_session = False
+        return ns
+
+    def _mocked_main(self, fail_part_index=None):
+        """Run stage.main() full-run path with a fully mocked colab transport.
+        Uploads land in a fake /content tree; exec returns correct markers.
+        Returns (rc, uploads, remote_root, stdout, stderr)."""
+        import colab_run
+
+        remote_root = self.root / "fake_content"
+        remote_root.mkdir(exist_ok=True)
+        uploads = []
+
+        class R:
+            def __init__(self, rc=0, stdout="", stderr=""):
+                self.returncode, self.stdout, self.stderr = rc, stdout, stderr
+
+        part_counter = {"n": 0}
+
+        def fake_run_colab(auth, argv, timeout=120):
+            op = argv[0]
+            if op == "upload":
+                local, remote = argv[3], argv[4]
+                uploads.append((local, remote))
+                if remote != colab_run.REMOTE_TARBALL:
+                    part_counter["n"] += 1
+                    if fail_part_index is not None and \
+                            part_counter["n"] == fail_part_index:
+                        return R(1, "PUT https://x 413 Payload Too Large", "")
+                rel = os.path.relpath(remote, "/content")
+                dest = remote_root / rel
+                dest.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy(local, dest)
+                return R(0, "[colab] Uploaded", "")
+            if op == "exec":
+                m = stage.verify_pack_dir(str(self.pack))
+                exp = stage.expected_markers(m)
+                out = "".join(f"{k}={v}\n" for k, v in exp.items())
+                return R(0, out + "STAGE_OK=1\n", "")
+            return R(0, "", "")  # stop, status, ...
+
+        out_buf, err_buf = io.StringIO(), io.StringIO()
+        with mock.patch.object(stage, "_data_dir_guard", return_value=None), \
+                mock.patch.object(stage, "_git_identity_guard",
+                                  return_value=("deadbeefcafe", None)), \
+                mock.patch.object(colab_run, "ensure_session", return_value=True), \
+                mock.patch.object(colab_run, "run_colab",
+                                  side_effect=fake_run_colab), \
+                mock.patch.object(colab_run, "build_run_command",
+                                  return_value="true"), \
+                contextlib.redirect_stdout(out_buf), \
+                contextlib.redirect_stderr(err_buf):
+            rc = stage.main(self._main_ns())
+        return rc, uploads, remote_root, out_buf.getvalue(), err_buf.getvalue()
+
+    def test_main_full_run_upload_order_and_shipped_manifest(self):
+        import colab_run
+        rc, uploads, remote_root, out, err = self._mocked_main()
+        self.assertEqual(rc, 0, err)
+        self.assertIn("LM_FULL_CORPUS_STAGE_OK", out)
+        # repo tarball first, then every part in exact deterministic order
+        # (train shards by index, then val; parts by ascending index)
+        self.assertEqual(uploads[0][1], colab_run.REMOTE_TARBALL)
+        m = stage.verify_pack_dir(str(self.pack))
+        jobs = stage.compute_upload_plan(m, str(self.root / "expect_work"),
+                                         write_parts=False)
+        want_remotes = [f"{stage.REMOTE_STAGE_DIR}/{p['name']}"
+                        for job in jobs for p in job["parts"]]
+        self.assertEqual([r for _l, r in uploads[1:]], want_remotes)
+        self.assertEqual(len(uploads) - 1, sum(len(j["parts"]) for j in jobs))
+        # the manifest shipped inside the repo tarball reconstructs the
+        # landed parts byte-identically to fresh deterministic tarballs
+        repo_tar = remote_root / os.path.relpath(colab_run.REMOTE_TARBALL,
+                                                 "/content")
+        with tarfile.open(repo_tar) as t:
+            mbytes = t.extractfile(stage.MANIFEST_ARCNAME).read()
+        mpath = self.root / "shipped_manifest.json"
+        mpath.write_bytes(mbytes)
+        stage_dir = remote_root / os.path.relpath(stage.REMOTE_STAGE_DIR,
+                                                  "/content")
+        recs = stage.reconstruct_shard_tarballs(str(stage_dir), str(mpath))
+        m2 = stage.verify_pack_dir(str(self.pack))
+        jobs2 = stage.compute_upload_plan(m2, str(self.root / "verify_work"),
+                                          write_parts=False)
+        self.assertEqual([r["name"] for r in recs], [j["shard"] for j in jobs2])
+        for rec, job in zip(recs, jobs2):
+            self.assertEqual(Path(rec["tar_path"]).read_bytes(),
+                             Path(job["tar_path"]).read_bytes(), rec["name"])
+
+    def test_main_part_upload_failure_returns_1_with_both_streams(self):
+        rc, uploads, _remote_root, _out, err = self._mocked_main(fail_part_index=2)
+        self.assertEqual(rc, 1)
+        self.assertIn("--- colab stdout ---", err)
+        self.assertIn("--- colab stderr ---", err)
+        self.assertIn("413 Payload Too Large", err)
+        # uploads stopped at the failed part (repo tarball + 1 ok part + fail)
+        self.assertEqual(len(uploads), 3)
+
+
 class TestDelegateShape(StageTestBase):
     def test_module_import_safe_without_colab_run(self):
         """The shipped module must not import colab_run at module level (the
@@ -460,7 +985,9 @@ class TestDelegateShape(StageTestBase):
 
     def test_manifest_only_cli_end_to_end(self):
         """The manifest-only mode runs through the real colab_run.py dispatch
-        with no session, no upload, no GPU."""
+        with no session, no upload, no GPU. The emitted manifest carries the
+        deterministic upload plan (whole-tar + per-part pins), byte-identical
+        to a direct verify + compute_upload_plan of the same pack."""
         out = self.root / "cli_manifest.json"
         r = subprocess.run(
             [sys.executable, "-B", "colab_run.py",
@@ -473,8 +1000,22 @@ class TestDelegateShape(StageTestBase):
         self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o600)
         written = json.loads(out.read_bytes())
         direct = stage.verify_pack_dir(str(self.pack))
+        work = self.root / "plan_work"
+        stage.compute_upload_plan(direct, str(work), write_parts=False)
         self.assertEqual(stage.manifest_bytes(written),
                          stage.manifest_bytes(direct))
+        # upload pins present, deterministic, and free of local work paths
+        mbytes = stage.manifest_bytes(written)
+        self.assertIn(b'"upload"', mbytes)
+        self.assertNotIn(str(work).encode(), mbytes)
+        for split in ("train", "val"):
+            for rec in written["splits"][split]["shards"]:
+                up = rec["upload"]
+                self.assertEqual(up["chunk_bytes"], stage.UPLOAD_CHUNK_BYTES)
+                self.assertEqual(len(up["parts"]),
+                                 len(stage.chunk_plan(up["tarball"]["bytes"])))
+                self.assertEqual(sum(p["bytes"] for p in up["parts"]),
+                                 up["tarball"]["bytes"])
 
     def test_manifest_only_requires_stage_flag(self):
         r = subprocess.run(
@@ -566,12 +1107,12 @@ class TestDelegateShape(StageTestBase):
 
     def test_vm_runner_template_renders_and_parses(self):
         """The generated VM runner must render (no format-brace collisions)
-        and be valid Python."""
+        and be valid Python, with chunked reconstruction before extraction
+        and the checkpoint-retention tail preserved."""
         src = stage.VM_RUNNER_TEMPLATE.format(
             workdir="/content/m5-flash-decision",
             repo_tarball="/content/m5-flash-decision.tar.gz",
-            shard_tarballs=[("/content/m5-fullcorpus-stage/train-shard-000.tar.gz",
-                             "train-shard-000")],
+            stage_dir="/content/m5-fullcorpus-stage",
             manifest_rel=stage.MANIFEST_ARCNAME,
             stage_src="/content/m5-flash-decision/.stage_src",
             data_dir="/content/m5-flash-decision/data",
@@ -579,12 +1120,17 @@ class TestDelegateShape(StageTestBase):
             want_checkpoint=True,
         )
         ast.parse(src)  # raises SyntaxError on a broken render
+        self.assertIn("reconstruct_shard_tarballs", src)
+        self.assertIn("STAGE_DIR = '/content/m5-fullcorpus-stage'", src)
         self.assertIn("assemble_stage", src)
         self.assertIn("STAGE_OK=1", src)
         self.assertIn("WANT_CHECKPOINT = True", src)
         self.assertIn("CHECKPOINT_REMOTE_SIZE=", src)
         self.assertIn("CHECKPOINT_REMOTE_SHA256=", src)
         self.assertIn("hashlib.sha256(data).hexdigest()", src)
+        # reconstruction must run BEFORE any shard extraction
+        self.assertLess(src.index("reconstruct_shard_tarballs(STAGE_DIR"),
+                        src.index("t.extractall(STAGE_SRC"))
 
 
 if __name__ == "__main__":
