@@ -771,6 +771,8 @@ def build_command(args) -> str:
                 f"--seed {args.seed}"
                 + (f" {dtype_arg}" if dtype_arg else "")
                 + (" --a1-pool" if args.a1_pool else "")
+                + (f" --a1-iterative {args.a1_iterative}"
+                   if getattr(args, "a1_iterative", None) else "")
                 + (f" --temperature {args.temperature}"
                    if getattr(args, "temperature", None) is not None else "")
                 + (" --probs-full" if getattr(args, "probs_full", False) else ""))
@@ -1335,6 +1337,12 @@ def build_parser() -> argparse.ArgumentParser:
                         help="Forward --a1-pool to ./build/train|infer: opt-in A1 "
                              "post-SEP option-line pooling readout (O-arm runtime "
                              "flag; not checkpoint-bound; must match train/eval)")
+    parser.add_argument("--a1-iterative", type=int, default=None, metavar="R",
+                        help="Forward --a1-iterative R to ./build/infer ONLY: "
+                             "Arm E iterative pooled-readout refinement "
+                             "(checkpoint-bound via the versioned v2 layout; "
+                             "accepted values 0 and 3; nonzero requires "
+                             "--a1-pool; default 0 is byte-identical)")
     parser.add_argument("--train-args", default="")
     parser.add_argument("--compute-dtype", choices=("fp32", "bf16"), default=None,
                         help="Compute dtype for train or infer; default preserves the FP32 path")
@@ -1451,6 +1459,16 @@ def validate_args(parser, args) -> None:
             parser.error("--probs-full is for non-OD fit arms only and is rejected "
                          "with --eval-only; the official eval output format must "
                          "stay unchanged")
+    a1_iterative = getattr(args, "a1_iterative", None)
+    if a1_iterative is not None:
+        if not args.infer:
+            parser.error("--a1-iterative is infer-only; training runs hard-reject it")
+        if a1_iterative not in (0, 3):
+            parser.error("--a1-iterative must be exactly 0 (incumbent) or 3 "
+                         "(the designed Arm E value)")
+        if a1_iterative != 0 and not args.a1_pool:
+            parser.error("--a1-iterative requires --a1-pool (pooled option-vector "
+                         "refinement only)")
     try:
         periodic_spec = periodic_save_spec(args.train_args)
     except ValueError as error:
