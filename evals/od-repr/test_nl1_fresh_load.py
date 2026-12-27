@@ -5,8 +5,9 @@ Stage-2 init-from path (seat pod-nl-native; lead G3 ruling 2026-12-27:
 resume forbidden").
 
 Drives the REAL src/train.cpp main (FakeModel backend,
-evals/od-repr/nl1_fresh_load_cpu_test.cpp) on a synthetic NL1-mock fixture
-and asserts the ordered event stream:
+evals/od-repr/nl1_fresh_load_cpu_test.cpp) on a synthetic fixture (NL1 mock by
+default; the published final vocab when NL1_FINAL_VOCAB_DIR is set) and asserts
+the ordered event stream:
 
   A  default run (no --init-from)      -> no load events; steps happen
   B  --init-from matching identity     -> exactly one load, after init,
@@ -48,7 +49,9 @@ Synthetic fixtures only; no OD rows; no old checkpoints.
 
 from __future__ import annotations
 
+import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -78,6 +81,24 @@ ARCH_ARGS = [str(D_MODEL), str(N_HEADS), str(N_LAYERS), str(D_FF)]
 
 SAN_ENV = {"ASAN_OPTIONS": "detect_leaks=1:halt_on_error=1",
            "UBSAN_OPTIONS": "halt_on_error=1:print_stacktrace=1"}
+FINAL_VOCAB_DIR = os.environ.get("NL1_FINAL_VOCAB_DIR")
+FINAL_TOKENIZER_MODULE = Path(os.environ.get(
+    "NL1_TOKENIZER_MODULE") or
+    "/home/carlid/dev/m5-rig/wt/pod-nl-tokenizer/tools/nl_tokenizer.py")
+
+
+def _fixture_tokenizer():
+    """Default mock fixture, or the explicitly selected final vocab."""
+    if not FINAL_VOCAB_DIR:
+        return mock.load_mock_tokenizer()
+    vocab_path = Path(FINAL_VOCAB_DIR) / "build-a" / "vocab.json"
+    vocab = json.loads(vocab_path.read_bytes().decode("utf-8"))
+    tok = f1.load_tokenizer_module(FINAL_TOKENIZER_MODULE, vocab)
+    expected = os.environ.get("NL1_TOKENIZER_FIXTURE_SHA256")
+    actual = hashlib.sha256(vocab_path.read_bytes()).hexdigest()
+    if expected and actual != expected:
+        raise ValueError(f"final vocab SHA mismatch: {actual} != {expected}")
+    return tok
 
 
 def compile_harness(out_path: Path, sanitize: bool) -> str:
@@ -104,8 +125,12 @@ def compile_gen_harness(out_path: Path) -> None:
 
 
 def build_fixture(root: Path, gen_binary: Path) -> dict:
-    """Synthetic NL1-mock data dir (train+val) + matching/wrong checkpoints."""
-    tok = mock.load_mock_tokenizer()
+    """Synthetic data dir (train+val) + matching/wrong checkpoints.
+
+    Default uses the NL1 mock; NL1_FINAL_VOCAB_DIR explicitly selects the
+    published final vocab through the real swap-in loader.
+    """
+    tok = _fixture_tokenizer()
     vocab = tok.vocab
     vocab_bytes = json.dumps(vocab, ensure_ascii=False).encode("utf-8")
     data = root / "data"

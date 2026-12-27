@@ -1,12 +1,13 @@
 # NL1 native file/interface requirements (Stage-0 package D, seat pod-nl-native)
 
-Status: PUBLISHED for pod-nl-tokenizer (package C) and lead review. All
-requirements below are proven against the CURRENT native sources by
-evals/od-adapter/test_format_nl1.py and evals/od-repr/nl1_transfer_proof.py
-(152 checks, both arms x {plain, ASan/UBSan}); source SHA256s are pinned
-below. **CUDA changes required: NONE** (proof in §6). If the final tokenizer
-interface cannot meet a requirement, STOP and route to lead — do not expand
-scope into kernel changes.
+Status: FINAL-VOCAB CPU RERUNS PASS (see §8); final data manifest and the ONE
+integrated independent review remain pending. All requirements below are
+proven against the CURRENT native sources by evals/od-adapter/test_format_nl1.py
+and evals/od-repr/nl1_transfer_proof.py (152 mock checks; 164 with the
+published reference arm, both arms x {plain, ASan/UBSan}); source SHA256s are
+pinned below. **CUDA changes required: NONE** (proof in §6). If the final
+tokenizer interface cannot meet a requirement, STOP and route to lead — do not
+expand scope into kernel changes.
 
 Source pins (sha256 of file bytes at the package-D commit, branch
 rig/pod-nl-native):
@@ -251,10 +252,88 @@ byte-fallbacks them).
   was already raw UTF-8). Note: Python's json always escapes cp<0x20 control
   chars as `\u00XX` even with ensure_ascii=False — safe, since cp<0x80
   escapes decode exactly. Pinned in evals/od-repr/test_nl1_json_encoding.py
-  (6 tests): producer raw-UTF-8 writes; production C++ parse round-trip of
-  every spelling byte-exactly via the harness `vocab-echo` oracle mode
+  (6 synthetic tests + 2 env-gated final-package tests): producer raw-UTF-8
+  writes; production C++ parse round-trip of every spelling byte-exactly via
+  the harness `vocab-echo` oracle mode
   (plain + ASan/UBSan); hazard characterization — escaped cp≥0x80 spellings
   corrupt SILENTLY to '?' (entry count and file SHA unchanged) while escaped
   collision pairs fail closed at validate_unique_keys; full CLI end-to-end
   (main() writes → C++ parses → span guard accepts). Their
   `validate_interchange_json_bytes(data)` is the reference guard.
+
+## 8. Final vocab package (published 2026-12-27)
+
+Authorization and scope: lead's `TOKENIZER-GO-2026-12-27.md` SHA256
+`aba875c399cac7960129c9537922a380c76c15fdae128f4ceae1058b36960d3a`
+authorized CPU tokenizer training/freeze on exactly
+`pmc-tokenizer-input-manifest.json` SHA256
+`8b92ca859ebfee03e93801c0da96a38434fceffe7e186834b7fe00d203fd3fff`.
+That manifest is PMC-CC0 tokenizer input, **not** authorization to format its
+corpus as decision rows. P0/decision-data use remains subject to its separate
+data ruling and publisher-hardening hold. No OD, GPU, model training, score
+rerun, shape probe, or rig/main merge is authorized here.
+
+Package: `private/pod-nl-tokenizer-v1/final-vocab-2026-12-27/`, module
+`tools/nl_tokenizer.py` @ `31b1f46f74ad4e71c0346fc4346eec21e91bb0e1`
+(file SHA256 `27f45e0d171a3bc4d7de115dc02edefc885ccd035357b217725a767bc6d7f7d8`).
+Independent native rehash verified every file mode (dirs 0700/files 0600),
+all 12 `sha256sums.txt` entries, and byte identity between build-a/build-b for
+`vocab.json`, `meta.json`, and `train_report.json`.
+
+| Artifact | SHA256 / value |
+|---|---|
+| `build-a/vocab.json` = build-b | `86af9d57073a6885fa055c139b6776a1ea1c5dacdad1c2c0bf95c9d849288c7d` |
+| `build-a/meta.json` = build-b | `79c74eeeca9183d2a8bd45f5639d40a1438faada289bb951c6afd2bbdc04518b` |
+| `build-a/train_report.json` = build-b | `c63f5c52f72275ff2e5373414af0195009499eddd145e8fbec63d4c81dc5946d` |
+| role image | `5562ba7b2bb82795e5a182aba848e6f54866c85ff0cf4f82ea017ba925b134f0` |
+| merge sequence | `d854371d18f754290c9a009822ce17ab04dcb1203c9449165d825395c7802de5` |
+| `inflation.json` | `dc83d10ec31d5b8454e6166de041be7c2d1d43b3dd51a9d2930a806d8e509ab2` |
+| `HYPERPARAMS-FROZEN.json` | `8350c0a4f0e4424aec6a1a284903c142573cb670f45cc8c21a1b483c714650a8` |
+| `FINAL-REPORT.md` | `668160669091b009276c72f5cc985bc422580c378b27f7e6f2f56b5453ab3418` |
+| `sha256sums.txt` | `497e520c165aaa78c197880fec47b4468de1e540f870a5fc6b8ee0bb256d073c` |
+
+Contract: 16,543 contiguous IDs; specials 0–4; FORCE_ATOMIC/role IDs 5–18;
+`numeric_value_ids` 7–18; `k_max=8`; `max_seq_len=4096`; all 256 byte-fallback
+entries present; UNK unreachable by construction. Python `fmt.build_option_roles`
+and production C++ `derive_roles` reproduce the published meta/role image
+exactly. `src/model.cu` remains SHA256
+`22bdb9f7439e8b47f032ea1605ca6cea76c767543bee0ae37114fd57ee9aaffa`;
+**no CUDA change is required**.
+
+Final-vocab native verification (synthetic/non-OD fixtures only):
+- `test_nl1_tokenizer_integration.py`: 28/28 PASS with the final vocab and
+  28/28 PASS in default synthetic mode; 74/74 reference-mask and intersection
+  agreements, 296/296 guard-port agreements, and the full 164-check transfer
+  record PASS with zero failures in plain + ASan/UBSan for both arms using
+  newly generated checkpoints. The final vocab additionally rejects
+  `option xy : z` at the piece layer (fail-closed); the remaining divergence
+  is producer-rejected and no dangerous piece-reject/base-accept direction was
+  found.
+- `test_nl1_fresh_load.py` + `test_nl1_a1_pool_preflight.py`: 22/22 PASS with
+  the final vocab, real `train.cpp` main, fresh synthetic checkpoints, and
+  ASan/UBSan.
+- `test_nl1_json_encoding.py`: 8/8 PASS in final mode; producer bytes and
+  meta/role identity match, the interchange guard accepts the package, and
+  production C++ `vocab-echo` matches 16,543/16,543 spellings byte-exactly in
+  plain + ASan/UBSan (1,409 non-ASCII spellings).
+- Synthetic rejection yield at T=512: 56/76 accepted, yield
+  `0.2631578947368421`; report SHA256
+  `f80ead7f6f461bd73da5eaaa79b9221e4f60ac12a178ae43b6622f9c50c72b4e`,
+  byte-identical to the prior synthetic report. This is **not** the required
+  final-data-manifest yield, which remains pending the data GO/manifest.
+
+Non-OD inflation over the approved PMC tokenizer corpus: mean
+`1.1536236222958491` units/base token; p50 `1.1049723756906078`, p95
+`1.6666666666666667`, p99 `2.3333333333333335`, p99.9 `4.0`, max `366.0`.
+Keep the frozen recommendation **T=4096 / B=1 / init-batch1**. Consumers must
+measure per-row inflated lengths on the final authorized decision data,
+fail-closed reject overflow without truncation, and seek a new lead addendum
+before changing T or other hyperparameters. Final corpus screening must
+exclude U+0001/U+0002/U+0003 and lone surrogates (G10).
+
+The integration, fresh-load/preflight, and JSON tests accept opt-in final
+inputs through `NL1_TOKENIZER_FIXTURE_DIR` +
+`NL1_TOKENIZER_LOAD_PUBLISHED_VOCAB=1` and `NL1_FINAL_VOCAB_DIR`,
+respectively; default runs retain the original synthetic fixtures. Exact
+commands, input/output SHAs, and logs are recorded in the native final-vocab
+evidence addendum.

@@ -33,7 +33,9 @@ Proves (all CPU-only, synthetic fixtures, no OD):
 from __future__ import annotations
 
 import hashlib
+import importlib.util
 import json
+import os
 import subprocess
 import sys
 import tempfile
@@ -46,12 +48,17 @@ ADAPTER = HERE.parent / "od-adapter"
 sys.path.insert(0, str(HERE))
 sys.path.insert(0, str(ADAPTER))
 
+import format as fmt  # noqa: E402
 import format_nl1 as f1  # noqa: E402
 import nl1_mock_tokenizer as mock  # noqa: E402
 import nl1_synthetic_items as si  # noqa: E402
 
 GEN_CPP = HERE / "nl1_transfer_cpu_test.cpp"
 K_MAX = 8
+FINAL_VOCAB_DIR = os.environ.get("NL1_FINAL_VOCAB_DIR")
+FINAL_TOKENIZER_MODULE = Path(os.environ.get(
+    "NL1_TOKENIZER_MODULE") or
+    "/home/carlid/dev/m5-rig/wt/pod-nl-tokenizer/tools/nl_tokenizer.py")
 
 NON_ASCII = ["café", "①", "🚀", "naïve"]  # 2/3/4-byte UTF-8 sequences
 CTRL_SPELLING = "\x01end"               # cp<0x80 control (reference convention)
@@ -124,6 +131,14 @@ def parse_echo(stdout: str):
 def expected_entries(vocab: dict) -> dict:
     return {i: hashlib.sha256(s.encode("utf-8")).hexdigest()
             for s, i in vocab.items()}
+
+
+def _load_module(path: Path):
+    """Module-level access for the published interchange-JSON guard."""
+    spec = importlib.util.spec_from_file_location("_nl1_json_reference", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
 
 
 def corrupted_spelling(spelling: str) -> str:
@@ -309,6 +324,95 @@ class TestJsonEncoding(unittest.TestCase):
                             "val"], capture_output=True, text=True, timeout=120)
         self.assertEqual(p.returncode, 0, p.stderr)
         self.assertIn("SPAN_GUARD_OK", p.stdout)
+
+
+if FINAL_VOCAB_DIR:
+    class TestFinalVocabJsonEncoding(unittest.TestCase):
+        """Final-package Addendum C proof; enabled only by NL1_FINAL_VOCAB_DIR."""
+
+        @classmethod
+        def setUpClass(cls):
+            cls.package = Path(FINAL_VOCAB_DIR)
+            cls.vocab_path = cls.package / "build-a" / "vocab.json"
+            cls.meta_path = cls.package / "build-a" / "meta.json"
+            cls.vocab = json.loads(cls.vocab_path.read_bytes().decode("utf-8"))
+            cls.module = _load_module(FINAL_TOKENIZER_MODULE)
+            cls.tok = f1.load_tokenizer_module(FINAL_TOKENIZER_MODULE, cls.vocab)
+            cls._tmp = tempfile.TemporaryDirectory(prefix="nl1-final-jsonenc-")
+            cls.root = Path(cls._tmp.name)
+            cls.harness = cls.root / "harness"
+            cls.harness_san = cls.root / "harness_san"
+            compile_cpp(GEN_CPP, cls.harness, sanitize=False)
+            compile_cpp(GEN_CPP, cls.harness_san, sanitize=True)
+
+        @classmethod
+        def tearDownClass(cls):
+            cls._tmp.cleanup()
+
+        def _producer_vocab(self, name: str) -> Path:
+            out = self.root / name
+            f1.write_vocab_json(self.tok, out)
+            return out / "vocab.json"
+
+        def test_final_producer_bytes_meta_and_interchange_guard(self):
+            path = self._producer_vocab("producer")
+            data = path.read_bytes()
+            self.assertEqual(data, self.vocab_path.read_bytes(),
+                             "producer must reproduce final vocab bytes")
+            expected_vocab_sha = os.environ.get("NL1_TOKENIZER_FIXTURE_SHA256")
+            if expected_vocab_sha:
+                self.assertEqual(hashlib.sha256(data).hexdigest(),
+                                 expected_vocab_sha)
+            self.assertEqual(self.module.validate_interchange_json_bytes(data),
+                             data)
+            meta_bytes = self.meta_path.read_bytes()
+            self.assertEqual(self.module.validate_interchange_json_bytes(meta_bytes),
+                             meta_bytes)
+            expected_meta_sha = os.environ.get("NL1_TOKENIZER_META_SHA256")
+            if expected_meta_sha:
+                self.assertEqual(hashlib.sha256(meta_bytes).hexdigest(),
+                                 expected_meta_sha)
+            meta = json.loads(meta_bytes)
+            self.assertEqual(meta["option_roles"],
+                             fmt.build_option_roles(self.vocab, K_MAX))
+            expected_role_sha = os.environ.get("NL1_TOKENIZER_ROLE_IMAGE_SHA256")
+            if expected_role_sha:
+                self.assertEqual(meta["option_roles"]["role_image_sha256"],
+                                 expected_role_sha)
+            non_ascii = [s for s in self.vocab
+                         if any(ord(ch) >= 0x80 for ch in s)]
+            self.assertTrue(non_ascii)
+            # Byte identity + the guard cover every entry; pin representative
+            # raw/escaped forms explicitly as a readable regression oracle.
+            for spelling in non_ascii[:2] + non_ascii[-2:]:
+                # cp<0x20 controls remain JSON-escaped even with
+                # ensure_ascii=False; compare the complete encoded spelling
+                # rather than requiring its raw bytes to be contiguous.
+                raw_form = json.dumps(spelling, ensure_ascii=False)[1:-1].encode("utf-8")
+                escaped_form = json.dumps(spelling, ensure_ascii=True)[1:-1].encode("ascii")
+                self.assertTrue(raw_form in data,
+                                f"raw UTF-8 form missing for {spelling!r}")
+                self.assertTrue(escaped_form not in data,
+                                f"non-ASCII escaped form present for {spelling!r}")
+            print(f"\n[final-json] producer/guard PASS: {len(self.vocab)} entries, "
+                  f"{len(non_ascii)} non-ASCII spellings")
+
+        def test_final_cpp_echo_all_entries_plain_and_san(self):
+            path = self._producer_vocab("echo")
+            data = path.read_bytes()
+            expected = expected_entries(self.vocab)
+            for tag, harness, san in (("plain", self.harness, False),
+                                      ("asan_ubsan", self.harness_san, True)):
+                with self.subTest(build=tag):
+                    p = run_echo(harness, path, san=san)
+                    self.assertEqual(p.returncode, 0, p.stderr)
+                    size, sha, entries = parse_echo(p.stdout)
+                    self.assertEqual(size, len(self.vocab))
+                    self.assertEqual(sha, hashlib.sha256(data).hexdigest())
+                    self.assertEqual(entries, expected,
+                                     f"{tag}: final vocab spelling mismatch")
+            print(f"[final-json] C++ echo PASS: {len(expected)}/{len(self.vocab)} "
+                  "spellings byte-exact (plain + ASan/UBSan)")
 
 
 if __name__ == "__main__":

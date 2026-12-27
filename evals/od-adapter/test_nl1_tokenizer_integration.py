@@ -12,14 +12,19 @@ private/pod-nl-tokenizer-v1/fixture-synthetic/ (vocab.json SHA 890c3314...,
 role_image fce46c08...). The reference module is loaded through the ACTUAL
 swap-in path — format_nl1.load_tokenizer_module (--tokenizer-module) — not a
 private adapter. Env overrides: NL1_TOKENIZER_MODULE, NL1_TOKENIZER_WORKTREE,
-NL1_TOKENIZER_COMMIT, NL1_TOKENIZER_FIXTURE_DIR. The commit pin is
-fail-closed: if their worktree moves past the pinned commit the test fails
-loudly so the integration is re-verified before use.
+NL1_TOKENIZER_COMMIT, NL1_TOKENIZER_FIXTURE_DIR, NL1_TOKENIZER_FIXTURE_SHA256,
+NL1_TOKENIZER_META_SHA256, NL1_TOKENIZER_ROLE_IMAGE_SHA256,
+NL1_TOKENIZER_TRAIN_REPORT_SHA256, and NL1_TOKENIZER_LOAD_PUBLISHED_VOCAB=1
+(explicitly load build-a/vocab.json instead of build_tokenizer(None)'s
+synthetic fixture). The commit pin is fail-closed: if their worktree moves
+past the pinned commit the test fails loudly so the integration is re-verified
+before use.
 
-Proves (all CPU-only, synthetic fixtures, no OD):
+Proves (all CPU-only, synthetic fixtures or the explicitly selected published
+vocab, no OD):
   1. Fixture rehash: their evidence vocab.json/meta.json SHAs match their
-     published spec table; double-build build-a == build-b;
-     build_tokenizer(None) reproduces the fixture vocab byte-identically.
+     published spec table; double-build build-a == build-b (plus train_report
+     when its SHA is supplied); the selected vocab loads byte-identically.
   2. Native consumability: production C++ parse_vocab + derive_roles
      (nl1_transfer_cpu_test roles mode) reproduce their published
      vocab_sha256 and role_image_sha256 EXACTLY through the U+0001/2/3
@@ -37,7 +42,8 @@ Proves (all CPU-only, synthetic fixtures, no OD):
      direction); every divergence is base-reject ∧ piece-accept and is
      rejected at format time, so no divergent row is ever emitted (their spec
      §7.1 item mitigated at the producer layer; lead ruling requested for the
-     record). Divergence set re-verified identical to the mock's.
+     record). Divergence set is pinned separately for synthetic and final
+     vocabs; the final vocab's additional piece rejection is fail-closed.
   6. OOV + arbitrary Unicode: encode never emits UNK; deterministic; degraded
      vocab (byte entry removed) rejected at construction.
   7. Pathological-input difference (their spec §9, fail-closed direction):
@@ -101,6 +107,9 @@ FIXTURE_META_SHA = os.environ.get(
 FIXTURE_ROLE_IMAGE_SHA = os.environ.get(
     "NL1_TOKENIZER_ROLE_IMAGE_SHA256") or (
     "fce46c083f6ed1158287d4197259bc549ce503743d8ff570d36a708a7435e4dd")
+TRAIN_REPORT_SHA = os.environ.get("NL1_TOKENIZER_TRAIN_REPORT_SHA256")
+LOAD_PUBLISHED_VOCAB = os.environ.get(
+    "NL1_TOKENIZER_LOAD_PUBLISHED_VOCAB") == "1"
 
 ADVERSARIAL = tfn.TestSpanGuardEquivalence.ADVERSARIAL_STATES
 
@@ -120,6 +129,16 @@ def _load_module():
     return module
 
 
+def _load_tokenizer(vocab=None):
+    """Load through the actual swap-in path, explicitly selecting the
+    published vocab in final-vocab mode. Default mode retains build_tokenizer
+    (None)'s deterministic synthetic-fixture behavior."""
+    if vocab is None and LOAD_PUBLISHED_VOCAB:
+        vocab = json.loads((FIXTURE_DIR / "build-a" / "vocab.json")
+                           .read_bytes().decode("utf-8"))
+    return f1.load_tokenizer_module(MODULE, vocab)
+
+
 class TestReferencePin(unittest.TestCase):
     def test_worktree_commit_matches_pin(self):
         p = subprocess.run(["git", "-C", str(WORKTREE), "rev-parse", "HEAD"],
@@ -135,16 +154,27 @@ class TestReferencePin(unittest.TestCase):
         va = FIXTURE_DIR / "build-a" / "vocab.json"
         vb = FIXTURE_DIR / "build-b" / "vocab.json"
         ma = FIXTURE_DIR / "build-a" / "meta.json"
+        mb = FIXTURE_DIR / "build-b" / "meta.json"
         self.assertEqual(sha256_file(va), FIXTURE_VOCAB_SHA)
         self.assertEqual(sha256_file(vb), FIXTURE_VOCAB_SHA,
                          "double-build build-b must equal build-a")
         self.assertEqual(sha256_file(ma), FIXTURE_META_SHA)
+        self.assertEqual(sha256_file(mb), FIXTURE_META_SHA,
+                         "double-build meta.json must be byte-identical")
+        if TRAIN_REPORT_SHA:
+            for build in ("build-a", "build-b"):
+                self.assertEqual(
+                    sha256_file(FIXTURE_DIR / build / "train_report.json"),
+                    TRAIN_REPORT_SHA,
+                    f"{build}/train_report.json hash mismatch")
 
-    def test_build_tokenizer_none_reproduces_fixture_byte_identically(self):
-        tok = f1.load_tokenizer_module(MODULE)  # swap-in path, vocab=None
+    def test_tokenizer_vocab_reproduces_published_byte_identically(self):
+        # Default mode exercises build_tokenizer(None); final mode explicitly
+        # loads build-a/vocab.json through the same production swap-in path.
+        tok = _load_tokenizer()
         data = json.dumps(tok.vocab, ensure_ascii=False).encode("utf-8")
         self.assertEqual(hashlib.sha256(data).hexdigest(), FIXTURE_VOCAB_SHA)
-        # and equals the published fixture file byte-for-byte
+        # and equals the published vocab file byte-for-byte
         self.assertEqual(data, (FIXTURE_DIR / "build-a" / "vocab.json").read_bytes())
 
 
@@ -192,7 +222,7 @@ class TestSwapInProtocol(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.module = _load_module()
-        cls.tok = f1.load_tokenizer_module(MODULE)  # swap-in path
+        cls.tok = _load_tokenizer()  # swap-in path
         cls.vocab = cls.tok.vocab
 
     def test_protocol_validation_passes(self):
@@ -286,7 +316,7 @@ class TestProducerGuardEquivalence(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.module = _load_module()
-        cls.tok = f1.load_tokenizer_module(MODULE)  # swap-in path
+        cls.tok = _load_tokenizer()  # swap-in path
 
     def _base_guard_rejects(self, base_tokens):
         number_tokens = fmt.option_number_tokens(K_MAX)
@@ -320,7 +350,9 @@ class TestProducerGuardEquivalence(unittest.TestCase):
         """No dangerous direction (piece-reject ∧ base-accept); every
         divergence is base-reject ∧ piece-accept and is therefore rejected
         at format time (their spec §7.1 item mitigated at the producer).
-        Divergence set re-verified identical to the mock's expected set."""
+        Divergence set is pinned per vocab: the final vocab additionally
+        rejects 'option xy : z' at the piece layer (fail-closed), while the
+        synthetic fixture retains the original two-item characterization."""
         divergences = []
         for state in ADVERSARIAL:
             base = fmt.tokenize(state)
@@ -338,9 +370,12 @@ class TestProducerGuardEquivalence(unittest.TestCase):
                         "labels": ["no", "yes"]}
                 with self.assertRaises(ValueError):
                     f1.validate_state_guard(item, self.tok, k_max=K_MAX)
-        self.assertEqual(divergences, ["option xy : z",
-                                       "the option 1 : first option 2 : second"],
-                         f"divergence set changed vs mock: {divergences}")
+        expected_divergences = (
+            ["the option 1 : first option 2 : second"]
+            if LOAD_PUBLISHED_VOCAB else
+            ["option xy : z", "the option 1 : first option 2 : second"])
+        self.assertEqual(divergences, expected_divergences,
+                         f"divergence set changed for this vocab: {divergences}")
         print(f"\n[integration] piece-level permissive divergences "
               f"(base-reject ∧ piece-accept, all producer-rejected): "
               f"{divergences}")
@@ -350,7 +385,7 @@ class TestFormatNl1WithReferenceTokenizer(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.module = _load_module()
-        cls.tok = f1.load_tokenizer_module(MODULE)  # swap-in path
+        cls.tok = _load_tokenizer()  # swap-in path
         cls.items = si.make_items(24, seed=11)
         cls._tmp = tempfile.TemporaryDirectory(prefix="nl1-tok-fmt-")
         cls.harness = Path(cls._tmp.name) / "nl1_transfer_cpu_test"
@@ -361,7 +396,7 @@ class TestFormatNl1WithReferenceTokenizer(unittest.TestCase):
         cls._tmp.cleanup()
 
     def _fresh_tok(self):
-        return f1.load_tokenizer_module(MODULE)  # swap-in path
+        return _load_tokenizer()  # swap-in path
 
     def test_k2_through_k8_and_double_build(self):
         with tempfile.TemporaryDirectory() as d1, \
@@ -470,7 +505,7 @@ class TestNumericSpansReference(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.module = _load_module()  # module-level access (classify_spelling etc.)
-        cls.tok = f1.load_tokenizer_module(MODULE)  # swap-in path
+        cls.tok = _load_tokenizer()  # swap-in path
         cls.roles = fmt.build_option_roles(cls.tok.vocab, K_MAX)
         cls.numeric_ids = set(cls.roles["numeric_value_ids"])
 
@@ -544,7 +579,7 @@ class TestIntersectionMaskDifferential(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.module = _load_module()
-        cls.tok = f1.load_tokenizer_module(MODULE)  # swap-in path
+        cls.tok = _load_tokenizer()  # swap-in path
         cls.roles = fmt.build_option_roles(cls.tok.vocab, K_MAX)
         cls.roles_theirs = cls.module.derive_roles(cls.tok.vocab, K_MAX)
 
@@ -749,7 +784,7 @@ class TestFullTransferProofWithReferenceTokenizer(unittest.TestCase):
     arm, new synthetic checkpoints only."""
 
     def test_full_proof_with_reference_arm(self):
-        tok = f1.load_tokenizer_module(MODULE)  # swap-in path
+        tok = _load_tokenizer()  # swap-in path
         arms = proof.build_arm_vocabs()
         arms["nl1-reference"] = {
             "vocab": tok.vocab,
@@ -778,6 +813,23 @@ class TestFullTransferProofWithReferenceTokenizer(unittest.TestCase):
                     arm["checks"][f"{tag}.P5_span_guard_accepts_all_rows"]["pass"])
                 self.assertTrue(
                     arm["checks"][f"{tag}.N4c_architecture_mismatch_fail_closed"]["pass"])
+            record_out = os.environ.get("NL1_TRANSFER_RECORD_OUT")
+            if record_out:
+                record["input_package"] = {
+                    "fixture_dir": str(FIXTURE_DIR),
+                    "tokenizer_commit": COMMIT_PIN,
+                    "tokenizer_module_sha256": sha256_file(MODULE),
+                    "vocab_sha256": FIXTURE_VOCAB_SHA,
+                    "meta_sha256": FIXTURE_META_SHA,
+                    "role_image_sha256": FIXTURE_ROLE_IMAGE_SHA,
+                    "train_report_sha256": TRAIN_REPORT_SHA,
+                }
+                # Exclusive creation preserves prior evidence; aggregate-only
+                # record, raw UTF-8 per Addendum C.
+                with Path(record_out).open("x", encoding="utf-8") as f:
+                    json.dump(record, f, indent=1, sort_keys=True,
+                              ensure_ascii=False)
+                    f.write("\n")
 
 
 if __name__ == "__main__":
