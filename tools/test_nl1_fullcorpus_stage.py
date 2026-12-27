@@ -21,6 +21,7 @@ Run from the repo root: python3 tools/test_nl1_fullcorpus_stage.py
 """
 
 import ast
+import hashlib
 import json
 import os
 import shutil
@@ -34,6 +35,7 @@ import unittest
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(REPO))
 sys.path.insert(0, str(REPO / "tools"))
 import nl1_fullcorpus_stage_run as stage  # noqa: E402
 
@@ -487,7 +489,8 @@ class TestDelegateShape(StageTestBase):
         ns = NS()
         ns.lm_full_corpus_stage = str(self.pack)
         ns.lm_device_probe = False
-        ns.infer = ns.build_only = ns.checkpoint_out = ns.eval_only = False
+        ns.infer = ns.build_only = ns.eval_only = False
+        ns.checkpoint_out = None
         ns.role_row_fallback = ns.a1_pool = ns.strict_seq_len = False
         ns.probe_out = None
         ns.stage_manifest_only = None
@@ -496,12 +499,61 @@ class TestDelegateShape(StageTestBase):
         self.assertIn("--time-budget", err)
         ns.time_budget = 60.0
         self.assertIsNone(stage._validate_args(ns))
+        ns.checkpoint_out = str(self.root / "checkpoint.bin")
+        self.assertIsNone(stage._validate_args(ns))  # training retention is supported
         ns.infer = True
         self.assertIn("--infer", stage._validate_args(ns))
         ns.infer = False
         ns.stage_manifest_only = str(self.root / "m.json")
         ns.time_budget = None
+        self.assertIn("--checkpoint-out", stage._validate_args(ns))
+        ns.checkpoint_out = None
         self.assertIsNone(stage._validate_args(ns))  # manifest-only needs no budget
+
+    def test_checkpoint_retention_and_missing_marker_negative(self):
+        import colab_run
+        payload = b"checkpoint-test"
+        sha = hashlib.sha256(payload).hexdigest()
+        markers = (f"CHECKPOINT_REMOTE_SIZE={len(payload)}\n"
+                   f"CHECKPOINT_REMOTE_SHA256={sha}\n")
+
+        class NS:
+            pass
+
+        class FakeTransport:
+            parse_remote_checkpoint = staticmethod(colab_run.parse_remote_checkpoint)
+            verify_checkpoint = staticmethod(colab_run.verify_checkpoint)
+            calls = []
+
+            @classmethod
+            def download_checkpoint(cls, auth, session, path):
+                cls.calls.append((auth, session, path))
+                out = Path(path)
+                out.write_bytes(payload)
+                os.chmod(out.parent, 0o700)
+                os.chmod(out, 0o600)
+
+        ns = NS()
+        ns.checkpoint_out = str(self.root / "nested" / "checkpoint.bin")
+        rc = stage._retain_checkpoint(ns, FakeTransport, "adc", "session", markers)
+        self.assertEqual(rc, 0)
+        self.assertEqual(FakeTransport.calls,
+                         [("adc", "session", ns.checkpoint_out)])
+        out = Path(ns.checkpoint_out)
+        self.assertEqual(out.read_bytes(), payload)
+        self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o600)
+        self.assertEqual(stat.S_IMODE(out.parent.stat().st_mode), 0o700)
+
+        class MissingMarkerTransport(FakeTransport):
+            @classmethod
+            def download_checkpoint(cls, auth, session, path):
+                raise AssertionError("download must not run without markers")
+
+        ns.checkpoint_out = str(self.root / "missing" / "checkpoint.bin")
+        rc = stage._retain_checkpoint(ns, MissingMarkerTransport,
+                                      "adc", "session", "STAGE_OK=1\n")
+        self.assertEqual(rc, 1)
+        self.assertFalse(Path(ns.checkpoint_out).exists())
 
     def test_data_dir_guard(self):
         wt = self.root / "wt"
@@ -524,10 +576,15 @@ class TestDelegateShape(StageTestBase):
             stage_src="/content/m5-flash-decision/.stage_src",
             data_dir="/content/m5-flash-decision/data",
             run_cmd="cmake -B build -S . && ./build/train --data data",
+            want_checkpoint=True,
         )
         ast.parse(src)  # raises SyntaxError on a broken render
         self.assertIn("assemble_stage", src)
         self.assertIn("STAGE_OK=1", src)
+        self.assertIn("WANT_CHECKPOINT = True", src)
+        self.assertIn("CHECKPOINT_REMOTE_SIZE=", src)
+        self.assertIn("CHECKPOINT_REMOTE_SHA256=", src)
+        self.assertIn("hashlib.sha256(data).hexdigest()", src)
 
 
 if __name__ == "__main__":

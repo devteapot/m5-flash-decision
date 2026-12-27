@@ -563,7 +563,7 @@ def expected_markers(manifest: dict) -> dict:
 # would collide.
 # ---------------------------------------------------------------------------
 VM_RUNNER_TEMPLATE = '''
-import os, shutil, subprocess, sys, tarfile
+import hashlib, os, shutil, subprocess, sys, tarfile
 
 WORKDIR = {workdir!r}
 REPO_TARBALL = {repo_tarball!r}
@@ -572,6 +572,7 @@ MANIFEST_REL = {manifest_rel!r}
 STAGE_SRC = {stage_src!r}
 DATA_DIR = {data_dir!r}
 RUN_CMD = {run_cmd!r}
+WANT_CHECKPOINT = {want_checkpoint!r}
 
 if os.path.isdir(WORKDIR):
     shutil.rmtree(WORKDIR)
@@ -625,6 +626,21 @@ for line in proc.stdout:
     print(line, end="", flush=True)
 rc = proc.wait()
 print("=== REMOTE EXIT: " + str(rc) + " ===", flush=True)
+
+# Optional checkpoint retention: report remote size+sha256 so the local
+# delegate can download and verify BEFORE stopping the session. String
+# concatenation only: this template is str.format()-ed.
+if WANT_CHECKPOINT and rc == 0:
+    ckpt = os.path.join(WORKDIR, "checkpoint.bin")
+    if os.path.isfile(ckpt):
+        with open(ckpt, "rb") as f:
+            data = f.read()
+        print("CHECKPOINT_REMOTE_SIZE=" + str(len(data)), flush=True)
+        print("CHECKPOINT_REMOTE_SHA256=" + hashlib.sha256(data).hexdigest(),
+              flush=True)
+    else:
+        print("CHECKPOINT_REMOTE_ERROR=checkpoint.bin missing after run",
+              flush=True)
 sys.exit(rc)
 '''
 
@@ -639,19 +655,40 @@ def _parse_stage_markers(text: str) -> dict:
     return markers
 
 
+def _retain_checkpoint(args, colab_run, auth, session, text: str) -> int:
+    """Download and verify a requested checkpoint before session stop."""
+    size, sha = colab_run.parse_remote_checkpoint(text)
+    if size is None or sha is None:
+        print("error: --checkpoint-out requested but the remote run reported "
+              "no checkpoint markers (the save may have failed)", file=sys.stderr)
+        return 1
+    out_path = os.path.abspath(args.checkpoint_out)
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    print(f"downloading checkpoint to {out_path} before stopping the session...")
+    colab_run.download_checkpoint(auth, session, out_path)
+    if not colab_run.verify_checkpoint(out_path, size, sha):
+        return 1
+    print(f"checkpoint retained at {out_path} (size={size} sha256={sha})")
+    return 0
+
+
 def _validate_args(args) -> str:
     """Delegate validation. Returns an error string, or None when OK."""
     if not getattr(args, "lm_full_corpus_stage", None):
         return "--lm-full-corpus-stage PACK_BUILD_DIR is required"
     if getattr(args, "lm_device_probe", False):
         return "--lm-device-probe and --lm-full-corpus-stage are mutually exclusive"
-    for flag in ("infer", "build_only", "checkpoint_out", "eval_only",
-                 "role_row_fallback", "a1_pool", "strict_seq_len"):
+    for flag in ("infer", "build_only", "eval_only", "role_row_fallback",
+                 "a1_pool", "strict_seq_len"):
         if getattr(args, flag, None):
             return (f"--{flag.replace('_', '-')} is not allowed in full-corpus "
                     "staging mode")
     if getattr(args, "probe_out", None):
         return "--probe-out is probe-mode only"
+    if (getattr(args, "stage_manifest_only", None) and
+            getattr(args, "checkpoint_out", None)):
+        return ("--checkpoint-out requires a full-corpus training run, "
+                "not manifest-only mode")
     if not getattr(args, "stage_manifest_only", None):
         if args.time_budget is None or args.time_budget <= 0:
             return ("--time-budget is required for a full-corpus staging run "
@@ -818,6 +855,7 @@ def main(args) -> int:
             stage_src=stage_src,
             data_dir=data_dir,
             run_cmd=run_cmd,
+            want_checkpoint=bool(args.checkpoint_out),
         )
         runner_path = os.path.join(tmpdir, "vm_runner.py")
         with open(runner_path, "w") as f:
@@ -853,6 +891,10 @@ def main(args) -> int:
                     print(f"LM_FULL_CORPUS_STAGE_OK head={head} "
                           f"manifest_sha256={msha} markers_verified="
                           f"{len(expected)}")
+        # 9. Optional checkpoint retention must finish BEFORE the finally
+        #    block stops the session. Missing/mismatched markers fail closed.
+        if rc == 0 and getattr(args, "checkpoint_out", None):
+            rc = _retain_checkpoint(args, colab_run, auth, session, result.stdout)
         return rc
     finally:
         if not getattr(args, "keep_session", False):
