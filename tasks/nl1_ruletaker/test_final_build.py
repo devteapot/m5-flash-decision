@@ -204,6 +204,27 @@ class TestBuildAndScan(unittest.TestCase):
         self.assertEqual(st["gt4096"], 0)
         self.assertEqual(st["max"], max(lengths))
 
+    def test_split_manifest_tag_independent(self):
+        """Regression: the per-split manifest must not embed the build tag,
+        so every file in a split dir is byte-identical across double builds."""
+        fmt, fnl = fb.load_producer()
+        tok = fnl.WordLevelTokenizer(tiny_vocab())
+        items = [tiny_item("rb-1", True)]
+        with tempfile.TemporaryDirectory() as d:
+            meta = fnl.build_split(items, tok, 64, "val", Path(d), k_max=8)
+            files = {p.name: {"sha256": fb.sha256_file(p), "bytes": p.stat().st_size}
+                     for p in sorted(Path(d).iterdir()) if p.is_file()}
+            m = fb.build_split_manifest("incumbent", "val", meta, "0" * 64,
+                                        fb.INCUMBENT_VOCAB_SHA,
+                                        fb.INCUMBENT_ROLE_IMAGE, files)
+            self.assertNotIn("build_tag", m)
+            self.assertNotIn("tag", json.dumps(m))
+            m2 = fb.build_split_manifest("incumbent", "val", meta, "0" * 64,
+                                         fb.INCUMBENT_VOCAB_SHA,
+                                         fb.INCUMBENT_ROLE_IMAGE, files)
+            self.assertEqual(json.dumps(m, sort_keys=True),
+                             json.dumps(m2, sort_keys=True))
+
 
 class TestEvidenceWrites(unittest.TestCase):
     def test_write_evidence_permissions(self):

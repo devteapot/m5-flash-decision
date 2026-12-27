@@ -41,6 +41,7 @@ Subcommands:
   hashlink                        prove the screened-identity chain
   scan --arm A --split S          T4096 length stats + reject-yield
   build --arm A --tag {a,b} --split S   strict binary build into fresh dir
+  arm-manifest --arm A --tag {a,b}      per-arm manifest over all split dirs
   compare --arm A                 double-build byte-identity compare
   crosscheck --arm A --split S    len.bin/meta vs scan agreement
 """
@@ -735,6 +736,33 @@ def cmd_scan(arm: str, split: str) -> int:
 # ---------------------------------------------------------------------------
 # build — strict binary pack into a fresh dir
 # ---------------------------------------------------------------------------
+def build_split_manifest(arm: str, split: str, meta: dict, items_sha: str,
+                         vocab_sha: str, role_image: str,
+                         files: dict) -> dict:
+    """Per-split pack manifest. Deliberately tag-independent: the build tag
+    lives in the output directory name only, so every file inside a split dir
+    (including this manifest) is byte-identical across double builds."""
+    return {
+        "schema": "nl1-ruletaker-final-pack-manifest-v1",
+        "arm": arm, "split": split,
+        "rows": meta["num_examples"], "max_seq_len": T, "k_max": K_MAX,
+        "pins": {"native_commit": NATIVE_COMMIT,
+                 "format_nl1_sha256": FMT_NL1_SHA, "format_sha256": FMT_SHA,
+                 "tokenizer": arm_tokenizer_meta(arm, vocab_sha, role_image)},
+        "items": {"path": str(PACK_A / SPLIT_FILE[split]), "sha256": items_sha},
+        "targets_source": "item.target (one-hot over K, zero-padded to k_max)",
+        "outcomes_source": "item.outcome (label index)",
+        "guard_intersection": meta.get("guard_intersection"),
+        "a1_pool_required": meta.get("a1_pool_required"),
+        "meta_summary": {"min_observed_len": meta["min_observed_len"],
+                         "max_observed_len": meta["max_observed_len"],
+                         "k_values": meta["k_values"],
+                         "nl1_span_count": meta.get("nl1_span_count"),
+                         "nl1_spans_sha256": meta.get("nl1_spans_sha256")},
+        "files": files,
+    }
+
+
 def cmd_build(arm: str, tag: str, split: str) -> int:
     if tag not in ("a", "b"):
         raise PinError("build tag must be a or b")
@@ -775,25 +803,8 @@ def cmd_build(arm: str, tag: str, split: str) -> int:
         os.chmod(p, 0o600)
     os.chmod(out_dir, 0o700)
 
-    manifest = {
-        "schema": "nl1-ruletaker-final-pack-manifest-v1",
-        "arm": arm, "build_tag": tag, "split": split,
-        "rows": meta["num_examples"], "max_seq_len": T, "k_max": K_MAX,
-        "pins": {"native_commit": NATIVE_COMMIT,
-                 "format_nl1_sha256": FMT_NL1_SHA, "format_sha256": FMT_SHA,
-                 "tokenizer": arm_tokenizer_meta(arm, vocab_sha, role_image)},
-        "items": {"path": str(PACK_A / SPLIT_FILE[split]), "sha256": items_sha},
-        "targets_source": "item.target (one-hot over K, zero-padded to k_max)",
-        "outcomes_source": "item.outcome (label index)",
-        "guard_intersection": meta.get("guard_intersection"),
-        "a1_pool_required": meta.get("a1_pool_required"),
-        "meta_summary": {"min_observed_len": meta["min_observed_len"],
-                         "max_observed_len": meta["max_observed_len"],
-                         "k_values": meta["k_values"],
-                         "nl1_span_count": meta.get("nl1_span_count"),
-                         "nl1_spans_sha256": meta.get("nl1_spans_sha256")},
-        "files": files,
-    }
+    manifest = build_split_manifest(arm, split, meta, items_sha, vocab_sha,
+                                    role_image, files)
     secure_write_text(out_dir / "manifest.json",
                       json.dumps(manifest, indent=1, sort_keys=True,
                                  ensure_ascii=False) + "\n")
@@ -806,27 +817,97 @@ def cmd_build(arm: str, tag: str, split: str) -> int:
     return 0
 
 
+def cmd_arm_manifest(arm: str, tag: str) -> int:
+    """Per-arm manifest aggregating all split dirs of one build tag.
+
+    Written only after every split dir exists; lists per-split file SHAs
+    (including each split's manifest.json) so the arm package is fully
+    SHA-bound. Aggregate-only.
+    """
+    if tag not in ("a", "b"):
+        raise PinError("build tag must be a or b")
+    fmt, fnl, tok, vocab_sha, role_image = load_arm(arm)
+    root = DATA / f"final-{arm}-build-{tag}"
+    if not root.is_dir():
+        raise PinError(f"missing build dir {root}")
+    splits = {}
+    for split in ("train", "val", "test"):
+        sdir = root / split
+        if not sdir.is_dir():
+            raise PinError(f"missing split dir {sdir}; build all splits first")
+        mpath = sdir / "manifest.json"
+        m = json.loads(mpath.read_text())
+        if m["arm"] != arm or m["split"] != split:
+            raise PinError(f"split manifest mismatch in {sdir}")
+        files = {p.name: {"sha256": sha256_file(p), "bytes": p.stat().st_size}
+                 for p in sorted(sdir.iterdir()) if p.is_file()}
+        splits[split] = {"rows": m["rows"], "dir": str(sdir),
+                         "items_sha256": m["items"]["sha256"],
+                         "meta_summary": m["meta_summary"], "files": files}
+    out = {
+        "schema": "nl1-ruletaker-final-arm-manifest-v1",
+        "arm": arm, "build_tag": tag, "build_dir": str(root),
+        "max_seq_len": T, "k_max": K_MAX,
+        "pins": {"native_commit": NATIVE_COMMIT,
+                 "format_nl1_sha256": FMT_NL1_SHA, "format_sha256": FMT_SHA,
+                 "tokenizer": arm_tokenizer_meta(arm, vocab_sha, role_image)},
+        "splits": splits,
+        "total_rows": sum(s["rows"] for s in splits.values()),
+    }
+    path = root / "manifest.json"
+    if path.exists():
+        raise PinError(f"arm manifest exists (fresh-write rule): {path}")
+    secure_write_text(path, json.dumps(out, indent=1, sort_keys=True,
+                                       ensure_ascii=False) + "\n")
+    os.chmod(path, 0o600)
+    print(json.dumps({"arm_manifest": str(path), "arm": arm, "tag": tag,
+                      "total_rows": out["total_rows"]}, indent=1))
+    return 0
+
+
 # ---------------------------------------------------------------------------
 # compare — double-build byte identity
 # ---------------------------------------------------------------------------
 def cmd_compare(arm: str) -> int:
+    """Double-build byte identity over the pack artifacts (split dirs).
+
+    Every file inside each split dir must be byte-identical between build-a
+    and build-b (same file sets, same SHA256). The arm-level manifest.json is
+    tag-specific build metadata (it records build_tag/build_dir) and is
+    recorded per tag, not required identical.
+    """
     dir_a = DATA / f"final-{arm}-build-a"
     dir_b = DATA / f"final-{arm}-build-b"
     if not dir_a.is_dir() or not dir_b.is_dir():
         raise PinError("both build dirs must exist before compare")
-    files_a = sorted(str(p.relative_to(dir_a)) for p in dir_a.rglob("*") if p.is_file())
-    files_b = sorted(str(p.relative_to(dir_b)) for p in dir_b.rglob("*") if p.is_file())
     per_file = {}
-    all_identical = files_a == files_b
-    for rel in files_a:
-        pa, pb = dir_a / rel, dir_b / rel
-        sa, sb = sha256_file(pa), sha256_file(pb)
-        identical = pa.exists() and pb.exists() and sa == sb
-        per_file[rel] = {"sha256_a": sa, "sha256_b": sb, "identical": identical}
-        all_identical = all_identical and identical
+    all_identical = True
+    for split in ("train", "val", "test"):
+        sa, sb = dir_a / split, dir_b / split
+        if not sa.is_dir() or not sb.is_dir():
+            raise PinError(f"missing split dir for {arm}/{split}")
+        files_a = sorted(p.name for p in sa.iterdir() if p.is_file())
+        files_b = sorted(p.name for p in sb.iterdir() if p.is_file())
+        if files_a != files_b:
+            all_identical = False
+        for name in sorted(set(files_a) | set(files_b)):
+            pa, pb = sa / name, sb / name
+            ha = sha256_file(pa) if pa.exists() else None
+            hb = sha256_file(pb) if pb.exists() else None
+            identical = ha is not None and ha == hb
+            per_file[f"{split}/{name}"] = {"sha256_a": ha, "sha256_b": hb,
+                                           "identical": identical}
+            all_identical = all_identical and identical
+    arm_manifest_shas = {}
+    for tag, root in (("a", dir_a), ("b", dir_b)):
+        mp = root / "manifest.json"
+        arm_manifest_shas[tag] = sha256_file(mp) if mp.exists() else None
     out = {"schema": "nl1-ruletaker-final-double-build-v1", "arm": arm,
            "dir_a": str(dir_a), "dir_b": str(dir_b),
+           "scope": "all files inside each split dir (pack artifacts); "
+                    "arm-level manifest.json is tag-specific build metadata",
            "files_compared": len(per_file), "all_identical": all_identical,
+           "arm_manifest_sha256_per_tag": arm_manifest_shas,
            "per_file": per_file}
     path = write_evidence(f"double-build-{arm}.json", out)
     print(json.dumps({"evidence": str(path), "arm": arm,
@@ -892,6 +973,9 @@ def main() -> int:
     p_build.add_argument("--split", required=True, choices=("train", "val", "test"))
     p_cmp = sub.add_parser("compare")
     p_cmp.add_argument("--arm", required=True, choices=ARMS)
+    p_am = sub.add_parser("arm-manifest")
+    p_am.add_argument("--arm", required=True, choices=ARMS)
+    p_am.add_argument("--tag", required=True, choices=("a", "b"))
     p_x = sub.add_parser("crosscheck")
     p_x.add_argument("--arm", required=True, choices=ARMS)
     p_x.add_argument("--split", required=True, choices=("train", "val", "test"))
@@ -910,6 +994,8 @@ def main() -> int:
         return cmd_build(args.arm, args.tag, args.split)
     if args.cmd == "compare":
         return cmd_compare(args.arm)
+    if args.cmd == "arm-manifest":
+        return cmd_arm_manifest(args.arm, args.tag)
     if args.cmd == "crosscheck":
         return cmd_crosscheck(args.arm, args.split)
     return 2
