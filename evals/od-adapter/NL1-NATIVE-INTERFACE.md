@@ -15,11 +15,11 @@ rig/pod-nl-native):
 |---|---|---|
 | src/model.cu | 22bdb9f7439e8b47f032ea1605ca6cea76c767543bee0ae37114fd57ee9aaffa | kernels, validate_inputs, load |
 | src/option_roles.h | 1166f06c0c59dc8caa54829e8e80784b177cd50214c255070bf3906e0894f938 | vocab/role/checkpoint contracts |
-| src/common.h | 180d3a92a82621f0eec0e60f37fc886e654ae643dc8283f3b44d4db3cbfce0ad | meta/dataset loaders, strict pre-flight |
+| src/common.h | c67d104bd478d7e52fcc4b714db3c64110dd315601ba322740bda252b133a2b9 | meta/dataset loaders, strict pre-flight, a1_pool_required parse (:337, :401-402, :425-426) |
 | src/param_init.h | f7b32be39907c74a0907938c9db07911dd991bfa68d776af4652c3518a458fbe | param layout + deterministic init |
 | src/model.h | 049b17eac51f2181d340f07553d018326ef76d5cd9b6dedfcaa58afb2c97c2b0 | ModelConfig, kOptionPoolMaxK=16 (:13) |
-| src/train.cpp | 4acf9003a20121b312d88faa2a99d8890145f761c3538ddf654cdd0282a5c6fb | --init-from (:592-601), --strict-seq-len (:530-560) |
-| src/infer.cpp | ef3a77968448f008e54ef62fa48ed34de671e739ad3bf94eba13d923a6448731 | probs emission (:392-407), --strict-seq-len (:270+) |
+| src/train.cpp | 78a8e121cd6d571780ea95ca04bb5a0a3777999b344cd9cb5c8e6dc846a91c6a | --init-from (:592-601), --strict-seq-len (:530-560), a1-pool preflight (:486-497) |
+| src/infer.cpp | 10d4271b9f6e2e9831beda3ce1e970209e3bb6b8fc8baac110a6ac0fbd803c5d | probs emission (:392-407), --strict-seq-len (:270+), a1-pool preflight (:220-231) |
 | src/warm_start.h | cac825d62269bdef5edacc7b149ff787972cda5cddfa1113f0cd949d80f84a1f | append-only expansion (not needed for identical-vocab transfer) |
 | evals/od-adapter/format.py | f043c57c35a1433f4a6386d6f337deb346d8505bc0330ed07b052d197ff11a9e | incumbent producer (unmodified) |
 | evals/od-adapter/parse_infer.py | 9eef6fafef808c3ca282ae52d77ebad4332273a829b482f764738ae143ffe3c0 | parser (unmodified) |
@@ -66,6 +66,21 @@ option_roles.h:568-603; fail-closed except the pinned legacy V=162
 identity). Emitted by format.py `build_metadata`/`build_option_roles`
 (byte-compatible canonical JSON; Python and C++ role_image_sha256 agree —
 proven in nl1_transfer_proof.py check P1 for both arms).
+
+NL1 extension fields (format_nl1.py only; absent = legacy behavior
+unchanged, proven by the legacy-meta runner tests):
+- `a1_pool_required: 1` — declares the A1 position-indexed readout
+  mandatory. Runners pre-flight reject with exit 1 (`data error: meta.json
+  declares a1_pool_required=1 but --a1-pool was not passed`) when the meta
+  declares it but `--a1-pool` was not given (meta-gated check after
+  load_meta in src/train.cpp and src/infer.cpp; parsed in src/common.h
+  load_meta as optional int, validated 0/1; harness mode
+  `a1-pool-preflight` in evals/od-repr/nl1_transfer_cpu_test.cpp;
+  runner-level tests evals/od-repr/test_nl1_a1_pool_preflight.py).
+  Lead ruling 2026-12-27: mandatory `--a1-pool` preflight rejection.
+- `guard_intersection: "reference_row_mask_and_piece_guard"` — records the
+  lead-ruling-2026-12-27 intersection row mask applied at format time
+  (see §7 Addendum A).
 
 ## 3. Binary dataset files (consumed by src/common.h Dataset::load :457-541)
 
@@ -170,6 +185,11 @@ Required semantics (all proven in test_format_nl1.py):
 - Therefore a new vocabulary + role image + checkpoint identity requires no
   kernel, launcher, or driver change; only data files (vocab.json, meta.json,
   binaries) and argv pins (`--a1-pool 1`, `--strict-seq-len`, T/B/steps).
+- Host-side only (no .cu change; src/model.cu SHA unchanged): the lead-ruling
+  2026-12-27 mandatory `--a1-pool` preflight adds a meta-gated check in
+  src/train.cpp (:486-497) and src/infer.cpp (:220-231) plus the optional
+  `a1_pool_required` field parse in src/common.h load_meta (:337, :401-402,
+  :425-426). No kernel, device code, or checkpoint-format change.
 
 ## 7. Reference tokenizer status
 
@@ -179,10 +199,10 @@ spellings) and its test suite (test_format_nl1.py) stays mock-specific.
 
 **Published reference (supersedes the mock for integration)**: pod-nl-tokenizer
 shipped `tools/nl_tokenizer.py` @ rig/pod-nl-tokenizer commit
-`44736ba792d94b34cf018ad559d1a58c5b19442c` (superseding 42b37a7) with the
-exact `build_tokenizer(vocab)` swap-in protocol of §4 — point
+`31b1f46f74ad4e71c0346fc4346eec21e91bb0e1` (superseding 44736ba7 / 42b37a7)
+with the exact `build_tokenizer(vocab)` swap-in protocol of §4 — point
 `--tokenizer-module` at that file directly (no adapter needed). Integration
-proven in evals/od-adapter/test_nl1_tokenizer_integration.py (20 tests,
+proven in evals/od-adapter/test_nl1_tokenizer_integration.py (28 tests,
 commit-pinned fail-closed): production C++ parse_vocab/derive_roles reproduce
 their published fixture SHAs (vocab 890c3314…, role image fce46c08…) exactly
 through the U+0001/2/3 namespace spellings; their published meta.json
@@ -194,3 +214,37 @@ at format time by the producer base-token guard — verified), §7.2 multi-digit
 numeric pieces outside the numeric mask (irrelevant for A1 readout), §9
 namespace chars in input raise at encode time (row rejected; mock
 byte-fallbacks them).
+
+**Addenda A–C (their explicit review-package request, @31b1f46)** — cite
+`docs/nl1-tokenizer-addenda.md` in rig/pod-nl-tokenizer (evidence copy:
+`private/pod-nl-tokenizer-v1/nl1-tokenizer-addenda.md`):
+- **Addendum A (reference row mask)**: `reference_row_mask(state, instructions,
+  option_texts, vocab_or_tok, k_max)` = (a) incumbent producer any-candidate
+  rule on state base tokens AND (b) production `validate_sequence_spans` over
+  the word-level reference encoding of the full A1 row (FORCE_ATOMIC role
+  spellings → role IDs, all other base tokens → [UNK]);
+  `intersection_row_mask(...)` = reference_row_mask AND the piece-level guard
+  over the NL1 encoding. Lead ruling 2026-12-27 (A1-only): NL1 must reject
+  every row the reference rejects; no prose escaping, no fallback acceptance.
+  **Implemented in format_nl1.py** (`reference_row_mask` /
+  `intersection_row_mask`, applied in `build_split` for both arms) and
+  differential-proven against their module (74 corpus rows agree incl.
+  raise-for-raise on out-of-domain input; 296 piece-guard port combinations
+  agree; numeric header ground-truth vectors `option 25/01/3.14/123/1234/5/
+  10/100 : x` → REJECT, `option -5/- 5/0.5 : x` → ACCEPT cross-checked
+  against the real incumbent producer fn; common-item acceptance unchanged:
+  79 base-accepted rows also intersection-accepted, both arms).
+- **Addendum B (numeric fail-closed)**: `numeric_mask_complete(text, tok)` —
+  True iff every numeric-spelling base token (`-`, `.`, ASCII `[0-9]+`)
+  encodes entirely to numeric_value_ids members. Ground truth pinned:
+  single-char numerics mask-complete (`-5`, `0.5` → True); any multi-digit
+  run breaks completeness (`25`, `3.14`, `-0.13`, `0.72` → False). A1
+  readout does not consult the numeric mask (src/model.cu:855-893); flagged
+  for lead if canonical-mode numeric tasks are ever planned. Differential-
+  proven in the integration suite.
+- **Addendum C (interchange JSON encoding)**: every interchange JSON MUST be
+  `ensure_ascii=False` raw UTF-8; the C++ parser decodes `\uXXXX` exactly
+  only for cp<0x80 and replaces cp≥0x80 with '?'. format_nl1.py now writes
+  meta.json and the reject-yield report with `ensure_ascii=False`
+  (encoding="utf-8"); vocab.json was already raw UTF-8. Their
+  `validate_interchange_json_bytes(data)` is the reference guard.

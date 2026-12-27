@@ -31,18 +31,28 @@ What is preserved (required by the plan and proven in test_format_nl1.py):
     the native loader (src/common.h load_meta, src/option_roles.h
     derive_roles/load_roles).
 
-Span-guard design (proved in test_format_nl1.py):
-  - The pre-SEP option-like-prose guard runs on the PINNED PRETOKENIZATION
-    (base tokens), which is byte-identical to the incumbent producer's guard
-    input, so producer-level guard decisions are exactly equivalent to the
-    incumbent word-level line.
+Span-guard design (proved in test_format_nl1.py; lead ruling 2026-12-27,
+A1-only — reference-guard INTERSECTION for both arms, common-item acceptance
+unchanged, no prose escaping, no fallback acceptance):
+  - reference_row_mask (word-level reference guard, pod-nl-tokenizer
+    Addendum A): (a) the incumbent producer any-candidate rule on STATE base
+    tokens (mirror of format.py validate_a1_state_for_option_roles), AND
+    (b) the production runtime guard (validate_sequence_spans, ported as
+    validate_piece_spans) over the WORD-LEVEL REFERENCE encoding of the full
+    A1 row — FORCE_ATOMIC role spellings map to their role IDs, every other
+    base token maps to [UNK] (inert for the guard).
+  - intersection_row_mask = reference_row_mask AND the native piece-level
+    guard over the NL1 encoding of the same row. build_split applies the
+    intersection for BOTH arms; reject_yield attributes rejections per layer
+    (reference_producer / reference_runtime / piece_guard).
   - The tokenizer protocol's FORCE_ATOMIC rule (bare role spellings emitted
     only on exact base-token match; mid-word pieces sentinel-namespaced;
     byte fallback ASCII-spelled) guarantees the native piece-level guard
     (src/option_roles.h validate_sequence_spans, run unconditionally in
     src/model.cu validate_inputs) accepts every row this producer emits:
     a piece-level candidate implies a base-level candidate, so base-level
-    acceptance implies piece-level acceptance.
+    acceptance implies piece-level acceptance; the divergence family
+    (base-reject ∧ piece-accept) is fail-closed (producer rejects first).
 
 Tokenizer protocol (the published native-seat interface requirement; the
 final pod-nl-tokenizer module must implement it):
@@ -55,8 +65,10 @@ final pod-nl-tokenizer module must implement it):
     inverse map, so they are not required for formatting.
 
 Compatible reference implementation: pod-nl-tokenizer's tools/nl_tokenizer.py
-(commit 42b37a7) via evals/od-adapter/nl1_tokenizer_adapter.py — verified
-natively consumable (production parse_vocab/derive_roles reproduce its
+(rig/pod-nl-tokenizer @31b1f46f74ad4e71c0346fc4346eec21e91bb0e1, interface
+spec docs/nl1-tokenizer-interface.md + docs/nl1-tokenizer-addenda.md Addenda
+A-C) loaded DIRECTLY via --tokenizer-module (no adapter shim; verified
+natively consumable — production parse_vocab/derive_roles reproduce its
 published vocab/role SHAs exactly; see test_nl1_tokenizer_integration.py).
 
 Usage (synthetic fixtures only; no OD rows):
@@ -287,15 +299,10 @@ def a1_option_spans(item: dict, tok, ids: list[int], valid_len: int,
     return spans
 
 
-def validate_state_guard(item: dict, tok, *, k_max: int = K_MAX) -> None:
-    """Reject option-like pre-SEP state prose, on BASE tokens.
-
-    Mirrors format.py validate_a1_state_for_option_roles exactly, but runs on
-    the pinned pretokenization (tok.base_tokenize), which for a conforming
-    NL1 tokenizer is byte-identical to the incumbent fmt.tokenize input — so
-    producer-level guard decisions are exactly equivalent to the incumbent
-    word-level line (tested in test_format_nl1.py).
-    """
+def _base_guard_rejects(item: dict, tok, k_max: int) -> bool:
+    """Any-candidate rule on STATE base tokens — mirror of format.py
+    validate_a1_state_for_option_roles (the incumbent producer guard),
+    returned as a bool. This is layer (a) of the reference row mask."""
     number_tokens = fmt.option_number_tokens(k_max)
     tokens = tok.base_tokenize(fmt.state_text(item["state"]))
     for index, token in enumerate(tokens):
@@ -303,13 +310,196 @@ def validate_state_guard(item: dict, tok, *, k_max: int = K_MAX) -> None:
             continue
         next_token = tokens[index + 1] if index + 1 < len(tokens) else None
         after_next = tokens[index + 2] if index + 2 < len(tokens) else None
-        candidate = (next_token == ":" or next_token in number_tokens
-                     or after_next == ":")
-        if candidate:
+        if (next_token == ":" or next_token in number_tokens
+                or after_next == ":"):
+            return True
+    return False
+
+
+def validate_state_guard(item: dict, tok, *, k_max: int = K_MAX) -> None:
+    """Reject option-like pre-SEP state prose, on BASE tokens (layer (a) of
+    the reference row mask). Raises ValueError; see _base_guard_rejects."""
+    if _base_guard_rejects(item, tok, k_max):
+        raise ValueError(
+            f"item {item.get('id', '?')}: NL1 producer rejects option-like "
+            f"pre-SEP state prose; use the [DECIDE] fallback layout or a "
+            "separately designed pooled layout")
+
+
+# FORCE_ATOMIC role spellings of the word-level reference line (mirrors the
+# reference module's FORCE_ATOMIC; the numeric-only members "0"/"9"/"-"/"."
+# are inert for the span guard, which consults only the keyword/colon/
+# option-number tables, so guard decisions are invariant to them).
+REFERENCE_FORCE_ATOMIC = frozenset(
+    ["option", ":", "-", "."] + [str(d) for d in range(10)])
+
+
+def _reference_encode_text(text: str, vocab: dict[str, int]) -> list[int]:
+    """Word-level reference encoding (pod-nl-tokenizer Addendum A): FORCE_ATOMIC
+    role spellings map to their vocab IDs; every other base token maps to
+    [UNK] (UNK is in no role table). Pure pinned regex, byte-identical to
+    format.py tokenize. Fail-closed if a FORCE_ATOMIC spelling is missing."""
+    unk = vocab["[UNK]"]
+    out = []
+    for t in fmt.tokenize(text):
+        if t in REFERENCE_FORCE_ATOMIC:
+            if t not in vocab:
+                raise ValueError(
+                    f"FORCE_ATOMIC spelling {t!r} missing from vocab")
+            out.append(vocab[t])
+        else:
+            out.append(unk)
+    return out
+
+
+def _a1_reference_row_ids(item: dict, vocab: dict[str, int]) -> list[int]:
+    """A1 row layout mirror over the word-level reference encoding:
+    [CLS] state [SEP] instructions [SEP] (option [SEP])*K [DECIDE]."""
+    ids = [vocab["[CLS]"]]
+    ids.extend(_reference_encode_text(fmt.state_text(item["state"]), vocab))
+    ids.append(vocab["[SEP]"])
+    ids.extend(_reference_encode_text(
+        str(item["question"]["instructions"]), vocab))
+    ids.append(vocab["[SEP]"])
+    for opt in fmt.options(item["question"]):
+        ids.extend(_reference_encode_text(opt["description"], vocab))
+        ids.append(vocab["[SEP]"])
+    ids.append(vocab["[DECIDE]"])
+    return ids
+
+
+def _check_text_domain(text: str, what: str) -> None:
+    """Fail-closed input-domain check, mirroring pod-nl-tokenizer's
+    _check_text (Addendum A): namespace chars U+0001/U+0002/U+0003 and lone
+    surrogates are rejected (their encoder raises on these; the reference row
+    mask must not silently accept what the reference line cannot encode)."""
+    for ch in text:
+        if ch in ("\x01", "\x02", "\x03"):
             raise ValueError(
-                f"item {item.get('id', '?')}: NL1 producer rejects option-like "
-                f"pre-SEP state prose at base token {index + 1}; use the "
-                "[DECIDE] fallback layout or a separately designed pooled layout")
+                f"{what} contains forbidden namespace char U+{ord(ch):04X}")
+        if 0xD800 <= ord(ch) <= 0xDFFF:
+            raise ValueError(
+                f"{what} contains a lone surrogate U+{ord(ch):04X}")
+
+
+def reference_row_mask(item: dict, tok, roles: dict, *,
+                       k_max: int = K_MAX) -> bool:
+    """Word-level reference guard mask (pod-nl-tokenizer Addendum A, lead
+    ruling 2026-12-27, A1-only). True iff the word-level reference line would
+    ACCEPT this A1 row:
+      (a) incumbent producer guard — the any-candidate rule on STATE base
+          tokens (_base_guard_rejects); and
+      (b) the production runtime guard — validate_sequence_spans (ported as
+          validate_piece_spans) over the word-level reference encoding of the
+          full A1 row (FORCE_ATOMIC role spellings -> role IDs, all other
+          base tokens -> [UNK]).
+    NL1 must reject every row for which this returns False (intersection row
+    mask; no prose escaping, no fallback acceptance). Raises ValueError on
+    out-of-domain input (namespace chars / lone surrogates — fail-closed,
+    mirroring the reference module's reference_row_mask)."""
+    state_text = fmt.state_text(item["state"])
+    instructions_text = str(item["question"]["instructions"])
+    option_texts = [opt["description"]
+                    for opt in fmt.options(item["question"])]
+    _check_text_domain(state_text, "state text")
+    _check_text_domain(instructions_text, "instructions text")
+    for opt_text in option_texts:
+        _check_text_domain(opt_text, "option text")
+    if _base_guard_rejects(item, tok, k_max):
+        return False
+    row = _a1_reference_row_ids(item, tok.vocab)
+    try:
+        validate_piece_spans(row, len(row), roles)
+        return True
+    except ValueError:
+        return False
+
+
+def intersection_row_mask(item: dict, tok, ids: list[int], valid_len: int,
+                         roles: dict, *, k_max: int = K_MAX) -> bool:
+    """Full intersection row mask (lead ruling 2026-12-27, A1-only): True iff
+    BOTH the word-level reference guard (reference_row_mask) and the NL1
+    piece-level guard (validate_piece_spans over the NL1 encoding of the same
+    row) accept. Applied in build_split for BOTH arms; common-item acceptance
+    is proven unchanged (test_format_nl1.py::TestGuardIntersection)."""
+    if not reference_row_mask(item, tok, roles, k_max=k_max):
+        return False
+    try:
+        validate_piece_spans(ids, valid_len, roles)
+        return True
+    except ValueError:
+        return False
+
+
+def validate_piece_spans(ids: list[int], valid_len: int, roles: dict) -> None:
+    """ID-based port of the PRODUCTION native span guard
+    (src/option_roles.h validate_sequence_spans :658-697, with
+    option_role_find_sep :334-338 and option_role_header_number :342-353),
+    run on the emitted row IDs within valid_len.
+
+    Lead ruling 2026-12-27: format_nl1 enforces the INTERSECTION of the
+    reference (base-token) guard and this native piece-level guard for both
+    arms — a row is emitted only if BOTH accept it. The base-token guard is
+    the stricter layer on the characterized divergence family, so the
+    intersection leaves common-item acceptance unchanged (proven in
+    test_format_nl1.py::TestGuardIntersection); this explicit check removes
+    any reliance on that proof holding for future tokenizers.
+    Raises ValueError on reject (fail-closed); returns None on accept.
+    """
+    sep_id = roles["sep_id"]
+    keyword_ids = set(roles["option_keyword_ids"])
+    colon_ids = set(roles["colon_ids"])
+    number_value = {int(i): k for i, k in roles["option_number_values"].items()}
+
+    def number_value_of(token: int) -> int:
+        return number_value.get(token, 0)
+
+    def header_number(t: int, sep: int) -> int:
+        # option_role_header_number: option(t) -> number(t+1) -> colon(t+2)
+        if t < 0 or t + 2 >= sep:
+            return 0
+        if ids[t] not in keyword_ids:
+            return 0
+        value = number_value_of(ids[t + 1])
+        if value <= 0:
+            return 0
+        if ids[t + 2] not in colon_ids:
+            return 0
+        return value
+
+    sep = -1
+    for t in range(1, valid_len):
+        if ids[t] == sep_id:
+            sep = t
+            break
+    if sep < 0:
+        return None  # no SEP -> native guard passes
+    header_count = 0
+    for t in range(1, sep):
+        if ids[t] not in keyword_ids:
+            continue
+        has_number = t + 1 < sep
+        has_colon = t + 2 < sep
+        candidate = has_number and (ids[t + 1] in colon_ids
+                                    or number_value_of(ids[t + 1]) > 0)
+        if has_colon and ids[t + 2] in colon_ids:
+            candidate = True
+        if not candidate:
+            continue  # ordinary prose use of the word "option"
+        if not has_colon:
+            raise ValueError(
+                f"piece guard: truncated option header at token {t}")
+        value = header_number(t, sep)
+        if value <= 0:
+            raise ValueError(
+                f"piece guard: malformed or noncanonical option header at "
+                f"token {t}")
+        header_count += 1
+        if value != header_count:
+            raise ValueError(
+                f"piece guard: nonsequential option header at token {t}: "
+                f"expected {header_count}, got {value}")
+    return None
 
 
 # ---------------------------------------------------------------------------
@@ -342,8 +532,24 @@ def build_split(items: list[dict], tok, max_seq_len: int, split: str,
     span_count = 0
 
     for idx, item in enumerate(items):
-        validate_state_guard(item, tok, k_max=k_max)
+        # Lead ruling 2026-12-27 (A1-only): reference-guard INTERSECTION —
+        # the row must pass the word-level reference guard (incumbent
+        # producer any-candidate rule + production runtime guard over the
+        # word-level reference encoding) AND the native piece-level guard on
+        # the emitted NL1 IDs, for BOTH arms. No prose escaping, no fallback
+        # acceptance. Common-item acceptance is proven unchanged in
+        # test_format_nl1.py::TestGuardIntersection.
+        if not reference_row_mask(item, tok, roles, k_max=k_max):
+            raise ValueError(
+                f"item {item.get('id', idx)}: word-level reference guard "
+                "rejects the row (intersection row mask; producer rule or "
+                "runtime guard over the reference encoding)")
         ids, valid_len = format_a1_row(item, tok, max_seq_len)
+        if not intersection_row_mask(item, tok, ids, valid_len, roles,
+                                     k_max=k_max):
+            raise ValueError(
+                f"item {item.get('id', idx)}: NL1 piece-level guard rejects "
+                "the row (intersection row mask)")
         spans = a1_option_spans(item, tok, ids, valid_len, roles, k_max=k_max)
         span_count += len(spans)
         for span in spans:
@@ -388,8 +594,94 @@ def build_split(items: list[dict], tok, max_seq_len: int, split: str,
     meta = fmt.build_metadata(meta, tok.vocab, k_max=k_max, roles=roles)
     meta["nl1_span_count"] = span_count
     meta["nl1_spans_sha256"] = span_digest.hexdigest()
+    # Lead ruling 2026-12-27: A1-formatted data declares the A1 position-
+    # indexed readout mandatory; runners/preflights must reject runs without
+    # --a1-pool (meta-gated; absent field = legacy behavior unchanged).
+    meta["a1_pool_required"] = 1
+    meta["guard_intersection"] = "reference_row_mask_and_piece_guard"
     fmt.validate_metadata(meta, tok.vocab, k_max)
     return meta
+
+
+def reject_yield(items: list[dict], tok, max_seq_len: int,
+                 k_max: int = K_MAX) -> dict:
+    """Non-OD rejection-yield scan (lead ruling 2026-12-27): aggregate counts
+    of rows rejected per guard layer, WITHOUT writing any files and WITHOUT
+    raising on rejected rows. Aggregate-only: no raw text, IDs, or token
+    strings in the result. Used to report the non-OD rejection yield with the
+    final input manifest.
+
+    Layers are evaluated in producer order; each row is counted at its first
+    failing layer (a row rejected by an earlier layer is not re-counted).
+    Guard layers follow the intersection row mask (lead ruling 2026-12-27):
+    reference_domain (namespace chars / lone surrogates, fail-closed),
+    reference_producer (incumbent any-candidate rule), reference_runtime
+    (production guard over the word-level reference encoding), piece_guard
+    (production guard over the NL1 encoding).
+    """
+    validate_tokenizer_protocol(tok)
+    roles = fmt.build_option_roles(tok.vocab, k_max)
+    counts = {
+        "rows_total": len(items),
+        "accepted": 0,
+        "rejected_reference_domain": 0,
+        "rejected_reference_producer": 0,
+        "rejected_reference_runtime": 0,
+        "rejected_piece_guard": 0,
+        "rejected_seq_len": 0,
+        "rejected_k_bounds": 0,
+        "rejected_encode": 0,
+        "rejected_verbatim_span": 0,
+    }
+    for item in items:
+        try:
+            state_text = fmt.state_text(item["state"])
+            _check_text_domain(state_text, "state text")
+            _check_text_domain(str(item["question"]["instructions"]),
+                               "instructions text")
+            for opt in fmt.options(item["question"]):
+                _check_text_domain(opt["description"], "option text")
+        except ValueError:
+            counts["rejected_reference_domain"] += 1
+            continue
+        if _base_guard_rejects(item, tok, k_max):
+            counts["rejected_reference_producer"] += 1
+            continue
+        ref_row = _a1_reference_row_ids(item, tok.vocab)
+        try:
+            validate_piece_spans(ref_row, len(ref_row), roles)
+        except ValueError:
+            counts["rejected_reference_runtime"] += 1
+            continue
+        try:
+            ids, valid_len = format_a1_row(item, tok, max_seq_len)
+        except ValueError as e:
+            if "seq len" in str(e):
+                counts["rejected_seq_len"] += 1
+            else:
+                counts["rejected_encode"] += 1
+            continue
+        try:
+            validate_piece_spans(ids, valid_len, roles)
+        except ValueError:
+            counts["rejected_piece_guard"] += 1
+            continue
+        k = len(fmt.options(item["question"]))
+        if not (1 <= k <= k_max):
+            counts["rejected_k_bounds"] += 1
+            continue
+        try:
+            a1_option_spans(item, tok, ids, valid_len, roles, k_max=k_max)
+        except ValueError:
+            counts["rejected_verbatim_span"] += 1
+            continue
+        counts["accepted"] += 1
+    counts["rejection_yield"] = (
+        (counts["rows_total"] - counts["accepted"]) / counts["rows_total"]
+        if counts["rows_total"] else 0.0)
+    counts["aggregate_only"] = True
+    counts["raw_text_or_ids_emitted"] = False
+    return counts
 
 
 def write_vocab_json(tok, out_dir: str | Path) -> str:
@@ -405,7 +697,9 @@ def write_vocab_json(tok, out_dir: str | Path) -> str:
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--items", required=True, help="items JSONL path (synthetic only)")
-    parser.add_argument("--out", required=True, help="output data directory")
+    parser.add_argument("--out", default=None,
+                        help="output data directory (required unless "
+                             "--reject-yield-json)")
     parser.add_argument("--tokenizer-module", required=True,
                         help="python module exposing build_tokenizer(vocab=None)")
     parser.add_argument("--vocab", help="existing vocab.json to load into the tokenizer")
@@ -414,6 +708,10 @@ def main() -> int:
     parser.add_argument("--k-max", type=int, default=K_MAX)
     parser.add_argument("--eval-only", action="store_true",
                         help="write only tokens/len/K; never target/outcome files")
+    parser.add_argument("--reject-yield-json", default=None,
+                        help="scan-only mode: write the aggregate non-OD "
+                             "rejection-yield report to PATH and exit without "
+                             "building binaries (lead ruling 2026-12-27)")
     args = parser.parse_args()
 
     vocab = fmt.load_vocab_json(args.vocab) if args.vocab else None
@@ -426,11 +724,30 @@ def main() -> int:
             if line:
                 items.append(json.loads(line))
 
+    if args.reject_yield_json:
+        report = reject_yield(items, tok, args.max_seq_len, k_max=args.k_max)
+        report["items_sha256"] = hashlib.sha256(
+            Path(args.items).read_bytes()).hexdigest()
+        report["max_seq_len"] = args.max_seq_len
+        report["k_max"] = args.k_max
+        with open(args.reject_yield_json, "w", encoding="utf-8") as f:
+            json.dump(report, f, indent=2, sort_keys=True, ensure_ascii=False)
+            f.write("\n")
+        print(f"reject-yield: {report['accepted']}/{report['rows_total']} "
+              f"accepted, yield={report['rejection_yield']:.6f} -> "
+              f"{args.reject_yield_json}", file=sys.stderr)
+        return 0
+    if not args.out:
+        parser.error("--out is required unless --reject-yield-json is given")
+
     meta = build_split(items, tok, args.max_seq_len, args.split, args.out,
                        k_max=args.k_max, eval_only=args.eval_only)
     vocab_sha = write_vocab_json(tok, args.out)
-    with open(Path(args.out) / "meta.json", "w") as f:
-        json.dump(meta, f, indent=2)
+    with open(Path(args.out) / "meta.json", "w", encoding="utf-8") as f:
+        # Addendum C (pod-nl-tokenizer): interchange JSON is raw UTF-8
+        # (ensure_ascii=False); the C++ parser decodes \uXXXX only for
+        # cp<0x80 and replaces cp>=0x80 with '?'.
+        json.dump(meta, f, indent=2, ensure_ascii=False)
     print(f"built {meta['num_examples']} examples, vocab={len(tok.vocab)}, "
           f"vocab_sha256={vocab_sha}, len=[{meta['min_observed_len']},"
           f"{meta['max_observed_len']}]", file=sys.stderr)

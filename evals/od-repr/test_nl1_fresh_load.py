@@ -155,12 +155,18 @@ def parse_events(stdout: str) -> list[tuple[str, int]]:
 
 def run_train(binary: Path, data: Path, root: Path, *extra: str,
               env: dict | None = None) -> subprocess.CompletedProcess:
+    # --a1-pool is mandatory here: the format_nl1-emitted fixture meta declares
+    # a1_pool_required=1 (lead ruling 2026-12-27), and train.cpp now rejects
+    # runs without the flag at preflight. Scenario F (bogus flags) and the
+    # a1-pool preflight tests in test_nl1_a1_pool_preflight.py cover the
+    # rejection direction.
     cmd = [str(binary), "--data", str(data),
            "--time-budget", "60", "--max-steps", "2",
            "--batch-size", "1", "--seq-len", str(MAX_SEQ_LEN),
            "--d-model", str(D_MODEL), "--n-heads", str(N_HEADS),
            "--n-layers", str(N_LAYERS), "--d-ff", str(D_FF),
            "--seed", "42", "--eval-every", "1", "--val-every", "1",
+           "--a1-pool",
            "--output", str(root / "final.bin"), *extra]
     return subprocess.run(cmd, capture_output=True, text=True, timeout=120,
                           env={**dict(**__import__("os").environ), **(env or {})})

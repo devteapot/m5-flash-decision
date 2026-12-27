@@ -484,6 +484,18 @@ int main(int argc, char** argv) {
                 meta.decide_id, meta.cls_id, meta.sep_id, meta.unk_id,
                 meta.num_train, meta.num_val);
 
+    // Lead ruling 2026-12-27: A1-formatted data declares the A1
+    // position-indexed readout mandatory (meta.a1_pool_required=1, emitted by
+    // evals/od-adapter/format_nl1.py); reject runs without --a1-pool at
+    // preflight. Meta-gated: absent/0 field = legacy behavior unchanged.
+    if (meta.a1_pool_required == 1 && !args.a1_pool) {
+        std::fprintf(stderr, "data error: meta.json declares "
+                     "a1_pool_required=1 but --a1-pool was not passed; "
+                     "A1-formatted data requires the A1 position-indexed "
+                     "readout\n");
+        return 1;
+    }
+
     // --- Load data (Jev-style format, spec section 1) ---
     Dataset train_data, val_data, cal_data;
     bool cal_data_preloaded = false;

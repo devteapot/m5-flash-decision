@@ -642,5 +642,372 @@ class TestParserAdapterCompat(Nl1TestBase):
             adapter.position_probs_to_label_probs(item, [0.5])  # too short
 
 
+class TestGuardIntersection(unittest.TestCase):
+    """Lead ruling 2026-12-27: format_nl1 enforces the reference-guard
+    INTERSECTION (word-level reference row mask — producer any-candidate rule
+    AND production runtime guard over the word-level reference encoding —
+    AND the native piece-level guard on the emitted NL1 IDs) for both arms;
+    common-item acceptance must not change. Mirrors pod-nl-tokenizer
+    Addendum A (reference_row_mask / intersection_row_mask @31b1f46)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tok = mock.load_mock_tokenizer()
+        cls.items = si.make_items(48, seed=17)
+        cls.inc_vocab = fmt.build_vocab(
+            si.make_items(48, seed=17, include_oov=False),
+            include_option_roles=True, k_max=K_MAX)
+        cls.wt = f1.WordLevelTokenizer(cls.inc_vocab)
+
+    def _base_guard_accepts(self, item, tok) -> bool:
+        try:
+            f1.validate_state_guard(item, tok, k_max=K_MAX)
+            return True
+        except ValueError:
+            return False
+
+    def _item(self, state: str) -> dict:
+        return {"id": "g", "state": state,
+                "question": {"type": "noul", "instructions": "i",
+                             "criteria": {"true": "t", "false": "f"}},
+                "labels": ["no", "yes"]}
+
+    def test_acceptance_unchanged_common_items_both_arms(self):
+        """The added intersection layers must never reject a row the
+        incumbent producer guard accepts — full intersection acceptance ==
+        base-guard acceptance on the common synthetic set, for BOTH arms
+        (mock NL1 + incumbent word-level)."""
+        extra_states = (TestSpanGuardEquivalence.ADVERSARIAL_STATES
+                        + si.OOV_WORDS + si.UNICODE_STRS
+                        + ["the count is 25", "rate 3.14 now", "delta -0.13",
+                           "negative -5 widgets", "value 123 total"])
+        items = list(self.items)
+        for i, state in enumerate(extra_states):
+            items.append(self._item(state))
+        for arm, tok in (("nl1-mock", self.tok), ("incumbent", self.wt)):
+            roles = fmt.build_option_roles(tok.vocab, K_MAX)
+            checked = 0
+            for item in items:
+                if not self._base_guard_accepts(item, tok):
+                    continue  # rejected by the reference producer layer already
+                # reference row mask (producer rule + runtime guard over the
+                # word-level reference encoding) must accept
+                self.assertTrue(
+                    f1.reference_row_mask(item, tok, roles, k_max=K_MAX),
+                    f"{arm}: reference_row_mask rejects a base-accepted row: "
+                    f"{item['state']!r}")
+                try:
+                    ids, valid_len = f1.format_a1_row(item, tok, 4096)
+                except ValueError:
+                    continue  # seq-len layer, orthogonal to the guards
+                # piece layer must not reject what the base layer accepted
+                f1.validate_piece_spans(ids, valid_len, roles)
+                self.assertTrue(
+                    f1.intersection_row_mask(item, tok, ids, valid_len, roles,
+                                             k_max=K_MAX))
+                checked += 1
+            self.assertGreater(checked, 50, f"{arm}: too few rows checked")
+            print(f"\n[intersection] {arm}: {checked} base-accepted rows also "
+                  f"intersection-accepted (acceptance unchanged)")
+
+    def test_intersection_rejects_divergence_family(self):
+        """The characterized divergence family is rejected at format time by
+        the intersection (reference producer layer), for both arms."""
+        for state in ("option xy : z", "the option 1 : first option 2 : second"):
+            item = self._item(state)
+            for tok in (self.tok, self.wt):
+                roles = fmt.build_option_roles(tok.vocab, K_MAX)
+                with self.assertRaises(ValueError):
+                    f1.validate_state_guard(item, tok, k_max=K_MAX)
+                self.assertFalse(
+                    f1.reference_row_mask(item, tok, roles, k_max=K_MAX))
+                with tempfile.TemporaryDirectory() as d:
+                    with self.assertRaises(ValueError):
+                        f1.build_split([item], tok, 512, "val", d,
+                                       k_max=K_MAX)
+
+    def test_numeric_header_ground_truth_vectors(self):
+        """pod-nl-tokenizer Addendum A/B numeric header ground truth, pinned
+        as explicit guard-decision vectors for BOTH arms and cross-checked
+        against the REAL incumbent producer function
+        (fmt.validate_a1_state_for_option_roles):
+          REJECT: option 25/01/3.14/123/1234/5/10/100 : x
+          ACCEPT: option -5 : x, option - 5 : x, option 0.5 : x
+        ("-5" tokenizes to ["-","5"] and "0.5" to ["0",".","5"] under the
+        pinned regex, so no header candidate exists; multi-digit/decimal
+        forms leave a colon two positions after "option" or a noncanonical
+        number, and fail closed)."""
+        reject_states = ["option 25 : x", "option 01 : x", "option 3.14 : x",
+                         "option 123 : x", "option 1234 : x", "option 5 : x",
+                         "option 10 : x", "option 100 : x"]
+        accept_states = ["option -5 : x", "option - 5 : x", "option 0.5 : x"]
+        for state in reject_states + accept_states:
+            item = self._item(state)
+            expect_accept = state in accept_states
+            # (i) REAL incumbent producer function is the ground truth
+            try:
+                fmt.validate_a1_state_for_option_roles(item, k_max=K_MAX)
+                incumbent_accepts = True
+            except ValueError:
+                incumbent_accepts = False
+            self.assertEqual(incumbent_accepts, expect_accept,
+                             f"incumbent ground truth disagrees for {state!r}")
+            # (ii) my reference row mask matches, for both arms
+            for arm, tok in (("nl1-mock", self.tok), ("incumbent", self.wt)):
+                roles = fmt.build_option_roles(tok.vocab, K_MAX)
+                self.assertEqual(
+                    f1.reference_row_mask(item, tok, roles, k_max=K_MAX),
+                    expect_accept,
+                    f"{arm}: reference_row_mask disagrees for {state!r}")
+                # (iii) build_split accept/reject agrees
+                with tempfile.TemporaryDirectory() as d:
+                    if expect_accept:
+                        meta = f1.build_split([item], tok, 512, "val", d,
+                                              k_max=K_MAX)
+                        self.assertEqual(meta["num_examples"], 1)
+                    else:
+                        with self.assertRaises(ValueError):
+                            f1.build_split([item], tok, 512, "val", d,
+                                           k_max=K_MAX)
+
+    def test_sequential_header_divergence_direction_pinned(self):
+        """'option 1 : x' in state: the runtime guard ALONE accepts it
+        (canonical sequential header value 1 == header_count 1), but the
+        incumbent producer any-candidate rule rejects it — the intersection
+        must reject (fail-closed direction: producer stricter). Pinned so the
+        layer semantics cannot silently swap."""
+        item = self._item("option 1 : x")
+        try:
+            fmt.validate_a1_state_for_option_roles(item, k_max=K_MAX)
+            incumbent_accepts = True
+        except ValueError:
+            incumbent_accepts = False
+        self.assertFalse(incumbent_accepts,
+                         "incumbent producer must reject 'option 1 : x'")
+        for arm, tok in (("nl1-mock", self.tok), ("incumbent", self.wt)):
+            roles = fmt.build_option_roles(tok.vocab, K_MAX)
+            # runtime guard alone over the word-level reference encoding
+            row = f1._a1_reference_row_ids(item, tok.vocab)
+            f1.validate_piece_spans(row, len(row), roles)  # must NOT raise
+            # but the full reference row mask rejects (producer layer)
+            self.assertFalse(
+                f1.reference_row_mask(item, tok, roles, k_max=K_MAX),
+                f"{arm}: intersection must reject 'option 1 : x'")
+
+    def test_domain_check_fail_closed(self):
+        """Namespace chars / lone surrogates in any text field fail closed
+        (mirror of the reference module's _check_text): reference_row_mask
+        raises, build_split raises, reject_yield attributes the layer."""
+        for bad in ("bad \x01 state", "bad \x02 state", "bad \x03 state",
+                    "bad \ud800 state"):
+            item = self._item(bad)
+            for tok in (self.tok, self.wt):
+                roles = fmt.build_option_roles(tok.vocab, K_MAX)
+                with self.assertRaises(ValueError):
+                    f1.reference_row_mask(item, tok, roles, k_max=K_MAX)
+                with tempfile.TemporaryDirectory() as d:
+                    with self.assertRaises(ValueError):
+                        f1.build_split([item], tok, 512, "val", d,
+                                       k_max=K_MAX)
+            report = f1.reject_yield([item], self.tok, 512, k_max=K_MAX)
+            self.assertEqual(report["rejected_reference_domain"], 1)
+            self.assertEqual(report["accepted"], 0)
+
+    def test_piece_guard_port_matches_spelling_port(self):
+        """The ID-based production port in format_nl1 must agree with the
+        spelling-level port used for characterization (IDs map 1:1 to
+        spellings via the vocab inverse)."""
+        roles = fmt.build_option_roles(self.tok.vocab, K_MAX)
+        inv = {v: k for k, v in self.tok.vocab.items()}
+        for state in TestSpanGuardEquivalence.ADVERSARIAL_STATES:
+            ids, valid_len = None, None
+            item = self._item(state)
+            try:
+                ids, valid_len = f1.format_a1_row(item, self.tok, 4096)
+            except ValueError:
+                continue
+            pieces = ["[CLS]"] + [inv[i] for i in ids[:valid_len]] + ["[SEP]"]
+            spelling_reject = native_span_guard_rejects_spellings(
+                pieces, "[SEP]", K_MAX)
+            try:
+                f1.validate_piece_spans(ids, valid_len, roles)
+                id_reject = False
+            except ValueError:
+                id_reject = True
+            self.assertEqual(spelling_reject, id_reject,
+                             f"guard port disagreement for {state!r}")
+
+    def test_meta_declares_a1_pool_required(self):
+        with tempfile.TemporaryDirectory() as d:
+            meta = f1.build_split(self.items[:4], self.tok, 512, "val", d,
+                                 k_max=K_MAX)
+            self.assertEqual(meta["a1_pool_required"], 1)
+            self.assertEqual(meta["guard_intersection"],
+                             "reference_row_mask_and_piece_guard")
+            self.assertTrue(fmt.validate_metadata(meta, self.tok.vocab, K_MAX))
+
+
+class TestNumericSpans(unittest.TestCase):
+    """Lead ruling 2026-12-27: multi-digit / decimal / negative numeric span
+    tests. Pins span boundaries, verbatim validity, numeric-table membership,
+    and unchanged acceptance under the guard intersection, for the mock NL1
+    tokenizer (the reference-tokenizer equivalents live in
+    test_nl1_tokenizer_integration.py)."""
+
+    NUMERIC_CASES = [
+        ("multi-digit", "the count is 25 widgets", "rate 25 gadgets"),
+        ("multi-digit-3", "total 123", "level 123 description"),
+        ("decimal", "pi is 3.14 here", "value 3.14 units"),
+        ("decimal-2", "rate 0.72", "score 0.72 given"),
+        ("negative", "delta -5 today", "change -5 percent"),
+        ("negative-decimal", "delta -0.13", "loss -0.13 dollars"),
+    ]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tok = mock.load_mock_tokenizer()
+        cls.roles = fmt.build_option_roles(cls.tok.vocab, K_MAX)
+        cls.numeric_ids = set(cls.roles["numeric_value_ids"])
+
+    def _item(self, state: str, desc: str) -> dict:
+        return {"id": "num", "state": state,
+                "question": {"type": "choice", "instructions": "pick",
+                             "criteria": {"a": desc, "b": "plain widget"}},
+                "labels": ["a", "b"]}
+
+    def test_numeric_rows_accepted_and_spans_valid(self):
+        """Acceptance unchanged: every numeric case formats, passes the guard
+        intersection, and yields valid position-indexed spans."""
+        for name, state, desc in self.NUMERIC_CASES:
+            with self.subTest(case=name):
+                item = self._item(state, desc)
+                with tempfile.TemporaryDirectory() as d:
+                    meta = f1.build_split([item], self.tok, 512, "val", d,
+                                         k_max=K_MAX)
+                    self.assertEqual(meta["num_examples"], 1)
+                ids, valid_len = f1.format_a1_row(item, self.tok, 512)
+                f1.validate_piece_spans(ids, valid_len, self.roles)
+                spans = f1.a1_option_spans(item, self.tok, ids, valid_len,
+                                           self.roles, k_max=K_MAX)
+                self.assertEqual(len(spans), 2)
+                # description span covers the numeric description exactly
+                desc_ids = self.tok.encode_text(desc)
+                span = spans[0]
+                self.assertEqual(ids[span["description_span"][0]:
+                                    span["description_span"][1]], desc_ids)
+
+    def test_numeric_table_membership(self):
+        """Single digits, '-' and '.' are bare atomic numeric entries;
+        multi-digit and decimal FRACTION pieces are namespaced/byte pieces
+        outside numeric_value_ids (mock mechanism; the reference tokenizer
+        behaves equivalently via END/MID namespaces — see integration tests).
+        The incumbent word-level vocab CAN hold multi-digit entries in the
+        table — pinned here as the known arm difference (their spec §7.2)."""
+        inv = {v: k for k, v in self.tok.vocab.items()}
+        # single digit / sign / dot: bare atomic, IN the numeric table
+        for tok_str in ("5", "-", ".", "0"):
+            ids = self.tok.encode_text(tok_str)
+            self.assertEqual(len(ids), 1)
+            self.assertIn(ids[0], self.numeric_ids)
+            self.assertEqual(inv[ids[0]], tok_str)
+        # multi-digit: NO emitted ID may be in the numeric table
+        for text in ("25", "123", "14"):
+            ids = self.tok.encode_text(text)
+            self.assertTrue(ids)
+            self.assertTrue(all(i not in self.numeric_ids for i in ids),
+                            f"{text!r} emitted a numeric-table ID")
+        # decimal: integer part and dot are atomic numeric; fraction pieces
+        # are not
+        ids = self.tok.encode_text("3.14")
+        spellings = [inv[i] for i in ids]
+        self.assertIn("3", spellings)
+        self.assertIn(".", spellings)
+        frac = [s for s in spellings if s not in ("3", ".")]
+        self.assertTrue(frac)
+        self.assertTrue(all(i not in self.numeric_ids
+                            for i, s in zip(ids, spellings)
+                            if s not in ("3", ".")))
+        # negative: '-' and digit both atomic numeric
+        ids = self.tok.encode_text("-5")
+        self.assertEqual([inv[i] for i in ids], ["-", "5"])
+        self.assertTrue(all(i in self.numeric_ids for i in ids))
+
+    def test_wordlevel_arm_numeric_difference_pinned(self):
+        """The incumbent word-level arm CAN place multi-digit words in the
+        numeric table (all-digits spellings) — the known arm difference;
+        NL1 cannot by construction. Pinned so the difference is explicit."""
+        items = [self._item("the count is 25 widgets", "rate 25 gadgets")]
+        wv = fmt.build_vocab(items, include_option_roles=True, k_max=K_MAX)
+        self.assertIn("25", wv)
+        roles = fmt.build_option_roles(wv, K_MAX)
+        self.assertIn(wv["25"], roles["numeric_value_ids"],
+                      "word-level multi-digit entry lands in the numeric table")
+        # NL1 mock: same text emits no numeric-table ID for "25"
+        ids = self.tok.encode_text("25")
+        self.assertTrue(all(i not in self.numeric_ids for i in ids))
+
+
+class TestRejectYield(unittest.TestCase):
+    """Lead ruling 2026-12-27: non-OD rejection-yield reporting (aggregate
+    counts per guard layer; reported with the final input manifest)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tok = mock.load_mock_tokenizer()
+
+    def test_wellformed_items_zero_yield(self):
+        items = si.make_items(48, seed=23)
+        report = f1.reject_yield(items, self.tok, 4096, k_max=K_MAX)
+        self.assertEqual(report["rows_total"], 48)
+        self.assertEqual(report["accepted"], 48)
+        self.assertEqual(report["rejection_yield"], 0.0)
+        self.assertTrue(report["aggregate_only"])
+
+    def test_layer_counts(self):
+        items = si.make_items(8, seed=23)
+        # base-guard rejection: option-like pre-SEP prose
+        items.append({"id": "g1", "state": "pick the option 5 widget",
+                      "question": {"type": "noul", "instructions": "i",
+                                   "criteria": {"true": "t", "false": "f"}},
+                      "labels": ["no", "yes"]})
+        # seq-len rejection
+        items.append({"id": "g2", "state": "word " * 500,
+                      "question": {"type": "noul", "instructions": "i",
+                                   "criteria": {"true": "t", "false": "f"}},
+                      "labels": ["no", "yes"]})
+        # k-bounds rejection
+        items.append({"id": "g3", "state": "x",
+                      "question": {"type": "choice", "instructions": "i",
+                                   "criteria": {str(i): "o" for i in range(9)}},
+                      "labels": [str(i) for i in range(9)]})
+        report = f1.reject_yield(items, self.tok, 512, k_max=K_MAX)
+        self.assertEqual(report["rows_total"], 11)
+        self.assertEqual(report["rejected_reference_producer"], 1)
+        self.assertEqual(report["rejected_seq_len"], 1)
+        self.assertEqual(report["rejected_k_bounds"], 1)
+        self.assertEqual(report["accepted"], 8)
+        self.assertAlmostEqual(report["rejection_yield"], 3 / 11)
+
+    def test_cli_reject_yield_json(self):
+        import subprocess
+        with tempfile.TemporaryDirectory() as d:
+            items_path = Path(d) / "items.jsonl"
+            si.write_items_jsonl(si.make_items(6, seed=29), items_path)
+            out = Path(d) / "yield.json"
+            cmd = [sys.executable, str(HERE := Path(__file__).parent / "format_nl1.py"),
+                   "--items", str(items_path),
+                   "--tokenizer-module", str(Path(__file__).parent / "nl1_mock_tokenizer.py"),
+                   "--max-seq-len", "512",
+                   "--reject-yield-json", str(out)]
+            p = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
+            self.assertEqual(p.returncode, 0, p.stderr)
+            report = json.loads(out.read_text())
+            self.assertEqual(report["rows_total"], 6)
+            self.assertEqual(report["accepted"], 6)
+            self.assertIn("items_sha256", report)
+            self.assertFalse((Path(d) / "val_tokens.bin").exists(),
+                             "scan-only mode must not build binaries")
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -3,9 +3,11 @@
 pod-nl-tokenizer's PUBLISHED interface (Stage-0 package C -> D handoff).
 
 Reference (pinned): tools/nl_tokenizer.py @ rig/pod-nl-tokenizer commit
-44736ba792d94b34cf018ad559d1a58c5b19442c (supersedes 42b37a7; adds the
-build_tokenizer(vocab) swap-in protocol per their spec §9), interface spec
-docs/nl1-tokenizer-interface.md, synthetic fixture evidence at
+31b1f46f74ad4e71c0346fc4346eec21e91bb0e1 (supersedes 44736ba7 / 42b37a7; adds
+the build_tokenizer(vocab) swap-in protocol per their spec §9 plus Addenda
+A-C: reference_row_mask / intersection_row_mask / numeric_mask_complete /
+validate_interchange_json_bytes, docs/nl1-tokenizer-addenda.md), interface
+spec docs/nl1-tokenizer-interface.md, synthetic fixture evidence at
 private/pod-nl-tokenizer-v1/fixture-synthetic/ (vocab.json SHA 890c3314...,
 role_image fce46c08...). The reference module is loaded through the ACTUAL
 swap-in path — format_nl1.load_tokenizer_module (--tokenizer-module) — not a
@@ -87,7 +89,7 @@ MODULE = Path(os.environ.get("NL1_TOKENIZER_MODULE")
 WORKTREE = Path(os.environ.get("NL1_TOKENIZER_WORKTREE")
                 or "/home/carlid/dev/m5-rig/wt/pod-nl-tokenizer")
 COMMIT_PIN = os.environ.get(
-    "NL1_TOKENIZER_COMMIT") or "44736ba792d94b34cf018ad559d1a58c5b19442c"
+    "NL1_TOKENIZER_COMMIT") or "31b1f46f74ad4e71c0346fc4346eec21e91bb0e1"
 FIXTURE_DIR = Path(os.environ.get("NL1_TOKENIZER_FIXTURE_DIR")
                    or "/home/carlid/dev/m5-rig/private/pod-nl-tokenizer-v1/fixture-synthetic")
 FIXTURE_VOCAB_SHA = os.environ.get(
@@ -449,6 +451,295 @@ class TestFormatNl1WithReferenceTokenizer(unittest.TestCase):
         single = self.tok.encode_text("5")
         self.assertEqual(single, [self.tok.vocab["5"]])
         self.assertIn(single[0], roles["numeric_value_ids"])
+
+
+class TestNumericSpansReference(unittest.TestCase):
+    """Lead ruling 2026-12-27: multi-digit / decimal / negative numeric span
+    tests under the REFERENCE tokenizer (mock equivalents in
+    test_format_nl1.py::TestNumericSpans)."""
+
+    NUMERIC_CASES = [
+        ("multi-digit", "the count is 25 widgets", "rate 25 gadgets"),
+        ("multi-digit-3", "total 123", "level 123 description"),
+        ("decimal", "pi is 3.14 here", "value 3.14 units"),
+        ("decimal-2", "rate 0.72", "score 0.72 given"),
+        ("negative", "delta -5 today", "change -5 percent"),
+        ("negative-decimal", "delta -0.13", "loss -0.13 dollars"),
+    ]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.module = _load_module()  # module-level access (classify_spelling etc.)
+        cls.tok = f1.load_tokenizer_module(MODULE)  # swap-in path
+        cls.roles = fmt.build_option_roles(cls.tok.vocab, K_MAX)
+        cls.numeric_ids = set(cls.roles["numeric_value_ids"])
+
+    def _item(self, state: str, desc: str) -> dict:
+        return {"id": "num", "state": state,
+                "question": {"type": "choice", "instructions": "pick",
+                             "criteria": {"a": desc, "b": "plain widget"}},
+                "labels": ["a", "b"]}
+
+    def test_numeric_rows_accepted_and_spans_valid(self):
+        for name, state, desc in self.NUMERIC_CASES:
+            with self.subTest(case=name):
+                item = self._item(state, desc)
+                with tempfile.TemporaryDirectory() as d:
+                    meta = f1.build_split([item], self.tok, 512, "val", d,
+                                         k_max=K_MAX)
+                    self.assertEqual(meta["num_examples"], 1)
+                ids, valid_len = f1.format_a1_row(item, self.tok, 512)
+                f1.validate_piece_spans(ids, valid_len, self.roles)
+                spans = f1.a1_option_spans(item, self.tok, ids, valid_len,
+                                           self.roles, k_max=K_MAX)
+                self.assertEqual(len(spans), 2)
+                desc_ids = self.tok.encode_text(desc)
+                span = spans[0]
+                self.assertEqual(ids[span["description_span"][0]:
+                                    span["description_span"][1]], desc_ids)
+
+    def test_numeric_table_membership_reference(self):
+        inv = {v: k for k, v in self.tok.vocab.items()}
+        for tok_str in ("5", "-", ".", "0"):
+            ids = self.tok.encode_text(tok_str)
+            self.assertEqual(len(ids), 1)
+            self.assertIn(ids[0], self.numeric_ids)
+            self.assertEqual(inv[ids[0]], tok_str)
+        for text in ("25", "123", "14"):
+            ids = self.tok.encode_text(text)
+            self.assertTrue(ids)
+            self.assertTrue(all(i not in self.numeric_ids for i in ids),
+                            f"{text!r} emitted a numeric-table ID")
+            self.assertTrue(all(any(ord(c) < 0x20 for c in inv[i]) for i in ids),
+                            f"{text!r} emitted an un-namespaced piece")
+        ids = self.tok.encode_text("3.14")
+        spellings = [inv[i] for i in ids]
+        self.assertIn("3", spellings)
+        self.assertIn(".", spellings)
+        ids = self.tok.encode_text("-5")
+        self.assertEqual([inv[i] for i in ids], ["-", "5"])
+        self.assertTrue(all(i in self.numeric_ids for i in ids))
+        ids = self.tok.encode_text("-0.13")
+        spellings = [inv[i] for i in ids]
+        self.assertIn("-", spellings)
+        self.assertIn("0", spellings)
+        self.assertIn(".", spellings)
+
+
+class TestIntersectionMaskDifferential(unittest.TestCase):
+    """Lead ruling 2026-12-27 + pod-nl-tokenizer Addendum A (@31b1f46):
+    format_nl1's reference_row_mask / intersection_row_mask / piece-guard
+    port must agree EXACTLY with the reference module's published
+    reference_row_mask / intersection_row_mask / py_validate_sequence_spans /
+    numeric_mask_complete on the adversarial + numeric + synthetic corpus
+    (differential proof, reference-tokenizer arm). Their derive_roles output
+    is field-identical to fmt.build_option_roles on the fixture vocab
+    (pinned in TestNativeConsumability), so roles are interchangeable."""
+
+    REJECT_STATES = ["option 25 : x", "option 01 : x", "option 3.14 : x",
+                     "option 123 : x", "option 1234 : x", "option 5 : x",
+                     "option 10 : x", "option 100 : x"]
+    ACCEPT_STATES = ["option -5 : x", "option - 5 : x", "option 0.5 : x"]
+
+    @classmethod
+    def setUpClass(cls):
+        cls.module = _load_module()
+        cls.tok = f1.load_tokenizer_module(MODULE)  # swap-in path
+        cls.roles = fmt.build_option_roles(cls.tok.vocab, K_MAX)
+        cls.roles_theirs = cls.module.derive_roles(cls.tok.vocab, K_MAX)
+
+    def _item(self, state: str) -> dict:
+        return {"id": "d", "state": state,
+                "question": {"type": "noul", "instructions": "i",
+                             "criteria": {"true": "t", "false": "f"}},
+                "labels": ["no", "yes"]}
+
+    def _their_args(self, item):
+        return (fmt.state_text(item["state"]),
+                str(item["question"]["instructions"]),
+                [opt["description"]
+                 for opt in fmt.options(item["question"])])
+
+    def _corpus(self):
+        items = [self._item(s) for s in (
+            list(ADVERSARIAL) + list(si.OOV_WORDS) + list(si.UNICODE_STRS)
+            + self.REJECT_STATES + self.ACCEPT_STATES
+            + ["option xy : z", "the option 1 : first option 2 : second",
+               "option 1 : x", "the count is 25", "rate 3.14 now",
+               "delta -0.13", "negative -5 widgets", "value 123 total"])]
+        items.extend(si.make_items(24, seed=17))
+        return items
+
+    @staticmethod
+    def _decision(fn):
+        """Run fn(); return ('raise',) on ValueError else ('ok', value)."""
+        try:
+            return ("ok", fn())
+        except ValueError:
+            return ("raise",)
+
+    def test_reference_row_mask_differential(self):
+        checked = 0
+        for item in self._corpus():
+            args = self._their_args(item)
+            mine = self._decision(
+                lambda: f1.reference_row_mask(item, self.tok, self.roles,
+                                              k_max=K_MAX))
+            theirs = self._decision(
+                lambda: self.module.reference_row_mask(
+                    *args, self.tok, k_max=K_MAX))
+            self.assertEqual(mine, theirs,
+                             f"reference_row_mask divergence for "
+                             f"{item['state']!r}: mine={mine} theirs={theirs}")
+            checked += 1
+        self.assertGreaterEqual(checked, 40)
+        print(f"\n[differential] reference_row_mask: {checked} rows agree "
+              f"(incl. raise-for-raise on out-of-domain input)")
+
+    def test_intersection_row_mask_differential(self):
+        checked = 0
+        for item in self._corpus():
+            args = self._their_args(item)
+            try:
+                ids, valid_len = f1.format_a1_row(item, self.tok, 4096)
+            except ValueError as e:
+                # unencodable/out-of-domain input: their mask must fail
+                # closed too (seq-len is an orthogonal producer layer)
+                if "seq len" in str(e):
+                    continue
+                self.assertEqual(
+                    self._decision(lambda: self.module.intersection_row_mask(
+                        *args, self.tok, k_max=K_MAX)), ("raise",),
+                    f"their intersection_row_mask must raise for "
+                    f"{item['state']!r}")
+                continue
+            mine = self._decision(
+                lambda: f1.intersection_row_mask(
+                    item, self.tok, ids, valid_len, self.roles, k_max=K_MAX))
+            theirs = self._decision(
+                lambda: self.module.intersection_row_mask(
+                    *args, self.tok, k_max=K_MAX))
+            self.assertEqual(mine, theirs,
+                             f"intersection_row_mask divergence for "
+                             f"{item['state']!r}: mine={mine} theirs={theirs}")
+            checked += 1
+        self.assertGreaterEqual(checked, 40)
+        print(f"\n[differential] intersection_row_mask: {checked} rows agree")
+
+    def test_piece_guard_port_differential(self):
+        """My validate_piece_spans port vs their py_validate_sequence_spans,
+        cross-checked with BOTH role derivations, on emitted NL1 rows and on
+        word-level reference rows."""
+        checked = 0
+        for item in self._corpus():
+            try:
+                ids, valid_len = f1.format_a1_row(item, self.tok, 4096)
+            except ValueError:
+                continue
+            rows = [("nl1", ids[:valid_len])]
+            try:
+                rows.append(("reference",
+                             f1._a1_reference_row_ids(item, self.tok.vocab)))
+            except ValueError:
+                pass
+            for tag, row in rows:
+                for roles in (self.roles, self.roles_theirs):
+                    mine = self._decision(
+                        lambda: f1.validate_piece_spans(row, len(row), roles))
+                    ok, _err = self.module.py_validate_sequence_spans(
+                        roles, row, K_MAX)
+                    self.assertEqual(mine == ("ok", None), bool(ok),
+                                     f"piece-guard port divergence ({tag}) "
+                                     f"for {item['state']!r}: mine={mine} "
+                                     f"theirs_ok={ok}")
+                    checked += 1
+        self.assertGreaterEqual(checked, 80)
+        print(f"\n[differential] piece-guard port: {checked} row/roles "
+              f"combinations agree")
+
+    def test_numeric_mask_complete_differential(self):
+        """Their numeric_mask_complete (Addendum B fail-closed helper) vs an
+        independent mirror over fmt.tokenize + encode_token, with pinned
+        ground-truth values (verified against their module @31b1f46)."""
+        expected = {
+            "-5": True, "0.5": True, "5": True, "-": True, ".": True,
+            "0": True, "option -5 : x": True, "option 0.5 : x": True,
+            "25": False, "3.14": False, "-0.13": False, "123": False,
+            "1234": False, "0.72": False, "rate 0.72": False,
+            "the count is 25 widgets": False,
+        }
+        numeric_ids = set(self.roles["numeric_value_ids"])
+
+        def mine(text):
+            for t in fmt.tokenize(text):
+                if t in ("-", ".") or (t and all("0" <= ch <= "9"
+                                                 for ch in t)):
+                    for tid in self.tok.encode_token(t):
+                        if tid not in numeric_ids:
+                            return False
+            return True
+
+        for text, want in expected.items():
+            with self.subTest(text=text):
+                theirs = self.module.numeric_mask_complete(text, self.tok)
+                self.assertEqual(theirs, want,
+                                 f"ground truth changed for {text!r}")
+                self.assertEqual(mine(text), theirs,
+                                 f"numeric_mask_complete mirror diverges "
+                                 f"for {text!r}")
+        # fail-closed on out-of-domain input
+        with self.assertRaises(ValueError):
+            self.module.numeric_mask_complete("bad \x01", self.tok)
+
+    def test_numeric_header_ground_truth_reference_arm(self):
+        """Addendum A/B numeric header vectors under the REFERENCE tokenizer:
+        incumbent producer fn (ground truth), my mask, their mask, and
+        build_split accept/reject must all agree."""
+        for state in self.REJECT_STATES + self.ACCEPT_STATES:
+            item = self._item(state)
+            expect_accept = state in self.ACCEPT_STATES
+            with self.subTest(state=state):
+                try:
+                    fmt.validate_a1_state_for_option_roles(item, k_max=K_MAX)
+                    incumbent_accepts = True
+                except ValueError:
+                    incumbent_accepts = False
+                self.assertEqual(incumbent_accepts, expect_accept)
+                args = self._their_args(item)
+                self.assertEqual(
+                    self.module.reference_row_mask(*args, self.tok,
+                                                   k_max=K_MAX),
+                    expect_accept, "their reference_row_mask disagrees")
+                self.assertEqual(
+                    f1.reference_row_mask(item, self.tok, self.roles,
+                                          k_max=K_MAX),
+                    expect_accept, "my reference_row_mask disagrees")
+                with tempfile.TemporaryDirectory() as d:
+                    if expect_accept:
+                        meta = f1.build_split([item], self.tok, 512, "val",
+                                              d, k_max=K_MAX)
+                        self.assertEqual(meta["num_examples"], 1)
+                    else:
+                        with self.assertRaises(ValueError):
+                            f1.build_split([item], self.tok, 512, "val", d,
+                                           k_max=K_MAX)
+
+    def test_domain_fail_closed_differential(self):
+        """Out-of-domain input (namespace chars / lone surrogates): both
+        implementations must raise (fail-closed), never silently accept."""
+        for bad in ("bad \x01 state", "bad \x02 state", "bad \x03 state",
+                    "bad \ud800 state"):
+            item = self._item(bad)
+            args = self._their_args(item)
+            with self.subTest(state=bad):
+                self.assertEqual(
+                    self._decision(lambda: f1.reference_row_mask(
+                        item, self.tok, self.roles, k_max=K_MAX)),
+                    ("raise",))
+                self.assertEqual(
+                    self._decision(lambda: self.module.reference_row_mask(
+                        *args, self.tok, k_max=K_MAX)),
+                    ("raise",))
 
 
 class TestFullTransferProofWithReferenceTokenizer(unittest.TestCase):

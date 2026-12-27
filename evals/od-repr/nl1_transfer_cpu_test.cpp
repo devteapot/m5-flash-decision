@@ -41,6 +41,12 @@
 //       Production strict seq-len pre-flight (validate_dataset_meta_seq_len,
 //       count_overlong_examples, count_missing_decide); exit 1 on any
 //       overlong row, missing [DECIDE], or dataset/meta T mismatch.
+//   a1-pool-preflight <data_dir> <a1_pool_flag>
+//       Lead ruling 2026-12-27 mandatory --a1-pool preflight: reads
+//       meta.a1_pool_required via production load_meta and rejects (exit 1)
+//       when the data declares the A1 readout mandatory but the runtime flag
+//       is not set. Absent/0 field = legacy (exit 0). This mirrors the
+//       meta-gated check added to src/train.cpp and src/infer.cpp.
 
 #include "src/param_init.h"
 
@@ -321,6 +327,19 @@ int cmd_strict_seq(const std::string& dir, const std::string& split, int T) {
     return 0;
 }
 
+int cmd_a1_pool_preflight(const std::string& dir, int a1_pool_flag) {
+    const MetaInfo meta = load_meta(dir);
+    std::cout << "A1_POOL_PREFLIGHT declared=" << meta.a1_pool_required
+              << " flag=" << a1_pool_flag << "\n";
+    if (meta.a1_pool_required == 1 && a1_pool_flag != 1) {
+        std::cerr << "A1_POOL_PREFLIGHT_REJECT: meta.json declares "
+                     "a1_pool_required=1 but --a1-pool was not passed\n";
+        return 1;
+    }
+    std::cout << "A1_POOL_PREFLIGHT_OK\n";
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -357,6 +376,8 @@ int main(int argc, char** argv) {
             return cmd_span_guard(argv[2], argv[3]);
         if (mode == "strict-seq" && argc == 5)
             return cmd_strict_seq(argv[2], argv[3], std::stoi(argv[4]));
+        if (mode == "a1-pool-preflight" && argc == 4)
+            return cmd_a1_pool_preflight(argv[2], std::stoi(argv[3]));
         std::cerr << "usage: unknown mode/args: " << mode << "\n";
         return 2;
     } catch (const std::exception& e) {
