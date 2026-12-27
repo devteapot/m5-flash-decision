@@ -35,6 +35,7 @@ def fmt_num(v):
 
 
 def main() -> int:
+    index_only = "--index-only" in sys.argv
     ev = C.EVIDENCE_ROOT
     reports = ev / "reports"
     head = C.git_head(C.REPO_ROOT)
@@ -275,11 +276,14 @@ def main() -> int:
       "per the ruling.")
 
     report_path = reports / "P0-CONTROL-REBUILD-REPORT.md"
-    if report_path.exists():
+    if index_only:
+        report_path = None
+    if report_path is not None and report_path.exists():
         raise SystemExit(f"refuse to overwrite existing report: {report_path}")
-    report_path.parent.mkdir(parents=True, exist_ok=True)
-    report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
-    os.chmod(report_path, 0o600)
+    if report_path is not None:
+        report_path.parent.mkdir(parents=True, exist_ok=True)
+        report_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
+        os.chmod(report_path, 0o600)
 
     # --- evidence index refresh (preserve v1 first) ---------------------------
     index_path = ev / "00-EVIDENCE-INDEX.json"
@@ -314,8 +318,8 @@ def main() -> int:
         json.dumps(index, indent=2, sort_keys=True, ensure_ascii=False) + "\n",
         encoding="utf-8")
     os.chmod(index_path, 0o600)
-    print(json.dumps({"report": str(report_path),
-                      "report_sha256": C.sha256_file(report_path),
+    print(json.dumps({"report": (str(report_path) if report_path else None),
+                      "report_sha256": (C.sha256_file(report_path) if report_path else None),
                       "index": str(index_path),
                       "index_sha256": C.sha256_file(index_path),
                       "verdict": verdict,
