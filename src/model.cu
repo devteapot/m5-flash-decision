@@ -5,7 +5,13 @@
 //   - token embedding [vocab, d] (uint16 token ids); NO learned position embedding
 //   - RoPE (base 10000) applied to q/k per head, standard pair formulation
 //   - pre-RMSNorm + SwiGLU MLP, no biases anywhere
-//   - BIDIRECTIONAL attention: no causal mask; padding masked via lens[]
+//   - attention mask: padding masked via lens[]; BIDIRECTIONAL by default
+//     (decision mode — byte-identical incumbent behavior with LM off); LM-only
+//     causal when lm_path=true (lm_mode=1 entries): full attention t2<=t1,
+//     sliding attention t2<=t1 && t1-t2<=window. ONE shared host/device mask
+//     definition in src/causal_mask.h (Workstream A causal fix,
+//     pod-nl1-causal-fix), used by attn_scores_kernel in forward AND backward
+//     and by the hermetic host/device proofs.
 //   - alternating attention: layer l uses FULL attention iff l % 3 == 2 (the
 //     3rd, 6th, 9th, ... layer, 1-indexed); all other layers use sliding-window
 //     attention with |t1 - t2| <= SLIDING_WINDOW (128)
@@ -52,6 +58,7 @@
 #include "param_init.h"
 #include "lm_head.h"   // Option A LM head host-proven primitives (device path)
 #include "lm_data.h"   // Option A LM fail-closed host helpers (build_lm_positions)
+#include "causal_mask.h"  // Workstream A: one shared host/device attention mask
 
 #ifndef MODEL_INTERFACE_JEV_V2
 #error "src/model.cu implements the Jev v2 model interface (MODEL_INTERFACE_JEV_V2). Apply the v2 src/model.h specified in docs/interface-changes.md (IC-1) before building."
@@ -231,8 +238,14 @@ __global__ void rope_kernel(float* q, float* k, int B, int T, int H, int dh,
 }
 
 // Attention scores: scores[bh,t1,t2] = scale * sum_i q[b,t1,h,i] * k[b,t2,h,i],
-// with -INFINITY at masked pairs. BIDIRECTIONAL: valid = t1 < len && t2 < len
-// && (window < 0 || |t1-t2| <= window). window = -1 for full-attention layers.
+// with -INFINITY at masked pairs. The mask is the ONE shared host/device
+// definition m5_causal::attn_pair_visible (src/causal_mask.h), used by this
+// kernel in BOTH the forward pass and the backward score recomputation and by
+// the hermetic host/device proofs (no divergent duplicated mask logic):
+// causal=0 keeps the incumbent bidirectional decision behavior byte-identical
+// (valid = t1 < len && t2 < len && (window < 0 || |t1-t2| <= window));
+// causal=1 (LM-only, lm_path=true) applies full t2<=t1 and sliding
+// t2<=t1 && t1-t2<=window. window = -1 for full-attention layers.
 //
 // P8: tiled shared-memory version, same treatment as P7 attn_dprobs. The
 // original thread-per-(t1,t2) layout varies t2 fastest across lanes, so the
@@ -247,7 +260,7 @@ __global__ void rope_kernel(float* q, float* k, int B, int T, int H, int dh,
 // Dynamic shared memory: 2 * 16 * (dh+1) floats.
 __global__ void attn_scores_kernel(const float* q, const float* k, float* scores,
                                    const int32_t* lens, int B, int T, int H, int dh,
-                                   int window) {
+                                   int window, int causal) {
     extern __shared__ float smem[];
     const int stride = dh + 1;
     float* q_s = smem;               // [16][stride] q tile, rows are t1
@@ -278,7 +291,7 @@ __global__ void attn_scores_kernel(const float* q, const float* k, float* scores
     if (t1 >= T || t2 >= T) return;
     float* s = &scores[bh * T * T];
     int len = lens[b];
-    if (t1 >= len || t2 >= len || (window >= 0 && abs(t1 - t2) > window)) {
+    if (!m5_causal::attn_pair_visible(t1, t2, len, window, causal)) {
         s[t1 * T + t2] = -INFINITY;
         return;
     }
@@ -2724,13 +2737,16 @@ public:
                                            (size_t)bt * d * sizeof(float),
                                            cudaMemcpyDeviceToDevice));
             }
-            // Attention scores (bidirectional + per-layer window), softmax, out
+            // Attention scores (shared mask src/causal_mask.h: bidirectional
+            // decision default, byte-identical with LM off; LM-only causal
+            // when lm_path=true), softmax, out
             dim3 block_scores(16, 16);
             dim3 grid_scores((T + 15) / 16, (T + 15) / 16, B * H);
             attn_scores_kernel<<<grid_scores, block_scores,
                                  (size_t)2 * 16 * (dh + 1) * sizeof(float)>>>(d_q_, d_k_, d_scores_,
                                                               d_lens_, B, T, H, dh,
-                                                              window);
+                                                              window,
+                                                              lm_path ? 1 : 0);
             dim3 grid_softmax(T, B * H);
             softmax_forward_kernel<<<grid_softmax, 1>>>(d_scores_, d_probs_, d_lens_,
                                                         B, T, H);
@@ -3173,15 +3189,16 @@ public:
             launch_matmul_backward_a(d_g_xmid_, d_params_ + off_out_[l], d_g_attn_out_, bt, d, d, grid_mba_d, block_matmul, use_bf16_);
             dim3 grid_mbb_dd((d + TILE - 1) / TILE, (d + TILE - 1) / TILE);
             launch_matmul_backward_b(d_saved_attn_out_[l], d_g_xmid_, d_grads_ + off_out_[l], bt, d, d, grid_mbb_dd, block_matmul, use_bf16_);
-            // Recompute this layer's probs (same kernels/inputs as forward ->
-            // bit-identical), then attention backward
+            // Recompute this layer's probs (same kernels/inputs/shared mask as
+            // forward -> bit-identical), then attention backward
             int window = layer_window(l);
             if (window == -1) {
             dim3 block_scores(16, 16);
             dim3 grid_scores((T + 15) / 16, (T + 15) / 16, B * H);
             attn_scores_kernel<<<grid_scores, block_scores,
                                  (size_t)2 * 16 * (dh + 1) * sizeof(float)>>>(
-                d_saved_q_[l], d_saved_k_[l], d_scores_, d_lens_, B, T, H, dh, window);
+                d_saved_q_[l], d_saved_k_[l], d_scores_, d_lens_, B, T, H, dh, window,
+                lm_path ? 1 : 0);
             dim3 grid_softmax(T, B * H);
             softmax_forward_kernel<<<grid_softmax, 1>>>(d_scores_, d_probs_, d_lens_,
                                                         B, T, H);
