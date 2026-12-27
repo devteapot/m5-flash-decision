@@ -86,3 +86,12 @@ Controls are constructed in-memory from OD denial structures; no OD text is emit
 - Evidence root /home/carlid/dev/m5-rig/private/pod-nl-data-rule-v1/ (0700 dirs, 0600 files, append-only): aggregate counts, SHAs, manifests only. NO raw OD rows, NO third-party row text, NO row IDs, NO keys/shingles/denial lists in evidence or messages.
 - Data (raw + packs) lives only in /home/carlid/dev/m5-external-data/nl1-ruletaker-20261227/ (0700/0600), never in git.
 - No GPU/pool submits, no score.py runs, no provider fallback, no mirrors/proxies.
+
+## 10. Addendum A (committed before the full screen run) — precise definitions
+
+- Containment := |A∩B| / min(|A|,|B|); length ratio := min(|A|,|B|) / max(|A|,|B|); both computed on df-suppressed alpha-12-shingle sets (64-bit blake2b hashes; hashing is fail-closed safe: collisions can only over-quarantine, never under-quarantine).
+- Component graph nodes = candidate ROWS (questions); row shingle set = union over both CWA and OWA A1 field shingles (state, instructions, each option line; shingles never span field boundaries, mirroring the OD side).
+- Near-dup edge candidate generation uses the exact prefix filter (global order = (df, hash) ascending; prefix length |S| − ceil(0.75·|S|) + 1), so no true containment≥0.75 pair is missed; every candidate pair is verified exactly by two-pointer intersection on hash-sorted arrays. Posting lists are capped at 4000 (capped keys counted; dev-scope run had 0).
+- Quarantine co-assignment: a rulebase is quarantined if ANY of its questions is quarantined (direct, transitive, or oversized); group splits co-assign whole rulebases.
+- Control acceptance (exit 2 = STOP on any failure): pc_exact 50/50 flagged; pc_shingle 50/50; pc_neardup ≥48/50; pc_transitive: all Y rows direct-clean AND post-flagged via transitive_od; pc_negative 0/50 flagged.
+- Dev-scope smoke run (depth-0 dev, 10,050 rows) passed all controls: 0 direct flags on real rows, 3,092 components, largest size 4, 0 oversized, 0 transitive on real rows.
