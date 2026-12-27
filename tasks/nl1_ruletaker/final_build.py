@@ -68,7 +68,10 @@ from common import (CWA_CRITERIA, CWA_INSTR, EXTRACTED, PACK_VARIANTS,  # noqa: 
 # Exact pins (all verified fail-closed before use; see verify-pins)
 # ---------------------------------------------------------------------------
 RIG = Path("/home/carlid/dev/m5-rig")
-EVIDENCE = RIG / "private" / "pod-nl-rule-final-evidence"
+# Seat evidence root (pod-nl-rule-shards mission); prior seat's root
+# pod-nl-rule-final-evidence remains read-only prior evidence (inputs copied
+# here SHA-verified: six T4096 scans, hashlink.json, incumbent vocab copy).
+EVIDENCE = RIG / "private" / "pod-nl-rule-shards-evidence"
 DATA = Path("/home/carlid/dev/m5-external-data/nl1-ruletaker-20261227")
 PACK_A = DATA / "pack-a"
 

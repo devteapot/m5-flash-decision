@@ -551,12 +551,23 @@ def cmd_shard_manifest(arm: str, tag: str) -> int:
 
 
 def cmd_compare_sharded(arm: str) -> int:
-    """Double-build byte identity over the sharded pack layout."""
+    """Double-build byte identity over the sharded pack layout.
+
+    Every pack artifact file inside each entry dir must be byte-identical
+    between build-a and build-b. A per-entry manifest.json that embeds
+    reproduction_argv is tag-specific build metadata (the addendum requires
+    reproduction argv in the evidence, and argv contains --tag plus the
+    builder script path), so it is recorded per tag with both SHAs and not
+    required byte-identical — the same precedent as cmd_compare's arm-level
+    manifest. Tag-independent manifests (no reproduction_argv, e.g. val/test
+    built by final_build.cmd_build) are still required byte-identical.
+    """
     verify_addendum()
     dir_a = fb.DATA / f"final-{arm}-build-a"
     dir_b = fb.DATA / f"final-{arm}-build-b"
     entries = ["train-shard-000", "train-shard-001", "val", "test"]
     per_file = {}
+    manifest_shas_per_tag = {}
     all_identical = True
     for name in entries:
         da, db = dir_a / name, dir_b / name
@@ -571,6 +582,18 @@ def cmd_compare_sharded(arm: str) -> int:
             ha = fb.sha256_file(pa) if pa.exists() else None
             hb = fb.sha256_file(pb) if pb.exists() else None
             ident = ha is not None and ha == hb
+            if fn == "manifest.json":
+                ma = json.loads(pa.read_text()) if pa.exists() else {}
+                mb = json.loads(pb.read_text()) if pb.exists() else {}
+                tag_metadata = ("reproduction_argv" in ma) or ("reproduction_argv" in mb)
+                per_file[f"{name}/{fn}"] = {
+                    "sha256_a": ha, "sha256_b": hb, "identical": ident,
+                    "tag_specific_metadata": tag_metadata}
+                if tag_metadata:
+                    manifest_shas_per_tag[name] = {"a": ha, "b": hb}
+                else:
+                    all_identical = all_identical and ident
+                continue
             per_file[f"{name}/{fn}"] = {"sha256_a": ha, "sha256_b": hb,
                                         "identical": ident}
             all_identical = all_identical and ident
@@ -584,6 +607,10 @@ def cmd_compare_sharded(arm: str) -> int:
            "addendum_sha256": ADDENDUM_SHA,
            "dir_a": str(dir_a), "dir_b": str(dir_b),
            "entries_compared": entries, "files_compared": len(per_file),
+           "scope": "byte identity required over all pack artifact files; "
+                    "per-entry manifest.json embedding reproduction_argv is "
+                    "tag-specific build metadata recorded per tag (both SHAs)",
+           "manifest_sha256_per_tag": manifest_shas_per_tag,
            "all_identical": all_identical, "preserved_partial_train_dirs": partials,
            "per_file": per_file}
     path = fb.write_evidence(f"double-build-sharded-{arm}.json", out)
