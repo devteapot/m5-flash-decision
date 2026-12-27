@@ -94,6 +94,11 @@ struct TrainArgs {
     // O-arm (od-readout): opt-in A1 post-SEP option-line pooling readout mode.
     // Runtime flag only (not checkpoint-bound); default false is bit-identical.
     bool a1_pool = false;
+    // Arm E (lead WAVE-1011, pod-readout-e): opt-in iterative pooled-readout
+    // refinement of the o_k vectors under --a1-pool. 0 = incumbent
+    // byte-identical; the only designed nonzero value is 3. Checkpoint-bound
+    // when nonzero (appended parameters -> versioned v2 layout identity).
+    int a1_iterative = 0;
     // pod-oov arm 1: opt-in warm start. Empty = random init (bit-identical
     // default). When set, parameters are loaded after init through the exact
     // production identity-checked load path (CudaModel::load ->
@@ -427,6 +432,7 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
                 "--role-row-fallback is infer-only; train hard-rejects this flag");
         }
         else if (a == "--a1-pool") args.a1_pool = true;
+        else if (a == "--a1-iterative") args.a1_iterative = std::stoi(next());
         else if (a == "--init-from") args.init_from = next();
         else throw std::runtime_error("unknown arg: " + a);
     }
@@ -438,6 +444,16 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
     if (args.seq_len < 0) throw std::runtime_error("--seq-len must be >= 0");
     if (args.brier_aux < 0.0f) throw std::runtime_error("--brier-aux must be >= 0");
     if (args.max_steps < 0) throw std::runtime_error("--max-steps must be >= 0");
+    {
+        // Arm E mode rule: single source of truth is
+        // validate_a1_iterative_config (model.h); exercise it on the parsed
+        // mode so bad values fail closed at parse time, before any data or
+        // device work.
+        ModelConfig mode_check;
+        mode_check.a1_pool = args.a1_pool ? 1 : 0;
+        mode_check.a1_iterative = args.a1_iterative;
+        validate_a1_iterative_config(mode_check);
+    }
     if (!std::isfinite(args.lr) || args.lr <= 0.0f)
         throw std::runtime_error("--lr must be finite and > 0");
     if (!std::isfinite(args.muon_lr) || args.muon_lr <= 0.0f)
@@ -861,6 +877,7 @@ int main(int argc, char** argv) {
     cfg.muon_lr = args.muon_lr;
     cfg.compute_dtype = args.compute_dtype;
     cfg.a1_pool = args.a1_pool ? 1 : 0;
+    cfg.a1_iterative = args.a1_iterative;
 
     Model* model = create_model();
     model->init(cfg, args.seed);
@@ -872,6 +889,12 @@ int main(int argc, char** argv) {
                 cfg.d_model, cfg.n_heads, cfg.n_layers, cfg.d_ff, cfg.k_max,
                 model->num_params, model->num_params / 1e6,
                 model->device_name().c_str(), args.brier_aux, cfg.a1_pool);
+    if (cfg.a1_iterative > 0) {
+        // Guarded marker: printed only when the mode is enabled so the R=0
+        // startup log stays byte-identical to the incumbent.
+        std::printf("a1_iterative: R=%d rb=%d (Arm E pooled-vector refinement)\n",
+                    cfg.a1_iterative, param_init::ITER_RB);
+    }
 
     // Train preflight: bind the exact host parameter layout before any load/save.
     const param_init::Layout ckpt_layout = param_init::compute_layout(cfg);

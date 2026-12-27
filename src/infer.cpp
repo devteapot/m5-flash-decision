@@ -69,6 +69,12 @@ struct InferArgs {
     // O-arm (od-readout): opt-in A1 post-SEP option-line pooling readout mode.
     // Runtime flag only (not checkpoint-bound); must match the training run.
     bool a1_pool = false;
+    // Arm E (lead WAVE-1011, pod-readout-e): opt-in iterative pooled-readout
+    // refinement of the o_k vectors under --a1-pool. 0 = incumbent
+    // byte-identical; the only designed nonzero value is 3. Checkpoint-bound
+    // when nonzero (appended parameters -> versioned v2 layout identity), so
+    // the checkpoint must come from a matching-R run (fail closed otherwise).
+    int a1_iterative = 0;
     // Global inference temperature (pod-calib-ts wave v1): finite and > 0.
     // Applied inside inference before probabilities are emitted; the default
     // 1.0 skips the transform entirely (bit-identical output).
@@ -151,13 +157,14 @@ void parse_args(int argc, char** argv, InferArgs& args) {
         else if (a == "--compute-dtype") args.compute_dtype = parse_compute_dtype(next());
         else if (a == "--seed") args.seed = std::stoull(next());
         else if (a == "--a1-pool") args.a1_pool = true;
+        else if (a == "--a1-iterative") args.a1_iterative = next_int_exact();
         else if (a == "--temperature") args.temperature = next_double_exact();
         else if (a == "--probs-full") args.probs_full = true;
         else if (a == "--help" || a == "-h") {
             std::printf(
                 "usage: infer [--data DIR] [--checkpoint PATH] [--split NAME]\n"
                 "             [--num-examples N] [--seq-len T] [--strict-seq-len] [--eval-only] [--seed S]\n"
-                "             [--role-row-fallback] [--a1-pool]\n"
+                "             [--role-row-fallback] [--a1-pool] [--a1-iterative R]\n"
                 "             [--d-model D] [--n-heads H] [--n-kv-heads KV]\n"
                 "             [--native-tc-attn 0|1] [--n-layers L] [--d-ff F]\n"
                 "             [--compute-dtype fp32|bf16]\n"
@@ -175,6 +182,10 @@ void parse_args(int argc, char** argv, InferArgs& args) {
                 "          with an unambiguous final [DECIDE] at valid_len-1 (early or\n"
                 "          missing [DECIDE] exits 1); any other split or a multi-row\n"
                 "          split exits 1\n"
+                "          --a1-iterative R Arm E iterative pooled-readout refinement\n"
+                "          (R=0 incumbent byte-identical; only designed nonzero R=3;\n"
+                "          requires --a1-pool; checkpoint-bound via the versioned v2\n"
+                "          layout identity, so the checkpoint must match R)\n"
                 "          canonical arch --d-model 128 --n-heads 4 --n-layers 4 --d-ff 512\n"
                 "          --temperature T global inference temperature, finite and > 0,\n"
                 "          applied inside inference before probabilities are emitted;\n"
@@ -191,6 +202,15 @@ void parse_args(int argc, char** argv, InferArgs& args) {
         throw std::runtime_error("--temperature must be finite and > 0");
     if (args.d_model < 1 || args.n_heads < 1 || args.n_layers < 1 || args.d_ff < 1)
         throw std::runtime_error("architecture dims must be >= 1");
+    {
+        // Arm E mode rule: single source of truth is
+        // validate_a1_iterative_config (model.h); exercise it on the parsed
+        // mode so bad values fail closed at parse time.
+        ModelConfig mode_check;
+        mode_check.a1_pool = args.a1_pool ? 1 : 0;
+        mode_check.a1_iterative = args.a1_iterative;
+        validate_a1_iterative_config(mode_check);
+    }
     if (args.d_model % args.n_heads != 0)
         throw std::runtime_error("--d-model must be divisible by --n-heads");
     args.n_kv_heads = resolved_n_kv_heads(args.n_heads, args.n_kv_heads);
@@ -331,6 +351,7 @@ int main(int argc, char** argv) {
     cfg.role_row_fallback = args.role_row_fallback ? 1 : 0;
     cfg.role_row_split = args.split;
     cfg.a1_pool = args.a1_pool ? 1 : 0;
+    cfg.a1_iterative = args.a1_iterative;
     // The eval loop below is strictly batch-1; do not reserve training's
     // batch-32 attention-score buffers during model initialization.
     cfg.init_batch = 1;
@@ -346,6 +367,12 @@ int main(int argc, char** argv) {
                 "params=%d device=%s a1_pool=%d\n",
                 cfg.d_model, cfg.n_heads, cfg.n_layers, cfg.d_ff, cfg.k_max,
                 model->num_params, model->device_name().c_str(), cfg.a1_pool);
+    if (cfg.a1_iterative > 0) {
+        // Guarded marker: printed only when the mode is enabled so the R=0
+        // startup log stays byte-identical to the incumbent.
+        std::printf("a1_iterative: R=%d rb=%d (Arm E pooled-vector refinement)\n",
+                    cfg.a1_iterative, param_init::ITER_RB);
+    }
     std::printf("init_batch: %d\n", cfg.init_batch);
 
     // Eval preflight: reject version/layout/identity mismatch before loading.

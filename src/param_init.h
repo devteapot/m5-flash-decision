@@ -16,6 +16,18 @@
 //     W_down [d, SSM_R] and U_D/U_B/U_C [SSM_R, d] (shared across scan
 //     layers), then per scan layer l: A_l [d], D_l [d]
 //
+// Arm E iterative pooled readout (lead WAVE-1011, pod-readout-e), appended
+// after ALL incumbent parameters (including the Gem 4 SSM tail) so every
+// incumbent offset and RNG draw stays bit-identical; present ONLY when
+// cfg.a1_iterative > 0 (designed value 3, requires a1_pool=1):
+//   W1 [d, ITER_RB], W2 [d, ITER_RB], W3 [ITER_RB, d] (shared across the R
+//   fixed iterations and across options), then the step embedding [R, d].
+//   New params at d=128, R=3: 3*128*32 + 3*128 = 12,672 (~12.7k Arm E
+//   envelope). R=0 leaves the layout and the v1 identity payload
+//   byte-identical to the incumbent; R>0 emits the versioned
+//   m5-host-parameter-layout-v2 payload (new layout SHA -> new V2 checkpoint
+//   identity, so old checkpoints fail closed instead of silently loading).
+//
 // Gem 4 frontier (rig/gem4-port): scan layers (layer_window(l) != -1) drop
 // the q/k/v projections (offsets are -1 sentinels) and replace the whole
 // attention sublayer with a causal selective diagonal SSM scan. Incumbent
@@ -38,6 +50,7 @@ namespace param_init {
 // Architecture constants shared with the src/model.cu kernels.
 inline constexpr int SLIDING_WINDOW = 128;  // local attention: |t1-t2| <= 128
 inline constexpr int SSM_R = 32;            // Gem 4: low-rank bottleneck r
+inline constexpr int ITER_RB = 32;          // Arm E: iterative readout rank rb
 
 // Per-layer attention window: -1 = full bidirectional attention.
 // Every 3rd layer (0-indexed l % 3 == 2, i.e. the 3rd/6th/9th... layer) is
@@ -56,6 +69,10 @@ struct Layout {
     // Gem 4 SSM offsets; off_ssm_A/off_ssm_D are -1 on full-attention layers.
     int off_ssm_wdown = 0, off_ssm_Ud = 0, off_ssm_Ub = 0, off_ssm_Uc = 0;
     std::vector<int> off_ssm_A, off_ssm_D;
+    // Arm E iterative readout tail; -1 sentinels and iterative_R=0 when the
+    // mode is off (incumbent layout, byte-identical).
+    int off_it_W1 = -1, off_it_W2 = -1, off_it_W3 = -1, off_it_step = -1;
+    int iterative_R = 0;
     int num_params = 0;
 };
 
@@ -66,6 +83,7 @@ struct Layout {
 
 inline Layout compute_layout(const ModelConfig& cfg) {
     validate_gqa_config(cfg);
+    validate_a1_iterative_config(cfg);
     const int d = cfg.d_model, ff = cfg.d_ff, V = cfg.vocab_size;
     const int L = cfg.n_layers, k_max = cfg.k_max;
     const int d_kv = cfg.d_kv();
@@ -121,6 +139,17 @@ inline Layout compute_layout(const ModelConfig& cfg) {
         lay.off_ssm_A[l] = off; add_off(d);
         lay.off_ssm_D[l] = off; add_off(d);
     }
+    // Arm E iterative readout tail: appended AFTER all incumbent parameters
+    // so every incumbent offset and init draw stays bit-identical. Only when
+    // the mode is enabled (R = cfg.a1_iterative, designed value 3).
+    lay.iterative_R = cfg.a1_iterative;
+    if (cfg.a1_iterative > 0) {
+        const int R = cfg.a1_iterative;
+        lay.off_it_W1 = off; add_off(checked_int_mul(d, ITER_RB));
+        lay.off_it_W2 = off; add_off(checked_int_mul(d, ITER_RB));
+        lay.off_it_W3 = off; add_off(checked_int_mul(ITER_RB, d));
+        lay.off_it_step = off; add_off(checked_int_mul(R, d));
+    }
     lay.num_params = off;
     return lay;
 }
@@ -146,8 +175,9 @@ inline void append_layout_offsets(std::string& out, const char* name,
     out += "\n";
 }
 
-inline std::string layout_identity_payload(const Layout& layout) {
-    std::string out = "m5-host-parameter-layout-v1\n";
+// Incumbent offset lines, shared verbatim by the v1 (R=0) and v2 (R>0)
+// payloads so the R=0 payload stays byte-identical to the incumbent.
+inline void append_incumbent_layout_lines(std::string& out, const Layout& layout) {
     append_layout_offset(out, "off_tok_emb", layout.off_tok_emb);
     append_layout_offsets(out, "off_ln1", layout.off_ln1);
     append_layout_offsets(out, "off_q", layout.off_q);
@@ -168,6 +198,27 @@ inline std::string layout_identity_payload(const Layout& layout) {
     append_layout_offset(out, "off_ssm_Uc", layout.off_ssm_Uc);
     append_layout_offsets(out, "off_ssm_A", layout.off_ssm_A);
     append_layout_offsets(out, "off_ssm_D", layout.off_ssm_D);
+}
+
+inline std::string layout_identity_payload(const Layout& layout) {
+    if (layout.iterative_R == 0) {
+        // Incumbent v1 payload, byte-identical (default-off identity).
+        std::string out = "m5-host-parameter-layout-v1\n";
+        append_incumbent_layout_lines(out, layout);
+        append_layout_offset(out, "num_params", layout.num_params);
+        return out;
+    }
+    // Arm E enabled layout: explicitly versioned v2 payload binding the
+    // iterative readout tail. The layout SHA (and therefore the V2
+    // checkpoint identity) differs from every R=0 layout, so an incumbent
+    // checkpoint fails closed instead of silently loading into this layout.
+    std::string out = "m5-host-parameter-layout-v2\n";
+    append_incumbent_layout_lines(out, layout);
+    append_layout_offset(out, "off_it_W1", layout.off_it_W1);
+    append_layout_offset(out, "off_it_W2", layout.off_it_W2);
+    append_layout_offset(out, "off_it_W3", layout.off_it_W3);
+    append_layout_offset(out, "off_it_step", layout.off_it_step);
+    append_layout_offset(out, "it_R", layout.iterative_R);
     append_layout_offset(out, "num_params", layout.num_params);
     return out;
 }
@@ -181,6 +232,30 @@ inline option_roles_detail::CheckpointContext checkpoint_context_from_layout(
     return checkpoint_context_from_layout_sha(
         cfg, layout.num_params, param_init::layout_sha256(layout),
         allow_pinned_v162_raw);
+}
+
+// Arm E iterative-readout tail init, fixed draw order: W1 [d,rb] and
+// W2 [d,rb] at proj_std (projection convention), W3 [rb,d] at 1/sqrt(rb)
+// (low-rank map convention, like the Gem 4 U_* maps), step embedding [R,d]
+// at emb_std (embedding convention). `out` must point at the contiguous
+// tail starting at off_it_W1 (W1 | W2 | W3 | step). The caller chooses the
+// RNG stream: the from-scratch fill continues the incumbent stream (drawn
+// last, so all incumbent draws are untouched); the warm-start-style
+// derivation uses a dedicated fresh stream (documented non-goal: the
+// derived tail values are NOT the from-scratch draws, same precedent as
+// src/warm_start.h appended-row init).
+inline void draw_iterative_params(Rng& rng, float* out, int d, int R) {
+    const float proj_std = 1.0f / std::sqrt((float)d);
+    const float rb_std = 1.0f / std::sqrt((float)ITER_RB);
+    const float emb_std = 0.02f;
+    float* w1 = out;
+    float* w2 = w1 + d * ITER_RB;
+    float* w3 = w2 + d * ITER_RB;
+    float* step = w3 + ITER_RB * d;
+    for (int i = 0; i < d * ITER_RB; i++) w1[i] = rng.next_normal() * proj_std;
+    for (int i = 0; i < d * ITER_RB; i++) w2[i] = rng.next_normal() * proj_std;
+    for (int i = 0; i < ITER_RB * d; i++) w3[i] = rng.next_normal() * rb_std;
+    for (int i = 0; i < R * d; i++) step[i] = rng.next_normal() * emb_std;
 }
 
 // Host-side initialization, fixed RNG draw order (deterministic). Fills
@@ -265,6 +340,11 @@ inline void fill_host_params(const ModelConfig& cfg, const Layout& lay,
                 host_params[lay.off_ssm_D[l] + i] = 1.0f;
             }
         }
+    }
+    // Arm E iterative readout tail: drawn LAST from the same stream so every
+    // incumbent draw keeps its bit-identical value (single-change isolation).
+    if (lay.iterative_R > 0) {
+        draw_iterative_params(rng, &host_params[lay.off_it_W1], d, lay.iterative_R);
     }
 }
 

@@ -1227,6 +1227,325 @@ __global__ void option_pool_backward_dh_kernel(const uint16_t* tokens,
     }
 }
 
+// ---------------------------------------------------------------------------
+// Arm E iterative pooled readout (lead WAVE-1011, pod-readout-e).
+//
+// Fixed-R recurrent refinement of the pooled option vectors o_k under
+// --a1-pool, inserted BETWEEN option_pool_kernel and the incumbent pooled
+// probit quadrature (which is preserved unchanged and reads the refined
+// vectors). The [DECIDE] fallback path is untouched. Cell (W1/W2/W3 shared
+// across the R fixed iterations and across options, RUM-style like the
+// w_mu/w_tau maps; per-iteration step embedding e_r):
+//   n   = rmsnorm(h)          (unweighted; incumbent formula rstd =
+//                              rsqrtf(ss/d + 1e-6f), 128-thread tree reduce)
+//   z1  = n^T W1, z2 = n^T W2                       [rb]
+//   g   = silu(z1) ⊙ z2                             [rb]
+//   h  <- h + W3 g + e_r       (residual + step embedding)
+// R = cfg.a1_iterative (designed value 3), rb = param_init::ITER_RB (32).
+// DETERMINISM: fixed-order loops, single writer per output element, no
+// atomicAdd anywhere. The forward saves every intermediate vector; the
+// backward reads the saved values instead of recomputing, so forward and
+// backward agree bit-exactly by construction. Rows with pool_ok[b]==0 are
+// skipped by every kernel (all pool consumers gate on pool_ok; the fallback
+// path never reads the pool). k >= K contributes exact zeros in the
+// backward (dmu/draw are exactly 0 there, and 0 propagates exactly through
+// the chain), matching the incumbent masked-K behavior.
+// ---------------------------------------------------------------------------
+
+__device__ __forceinline__ float iter_silu(float x) {
+    return x / (1.0f + expf(-x));
+}
+
+__device__ __forceinline__ float iter_silu_grad(float x) {
+    float s = 1.0f / (1.0f + expf(-x));
+    return s * (1.0f + x * (1.0f - s));
+}
+
+// Arm E forward: one block per (b, k) pair (grid B*k_max, 128 threads).
+// Refines option_pool[bk*d .. +d) through R cell iterations into
+// option_pool_refined and saves per-iteration intermediates to iter_fwd.
+// Saved fwd layout per (b,k,r), stride 2d+3rb: h_r [d] | n_r [d] |
+// z1_r [rb] | z2_r [rb] | g_r [rb].
+__global__ void iterative_pool_refine_forward_kernel(
+    const float* option_pool, const int32_t* pool_ok,
+    const float* W1, const float* W2, const float* W3, const float* step_emb,
+    float* option_pool_refined, float* iter_fwd,
+    int B, int d, int k_max, int rb, int R) {
+    int bk = blockIdx.x;
+    if (bk >= B * k_max) return;
+    int b = bk / k_max;
+    if (!pool_ok[b]) return;
+    extern __shared__ float smem[];  // h[d] | n[d] | z1[rb] | z2[rb] | g[rb] | out[d] | red[128]
+    float* h = &smem[0];
+    float* n = h + d;
+    float* z1 = n + d;
+    float* z2 = z1 + rb;
+    float* g = z2 + rb;
+    float* out = g + rb;
+    float* red = out + d;
+    const float* o = &option_pool[(size_t)bk * d];
+    for (int i = threadIdx.x; i < d; i += blockDim.x) h[i] = o[i];
+    __syncthreads();
+    const int fwd_stride = 2 * d + 3 * rb;
+    float* save = &iter_fwd[(size_t)bk * R * fwd_stride];
+    for (int r = 0; r < R; r++) {
+        // rmsnorm (unweighted): 128-thread fixed-order tree reduction for
+        // ss, incumbent formula rstd = rsqrtf(ss/d + 1e-6f).
+        float ss = 0.0f;
+        for (int i = threadIdx.x; i < d; i += blockDim.x) ss += h[i] * h[i];
+        red[threadIdx.x] = ss;
+        __syncthreads();
+        for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+            if (threadIdx.x < s) red[threadIdx.x] += red[threadIdx.x + s];
+            __syncthreads();
+        }
+        float rstd = rsqrtf(red[0] / d + 1e-6f);
+        __syncthreads();
+        for (int i = threadIdx.x; i < d; i += blockDim.x) n[i] = h[i] * rstd;
+        __syncthreads();
+        // z1[r'] = sum_i n[i]*W1[i*rb+r']; z2 likewise (fixed order over i).
+        for (int rp = threadIdx.x; rp < rb; rp += blockDim.x) {
+            float a = 0.0f, c = 0.0f;
+            for (int i = 0; i < d; i++) {
+                a += n[i] * W1[i * rb + rp];
+                c += n[i] * W2[i * rb + rp];
+            }
+            z1[rp] = a;
+            z2[rp] = c;
+        }
+        __syncthreads();
+        for (int rp = threadIdx.x; rp < rb; rp += blockDim.x)
+            g[rp] = iter_silu(z1[rp]) * z2[rp];
+        __syncthreads();
+        // out[i] = sum_r' W3[r'*d+i]*g[r'] (fixed order over r').
+        for (int i = threadIdx.x; i < d; i += blockDim.x) {
+            float acc = 0.0f;
+            for (int rp = 0; rp < rb; rp++) acc += W3[rp * d + i] * g[rp];
+            out[i] = acc;
+        }
+        __syncthreads();
+        // Save h_r, n_r, z1_r, z2_r, g_r; then h <- h + out + e_r.
+        float* sv = save + (size_t)r * fwd_stride;
+        for (int i = threadIdx.x; i < d; i += blockDim.x) {
+            sv[i] = h[i];
+            sv[d + i] = n[i];
+        }
+        for (int rp = threadIdx.x; rp < rb; rp += blockDim.x) {
+            sv[2 * d + rp] = z1[rp];
+            sv[2 * d + rb + rp] = z2[rp];
+            sv[2 * d + 2 * rb + rp] = g[rp];
+        }
+        __syncthreads();
+        for (int i = threadIdx.x; i < d; i += blockDim.x)
+            h[i] = h[i] + out[i] + step_emb[r * d + i];
+        __syncthreads();
+    }
+    for (int i = threadIdx.x; i < d; i += blockDim.x)
+        option_pool_refined[(size_t)bk * d + i] = h[i];
+}
+
+// Arm E backward stage 0: dL/do_ref[b,k,i] = dmu[b,k]*w_mu[i] +
+// draw[b,k]*w_tau[i] (the incumbent chain rule through mu_k = o_ref.w_mu,
+// raw_k = o_ref.w_tau, applied to the refined vectors). Exactly 0 for
+// !pool_ok rows and k >= K (dmu/draw are exactly 0 there; the buffers can
+// hold stale values for !pool_ok rows because the probit backward returns
+// early, so the zero-write here is required, not optional).
+__global__ void iterative_pool_grad_o_kernel(
+    const float* dmu, const float* draw, const float* w_mu, const float* w_tau,
+    const int32_t* pool_ok, const int32_t* ks,
+    float* do_ref, int B, int d, int k_max) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= B * k_max * d) return;
+    int i = idx % d;
+    int bk = idx / d;
+    int k = bk % k_max;
+    int b = bk / k_max;
+    float v = 0.0f;
+    if (pool_ok[b] && k < ks[b]) {
+        v = dmu[bk] * w_mu[i] + draw[bk] * w_tau[i];
+    }
+    do_ref[idx] = v;
+}
+
+// Arm E backward, input gradient: BPTT through the R cells in reverse fixed
+// order. One block per (b,k) (grid B*k_max, 128 threads); reads the
+// forward-saved intermediates (no recompute) and the upstream do_ref; writes
+// do_raw (dL/do_raw) and saves per-iteration weight-grad inputs to iter_bwd.
+// Saved bwd layout per (b,k,r), stride d+2rb: dout_r [d] | dz1_r [rb] |
+// dz2_r [rb], where dout_r = dL/dh_{r+1}.
+__global__ void iterative_pool_refine_backward_dh_kernel(
+    const float* iter_fwd, const float* do_ref, const int32_t* pool_ok,
+    const float* W1, const float* W2, const float* W3,
+    float* do_raw, float* iter_bwd,
+    int B, int d, int k_max, int rb, int R) {
+    int bk = blockIdx.x;
+    if (bk >= B * k_max) return;
+    int b = bk / k_max;
+    if (!pool_ok[b]) return;
+    extern __shared__ float smem[];  // dh[d] | dn[d] | h_r[d] | dg[rb] | dz1[rb] | dz2[rb] | red[128]
+    float* dh = &smem[0];
+    float* dn = dh + d;
+    float* h_r = dn + d;
+    float* dg = h_r + d;
+    float* dz1 = dg + rb;
+    float* dz2 = dz1 + rb;
+    float* red = dz2 + rb;
+    const int fwd_stride = 2 * d + 3 * rb;
+    const int bwd_stride = d + 2 * rb;
+    const float* fsave = &iter_fwd[(size_t)bk * R * fwd_stride];
+    float* bsave = &iter_bwd[(size_t)bk * R * bwd_stride];
+    for (int i = threadIdx.x; i < d; i += blockDim.x) dh[i] = do_ref[(size_t)bk * d + i];
+    __syncthreads();
+    for (int r = R - 1; r >= 0; r--) {
+        const float* sv = fsave + (size_t)r * fwd_stride;
+        float* bs = bsave + (size_t)r * bwd_stride;
+        for (int i = threadIdx.x; i < d; i += blockDim.x) h_r[i] = sv[i];
+        __syncthreads();
+        // dout_r = dh (= dL/dh_{r+1}); save for the dw kernel (dW3, de_r).
+        for (int i = threadIdx.x; i < d; i += blockDim.x) bs[i] = dh[i];
+        // dg[r'] = sum_i W3[r'*d+i]*dout[i] (fixed order over i).
+        for (int rp = threadIdx.x; rp < rb; rp += blockDim.x) {
+            float acc = 0.0f;
+            for (int i = 0; i < d; i++) acc += W3[rp * d + i] * dh[i];
+            dg[rp] = acc;
+        }
+        __syncthreads();
+        // dz2[r'] = dg*silu(z1); dz1[r'] = dg*z2*silu'(z1); save both.
+        for (int rp = threadIdx.x; rp < rb; rp += blockDim.x) {
+            float z1v = sv[2 * d + rp];
+            float z2v = sv[2 * d + rb + rp];
+            float gv = dg[rp];
+            dz2[rp] = gv * iter_silu(z1v);
+            dz1[rp] = gv * z2v * iter_silu_grad(z1v);
+            bs[d + rp] = dz1[rp];
+            bs[d + rb + rp] = dz2[rp];
+        }
+        __syncthreads();
+        // dn[i] = sum_r' W1[i*rb+r']*dz1[r'] + W2[i*rb+r']*dz2[r'].
+        for (int i = threadIdx.x; i < d; i += blockDim.x) {
+            float acc = 0.0f;
+            for (int rp = 0; rp < rb; rp++)
+                acc += W1[i * rb + rp] * dz1[rp] + W2[i * rb + rp] * dz2[rp];
+            dn[i] = acc;
+        }
+        __syncthreads();
+        // rmsnorm backward: ss and dot via the same 128-thread tree
+        // reduction as the forward (bit-identical rstd), then
+        // dh_r[i] = dout[i] (residual) + rstd*dn[i] - (rstd^3/d)*dot*h_r[i].
+        float ss = 0.0f, dot = 0.0f;
+        for (int i = threadIdx.x; i < d; i += blockDim.x) {
+            ss += h_r[i] * h_r[i];
+            dot += dn[i] * h_r[i];
+        }
+        red[threadIdx.x] = ss;
+        __syncthreads();
+        for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+            if (threadIdx.x < s) red[threadIdx.x] += red[threadIdx.x + s];
+            __syncthreads();
+        }
+        float rstd = rsqrtf(red[0] / d + 1e-6f);
+        __syncthreads();
+        red[threadIdx.x] = dot;
+        __syncthreads();
+        for (int s = blockDim.x / 2; s > 0; s >>= 1) {
+            if (threadIdx.x < s) red[threadIdx.x] += red[threadIdx.x + s];
+            __syncthreads();
+        }
+        float dot_all = red[0];
+        __syncthreads();
+        float rstd3 = rstd * rstd * rstd;
+        for (int i = threadIdx.x; i < d; i += blockDim.x) {
+            float v = rstd * dn[i] - (rstd3 / d) * dot_all * h_r[i];
+            dh[i] = dh[i] + v;
+        }
+        __syncthreads();
+    }
+    for (int i = threadIdx.x; i < d; i += blockDim.x)
+        do_raw[(size_t)bk * d + i] = dh[i];
+}
+
+// Arm E backward, weight gradients. Thread per weight element over the
+// contiguous tail [W1 | W2 | W3 | step] (dw_tail = d_grads_ + off_it_W1);
+// fixed-order loop over b, then k, then r; single writer per element
+// (+= into d_grads_, the option_pool_backward_dw_kernel pattern). Reads the
+// forward-saved n_r/g_r and the backward-saved dout_r/dz1_r/dz2_r:
+//   dW1[i*rb+r'] += sum_{b,k,r} n_r[i] * dz1_r[r']
+//   dW2[i*rb+r'] += sum_{b,k,r} n_r[i] * dz2_r[r']
+//   dW3[r'*d+i]  += sum_{b,k,r} g_r[r'] * dout_r[i]
+//   de_r[i]      += sum_{b,k}   dout_r[i]
+__global__ void iterative_pool_refine_backward_dw_kernel(
+    const float* iter_fwd, const float* iter_bwd, const int32_t* pool_ok,
+    float* dw_tail, int B, int d, int k_max, int rb, int R) {
+    const int n_w1 = d * rb;
+    const int n_w3 = rb * d;
+    const int n_step = R * d;
+    const int total = 2 * n_w1 + n_w3 + n_step;
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= total) return;
+    const int fwd_stride = 2 * d + 3 * rb;
+    const int bwd_stride = d + 2 * rb;
+    float acc = 0.0f;
+    for (int b = 0; b < B; b++) {
+        if (!pool_ok[b]) continue;
+        for (int k = 0; k < k_max; k++) {
+            int bk = b * k_max + k;
+            const float* fsave = &iter_fwd[(size_t)bk * R * fwd_stride];
+            const float* bsave = &iter_bwd[(size_t)bk * R * bwd_stride];
+            for (int r = 0; r < R; r++) {
+                const float* fsv = fsave + (size_t)r * fwd_stride;
+                const float* bsv = bsave + (size_t)r * bwd_stride;
+                if (idx < n_w1) {
+                    int i = idx / rb, rp = idx - i * rb;
+                    acc += fsv[d + i] * bsv[d + rp];           // n_r[i]*dz1_r[rp]
+                } else if (idx < 2 * n_w1) {
+                    int j = idx - n_w1;
+                    int i = j / rb, rp = j - i * rb;
+                    acc += fsv[d + i] * bsv[d + rb + rp];      // n_r[i]*dz2_r[rp]
+                } else if (idx < 2 * n_w1 + n_w3) {
+                    int j = idx - 2 * n_w1;
+                    int rp = j / d, i = j - rp * d;
+                    acc += fsv[2 * d + 2 * rb + rp] * bsv[i];  // g_r[rp]*dout_r[i]
+                } else {
+                    int j = idx - 2 * n_w1 - n_w3;
+                    int r2 = j / d, i = j - r2 * d;
+                    if (r2 == r) acc += bsv[i];                // de_r[i]+=dout_r[i]
+                }
+            }
+        }
+    }
+    dw_tail[idx] += acc;
+}
+
+// Arm E backward, input scatter: g = do_raw[b,k,i]/count back to every
+// value-token position of line k. Mirrors option_pool_backward_dh_kernel
+// (same spans, same gating, same single-writer property); the incumbent
+// kernel computes g from dmu/draw, which is only valid WITHOUT the
+// refinement — with R>0 the BPTT output do_raw replaces it.
+__global__ void iterative_pool_backward_dh_kernel(
+    const uint16_t* tokens, const int32_t* pool_ok, const int32_t* ks,
+    const int32_t* pool_info, const float* do_raw,
+    float* d_lnfinal, OptionRoleView roles, int a1_mode,
+    int B, int T, int d, int k_max) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;  // over B * k_max * d
+    if (idx >= B * k_max * d) return;
+    int i = idx % d;
+    int bk = idx / d;
+    int k = bk % k_max;
+    int b = bk / k_max;
+    if (!pool_ok[b] || k >= ks[b]) return;
+    const int32_t* info = &pool_info[(b * k_max + k) * 3];
+    int start = info[0], end = info[1], count = info[2];
+    if (count <= 0) return;
+    float g = do_raw[(size_t)bk * d + i] / (float)count;
+    const uint16_t* tok = &tokens[b * T];
+    for (int t = start; t < end; t++) {
+        // A1 mode scatters to every span token (matching the forward pool);
+        // canonical mode scatters to numeric-mask tokens only.
+        if (a1_mode || option_role_numeric_token(roles, (int)tok[t]))
+            d_lnfinal[(b * T + t) * d + i] += g;
+    }
+}
+
 // RMSNorm backward, input gradient only (weight gradient is the two-stage
 // reduction below). One block per row; fixed-order tree reductions for ss
 // and dot. dx[r,i] = rstd*dy[r,i]*w[i] - (rstd^3/d)*dot*x[r,i],
@@ -1881,6 +2200,15 @@ public:
     float* d_option_pool_ = nullptr;  // [B, k_max, d] pooled option vectors
     int32_t* d_pool_info_ = nullptr;   // [B, k_max, 3] (start, end, count)
     int32_t* d_pool_ok_ = nullptr;     // [B] 1 = pooled readout, 0 = fallback
+    // Arm E iterative pooled readout (WAVE-1011): refined pool + saved
+    // forward/backward intermediates + gradient chain buffers. All nullptr
+    // (never allocated, never launched) when a1_iterative_ == 0, so the
+    // default-off footprint and behavior are byte-identical to the incumbent.
+    float* d_option_pool_refined_ = nullptr;  // [B, k_max, d] refined vectors
+    float* d_iter_fwd_ = nullptr;             // [B, k_max, R, 2d+3rb] saved fwd
+    float* d_do_ref_ = nullptr;               // [B, k_max, d] dL/do_ref
+    float* d_do_raw_ = nullptr;               // [B, k_max, d] dL/do_raw (BPTT)
+    float* d_iter_bwd_ = nullptr;             // [B, k_max, R, d+2rb] saved bwd
     // Inputs (device copies)
     uint16_t* d_tokens_ = nullptr;
     int32_t *d_lens_ = nullptr, *d_ks_ = nullptr;
@@ -1893,6 +2221,11 @@ public:
     // O-arm runtime readout mode (ModelConfig::a1_pool). Not checkpoint-bound;
     // 0 preserves the incumbent canonical scan bit-identically.
     int a1_pool_ = 0;
+    // Arm E iterative pooled-readout mode (ModelConfig::a1_iterative).
+    // Checkpoint-BOUND when nonzero (appended parameters -> versioned v2
+    // layout payload -> new V2 identity); 0 is the byte-identical incumbent.
+    int a1_iterative_ = 0;
+    int off_it_W1_ = -1, off_it_W2_ = -1, off_it_W3_ = -1, off_it_step_ = -1;
     bool use_bf16_ = false;  // runtime GEMM selector; never checkpoint-bound
     uint64_t* d_numeric_value_mask_ = nullptr;
     int32_t* d_option_keyword_ids_ = nullptr;
@@ -1943,6 +2276,8 @@ public:
         free_buf(d_option_pool_);
         if (d_pool_info_) { cudaFree(d_pool_info_); d_pool_info_ = nullptr; }
         if (d_pool_ok_) { cudaFree(d_pool_ok_); d_pool_ok_ = nullptr; }
+        free_buf(d_option_pool_refined_); free_buf(d_iter_fwd_);
+        free_buf(d_do_ref_); free_buf(d_do_raw_); free_buf(d_iter_bwd_);
         for (auto& v : {&d_saved_xin_, &d_saved_ln1_, &d_saved_q_, &d_saved_k_,
                         &d_saved_v_, &d_saved_attn_out_, &d_saved_xmid_,
                         &d_saved_ln2_, &d_saved_gate_pre_, &d_saved_up_out_}) {
@@ -2038,10 +2373,26 @@ public:
             fail("vocab_sha256 missing or malformed");
         if (cfg.a1_pool != 0 && cfg.a1_pool != 1)
             fail("a1_pool must be 0 or 1");
+        // Arm E mode rule (single source of truth: model.h helper, also
+        // enforced inside param_init::compute_layout and the CLI parsers).
+        try {
+            validate_a1_iterative_config(cfg);
+        } catch (const std::invalid_argument& e) {
+            fail(e.what());
+        }
+        if (cfg.a1_iterative > 0) {
+            // The refine forward/backward kernels use one dynamic-smem block
+            // of 3d + 3rb + 128 floats per (b,k); keep it inside the 48 KiB
+            // static-limit envelope referenced by the incumbent readout gates.
+            const size_t smem_floats = 3 * (size_t)d + 3 * (size_t)param_init::ITER_RB + 128;
+            if (smem_floats * sizeof(float) > 48 * 1024)
+                fail("a1_iterative readout shared memory exceeds 48 KiB at this d_model");
+        }
         if (cfg.compute_dtype != ComputeDtype::FP32 &&
             cfg.compute_dtype != ComputeDtype::BF16)
             fail("compute_dtype must be FP32 or BF16");
         a1_pool_ = cfg.a1_pool;
+        a1_iterative_ = cfg.a1_iterative;
         use_bf16_ = cfg.compute_dtype == ComputeDtype::BF16;
         if (use_bf16_) {
 #if M5_BF16_WMMA_AVAILABLE
@@ -2072,6 +2423,8 @@ public:
         off_ssm_wdown_ = lay.off_ssm_wdown; off_ssm_Ud_ = lay.off_ssm_Ud;
         off_ssm_Ub_ = lay.off_ssm_Ub; off_ssm_Uc_ = lay.off_ssm_Uc;
         off_ssm_A_ = lay.off_ssm_A; off_ssm_D_ = lay.off_ssm_D;
+        off_it_W1_ = lay.off_it_W1; off_it_W2_ = lay.off_it_W2;
+        off_it_W3_ = lay.off_it_W3; off_it_step_ = lay.off_it_step;
         num_params = lay.num_params;
         layout_sha256_ = param_init::layout_sha256(lay);
 
@@ -2125,9 +2478,26 @@ public:
         // Leave room for every flat-index roundup (+255) as well as the
         // DW_ROWS_PER_BLOCK roundup (+7) used by subsequent launch arithmetic.
         const size_t index_limit = (size_t)std::numeric_limits<int>::max() - 255U;
+        // Arm E iterative readout scratch (only when enabled).
+        size_t iter_fwd = 0, iter_bwd = 0;
+        if (config.a1_iterative > 0) {
+            const size_t bk = option_roles_detail::checked_mul_size(
+                (size_t)B, (size_t)config.k_max, "B*k_max capacity");
+            const size_t R = (size_t)config.a1_iterative;
+            const size_t rb = (size_t)param_init::ITER_RB;
+            const size_t dd = (size_t)config.d_model;
+            iter_fwd = option_roles_detail::checked_mul_size(
+                bk, option_roles_detail::checked_mul_size(R, 2 * dd + 3 * rb,
+                                                          "iter fwd stride"),
+                "iter fwd capacity");
+            iter_bwd = option_roles_detail::checked_mul_size(
+                bk, option_roles_detail::checked_mul_size(R, dd + 2 * rb,
+                                                          "iter bwd stride"),
+                "iter bwd capacity");
+        }
         if (bt > index_limit || elements > index_limit || ff_elements > index_limit ||
             scores > index_limit || pool > index_limit || ssm_z > index_limit ||
-            ssm_ad > index_limit)
+            ssm_ad > index_limit || iter_fwd > index_limit || iter_bwd > index_limit)
             fail("capacity exceeds signed-int kernel indexing or checked allocation bounds");
     }
 
@@ -2222,6 +2592,18 @@ public:
         if (d_pool_ok_) cudaFree(d_pool_ok_);
         allocate_typed(d_pool_info_, (size_t)B * k_max * 3, "option pool span info");
         allocate_typed(d_pool_ok_, B, "option pool flags");
+        // Arm E iterative readout buffers (only when enabled; R=0 keeps the
+        // incumbent allocation footprint byte-identical).
+        if (config.a1_iterative > 0) {
+            const size_t bk = (size_t)B * (size_t)k_max;
+            const size_t R = (size_t)config.a1_iterative;
+            const size_t rb = (size_t)param_init::ITER_RB;
+            allocate_buffer(d_option_pool_refined_, bk * (size_t)d);
+            allocate_buffer(d_iter_fwd_, bk * R * (2 * (size_t)d + 3 * rb));
+            allocate_buffer(d_do_ref_, bk * (size_t)d);
+            allocate_buffer(d_do_raw_, bk * (size_t)d);
+            allocate_buffer(d_iter_bwd_, bk * R * ((size_t)d + 2 * rb));
+        }
 
         // Per-layer saved activations (train mode)
         for (auto& v : {&d_saved_xin_, &d_saved_ln1_, &d_saved_q_, &d_saved_k_,
@@ -2564,6 +2946,23 @@ public:
                                        device_roles_, a1_pool_, config.decide_id,
                                        B, T, d, k_max);
 
+        // Arm E: optional fixed-R refinement of the pooled option vectors
+        // before the incumbent probit quadrature (unchanged; reads the
+        // refined vectors). R=0 skips everything (byte-identical incumbent).
+        const float* pool_for_head = d_option_pool_;
+        if (a1_iterative_ > 0) {
+            const int rb = param_init::ITER_RB;
+            const size_t smem_iter =
+                (3 * (size_t)d + 3 * (size_t)rb + 128) * sizeof(float);
+            iterative_pool_refine_forward_kernel<<<B * k_max, 128, smem_iter>>>(
+                d_option_pool_, d_pool_ok_,
+                d_params_ + off_it_W1_, d_params_ + off_it_W2_,
+                d_params_ + off_it_W3_, d_params_ + off_it_step_,
+                d_option_pool_refined_, d_iter_fwd_,
+                B, d, k_max, rb, a1_iterative_);
+            pool_for_head = d_option_pool_refined_;
+        }
+
         // Readout head: pooled probit quadrature aggregation (loop14 combo),
         // [DECIDE] -> W_head softmax fallback (unchanged). The logits buffer
         // holds logP_k for pooled examples.
@@ -2571,7 +2970,7 @@ public:
                             + (size_t)k_max * (PROBIT_G + 1)) * sizeof(float);
         head_forward_kernel<<<B, 128, smem_head>>>(
             d_lnfinal_, d_tokens_, d_lens_, d_ks_, config.decide_id,
-            d_params_ + off_head_, d_option_pool_, d_pool_ok_,
+            d_params_ + off_head_, pool_for_head, d_pool_ok_,
             d_params_ + off_mu_, d_params_ + off_tau_,
             d_targets_, config.brier_aux,
             d_logits_, d_probs_head_, d_decide_pos_, d_found_,
@@ -2607,20 +3006,53 @@ public:
             d_lnfinal_, d_decide_pos_, d_pool_ok_, d_dlogits_,
             d_grads_ + off_head_, B, T, d, k_max);
         // Loop14 combo: pooled probit backward (stage 1: dmu/draw from
-        // dlogits; stage 2: value-token scatter; stage 3: shared-map grads)
+        // dlogits; stage 2: value-token scatter; stage 3: shared-map grads).
+        // With Arm E enabled the probit stage reads the REFINED pool and the
+        // scatter uses the BPTT output do_raw; R=0 is the byte-identical
+        // incumbent chain.
+        const float* pool_for_head =
+            (a1_iterative_ > 0) ? d_option_pool_refined_ : d_option_pool_;
         size_t smem_probit_bwd = (6 * (size_t)k_max
                                   + 2 * (size_t)k_max * (PROBIT_G + 1)
                                   + (size_t)(PROBIT_G + 1)) * sizeof(float);
         probit_pool_backward_kernel<<<B, 128, smem_probit_bwd>>>(
-            d_option_pool_, d_pool_ok_, d_ks_,
+            pool_for_head, d_pool_ok_, d_ks_,
             d_params_ + off_mu_, d_params_ + off_tau_, d_dlogits_,
             d_dmu_, d_draw_, B, d, k_max);
-        option_pool_backward_dh_kernel<<<(B * k_max * d + 255) / 256, block256>>>(
-            d_tokens_, d_pool_ok_, d_ks_, d_pool_info_, d_dmu_, d_draw_,
-            d_params_ + off_mu_, d_params_ + off_tau_, d_g_lnfinal_,
-            device_roles_, a1_pool_, B, T, d, k_max);
+        if (a1_iterative_ > 0) {
+            const int rb = param_init::ITER_RB;
+            const int R = a1_iterative_;
+            // Stage 1.5a: dL/do_ref from dmu/draw through the shared maps.
+            iterative_pool_grad_o_kernel<<<(B * k_max * d + 255) / 256, block256>>>(
+                d_dmu_, d_draw_, d_params_ + off_mu_, d_params_ + off_tau_,
+                d_pool_ok_, d_ks_, d_do_ref_, B, d, k_max);
+            // Stage 1.5b: BPTT through the R cells -> do_raw + saved bwd.
+            const size_t smem_iter =
+                (3 * (size_t)d + 3 * (size_t)rb + 128) * sizeof(float);
+            iterative_pool_refine_backward_dh_kernel<<<B * k_max, 128, smem_iter>>>(
+                d_iter_fwd_, d_do_ref_, d_pool_ok_,
+                d_params_ + off_it_W1_, d_params_ + off_it_W2_,
+                d_params_ + off_it_W3_,
+                d_do_raw_, d_iter_bwd_, B, d, k_max, rb, R);
+            // Stage 1.5c: iterative tail weight grads (single writer/element).
+            const int dw_total = 2 * d * rb + rb * d + R * d;
+            iterative_pool_refine_backward_dw_kernel<<<(dw_total + 255) / 256, block256>>>(
+                d_iter_fwd_, d_iter_bwd_, d_pool_ok_,
+                d_grads_ + off_it_W1_, B, d, k_max, rb, R);
+            // Stage 2: scatter do_raw to the value-token positions.
+            iterative_pool_backward_dh_kernel<<<(B * k_max * d + 255) / 256, block256>>>(
+                d_tokens_, d_pool_ok_, d_ks_, d_pool_info_, d_do_raw_,
+                d_g_lnfinal_, device_roles_, a1_pool_, B, T, d, k_max);
+        } else {
+            option_pool_backward_dh_kernel<<<(B * k_max * d + 255) / 256, block256>>>(
+                d_tokens_, d_pool_ok_, d_ks_, d_pool_info_, d_dmu_, d_draw_,
+                d_params_ + off_mu_, d_params_ + off_tau_, d_g_lnfinal_,
+                device_roles_, a1_pool_, B, T, d, k_max);
+        }
+        // Stage 3: shared-map grads read the same pool the probit stage read
+        // (refined when Arm E is enabled, raw otherwise).
         option_pool_backward_dw_kernel<<<(d + 255) / 256, block256>>>(
-            d_option_pool_, d_pool_ok_, d_ks_, d_dmu_, d_draw_,
+            pool_for_head, d_pool_ok_, d_ks_, d_dmu_, d_draw_,
             d_grads_ + off_mu_, d_grads_ + off_tau_, B, d, k_max);
 
         // --- Final RMSNorm backward ---

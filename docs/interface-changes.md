@@ -441,3 +441,84 @@ No other discrepancy in the reviewer targeted check. No ruling change.
     remaining failure comes from a missing `data` fixture. No held data was
     substituted.
 - These are host results. They are not GPU, quality, merge, or promotion claims.
+
+## IC-20: opt-in Arm E iterative pooled readout `--a1-iterative R` (2026-12-27)
+
+Status: candidate in `wt/pod-readout-e` (branch `rig/pod-readout-e`, pinned
+base `3c1c02ee89a2835afaacaf66e1615295fbee34a1`). CPU-only engineering
+package per lead WAVE-1011 (`private/lead-wave-1011-v1/WAVE-READOUT-E.md`);
+no GPU, provider, submit, OD, training, eval, merge, or spend is claimed or
+authorized by this entry. One independent review + a separate explicit lead
+GO are required before any GPU probe.
+
+- New opt-in runtime mode `--a1-iterative R` (train.cpp + infer.cpp), default
+  `0`. The only designed nonzero value is `R=3`
+  (`model.h::kA1IterativeDesignedR`); any other value fails closed at parse
+  time, in `param_init::compute_layout`, and in `CudaModel::init` via the
+  single shared rule `model.h::validate_a1_iterative_config`. `R>0` requires
+  `--a1-pool` (the refinement applies ONLY to the pooled option vectors
+  `o_k`; the `[DECIDE]`/`W_head` fallback path is untouched).
+- Default `0` is byte-identical to the pinned parent: same parameter layout,
+  same `m5-host-parameter-layout-v1` identity payload, same layout SHA, same
+  V2 checkpoint identity, same host init draws, same kernels launched with
+  the same arguments, same outputs. Verified on CPU by compiling the
+  parent's own headers (git archive of `3c1c02e`) against an identical probe
+  and comparing layout payload/SHA, num_params, fill bytes, identity, and
+  encoded checkpoint bytes byte-for-byte (two architecture configs);
+  device-kernel byte-identity additionally requires the future routed GPU
+  determinism gate (not claimed here).
+- Enabled layout (`R=3`): new parameters APPENDED after all incumbent
+  parameters (Gem 4 SSM tail included), so every incumbent offset and RNG
+  draw stays bit-identical: `W1 [d,rb]`, `W2 [d,rb]`, `W3 [rb,d]` with
+  `rb=32` (`param_init::ITER_RB`) shared across the R fixed iterations and
+  across options, plus the step embedding `[R,d]`. Delta at d=128, R=3:
+  exactly 12,672 params (the pre-registered ~12.7k Arm E envelope,
+  `docs/research/pod-arch-arm-prereg-20261222.md` §3.4 / gem-arch Gem 2).
+  Init scales: W1/W2 at `1/sqrt(d)`, W3 at `1/sqrt(rb)`, step at 0.02, drawn
+  last in fixed order (`param_init::draw_iterative_params`).
+- The enabled layout emits an explicitly versioned
+  `m5-host-parameter-layout-v2` identity payload binding the new offsets and
+  `it_R`; the layout SHA and therefore the V2 checkpoint identity
+  (`M5CKPT2`) differ from every R=0 layout. An incumbent checkpoint fails
+  closed in an R=3 model and vice versa (identity + num_params mismatch);
+  there is no silent cross-layout reload.
+- Math (src/model.cu, new kernels only; incumbent kernels unmodified):
+  per pooled option vector `h <- h + W3·(silu(W1^T·rmsnorm(h)) ⊙
+  (W2^T·rmsnorm(h))) + e_r` for r = 0..R-1 (unweighted rmsnorm, incumbent
+  `rsqrtf(ss/d + 1e-6f)` formula), inserted between `option_pool_kernel`
+  and the UNCHANGED pooled probit quadrature, which reads the refined
+  vectors. Masking, K behavior, and the softmax/CE/Brier epilogue are
+  identical to the incumbent pooled path. Backward: probit stage-1 reads
+  the refined pool; `dL/do_ref = dmu·w_mu + draw·w_tau`; BPTT through the
+  R cells in reverse fixed order (forward-saved intermediates, no
+  recompute); new scatter kernel writes `do_raw/count` to the same value-
+  token spans; `option_pool_backward_dw_kernel` reads the refined pool.
+  All fixed-order, single-writer, no atomicAdd. The new tail params fall
+  inside the incumbent trailing AdamW segment (`off_ln_final_..num_params`),
+  so `step()`/`zero_grad()`/save/load need no changes; Muon-for-cell-
+  matrices is a separate future arm decision.
+- Warm-start-style CPU derivation (`src/iterative_readout.h`,
+  `iterative_readout::derive_checkpoint`): decodes an incumbent R=0 V2
+  checkpoint under its pinned source context, verifies geometry
+  (vocab/role/layout SHA/num_params) and that every incumbent offset is
+  identical, copies the incumbent prefix bit-exactly, fresh-inits only the
+  appended tail from a dedicated `Rng(derive_seed)` stream (same
+  order/scales as the from-scratch fill; documented non-goal, same
+  precedent as `src/warm_start.h`: derived tail != from-scratch draw),
+  re-encodes under the new V2 target identity, and fails closed on wrong
+  mode/geometry/layout/identity/version/truncated/corrupted inputs. Source
+  bytes are never modified.
+- CPU evidence (synthetic fixtures only, never OD rows):
+  `tools/iterative_readout_cpu_test.cpp` (936 checks: known-answer cell
+  forward, cell BPTT vs central finite differences, full
+  refine->probit->CE chain vs finite differences incl. masked-K exact-zero
+  propagation, masked K=1/K<k_max cases, pool_ok=0 gating, deterministic
+  repeat bit-identity, finiteness at extreme scales, layout/identity/
+  derivation roundtrip + 12 fail-closed negatives, mode-validation
+  negatives) driven by `tools/test_iterative_readout.py` (Clang host CUDA
+  syntax over full model.cu; parent byte-identity vs `3c1c02e`; g++ and
+  clang++ independent builds; ASan/UBSan via clang++ — the host g++
+  libasan runtime is broken, disclosed fallback). Raw logs preserved under
+  `private/pod-readout-e-cpu-v1/`.
+- These are host results. They are not GPU, quality, merge, or promotion
+  claims.

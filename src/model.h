@@ -211,6 +211,19 @@ struct ModelConfig {
     // Runtime-only: deliberately absent from checkpoint identity and layout.
     int init_batch = 32;
 
+    // Arm E (lead WAVE-1011, pod-readout-e): opt-in iterative pooled-readout
+    // refinement. 0 = incumbent pooled probit readout, byte-identical
+    // (parameter layout, checkpoint identity, kernels, outputs, tests). The
+    // only designed nonzero value is kA1IterativeDesignedR (3); any other
+    // value fails closed. Requires a1_pool=1: the refinement applies ONLY to
+    // the pooled option vectors o_k (the [DECIDE] fallback path is untouched).
+    // Unlike a1_pool this flag IS checkpoint-bound when nonzero: it appends
+    // new parameters, so compute_layout emits an explicitly versioned v2
+    // layout payload and the V2 checkpoint identity changes — an incumbent
+    // (R=0) checkpoint never silently loads into the R>0 layout and vice
+    // versa (fail closed on layout/identity/num_params mismatch).
+    int a1_iterative = 0;
+
     int d_head() const { return d_model / n_heads; }
     int kv_heads() const { return resolved_n_kv_heads(n_heads, n_kv_heads); }
     int d_kv() const { return kv_heads() * d_head(); }
@@ -220,6 +233,24 @@ struct ModelConfig {
     // mu/tau maps + appended Gem4 SSM parameters. The old config-side formula
     // was removed (IC-9); checkpoint loads also require this exact count.
 };
+
+// Arm E iterative readout: the only designed nonzero iteration count
+// (lead WAVE-1011: "the only designed nonzero value R=3").
+inline constexpr int kA1IterativeDesignedR = 3;
+
+// Host-side fail-closed mode validation, shared by param_init::compute_layout
+// (every layout/identity derivation), CudaModel::init, the train.cpp/infer.cpp
+// CLI parsers, and the CPU controls, so one rule source governs every path.
+inline void validate_a1_iterative_config(const ModelConfig& cfg) {
+    if (cfg.a1_iterative != 0 && cfg.a1_iterative != kA1IterativeDesignedR) {
+        throw std::invalid_argument(
+            "a1_iterative must be 0 (incumbent) or 3 (the designed Arm E value)");
+    }
+    if (cfg.a1_iterative != 0 && cfg.a1_pool != 1) {
+        throw std::invalid_argument(
+            "a1_iterative requires a1_pool=1 (pooled option-vector refinement only)");
+    }
+}
 
 inline void validate_gqa_config(const ModelConfig& cfg) {
     const int kv_heads = cfg.kv_heads();
