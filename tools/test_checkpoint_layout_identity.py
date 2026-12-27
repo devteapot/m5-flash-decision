@@ -193,7 +193,12 @@ class CheckpointLayoutIdentityTest(unittest.TestCase):
             with self.subTest(driver=name):
                 self.assertIn("param_init::checkpoint_context_from_layout", source)
                 self.assertIn("checkpoint_identity_version:", source)
-                self.assertIn("checkpoint_layout_payload_version: m5-host-parameter-layout-v1", source)
+                # The payload-version marker must be DERIVED from the layout
+                # (param_init::layout_payload_version), never a hardcoded
+                # literal, so an R>0 (v2 payload) run prints the true version.
+                self.assertIn("checkpoint_layout_payload_version: %s", source)
+                self.assertIn("param_init::layout_payload_version(ckpt_layout)", source)
+                self.assertNotIn("payload_version: m5-host-parameter-layout-v1", source)
                 self.assertIn("checkpoint_layout_sha256:", source)
                 self.assertIn("checkpoint_identity_sha256:", source)
                 self.assertLess(source.index("checkpoint_layout_sha256:"), source.index(load_marker))

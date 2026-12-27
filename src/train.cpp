@@ -905,7 +905,8 @@ int main(int argc, char** argv) {
     }
     const auto ckpt_context = param_init::checkpoint_context_from_layout(cfg, ckpt_layout);
     std::printf("checkpoint_identity_version: %d\n", ckpt_context.identity_version);
-    std::printf("checkpoint_layout_payload_version: m5-host-parameter-layout-v1\n");
+    std::printf("checkpoint_layout_payload_version: %s\n",
+                param_init::layout_payload_version(ckpt_layout).c_str());
     std::printf("checkpoint_layout_sha256: %s\n", ckpt_context.layout_sha256.c_str());
     std::printf("checkpoint_identity_sha256: %s\n",
                 option_roles_detail::checkpoint_identity_sha256(ckpt_context).c_str());

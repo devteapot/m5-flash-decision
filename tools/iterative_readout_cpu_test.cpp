@@ -1149,6 +1149,22 @@ static void test_t7_layout_derivation() {
         iterative_readout::verify_iterative_layout_append(lay0, lay3, d, 3);
         CHECK(true, "T7 verify_iterative_layout_append passes on valid pair");
     }
+    // Marker/payload consistency regression (lead ruling 2026-12-27): the
+    // startup payload-version marker printed by train/infer is derived from
+    // param_init::layout_payload_version, so it must equal the actual payload
+    // version at BOTH R=0 (v1) and R=3 (v2).
+    {
+        CHECK(param_init::layout_payload_version(lay0) == "m5-host-parameter-layout-v1",
+              "T7 marker helper returns v1 at R=0");
+        CHECK(param_init::layout_payload_version(lay3) == "m5-host-parameter-layout-v2",
+              "T7 marker helper returns v2 at R=3 (R=3 marker regression)");
+        const std::string p0 = param_init::layout_identity_payload(lay0);
+        const std::string p3 = param_init::layout_identity_payload(lay3);
+        CHECK(p0.rfind(param_init::layout_payload_version(lay0) + "\n", 0) == 0,
+              "T7 R=0 payload first line equals the marker version");
+        CHECK(p3.rfind(param_init::layout_payload_version(lay3) + "\n", 0) == 0,
+              "T7 R=3 payload first line equals the marker version (R=3 regression)");
+    }
     // From-scratch fills: incumbent prefix bit-identical between R=0 and R=3.
     std::vector<float> hp0, hp3;
     param_init::fill_host_params(cfg0, lay0, 42, hp0);

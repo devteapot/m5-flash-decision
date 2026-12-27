@@ -279,5 +279,29 @@ class TestCpuHarness(unittest.TestCase):
         self._build_and_run(shutil.which("clang++"), True, "clang++")
 
 
+class TestMarkerWiring(unittest.TestCase):
+    """R=3 marker regression at the wiring level (lead ruling 2026-12-27):
+    train/infer must DERIVE the payload-version marker from
+    param_init::layout_payload_version, never print a hardcoded literal, so an
+    R=3 run prints the true v2 marker. The functional helper behavior at R=0
+    and R=3 is proven in tools/iterative_readout_cpu_test.cpp (T7)."""
+
+    def test_train_infer_marker_derived(self):
+        for name in ("src/train.cpp", "src/infer.cpp"):
+            source = (REPO / name).read_text()
+            with self.subTest(driver=name):
+                self.assertIn("checkpoint_layout_payload_version: %s", source)
+                self.assertIn("param_init::layout_payload_version(ckpt_layout)", source)
+                self.assertNotIn("payload_version: m5-host-parameter-layout-v1", source)
+
+    def test_helper_single_source(self):
+        param_init = (REPO / "src" / "param_init.h").read_text()
+        self.assertIn("inline std::string layout_payload_version(const Layout& layout)",
+                      param_init)
+        # The payload builder itself uses the helper, so marker and payload
+        # can never diverge.
+        self.assertEqual(param_init.count('std::string out = layout_payload_version(layout) + "\\n";'), 2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

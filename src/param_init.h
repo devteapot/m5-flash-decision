@@ -200,10 +200,18 @@ inline void append_incumbent_layout_lines(std::string& out, const Layout& layout
     append_layout_offsets(out, "off_ssm_D", layout.off_ssm_D);
 }
 
+// Canonical layout payload version string for a layout. Single source of
+// truth shared by layout_identity_payload and the train/infer startup
+// markers, so the printed marker can never diverge from the payload.
+inline std::string layout_payload_version(const Layout& layout) {
+    return layout.iterative_R == 0 ? "m5-host-parameter-layout-v1"
+                                   : "m5-host-parameter-layout-v2";
+}
+
 inline std::string layout_identity_payload(const Layout& layout) {
     if (layout.iterative_R == 0) {
         // Incumbent v1 payload, byte-identical (default-off identity).
-        std::string out = "m5-host-parameter-layout-v1\n";
+        std::string out = layout_payload_version(layout) + "\n";
         append_incumbent_layout_lines(out, layout);
         append_layout_offset(out, "num_params", layout.num_params);
         return out;
@@ -212,7 +220,7 @@ inline std::string layout_identity_payload(const Layout& layout) {
     // iterative readout tail. The layout SHA (and therefore the V2
     // checkpoint identity) differs from every R=0 layout, so an incumbent
     // checkpoint fails closed instead of silently loading into this layout.
-    std::string out = "m5-host-parameter-layout-v2\n";
+    std::string out = layout_payload_version(layout) + "\n";
     append_incumbent_layout_lines(out, layout);
     append_layout_offset(out, "off_it_W1", layout.off_it_W1);
     append_layout_offset(out, "off_it_W2", layout.off_it_W2);
