@@ -11,7 +11,7 @@ docs/research/pod-nl1-lm-design-optionA-stage1-20261227.md section 6
   vocab.json          exact pinned arm vocab bytes (not re-serialized)
 
 plus deterministic per-row hash-links (row -> screened source file sha256 +
-encoded-token span + row bytes sha256) and aggregate-only reports.
+group id + encoded-token span + row bytes sha256) and aggregate-only reports.
 
 Modes:
   rehash — fail-closed full rehash of every manifest file (lstat regular
@@ -20,8 +20,14 @@ Modes:
   build  — deterministic pack build for one ruled arm (nl1|incumbent) from
            the exact PMC source manifest under the preregistered rules
            (prereg record sha256 required via --prereg-sha256):
-             split  nl1-stage1-split-v1: bucket = int(file_sha256[:8],16)%100;
-                    bucket < 90 -> train, else val (arm-independent).
+             split  nl1-stage1-split-v2-groups: whole document-level
+                    near-duplicate groups (built by
+                    tools/nl1_stage1_neardup_groups.py) assigned to
+                    train/val via the pinned split-assignment file
+                    (--split-assignment, sha256-pinned, fail-closed
+                    verified against the manifest: coverage, order,
+                    src_sha256 chain, group->split consistency).
+                    Arm-independent: both arms read the SAME assignment.
              rows   per source file in exact manifest order: rehash-verify
                     bytes, strict UTF-8 decode, forbidden-char check
                     (U+0001/U+0002/U+0003), arm tokenize, contiguous
@@ -64,8 +70,7 @@ from pathlib import Path
 T_SEQ = 4096                 # frozen max_seq_len (T4096)
 K_MAX = 8                    # frozen k_max
 PAD_ID = 0
-SPLIT_RULE = "nl1-stage1-split-v1"
-TRAIN_BUCKET_MAX = 90        # bucket < 90 -> train, else val
+SPLIT_RULE = "nl1-stage1-split-v2-groups"
 DEFAULT_MAX_PACK_BYTES = 768 * 1024 * 1024
 ANCILLARY_RESERVE_BYTES = 1024 * 1024
 FORBIDDEN_CHARS = ("\x01", "\x02", "\x03")
@@ -173,10 +178,55 @@ def load_manifest(path: str, expect_sha: str) -> list[dict]:
     return records
 
 
-def split_of(record: dict) -> str:
-    """Preregistered split rule nl1-stage1-split-v1 (arm-independent)."""
-    bucket = int(record["sha256"][:8], 16) % 100
-    return "train" if bucket < TRAIN_BUCKET_MAX else "val"
+def load_split_assignment(path: str, expect_sha: str,
+                          records: list[dict]) -> list[tuple[int, str]]:
+    """Fail-closed load of the pinned whole-group split assignment
+    (rule nl1-stage1-split-v2-groups). Returns per-ordinal (group, split).
+
+    Verifies: file sha256 pin; one JSON record per manifest record in
+    exact manifest order; ordinal sequence 0..N-1; src_sha256 chain
+    equals the manifest; split in {train, val}; group is a non-negative
+    int; group_key is 64 lowercase hex; and group->split consistency
+    (one group never spans splits)."""
+    actual = sha256_file(path)
+    if actual != expect_sha:
+        raise PackError("ASSIGNMENT_SHA_MISMATCH",
+                        f"got {actual} want {expect_sha}")
+    out: list[tuple[int, str]] = []
+    group_split: dict[int, str] = {}
+    with open(path, "r", encoding="utf-8") as fh:
+        for line in fh:
+            if not line.strip():
+                continue
+            rec = json.loads(line)
+            for key in ("ordinal", "src_sha256", "group", "group_key", "split"):
+                if key not in rec:
+                    raise PackError("ASSIGNMENT_BAD_RECORD", key)
+            i = rec["ordinal"]
+            if i != len(out):
+                raise PackError("ASSIGNMENT_ORDER", f"ordinal {i} at position {len(out)}")
+            if i >= len(records):
+                raise PackError("ASSIGNMENT_COVERAGE", f"ordinal {i} >= {len(records)}")
+            if rec["src_sha256"] != records[i]["sha256"]:
+                raise PackError("ASSIGNMENT_SRC_CHAIN", f"ordinal {i}")
+            split = rec["split"]
+            if split not in ("train", "val"):
+                raise PackError("ASSIGNMENT_BAD_SPLIT", f"ordinal {i}")
+            group = rec["group"]
+            if not isinstance(group, int) or group < 0:
+                raise PackError("ASSIGNMENT_BAD_GROUP", f"ordinal {i}")
+            gkey = rec["group_key"]
+            if (not isinstance(gkey, str) or len(gkey) != 64
+                    or any(c not in "0123456789abcdef" for c in gkey)):
+                raise PackError("ASSIGNMENT_BAD_GROUP_KEY", f"ordinal {i}")
+            if group in group_split and group_split[group] != split:
+                raise PackError("ASSIGNMENT_GROUP_SPANS_SPLITS", f"group {group}")
+            group_split[group] = split
+            out.append((group, split))
+    if len(out) != len(records):
+        raise PackError("ASSIGNMENT_COVERAGE",
+                        f"got {len(out)} want {len(records)}")
+    return out
 
 
 # ---------------------------------------------------------------------------
@@ -596,6 +646,8 @@ def cmd_build(args) -> int:
     records = load_manifest(args.manifest, args.manifest_sha256)
     for i, rec in enumerate(records):
         rec["_ordinal"] = i
+    assignment = load_split_assignment(args.split_assignment,
+                                       args.split_assignment_sha256, records)
 
     if args.prereg:
         actual = sha256_file(args.prereg)
@@ -650,7 +702,7 @@ def cmd_build(args) -> int:
                              f"{ordinal} (NL1 construction guarantees zero)")
                     break
                 rec = records[ordinal]
-                split = split_of(rec)
+                group, split = assignment[ordinal]
                 w = writers[split]
                 stats["files"] += 1
                 stats["files_" + split] += 1
@@ -662,6 +714,7 @@ def cmd_build(args) -> int:
                     link = w.write_row(chunk)
                     link["src"] = ordinal
                     link["src_sha256"] = rec["sha256"]
+                    link["group"] = group
                     link["tok_start"] = start
                     link["tok_end"] = start + len(chunk)
                     links[split].write(
@@ -699,6 +752,7 @@ def cmd_build(args) -> int:
                                    for p, s in args.tokenizer_module],
             "prereg_sha256": args.prereg_sha256,
             "split_rule": SPLIT_RULE,
+            "split_assignment_sha256": args.split_assignment_sha256,
             "t_seq": T_SEQ,
             "k_max": K_MAX,
         },
@@ -768,6 +822,10 @@ def main(argv=None) -> int:
     p_b.add_argument("--prereg", default=None,
                      help="preregistration record path; when given, its "
                           "sha256 must equal --prereg-sha256")
+    p_b.add_argument("--split-assignment", required=True,
+                     help="pinned whole-group split assignment JSONL "
+                          "(rule nl1-stage1-split-v2-groups)")
+    p_b.add_argument("--split-assignment-sha256", required=True)
     p_b.add_argument("--out-dir", required=True)
     p_b.add_argument("--max-pack-bytes", type=int,
                      default=DEFAULT_MAX_PACK_BYTES)

@@ -11,6 +11,7 @@ Run: python3 tools/test_nl1_stage1_lm_pack.py
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import shutil
@@ -64,53 +65,140 @@ def write_mini_manifest(dirpath: Path, files: list[Path],
     return mpath, sha256_file(mpath)
 
 
+def fixture_split(rec: dict) -> str:
+    """Deterministic fixture split rule for synthetic test assignments
+    (NOT the production rule; production splits come only from the pinned
+    whole-group assignment file)."""
+    bucket = int(rec["sha256"][:8], 16) % 100
+    return "train" if bucket < 90 else "val"
+
+
+def write_mini_assignment(dirpath: Path, records: list[dict],
+                          name: str = "mini-assignment.jsonl") -> tuple[Path, str]:
+    """One group per document (synthetic fixture); split via fixture_split."""
+    lines = []
+    for i, rec in enumerate(records):
+        gkey = hashlib.sha256(rec["sha256"].encode("utf-8")).hexdigest()
+        lines.append(json.dumps({
+            "ordinal": i, "src_sha256": rec["sha256"], "group": i,
+            "group_key": gkey, "split": fixture_split(rec),
+        }, sort_keys=True))
+    apath = dirpath / name
+    apath.write_bytes(b"".join(l.encode("utf-8") + b"\n" for l in lines))
+    return apath, sha256_file(apath)
+
+
+def read_manifest_records(mpath: Path) -> list[dict]:
+    return [json.loads(l) for l in mpath.read_text().splitlines() if l.strip()]
+
+
 def run_producer(argv: list[str]) -> subprocess.CompletedProcess:
     return subprocess.run(
         [sys.executable, str(WT / "tools" / "nl1_stage1_lm_pack.py"), *argv],
         capture_output=True, text=True, timeout=600)
 
 
-def build_argv(arm: str, manifest: Path, msha: str, out: Path) -> list[str]:
+def build_argv(arm: str, manifest: Path, msha: str, out: Path,
+               assign: Path, assign_sha: str) -> list[str]:
     if arm == "nl1":
         return ["build", "--arm", "nl1", "--manifest", str(manifest),
                 "--manifest-sha256", msha, "--vocab", str(NL1_VOCAB),
                 "--vocab-sha256", NL1_VOCAB_SHA,
                 "--role-image-sha256", NL1_ROLE, "--unk-id", "1",
                 "--tokenizer-module", str(NL1_MODULE), NL1_MODULE_SHA,
-                "--prereg-sha256", DUMMY_PREREG, "--out-dir", str(out),
-                "--jobs", "4"]
+                "--prereg-sha256", DUMMY_PREREG,
+                "--split-assignment", str(assign),
+                "--split-assignment-sha256", assign_sha,
+                "--out-dir", str(out), "--jobs", "4"]
     return ["build", "--arm", "incumbent", "--manifest", str(manifest),
             "--manifest-sha256", msha, "--vocab", str(INC_VOCAB),
             "--vocab-sha256", INC_VOCAB_SHA,
             "--role-image-sha256", INC_ROLE, "--unk-id", "-1",
             "--tokenizer-module", str(FMT), sha256_file(FMT),
             "--tokenizer-module", str(F1), sha256_file(F1),
-            "--prereg-sha256", DUMMY_PREREG, "--out-dir", str(out),
-            "--jobs", "4"]
+            "--prereg-sha256", DUMMY_PREREG,
+            "--split-assignment", str(assign),
+            "--split-assignment-sha256", assign_sha,
+            "--out-dir", str(out), "--jobs", "4"]
 
 
-class SplitRuleTests(unittest.TestCase):
-    def test_bucket_boundaries(self):
-        def rec(prefix: str) -> dict:
-            return {"sha256": prefix + "0" * 56, "bytes": 1, "path": "/x"}
-        # bucket = int(sha[:8],16) % 100; small prefixes are their own value
-        self.assertEqual(P.split_of(rec("00000000")), "train")   # 0
-        self.assertEqual(P.split_of(rec("00000059")), "train")   # 89
-        self.assertEqual(P.split_of(rec("0000005a")), "val")     # 90
-        self.assertEqual(P.split_of(rec("00000063")), "val")     # 99
-        # large value: 0xffffff63 = 4294967139; 4294967139 % 100 = 39
-        self.assertEqual(P.split_of(rec("ffffff63")), "train")
-        # remaining prefixes checked against an independent inline computation
-        for prefix in ("ffffff64", "ffffff65", "12345678", "deadbeef"):
-            bucket = int(prefix, 16) % 100
-            expected = "train" if bucket < 90 else "val"
-            self.assertEqual(P.split_of(rec(prefix)), expected, prefix)
+class AssignmentTests(unittest.TestCase):
+    """Fail-closed loading of the pinned whole-group split assignment."""
 
-    def test_deterministic_and_arm_independent(self):
-        rec = {"sha256": "ab" * 32, "bytes": 1, "path": "/x"}
-        self.assertEqual(P.split_of(rec), P.split_of(dict(rec)))
-        # rule reads only the pinned manifest record (no arm state)
-        self.assertIn(P.split_of(rec), ("train", "val"))
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp(prefix="nl1pack-assign-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.files = []
+        for name, text in (("a.txt", "alpha bravo charlie delta "
+                                        "echo foxtrot golf hotel"),
+                           ("b.txt", "india juliet kilo lima mike "
+                                    "november oscar papa")):
+            f = self.tmp / name
+            f.write_text(text, encoding="utf-8")
+            self.files.append(f)
+        self.manifest, self.msha = write_mini_manifest(self.tmp, self.files)
+        self.records = read_manifest_records(self.manifest)
+        self.assign, self.asha = write_mini_assignment(self.tmp, self.records)
+
+    def _load(self, path: Path, sha: str):
+        return P.load_split_assignment(str(path), sha, self.records)
+
+    def test_pass(self):
+        out = self._load(self.assign, self.asha)
+        self.assertEqual(len(out), 2)
+        for i, (group, split) in enumerate(out):
+            self.assertEqual(group, i)
+            self.assertEqual(split, fixture_split(self.records[i]))
+
+    def test_sha_mismatch(self):
+        with self.assertRaises(P.PackError) as ctx:
+            self._load(self.assign, "f" * 64)
+        self.assertEqual(ctx.exception.code, "ASSIGNMENT_SHA_MISMATCH")
+
+    def test_order_violation(self):
+        lines = self.assign.read_text().splitlines()
+        lines[0], lines[1] = lines[1], lines[0]
+        bad = self.tmp / "bad-order.jsonl"
+        bad.write_text("\n".join(lines) + "\n")
+        with self.assertRaises(P.PackError) as ctx:
+            self._load(bad, sha256_file(bad))
+        self.assertEqual(ctx.exception.code, "ASSIGNMENT_ORDER")
+
+    def test_src_chain_mismatch(self):
+        recs = [json.loads(l) for l in self.assign.read_text().splitlines()]
+        recs[0]["src_sha256"] = "0" * 64
+        bad = self.tmp / "bad-chain.jsonl"
+        bad.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in recs))
+        with self.assertRaises(P.PackError) as ctx:
+            self._load(bad, sha256_file(bad))
+        self.assertEqual(ctx.exception.code, "ASSIGNMENT_SRC_CHAIN")
+
+    def test_group_spans_splits(self):
+        recs = [json.loads(l) for l in self.assign.read_text().splitlines()]
+        recs[1]["group"] = recs[0]["group"]
+        recs[1]["split"] = ("val" if recs[0]["split"] == "train" else "train")
+        bad = self.tmp / "bad-span.jsonl"
+        bad.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in recs))
+        with self.assertRaises(P.PackError) as ctx:
+            self._load(bad, sha256_file(bad))
+        self.assertEqual(ctx.exception.code, "ASSIGNMENT_GROUP_SPANS_SPLITS")
+
+    def test_coverage_short(self):
+        lines = self.assign.read_text().splitlines()
+        bad = self.tmp / "bad-short.jsonl"
+        bad.write_text(lines[0] + "\n")
+        with self.assertRaises(P.PackError) as ctx:
+            self._load(bad, sha256_file(bad))
+        self.assertEqual(ctx.exception.code, "ASSIGNMENT_COVERAGE")
+
+    def test_bad_split_value(self):
+        recs = [json.loads(l) for l in self.assign.read_text().splitlines()]
+        recs[0]["split"] = "test"
+        bad = self.tmp / "bad-split.jsonl"
+        bad.write_text("".join(json.dumps(r, sort_keys=True) + "\n" for r in recs))
+        with self.assertRaises(P.PackError) as ctx:
+            self._load(bad, sha256_file(bad))
+        self.assertEqual(ctx.exception.code, "ASSIGNMENT_BAD_SPLIT")
 
 
 class RehashTests(unittest.TestCase):
@@ -209,9 +297,12 @@ class BuildTests(unittest.TestCase):
             f.write_text(text, encoding="utf-8")
             self.files.append(f)
         self.manifest, self.msha = write_mini_manifest(self.tmp, self.files)
+        self.records = read_manifest_records(self.manifest)
+        self.assign, self.asha = write_mini_assignment(self.tmp, self.records)
 
     def _build(self, arm: str, out: Path) -> subprocess.CompletedProcess:
-        return run_producer(build_argv(arm, self.manifest, self.msha, out))
+        return run_producer(build_argv(arm, self.manifest, self.msha, out,
+                                       self.assign, self.asha))
 
     def _rows(self, pack: Path, split: str) -> tuple[list[int], bytes]:
         shard = pack / f"{split}-shard-000"
@@ -226,10 +317,8 @@ class BuildTests(unittest.TestCase):
         out = self.tmp / "inc-a"
         r = self._build("incumbent", out)
         self.assertEqual(r.returncode, 0, r.stderr)
-        # Every file's rows land in its preregistered split; verify
-        # per-file chunking math through the row links.
-        manifest_records = [json.loads(l) for l in
-                            self.manifest.read_text().splitlines()]
+        # Every file's rows land in its assigned split; verify per-file
+        # chunking math through the row links.
         per_file_rows = {}
         for split in ("train", "val"):
             p = out / f"row-links-{split}.jsonl"
@@ -237,14 +326,15 @@ class BuildTests(unittest.TestCase):
                 continue
             for line in p.read_text().splitlines():
                 rec = json.loads(line)
-                self.assertEqual(split, P.split_of(manifest_records[rec["src"]]))
+                self.assertEqual(split, fixture_split(self.records[rec["src"]]))
+                self.assertEqual(rec["group"], rec["src"])
                 per_file_rows.setdefault(rec["src"], []).append(rec)
         self.assertEqual(len(per_file_rows), len(self.files))
         expected_tokens = {
             "len1.txt": 1, "len4095.txt": 4095, "len4096.txt": 4096,
             "len4097.txt": 4097, "len8192.txt": 8192, "len8193.txt": 8193,
         }
-        for i, rec in enumerate(manifest_records):
+        for i, rec in enumerate(self.records):
             name = os.path.basename(rec["path"])
             rows = sorted(per_file_rows[i], key=lambda r: r["tok_start"])
             if name in expected_tokens:
@@ -321,18 +411,26 @@ class BuildTests(unittest.TestCase):
     def test_fail_closed_forbidden_char(self):
         bad = self.tmp / "bad.txt"
         bad.write_bytes(b"hello \x01 world\n")
-        manifest, msha = write_mini_manifest(self.tmp, self.files + [bad])
+        manifest, msha = write_mini_manifest(self.tmp, self.files + [bad],
+                                             "m-bad.jsonl")
+        records = read_manifest_records(manifest)
+        assign, asha = write_mini_assignment(self.tmp, records, "a-bad.jsonl")
         out = self.tmp / "inc-bad"
-        r = run_producer(build_argv("incumbent", manifest, msha, out))
+        r = run_producer(build_argv("incumbent", manifest, msha, out,
+                                    assign, asha))
         self.assertEqual(r.returncode, 2)
         self.assertIn("FORBIDDEN_CHAR", r.stderr)
 
     def test_fail_closed_empty_encoding(self):
         bad = self.tmp / "empty.txt"
         bad.write_bytes(b"   \n\n\t \n")
-        manifest, msha = write_mini_manifest(self.tmp, self.files + [bad])
+        manifest, msha = write_mini_manifest(self.tmp, self.files + [bad],
+                                             "m-empty.jsonl")
+        records = read_manifest_records(manifest)
+        assign, asha = write_mini_assignment(self.tmp, records, "a-empty.jsonl")
         out = self.tmp / "inc-empty"
-        r = run_producer(build_argv("incumbent", manifest, msha, out))
+        r = run_producer(build_argv("incumbent", manifest, msha, out,
+                                    assign, asha))
         self.assertEqual(r.returncode, 2)
         self.assertIn("EMPTY_ENCODING", r.stderr)
 
@@ -341,11 +439,14 @@ class BuildTests(unittest.TestCase):
         # build -> sha mismatch must stop the build
         victim = self.files[0]  # len1.txt, content "a" (1 byte)
         original = victim.read_bytes()
-        manifest, msha = write_mini_manifest(self.tmp, self.files)
+        manifest, msha = write_mini_manifest(self.tmp, self.files, "m-tamper.jsonl")
+        records = read_manifest_records(manifest)
+        assign, asha = write_mini_assignment(self.tmp, records, "a-tamper.jsonl")
         victim.write_bytes(b"b")  # same size, different bytes
         self.addCleanup(lambda: victim.write_bytes(original))
         out = self.tmp / "inc-tamper"
-        r = run_producer(build_argv("incumbent", manifest, msha, out))
+        r = run_producer(build_argv("incumbent", manifest, msha, out,
+                                    assign, asha))
         self.assertEqual(r.returncode, 2)
         self.assertIn("SHA_MISMATCH", r.stderr)
 
@@ -357,12 +458,22 @@ class BuildTests(unittest.TestCase):
         self.assertIn("OUTPUT_EXISTS", r.stderr)
 
     def test_fail_closed_vocab_pin(self):
-        argv = build_argv("nl1", self.manifest, self.msha, self.tmp / "x")
+        argv = build_argv("nl1", self.manifest, self.msha, self.tmp / "x",
+                          self.assign, self.asha)
         i = argv.index("--vocab-sha256")
         argv[i + 1] = "f" * 64
         r = run_producer(argv)
         self.assertEqual(r.returncode, 2)
         self.assertIn("VOCAB_PIN_MISMATCH", r.stderr)
+
+    def test_fail_closed_assignment_pin(self):
+        argv = build_argv("nl1", self.manifest, self.msha, self.tmp / "x",
+                          self.assign, self.asha)
+        i = argv.index("--split-assignment-sha256")
+        argv[i + 1] = "f" * 64
+        r = run_producer(argv)
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("ASSIGNMENT_SHA_MISMATCH", r.stderr)
 
     def test_no_decision_files_and_link_schema(self):
         out = self.tmp / "inc-c"
@@ -374,7 +485,7 @@ class BuildTests(unittest.TestCase):
                                           "train_target.bin", "val_target.bin",
                                           "train_outcome.bin", "val_outcome.bin"))
         expected_keys = {"row", "shard", "row_in_shard", "len", "row_sha256",
-                         "src", "src_sha256", "tok_start", "tok_end"}
+                         "src", "src_sha256", "group", "tok_start", "tok_end"}
         for split in ("train", "val"):
             p = out / f"row-links-{split}.jsonl"
             if not p.exists():
@@ -447,9 +558,9 @@ class HostLoaderTests(unittest.TestCase):
             capture_output=True, text=True, timeout=300)
         self.assertEqual(build.returncode, 0, build.stderr)
 
-        # Content-deterministic corpus spanning BOTH preregistered splits:
+        # Content-deterministic corpus spanning BOTH fixture splits:
         # candidate contents are fixed strings, so their sha256 (and thus
-        # split bucket) is stable across runs.
+        # fixture split bucket) is stable across runs.
         files = []
         want = {"train": 2, "val": 2}
         idx = 0
@@ -459,7 +570,7 @@ class HostLoaderTests(unittest.TestCase):
             data = text.encode("utf-8")
             rec = {"sha256": P.sha256_bytes(data), "bytes": len(data),
                    "path": "x"}
-            split = P.split_of(rec)
+            split = fixture_split(rec)
             if want[split] > 0:
                 f = self.tmp / f"cand-{idx}.txt"
                 f.write_bytes(data)
@@ -473,11 +584,14 @@ class HostLoaderTests(unittest.TestCase):
         big.write_text("a " * 5000, encoding="utf-8")
         files.append(big)
         manifest, msha = write_mini_manifest(self.tmp, files)
+        records = read_manifest_records(manifest)
+        assign, asha = write_mini_assignment(self.tmp, records)
 
         packs = []
         for arm in ("nl1", "incumbent"):
             out = self.tmp / f"{arm}-pack"
-            r = run_producer(build_argv(arm, manifest, msha, out))
+            r = run_producer(build_argv(arm, manifest, msha, out,
+                                        assign, asha))
             self.assertEqual(r.returncode, 0, r.stderr)
             for shard in sorted(out.glob("*-shard-*")):
                 packs.append(str(shard))

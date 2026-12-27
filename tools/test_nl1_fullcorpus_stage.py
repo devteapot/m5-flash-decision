@@ -119,7 +119,7 @@ def _write_report(pack: Path, arm="nl1") -> None:
             "role_image_sha256": "3" * 64,
             "vocab_sha256": stage.sha256_file(str(first / "vocab.json")),
             "manifest_sha256": "4" * 64,
-            "split_rule": "nl1-stage1-split-v1",
+            "split_rule": "nl1-stage1-split-v2-groups",
             "prereg_sha256": "5" * 64,
         },
         "shards": {
@@ -206,7 +206,7 @@ class TestVerifyPackDir(StageTestBase):
         # report pins collected for review
         self.assertEqual(m1["report_pins"]["arm"], "nl1")
         self.assertEqual(m1["report_pins"]["role_image_sha256"], "3" * 64)
-        self.assertEqual(m1["report_pins"]["split_rule"], "nl1-stage1-split-v1")
+        self.assertEqual(m1["report_pins"]["split_rule"], "nl1-stage1-split-v2-groups")
 
     def test_manifest_without_report(self):
         pack = _build_pack(self.root / "norep", with_report=False)
