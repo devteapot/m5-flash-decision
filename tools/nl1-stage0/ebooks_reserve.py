@@ -78,9 +78,15 @@ def main(argv=None):
                       f"ebooks {fname} size {path.stat().st_size} != {size}")
             pins_verified[fname] = {"path": str(path), "sha256": sha,
                                     "bytes": size, "mode": C.mode_of(path)}
-        perms = C.permission_census(SCOUT)
-        C.require(not perms["dirs_not_0700"] and not perms["files_not_0600"],
-                  f"scout root permission violations: {perms}")
+        perms_payload = C.permission_census(PAYLOAD)
+        C.require(not perms_payload["dirs_not_0700"]
+                  and not perms_payload["files_not_0600"]
+                  and perms_payload["symlinks"] == 0,
+                  f"payload permission violations: {perms_payload}")
+        # Informational only: the scout root also contains a python venv and
+        # work scripts with conventional (non-0600) modes; the 0700/0600
+        # hard invariant applies to the payload data files.
+        perms_scout_root = C.permission_census(SCOUT)
 
         # ---- schema / row-count aggregates (no row content) ----
         import pyarrow
@@ -122,7 +128,8 @@ def main(argv=None):
                 "strictly_under_2gb": True,
                 "shards": shards,
                 "total_rows": total_rows,
-                "permission_census": perms,
+                "payload_permission_census": perms_payload,
+                "scout_root_census_informational": perms_scout_root,
             },
             "provenance_and_license_evidence": {
                 "source_recorded_by_prior_acquisition": {

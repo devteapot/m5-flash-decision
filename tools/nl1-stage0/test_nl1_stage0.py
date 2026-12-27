@@ -208,6 +208,37 @@ class TestManifestBuilderFixture(unittest.TestCase):
             self.assertEqual("0o600", C.mode_of(path))
 
 
+class TestP0ContentFields(unittest.TestCase):
+    def test_labels_excluded_content_included(self):
+        import screen_inputs as S
+        row = {
+            "state": "A patient considers treatment options carefully today.",
+            "question": {
+                "type": "choice",
+                "instructions": "Which option is safest for the patient?",
+                "criteria": {"1": "first choice described", "2": "second choice described"},
+            },
+            "group": "db-group-12345",
+            "external_qtype": "choice",
+        }
+        fields = S.p0_content_fields(row)
+        self.assertIn(row["state"], fields)
+        self.assertIn(row["question"]["instructions"], fields)
+        self.assertIn("first choice described", fields)
+        self.assertIn("second choice described", fields)
+        self.assertNotIn("choice", fields)
+        self.assertNotIn("db-group-12345", fields)
+        self.assertEqual(4, len(fields))
+
+    def test_superset_includes_labels(self):
+        row = {"state": "s", "question": {"type": "choice", "instructions": "i",
+                                          "criteria": {"1": "c"}},
+               "group": "g", "external_qtype": "choice"}
+        fields = list(C.text_values(row))
+        self.assertIn("choice", fields)
+        self.assertIn("g", fields)
+
+
 class TestPositiveControlsWithPinnedOD(unittest.TestCase):
     """Loads the pinned OD reference read-only (eval-only denial use)."""
 

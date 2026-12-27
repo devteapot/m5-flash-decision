@@ -257,8 +257,9 @@ def main(argv=None):
         survivor_record_licenses = Counter(
             r.get("license_code") for r in raw_records
             if r["text_sha256"] in survivor_hash_set)
-        C.require(survivor_record_licenses.get("CC0")
-                  == len(survivor_record_licenses),
+        C.require(set(survivor_record_licenses) == {"CC0"}
+                  and sum(survivor_record_licenses.values())
+                  == EXPECTED_SURVIVORS,
                   "non-CC0 license among survivor raw records")
 
         # ---- permissions census (aggregate) ----

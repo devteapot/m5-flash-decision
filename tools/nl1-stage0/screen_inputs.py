@@ -274,6 +274,41 @@ def cmd_pmc(args):
            units, manifest_records)
 
 
+def p0_content_fields(row):
+    """Decision-content fields of a P0 source row: state text, instructions,
+    and option (criteria) descriptions — mirroring the od_row_fields
+    base=[state, instructions, *option_lines] structure.
+
+    Categorical metadata labels (question.type, external_qtype) and the
+    group identifier are EXCLUDED: one-word labels like "choice"/"noul"/
+    "score" exist verbatim in the OD field index, so including them makes
+    the exact_field channel fire on vocabulary overlap rather than content
+    (proven artifact, recorded in the package report). The superset
+    (all-string-values) run is kept separately as evidence.
+    """
+    fields = []
+    state = row.get("state")
+    if isinstance(state, str):
+        fields.append(state)
+    elif state is not None:
+        fields.extend(C.text_values(state))
+    question = row.get("question")
+    if isinstance(question, dict):
+        instructions = question.get("instructions")
+        if isinstance(instructions, str):
+            fields.append(instructions)
+        elif instructions is not None:
+            fields.extend(C.text_values(instructions))
+        criteria = question.get("criteria")
+        if isinstance(criteria, dict):
+            fields.extend(v for v in criteria.values() if isinstance(v, str))
+        elif criteria is not None:
+            fields.extend(C.text_values(criteria))
+    elif question is not None:
+        fields.extend(C.text_values(question))
+    return [f for f in fields if f]
+
+
 def cmd_p0(args):
     items_dir = Path(args.items_dir)
     pins = {"source_data_manifest": {
@@ -298,7 +333,10 @@ def cmd_p0(args):
                 if not line.strip():
                     continue
                 row = json.loads(line)
-                fields = list(C.text_values(row))
+                if args.p0_fields == "superset":
+                    fields = list(C.text_values(row))
+                else:
+                    fields = p0_content_fields(row)
                 if not fields:
                     units.append({"content_hash": C.sha_bytes(line),
                                   "unreadable": True})
@@ -332,9 +370,16 @@ def cmd_p0(args):
             "items_file_sha256": {s: sha for s, (_f, sha) in
                                   sorted(P0_ITEMS_PINS.items())},
             "split_rows": dict(sorted(split_rows.items())),
-            "field_granularity": ("all string values of each source row "
-                                  "(recursive, document order) as fields; "
-                                  "newline-joined stream per row"),
+            "field_granularity": (
+                "content fields per row: state text + instructions + option "
+                "(criteria) descriptions; categorical labels (question.type, "
+                "external_qtype) and group identifier excluded (see "
+                "p0_content_fields docstring)"
+                if args.p0_fields == "content" else
+                "superset: all string values of each source row (recursive, "
+                "document order); includes categorical labels — known "
+                "exact_field label-collision artifact mode"),
+            "p0_fields_mode": args.p0_fields,
             "tool": tool_record(),
         })
     finish(args, report, verdict, flagged_direct, flagged_transitive,
@@ -444,7 +489,8 @@ def finish(args, report, verdict, flagged_direct, flagged_transitive,
             flagged.append(entry)
         data = b"".join(json.dumps(r, sort_keys=True).encode() + b"\n"
                         for r in flagged)
-        flag_path = Path(args.out).parent / "flagged-units-private.jsonl"
+        flag_path = (Path(args.out).parent
+                     / f"flagged-units-{args.pkg}-private.jsonl")
         sha = C.write_exclusive(flag_path, data)
         report["flagged_units_private_record"] = {
             "path": str(flag_path), "sha256": sha, "count": len(flagged),
@@ -466,6 +512,8 @@ def main(argv=None):
     parser.add_argument("--payload-dir", type=Path)
     parser.add_argument("--slice-paragraphs", type=int, default=10000)
     parser.add_argument("--slice-rows", type=int, default=100)
+    parser.add_argument("--p0-fields", choices=("content", "superset"),
+                        default="content")
     parser.add_argument("--out", required=True, type=Path)
     args = parser.parse_args(argv)
     try:
