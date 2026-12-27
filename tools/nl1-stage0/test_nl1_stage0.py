@@ -10,9 +10,12 @@ from __future__ import annotations
 
 import json
 import os
+import stat
 import sys
 import tempfile
 import unittest
+from unittest import mock
+import contextlib
 from pathlib import Path
 
 sys.dont_write_bytecode = True
@@ -501,6 +504,7 @@ class TestPublishP0Remaining(unittest.TestCase):
             fname = f"{split}-items.jsonl"
             data = b"".join(rows)
             (d / fname).write_bytes(data)
+            os.chmod(d / fname, 0o600)  # private data files are 0600
             pins[split] = (fname, hashlib.sha256(data).hexdigest())
             lines[split] = rows
         return d, pins, lines
@@ -534,6 +538,7 @@ class TestPublishP0Remaining(unittest.TestCase):
             # inject a blank line into the test file and re-pin
             data = (d / "test-items.jsonl").read_bytes() + b"\n"
             (d / "test-items.jsonl").write_bytes(data)
+            os.chmod(d / "test-items.jsonl", 0o600)
             import hashlib
             pins["test"] = ("test-items.jsonl", hashlib.sha256(data).hexdigest())
             orig = P.EXPECTED_TOTAL_UNITS
@@ -608,6 +613,7 @@ class TestPublishP0Remaining(unittest.TestCase):
             p = Path(tmp) / "excl.jsonl"
             p.write_bytes(b"".join(
                 C.dumps(e, sort_keys=True).encode() + b"\n" for e in entries))
+            os.chmod(p, 0o600)
             out_entries, excl_set, stats = P.read_exclusions(p)
             self.assertEqual(len(out_entries), 8522)
             self.assertEqual(len(excl_set), 8522)
@@ -621,6 +627,7 @@ class TestPublishP0Remaining(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             p = Path(tmp) / "excl.jsonl"
             p.write_bytes(b'{"unit_ordinal": 0, "split": "test", "categories": ["direct"]}\n')
+            os.chmod(p, 0o600)
             with self.assertRaises(C.PinFailure):
                 P.read_exclusions(p)
 
@@ -660,6 +667,288 @@ class TestPublishP0Remaining(unittest.TestCase):
         import publish_p0_remaining as P
         result = P.check_targets_against_quarantine_report()
         self.assertTrue(result["targets_match_quarantine_report"])
+
+
+class TestPublishHardening(unittest.TestCase):
+    """Regression tests for lead P0-PUBLISH-HARDENING-RULING-2026-12-27
+    (sha c163e86d…) findings 1-4: input type/mode closure, read-only verify
+    target, output-directory safety, atomic publication."""
+
+    def _synthetic(self):
+        """Synthetic units/kept/bytes/targets/build for splits test/train/val."""
+        import publish_p0_remaining as P
+        units = []
+        for split in ("test", "train", "val"):
+            for i in range(2):
+                raw = json.dumps({"group": f"g-{split}-{i}",
+                                  "state": f"s{i}"}).encode() + b"\n"
+                units.append({"ordinal": len(units), "split": split, "raw": raw,
+                              "content_hash": C.sha_bytes(raw),
+                              "group": f"g-{split}-{i}"})
+        bytes_a, kept = P.path_a_materialize(units, set())
+        targets = {s: {"rows": len(kept[s]), "bytes": len(bytes_a[s]),
+                       "sha256": C.sha_bytes(bytes_a[s])}
+                   for s in ("test", "train", "val")}
+        build = {
+            "units": units, "excl_set": set(),
+            "excl_stats": {"tag_counts": {}, "direct_insufficient_overlap": 0,
+                           "per_split": {}},
+            "kept": kept, "bytes": bytes_a,
+            "per_split": {s: {"path_a_sha256": targets[s]["sha256"],
+                              "path_b_sha256": targets[s]["sha256"],
+                              "byte_identity": True,
+                              "target_sha256": targets[s]["sha256"],
+                              "target_equality": True,
+                              "rows": targets[s]["rows"],
+                              "bytes": targets[s]["bytes"]}
+                          for s in ("test", "train", "val")},
+            "path_b_info": {"script_sha256": "synthetic",
+                            "reproduced_exclusions_sha256": "synthetic",
+                            "exit_code": 0, "stage_line": None},
+        }
+        return units, kept, bytes_a, targets, build
+
+    def _patched(self, P, build, targets, census=None, build_error=None,
+                 census_error=None):
+        """ExitStack patching the publisher's environment for synthetic runs."""
+        stack = contextlib.ExitStack()
+        pins = {"ruling": {"path": "r", "sha256": "r"},
+                "hardening_ruling": {"path": "h", "sha256": "h"},
+                "exclusions_record": {"path": "e", "sha256": "e"},
+                "lead_verification_files": {}}
+        stack.enter_context(mock.patch.object(P, "verify_pins",
+                                             return_value=pins))
+        stack.enter_context(mock.patch.object(
+            P, "check_targets_against_quarantine_report",
+            return_value={"targets_match_quarantine_report": True}))
+        if build_error is not None:
+            stack.enter_context(mock.patch.object(P, "build_double",
+                                                  side_effect=build_error))
+        else:
+            stack.enter_context(mock.patch.object(P, "build_double",
+                                                  return_value=build))
+        if census_error is not None:
+            stack.enter_context(mock.patch.object(P, "published_group_census",
+                                                  side_effect=census_error))
+        else:
+            stack.enter_context(mock.patch.object(
+                P, "published_group_census",
+                return_value=census or {"group_cross_split_leaks": 0,
+                                        "distinct_groups": 6, "rows": 6}))
+        stack.enter_context(mock.patch.dict(P.TARGETS, targets, clear=True))
+        return stack
+
+    def _make_target_dir(self, root, bytes_a):
+        """Create a synthetic published target tree (0700 dir, 0600 files)."""
+        import publish_p0_remaining as P
+        target = Path(root) / "target"
+        target.mkdir(mode=0o700)
+        for split in ("test", "train", "val"):
+            f = target / P.OUT_FILENAMES[split]
+            f.write_bytes(bytes_a[split])
+            os.chmod(f, 0o600)
+        return target
+
+    # ---- finding 1: input type/mode closure ------------------------------
+
+    def test_private_input_symlink_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "real.json"
+            real.write_bytes(b"{}\n")
+            os.chmod(real, 0o600)
+            link = Path(tmp) / "link.json"
+            link.symlink_to(real)
+            with self.assertRaises(C.PinFailure):
+                C.verified_private_file(link, C.sha_file(real), "x")
+
+    def test_private_input_nonregular_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            with self.assertRaises(C.PinFailure):
+                C.verified_private_file(tmp, "0" * 64, "x")  # directory
+            fifo = Path(tmp) / "fifo"
+            os.mkfifo(fifo)
+            with self.assertRaises(C.PinFailure):
+                C.verified_private_file(fifo, "0" * 64, "x")
+
+    def test_private_input_wrong_mode_rejected(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "f.json"
+            f.write_bytes(b"{}\n")
+            os.chmod(f, 0o644)  # wrong mode for private data
+            with self.assertRaises(C.PinFailure):
+                C.verified_private_file(f, C.sha_file(f), "x")
+            os.chmod(f, 0o600)
+            with self.assertRaises(C.PinFailure):
+                C.verified_private_file(f, "0" * 64, "x")  # wrong sha
+
+    def test_source_file_policy(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            f = Path(tmp) / "mod.py"
+            f.write_bytes(b"x = 1\n")
+            os.chmod(f, 0o644)
+            C.verified_source_file(f, C.sha_file(f), "x")  # OK
+            os.chmod(f, 0o664)  # group-writable
+            with self.assertRaises(C.PinFailure):
+                C.verified_source_file(f, C.sha_file(f), "x")
+            link = Path(tmp) / "link.py"
+            link.symlink_to(f)
+            with self.assertRaises(C.PinFailure):
+                C.verified_source_file(link, C.sha_file(f), "x")
+
+    # ---- finding 3: output-directory safety ------------------------------
+
+    def test_fresh_output_dir_rejects_existing_and_never_chmods(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            existing = Path(tmp) / "existing"
+            existing.mkdir()
+            os.chmod(existing, 0o755)  # explicit mode (umask-independent)
+            before = stat.S_IMODE(os.lstat(existing).st_mode)
+            self.assertEqual(before, 0o755)
+            with self.assertRaises(C.PinFailure):
+                C.safe_fresh_output_dir(existing, "x")
+            after = stat.S_IMODE(os.lstat(existing).st_mode)
+            self.assertEqual(before, after)  # never chmod a pre-existing dir
+
+    def test_fresh_output_dir_rejects_parent_and_final_symlink(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            real = Path(tmp) / "real"
+            real.mkdir(mode=0o700)
+            linkdir = Path(tmp) / "linkdir"
+            linkdir.symlink_to(real, target_is_directory=True)
+            with self.assertRaises(C.PinFailure):
+                C.safe_fresh_output_dir(linkdir / "child", "x")  # parent symlink
+            final_link = Path(tmp) / "final_link"
+            final_link.symlink_to(real, target_is_directory=True)
+            with self.assertRaises(C.PinFailure):
+                C.safe_fresh_output_dir(final_link, "x")  # final symlink/exists
+
+    def test_fresh_output_dir_creates_0700_real_dir(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            new = Path(tmp) / "new"
+            C.safe_fresh_output_dir(new, "x")
+            st = os.lstat(new)
+            self.assertTrue(stat.S_ISDIR(st.st_mode))
+            self.assertFalse(stat.S_ISLNK(st.st_mode))
+            self.assertEqual(stat.S_IMODE(st.st_mode), 0o700)
+
+    def test_atomic_publish_rejects_existing_final(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            staging = Path(tmp) / "staging"
+            staging.mkdir(mode=0o700)
+            final = Path(tmp) / "final"
+            final.mkdir(mode=0o700)
+            with self.assertRaises(C.PinFailure):
+                C.atomic_publish_dir(staging, final, "x")
+            self.assertTrue(staging.is_dir())  # staging untouched
+
+    # ---- finding 2: verify target read-only ------------------------------
+
+    def test_verify_success_target_immutable(self):
+        import publish_p0_remaining as P
+        with tempfile.TemporaryDirectory() as tmp:
+            units, kept, bytes_a, targets, build = self._synthetic()
+            target = self._make_target_dir(tmp, bytes_a)
+            report = Path(tmp) / "report.json"
+            before = P.snapshot_tree(target)
+            with self._patched(P, build, targets):
+                rc = P.main(["--verify-against", str(target),
+                             "--report-out", str(report)])
+            self.assertEqual(rc, 0)
+            self.assertTrue(report.exists())
+            after = P.snapshot_tree(target)
+            self.assertEqual(before, after)  # target tree unchanged
+            self.assertEqual(json.loads(report.read_text())["status"],
+                             "PASS__CROSS_PROCESS_BYTE_IDENTITY_TO_TARGETS")
+
+    def test_verify_failure_target_immutable(self):
+        import publish_p0_remaining as P
+        with tempfile.TemporaryDirectory() as tmp:
+            units, kept, bytes_a, targets, build = self._synthetic()
+            target = self._make_target_dir(tmp, bytes_a)
+            report = Path(tmp) / "gap.json"
+            before = P.snapshot_tree(target)
+            with self._patched(P, build, targets,
+                               build_error=C.PinFailure("injected build failure")):
+                rc = P.main(["--verify-against", str(target),
+                             "--report-out", str(report)])
+            self.assertEqual(rc, 2)
+            after = P.snapshot_tree(target)
+            self.assertEqual(before, after)  # target tree unchanged
+            self.assertTrue(report.exists())  # gap report at explicit path
+            self.assertEqual(json.loads(report.read_text())["status"],
+                             "GAP__PRECONDITION_FAILED")
+
+    @unittest.skipUnless((Path("/home/carlid/dev/m5-rig/private/pod-nl-data-pmc-v1/p0-remaining-data")).is_dir(),
+                         "seat data dir not present")
+    def test_verify_refuses_existing_seat_data_dir(self):
+        import publish_p0_remaining as P
+        seat = Path("/home/carlid/dev/m5-rig/private/pod-nl-data-pmc-v1/p0-remaining-data")
+        before = P.snapshot_tree(seat)
+        with tempfile.TemporaryDirectory() as tmp:
+            rc = P.main(["--verify-against", str(seat),
+                         "--report-out", str(Path(tmp) / "r.json")])
+        self.assertEqual(rc, 2)
+        after = P.snapshot_tree(seat)
+        self.assertEqual(before, after)  # seat data read-only, untouched
+
+    # ---- finding 4: atomic publication ------------------------------------
+
+    def test_publish_atomic_success(self):
+        import publish_p0_remaining as P
+        with tempfile.TemporaryDirectory() as tmp:
+            units, kept, bytes_a, targets, build = self._synthetic()
+            final = Path(tmp) / "final"
+            with self._patched(P, build, targets):
+                rc = P.main(["--out-dir", str(final)])
+            self.assertEqual(rc, 0)
+            self.assertTrue(final.is_dir())
+            for split in ("test", "train", "val"):
+                f = final / P.OUT_FILENAMES[split]
+                self.assertEqual(C.sha_file(f), targets[split]["sha256"])
+                self.assertEqual(stat.S_IMODE(os.lstat(f).st_mode), 0o600)
+            self.assertTrue((final / P.MANIFEST_FILENAME).exists())
+            # staging renamed away; no staging dirs left behind
+            leftovers = [p for p in Path(tmp).iterdir()
+                         if ".staging-" in p.name]
+            self.assertEqual(leftovers, [])
+            manifest = json.loads((final / P.MANIFEST_FILENAME).read_text())
+            self.assertEqual(
+                manifest["status"],
+                "PASS__PERSISTENT_DOUBLE_BUILD_BYTE_IDENTITY_TO_RULING_TARGETS")
+
+    def test_publish_late_failure_no_partial_final(self):
+        import publish_p0_remaining as P
+        with tempfile.TemporaryDirectory() as tmp:
+            units, kept, bytes_a, targets, build = self._synthetic()
+            final = Path(tmp) / "final"
+            with self._patched(P, build, targets,
+                               census_error=C.PinFailure("injected late failure")):
+                rc = P.main(["--out-dir", str(final)])
+            self.assertEqual(rc, 2)
+            self.assertFalse(final.exists())  # no partial final publication
+            staging = [p for p in Path(tmp).iterdir() if ".staging-" in p.name]
+            self.assertEqual(len(staging), 1)  # failed staging PRESERVED
+            staged = staging[0]
+            self.assertTrue((staged / "publish-gap-report.json").exists())
+            for split in ("test", "train", "val"):
+                self.assertTrue((staged / P.OUT_FILENAMES[split]).exists())
+            gap = json.loads((staged / "publish-gap-report.json").read_text())
+            self.assertEqual(gap["status"], "GAP__PRECONDITION_FAILED")
+
+    def test_publish_existing_final_rejected(self):
+        import publish_p0_remaining as P
+        with tempfile.TemporaryDirectory() as tmp:
+            units, kept, bytes_a, targets, build = self._synthetic()
+            final = Path(tmp) / "final"
+            final.mkdir(mode=0o700)
+            before = P.snapshot_tree(final)
+            with self._patched(P, build, targets):
+                rc = P.main(["--out-dir", str(final)])
+            self.assertEqual(rc, 2)
+            self.assertEqual(P.snapshot_tree(final), before)  # untouched
+            leftovers = [p for p in Path(tmp).iterdir()
+                         if ".staging-" in p.name]
+            self.assertEqual(leftovers, [])  # no staging created
 
 
 if __name__ == "__main__":

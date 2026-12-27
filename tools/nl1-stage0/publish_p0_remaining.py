@@ -53,7 +53,16 @@ a new complete screen and separate lead ruling. OD remains eval-only.
 
 Usage:
   python3 publish_p0_remaining.py --out-dir DIR
-  python3 publish_p0_remaining.py --verify-against DIR
+      Publish mode (hardening ruling c163e86d… findings 3+4): DIR must be
+      ABSENT; the build completes in a fresh sibling staging directory
+      (.<name>.staging-<pid>), all verification runs there, then the staging
+      directory is atomically renamed to DIR. Failed staging directories are
+      preserved in place with a gap report inside (disclosed policy).
+  python3 publish_p0_remaining.py --verify-against DIR --report-out FILE
+      Verify mode (finding 2): DIR is READ-ONLY (never written to; the
+      existing seat data directory is refused); the fresh double-build is
+      compared against DIR byte-for-byte and the report goes only to the
+      explicit fresh FILE path.
 """
 from __future__ import annotations
 
@@ -88,6 +97,9 @@ SPLITS = tuple(sorted(S.P0_ITEMS_PINS))  # ('test', 'train', 'val') — cmd_p0 o
 RULING_PIN = (
     Path("/home/carlid/dev/m5-rig/private/lead-newline-v1/P0-REMAINING-USE-RULING-2026-12-27.md"),
     "e14aa6006ea781fc5d229f4151b2c998323c5fec2292c2dd060899b01a3a41ad")
+HARDENING_RULING_PIN = (
+    Path("/home/carlid/dev/m5-rig/private/lead-newline-v1/P0-PUBLISH-HARDENING-RULING-2026-12-27.md"),
+    "c163e86d75b5f8349e59e25579cd710ee9fbc0707fc649ab776cf4979cb77fb4")
 QUARANTINE_REPORT_PIN = (
     EVIDENCE_ROOT / "p0-quarantine/p0-quarantine-report.json",
     "1c196a54299c3b5948447ce7326606d344a5643c2ecc373216c8935211c068b3")
@@ -102,7 +114,7 @@ AS_REPORTED_REPORT_PIN = (
     "62fb8a859057bc7629af3fc2f4e7b449b909f53212cb92882701f5dfe046c26f")
 QUARANTINE_SCRIPT_PIN = (
     Path(__file__).resolve().parent / "p0_quarantine_build.py",
-    "b388ecfa10651f4bd7c149bbac8deddf4726fb6b6ad32a2ca9d7de0dd6af2e2f")
+    "516a1727e04ca2a89174e3ec0a0e3895a01b1ece561c112f260a6593f4f3dd3e")
 # Lead verification files the ruling relies on (SHAs cited in the ruling).
 LEAD_VERIFY_PINS = {
     "verification-summary.json": "a4e5176fc2be00cf4d13c3996abdc9279db84f8e8a44fc6d9c9bf7e09c189f74",
@@ -163,39 +175,55 @@ def tool_record():
 
 
 def verify_pins(items_dir):
-    """Fail-closed verification of the full authority/evidence chain."""
+    """Fail-closed verification of the full authority/evidence chain.
+    Hardening ruling c163e86d… finding 1: private data/evidence inputs get
+    lstat type/mode closure (regular non-symlink, exact 0600) before
+    reading; the source-code script pin gets the declared source-mode
+    policy."""
     pins = {}
-    C.verified_file(RULING_PIN[0], RULING_PIN[1], "P0 remaining-use ruling")
+    C.verified_private_file(RULING_PIN[0], RULING_PIN[1],
+                            "P0 remaining-use ruling", expect_mode=0o600)
     pins["ruling"] = {"path": str(RULING_PIN[0]), "sha256": RULING_PIN[1]}
+    C.verified_private_file(HARDENING_RULING_PIN[0], HARDENING_RULING_PIN[1],
+                            "P0 publish hardening ruling", expect_mode=0o600)
+    pins["hardening_ruling"] = {"path": str(HARDENING_RULING_PIN[0]),
+                                 "sha256": HARDENING_RULING_PIN[1]}
     for name, (path, sha) in (("quarantine_report", QUARANTINE_REPORT_PIN),
                               ("exclusions_record", EXCLUSIONS_PIN),
                               ("p0_verify_report", P0_VERIFY_REPORT_PIN),
-                              ("as_reported_screen_report", AS_REPORTED_REPORT_PIN),
-                              ("quarantine_script", QUARANTINE_SCRIPT_PIN)):
-        C.verified_file(path, sha, name)
+                              ("as_reported_screen_report", AS_REPORTED_REPORT_PIN)):
+        C.verified_private_file(path, sha, name, expect_mode=0o600)
         pins[name] = {"path": str(path), "sha256": sha}
-    C.verified_file(S.P0_SOURCE_DATA_MANIFEST[0], S.P0_SOURCE_DATA_MANIFEST[1],
-                    "p0 source_data_manifest")
+    C.verified_source_file(QUARANTINE_SCRIPT_PIN[0], QUARANTINE_SCRIPT_PIN[1],
+                           "quarantine_script")
+    pins["quarantine_script"] = {"path": str(QUARANTINE_SCRIPT_PIN[0]),
+                                 "sha256": QUARANTINE_SCRIPT_PIN[1],
+                                 "mode_policy": "source: regular non-symlink, not group/other-writable"}
+    C.verified_private_file(S.P0_SOURCE_DATA_MANIFEST[0], S.P0_SOURCE_DATA_MANIFEST[1],
+                            "p0 source_data_manifest", expect_mode=0o600)
     pins["source_data_manifest"] = {"path": str(S.P0_SOURCE_DATA_MANIFEST[0]),
                                     "sha256": S.P0_SOURCE_DATA_MANIFEST[1]}
     items = {}
     for split, (fname, sha) in sorted(S.P0_ITEMS_PINS.items()):
         path = items_dir / fname
-        C.verified_file(path, sha, f"p0 {split} items")
+        C.verified_private_file(path, sha, f"p0 {split} items", expect_mode=0o600)
         items[split] = {"path": str(path), "sha256": sha,
                         "bytes": path.stat().st_size, "mode": C.mode_of(path)}
     pins["items_files"] = items
     lead_verify = {}
     for fname, sha in sorted(LEAD_VERIFY_PINS.items()):
         path = LEAD_VERIFY_DIR / fname
-        C.verified_file(path, sha, f"lead verification {fname}")
+        C.verified_private_file(path, sha, f"lead verification {fname}",
+                                expect_mode=0o600)
         lead_verify[fname] = {"path": str(path), "sha256": sha}
     pins["lead_verification_files"] = lead_verify
     return pins
 
 
-def read_exclusions(path):
-    """Read the pinned exclusions record; return entries + aggregate checks."""
+def read_exclusions(path, expect_mode=0o600):
+    """Read an exclusions record; return entries + aggregate checks.
+    Hardening ruling finding 1: lstat type/mode closure before reading."""
+    C.require_private_file_meta(path, "exclusions record", expect_mode=expect_mode)
     entries = []
     with open(path, "rb") as handle:
         for line in handle:
@@ -240,7 +268,7 @@ def load_units_light(items_dir, pins=None):
     units = []
     for split, (fname, sha) in sorted(pins.items()):
         path = items_dir / fname
-        C.verified_file(path, sha, f"p0 {split} items")
+        C.verified_private_file(path, sha, f"p0 {split} items", expect_mode=0o600)
         total_lines = 0
         nonblank = 0
         with open(path, "rb") as handle:
@@ -284,7 +312,8 @@ def materialize_fresh(items_dir, excl_set, pins=None, expected_total=None):
     ordinal = 0
     for split, (fname, sha) in sorted(pins.items()):
         path = items_dir / fname
-        C.verified_file(path, sha, f"p0 {split} items (fresh re-read)")
+        C.verified_private_file(path, sha, f"p0 {split} items (fresh re-read)",
+                                expect_mode=0o600)
         with open(path, "rb") as handle:
             for line in handle:
                 if not line.strip():
@@ -300,19 +329,23 @@ def materialize_fresh(items_dir, excl_set, pins=None, expected_total=None):
 
 def path_b_rederive_exclusions():
     """Path B membership: fresh subprocess re-run of the PINNED quarantine
-    build; it must reproduce the exclusions record byte-identically."""
+    build; it must reproduce the exclusions record byte-identically.
+    Hardening ruling: the subprocess gets a FRESH absent output directory
+    (the new canonical quarantine build rejects pre-existing dirs)."""
     script, script_sha = QUARANTINE_SCRIPT_PIN
-    C.verified_file(script, script_sha, "pinned quarantine build script")
+    C.verified_source_file(script, script_sha, "pinned quarantine build script")
     with tempfile.TemporaryDirectory(prefix="p0-remaining-pathB-") as tmp:
+        qout = Path(tmp) / "qout"  # fresh absent dir for the canonical build
         run = subprocess.run(
-            [sys.executable, str(script), "--out-dir", tmp],
+            [sys.executable, str(script), "--out-dir", str(qout)],
             capture_output=True, text=True, cwd=str(C.WT))
         C.require(run.returncode == 0,
                   "path B quarantine re-run failed: "
                   f"{run.stdout[-300:]} {run.stderr[-300:]}")
-        reproduced = Path(tmp) / "p0-quarantine-exclusions-private.jsonl"
-        C.verified_file(reproduced, EXCLUSIONS_PIN[1],
-                        "path B reproduced exclusions record")
+        reproduced = qout / "p0-quarantine-exclusions-private.jsonl"
+        C.verified_private_file(reproduced, EXCLUSIONS_PIN[1],
+                                "path B reproduced exclusions record",
+                                expect_mode=0o600)
         entries_b, excl_set_b, _ = read_exclusions(reproduced)
         stage_line = [l for l in run.stdout.split("\n") if l.startswith("STAGE")]
         return excl_set_b, {"script_sha256": script_sha,
@@ -347,7 +380,10 @@ def verify_published_file(path, split, target, units, kept_ordinals):
     target, and the order/membership chain (each line's sha256 equals the
     content hash of the unit at its expected kept ordinal)."""
     path = Path(path)
-    st = os.lstat(path)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        raise C.PinFailure(f"published file absent: {path}")
     C.require(stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode),
               f"{path} is not a regular file")
     C.require(stat.S_IMODE(st.st_mode) == 0o600,
@@ -446,43 +482,133 @@ def build_double(items_dir):
             "path_b_info": path_b_info}
 
 
+def _require_real_dir(path, what, expect_mode=0o700):
+    """lstat-based real-directory check (no symlink following)."""
+    path = Path(path)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        raise C.PinFailure(f"{what} absent: {path}")
+    C.require(not stat.S_ISLNK(st.st_mode), f"{what} is a symlink: {path}")
+    C.require(stat.S_ISDIR(st.st_mode), f"{what} is not a directory: {path}")
+    C.require(stat.S_IMODE(st.st_mode) == expect_mode,
+              f"{what} mode {oct(stat.S_IMODE(st.st_mode))} != "
+              f"{oct(expect_mode)}: {path}")
+    return st
+
+
+def _safe_report_path(path, what):
+    """Explicit FRESH report path (hardening ruling c163e86d… finding 2):
+    parent must be an existing real non-symlink directory with no symlink
+    ancestors; the report file itself must be absent (O_EXCL write later).
+    Reports never go into a verify target tree."""
+    path = Path(path)
+    parent = path.parent
+    try:
+        st = os.lstat(parent)
+    except FileNotFoundError:
+        raise C.PinFailure(f"{what}: report parent dir absent: {parent}")
+    C.require(not stat.S_ISLNK(st.st_mode),
+              f"{what}: report parent is a symlink: {parent}")
+    C.require(stat.S_ISDIR(st.st_mode),
+              f"{what}: report parent is not a directory: {parent}")
+    C.check_no_symlink_ancestors(parent, what)
+    try:
+        os.lstat(path)
+        raise C.PinFailure(f"{what}: report path already exists: {path}")
+    except FileNotFoundError:
+        pass
+    return path
+
+
+def snapshot_tree(root):
+    """Snapshot a directory tree (relative path -> type/mode/sha256) for
+    read-only immutability proofs (hardening ruling finding 2 tests)."""
+    root = Path(root)
+    snap = {}
+    for dirpath, dirnames, filenames in os.walk(root):
+        for name in sorted(dirnames) + sorted(filenames):
+            p = Path(dirpath) / name
+            st = os.lstat(p)
+            rel = str(p.relative_to(root))
+            if stat.S_ISLNK(st.st_mode):
+                snap[rel] = {"type": "symlink",
+                             "mode": oct(stat.S_IMODE(st.st_mode))}
+            elif stat.S_ISDIR(st.st_mode):
+                snap[rel + "/"] = {"type": "dir",
+                                   "mode": oct(stat.S_IMODE(st.st_mode))}
+            elif stat.S_ISREG(st.st_mode):
+                snap[rel] = {"type": "regular",
+                             "mode": oct(stat.S_IMODE(st.st_mode)),
+                             "sha256": C.sha_file(p)}
+            else:
+                snap[rel] = {"type": "other",
+                             "mode": oct(stat.S_IMODE(st.st_mode))}
+    return snap
+
+
 def main(argv=None):
     os.umask(0o077)
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--items-dir", type=Path, default=DEFAULT_ITEMS_DIR)
-    parser.add_argument("--out-dir", type=Path)
-    parser.add_argument("--verify-against", type=Path)
+    parser.add_argument("--out-dir", type=Path,
+                        help="publish mode: FINAL directory (must be absent; "
+                             "staging + atomic rename)")
+    parser.add_argument("--verify-against", type=Path,
+                        help="verify mode: READ-ONLY target tree")
+    parser.add_argument("--report-out", type=Path,
+                        help="verify mode: explicit FRESH report file path "
+                             "(reports never go into the verify target)")
     args = parser.parse_args(argv)
     C.require(bool(args.out_dir) != bool(args.verify_against),
               "exactly one of --out-dir / --verify-against required")
+    verify_mode = bool(args.verify_against)
+    if verify_mode:
+        C.require(args.report_out,
+                  "verify mode requires --report-out FILE (reports never go "
+                  "into the verify target tree)")
     report = {"schema": "nl1-stage0-p0-remaining-manifest-v1",
               "aggregate_only": True,
               "raw_rows_in_reports": False,
               "od_reference_role": "eval_only_never_training_input",
               "status": "ERROR__NOT_A_VERDICT"}
+    state = {"staging": None, "report_out": None, "report_written": False}
     try:
         pins = verify_pins(args.items_dir)
         target_check = check_targets_against_quarantine_report()
+        verify_target = None
+        report_path = None
+        if verify_mode:
+            # ---- verify mode setup BEFORE the build so gap reports always
+            # have their explicit fresh destination (finding 2) ----
+            verify_target = Path(args.verify_against)
+            seat_data = (EVIDENCE_ROOT / "p0-remaining-data").resolve()
+            C.require(Path(verify_target).resolve() != seat_data,
+                      "verify target must not be the existing seat data "
+                      "directory (hardening ruling: never point verification "
+                      "there)")
+            _require_real_dir(verify_target, "verify target", expect_mode=0o700)
+            C.check_no_symlink_ancestors(verify_target, "verify target")
+            report_path = _safe_report_path(args.report_out,
+                                            "verification report")
+            state["report_out"] = report_path
         build = build_double(args.items_dir)
 
-        if args.verify_against:
-            out_dir = args.verify_against
-            C.require(out_dir.is_dir(), f"verify target dir absent: {out_dir}")
-            C.require(stat.S_IMODE(os.lstat(out_dir).st_mode) == 0o700,
-                      "verify target dir mode != 0700")
-            # published files must exist and match targets on disk
+        if verify_mode:
+            # ---- verify mode: target tree is READ-ONLY (finding 2) ----
+            target = verify_target
             published = {}
             for split in SPLITS:
-                path = out_dir / OUT_FILENAMES[split]
-                C.require(path.exists(), f"published file absent: {path}")
+                path = target / OUT_FILENAMES[split]
                 published[split] = verify_published_file(
-                    path, split, TARGETS[split], build["units"], build["kept"][split])
+                    path, split, TARGETS[split], build["units"],
+                    build["kept"][split])
                 with open(path, "rb") as handle:
                     on_disk = handle.read()
                 C.require(on_disk == build["bytes"][split],
-                          f"{split}: fresh double-build bytes != published file "
-                          f"(cross-process byte identity failed)")
-            census = published_group_census(out_dir)
+                          f"{split}: fresh double-build bytes != published "
+                          f"file (cross-process byte identity failed)")
+            census = published_group_census(target)
             verification = {
                 "schema": "nl1-stage0-p0-remaining-cross-process-verification-v1",
                 "aggregate_only": True,
@@ -491,11 +617,15 @@ def main(argv=None):
                 "elapsed_s": round(time.time() - T0, 1),
                 "peak_rss_bytes": peak_rss_bytes(),
                 "ruling": pins["ruling"],
+                "hardening_ruling": pins["hardening_ruling"],
+                "verify_target_read_only": True,
+                "report_path": str(report_path),
                 "method": ("fresh process re-ran the full double-build (path A: "
                            "pinned exclusions record + loaded units; path B: "
                            "subprocess re-run of the pinned quarantine build + "
                            "fresh re-read) and compared against the published "
-                           "files byte-for-byte"),
+                           "files byte-for-byte; the target tree was not "
+                           "written to"),
                 "fresh_double_build_per_split": build["per_split"],
                 "path_b_rederivation": build["path_b_info"],
                 "published_files_on_disk": published,
@@ -505,38 +635,46 @@ def main(argv=None):
                 "pins_verified": pins,
                 "tool": tool_record(),
             }
-            sha = C.write_json_exclusive(out_dir / VERIFY_FILENAME, verification)
+            sha = C.write_json_exclusive(report_path, verification)
+            state["report_written"] = True
             print("STAGE", C.dumps({
                 "stage": "p0-remaining-verify-done",
                 "status": verification["status"],
                 "verification_sha256": sha,
+                "report_path": str(report_path),
                 "published": {s: published[s]["sha256"] for s in SPLITS}}))
             return 0
 
-        # ---- publish mode ----
-        out_dir = args.out_dir
-        out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-        os.chmod(out_dir, 0o700)
+        # ---- publish mode: staging + atomic rename (findings 3+4) ----
+        final = Path(args.out_dir)
+        try:
+            os.lstat(final)
+            raise C.PinFailure(f"publish final directory already exists: {final}")
+        except FileNotFoundError:
+            pass
+        C.check_no_symlink_ancestors(final.parent, "publish out dir")
+        staging = final.parent / f".{final.name}.staging-{os.getpid()}"
+        C.safe_fresh_output_dir(staging, "publish staging dir")
+        state["staging"] = staging
+        # write the three row files into STAGING (O_EXCL, 0600, regular)
         for split in SPLITS:
-            C.require(not (out_dir / OUT_FILENAMES[split]).exists(),
-                      f"immutable output exists: {out_dir / OUT_FILENAMES[split]}")
-        C.require(not (out_dir / MANIFEST_FILENAME).exists(),
-                  f"immutable output exists: {out_dir / MANIFEST_FILENAME}")
-        # write the three row files once (regular files, O_EXCL, 0600)
-        for split in SPLITS:
-            C.write_exclusive(out_dir / OUT_FILENAMES[split], build["bytes"][split])
-        # on-disk verification + split integrity
+            C.write_exclusive(staging / OUT_FILENAMES[split],
+                              build["bytes"][split])
+        # complete verification in staging BEFORE atomic publication
         published = {}
         for split in SPLITS:
-            published[split] = verify_published_file(
-                out_dir / OUT_FILENAMES[split], split, TARGETS[split],
+            info = verify_published_file(
+                staging / OUT_FILENAMES[split], split, TARGETS[split],
                 build["units"], build["kept"][split])
-        census = published_group_census(out_dir)
+            info["staged_path_verified"] = info.pop("path")
+            info["path"] = str(final / OUT_FILENAMES[split])
+            published[split] = info
+        census = published_group_census(staging)
         manifest = {
             "schema": "nl1-stage0-p0-remaining-manifest-v1",
             "aggregate_only": True,
             "raw_rows_in_this_manifest": False,
-            "raw_rows_location": ("private data area (this directory), regular "
+            "raw_rows_location": ("private data area (final directory), regular "
                                   "files, 0600; NOT in aggregate evidence reports"),
             "od_reference_role": "eval_only_never_training_input",
             "status": "PASS__PERSISTENT_DOUBLE_BUILD_BYTE_IDENTITY_TO_RULING_TARGETS",
@@ -545,6 +683,7 @@ def main(argv=None):
             "peak_rss_bytes": peak_rss_bytes(),
             "authority": {
                 "ruling": pins["ruling"],
+                "hardening_ruling": pins["hardening_ruling"],
                 "ruling_scope": ("Stage-2 decision-row source manifest/pack "
                                  "preparation only; re-tokenization only after "
                                  "final vocab/reference-mask pins exist"),
@@ -576,6 +715,18 @@ def main(argv=None):
                 "per_split": build["per_split"],
                 "byte_identity_per_split": True,
                 "target_equality_per_split": True,
+            },
+            "publication": {
+                "mode": "fresh staging directory + complete verification + "
+                        "atomic os.rename to a previously absent final directory",
+                "staging_dir": str(staging),
+                "final_dir": str(final),
+                "final_dir_previously_absent": True,
+                "failed_staging_policy": ("failed staging directories are "
+                                          "PRESERVED in place (sibling "
+                                          ".<name>.staging-<pid>) with a gap "
+                                          "report inside; never deleted or "
+                                          "overwritten"),
             },
             "published_files": published,
             "split_integrity": {
@@ -611,11 +762,33 @@ def main(argv=None):
             ],
             "tool": tool_record(),
         }
-        manifest_sha = C.write_json_exclusive(out_dir / MANIFEST_FILENAME, manifest)
+        manifest_sha = C.write_json_exclusive(staging / MANIFEST_FILENAME,
+                                             manifest)
+        # atomic publication to the previously absent final directory
+        C.atomic_publish_dir(staging, final, "publish")
+        state["staging"] = None  # renamed away
+        # post-rename verification of the final directory
+        post = {}
+        for split in SPLITS:
+            p = final / OUT_FILENAMES[split]
+            st = os.lstat(p)
+            C.require(stat.S_ISREG(st.st_mode) and not stat.S_ISLNK(st.st_mode),
+                      f"post-rename {p} is not a regular file")
+            C.require(stat.S_IMODE(st.st_mode) == 0o600,
+                      f"post-rename {p} mode != 0600")
+            C.require(C.sha_file(p) == TARGETS[split]["sha256"],
+                      f"post-rename {p} sha != target")
+            post[split] = {"sha256": TARGETS[split]["sha256"],
+                           "mode": C.mode_of(p), "type": "regular_file"}
+        C.require(C.sha_file(final / MANIFEST_FILENAME) == manifest_sha,
+                  "post-rename manifest sha mismatch")
+        _require_real_dir(final, "published final dir", expect_mode=0o700)
         print("STAGE", C.dumps({
             "stage": "p0-remaining-publish-done",
             "status": manifest["status"],
             "manifest_sha256": manifest_sha,
+            "final_dir": str(final),
+            "post_rename_verified": post,
             "files": {s: published[s]["sha256"] for s in SPLITS},
             "rows": {s: published[s]["rows"] for s in SPLITS}}))
         return 0
@@ -624,18 +797,36 @@ def main(argv=None):
         report["error"] = str(exc)
         report["generated_utc"] = now_utc()
         report["tool"] = tool_record()
-        target_dir = args.out_dir or args.verify_against
-        if target_dir is not None:
-            try:
-                target_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-                sha = C.write_json_exclusive(target_dir / "publish-gap-report.json",
-                                             report)
-            except Exception:
-                sha = None
+        gap_sha = None
+        gap_location = None
+        if verify_mode:
+            # finding 2: never write into the verify target; the gap report
+            # goes only to the explicit fresh report path.
+            if state["report_out"] is not None and not state["report_written"]:
+                try:
+                    gap_sha = C.write_json_exclusive(state["report_out"], report)
+                    gap_location = str(state["report_out"])
+                    state["report_written"] = True
+                except Exception:
+                    gap_sha = None
         else:
-            sha = None
-        print("STAGE", C.dumps({"stage": "p0-remaining-gap", "error": str(exc),
-                                "report_sha256": sha}))
+            # finding 4 disclosed policy: a failed staging directory is
+            # PRESERVED in place (never deleted or overwritten) and disclosed.
+            staging = state["staging"]
+            if staging is not None and Path(staging).is_dir():
+                try:
+                    gap_path = Path(staging) / "publish-gap-report.json"
+                    gap_sha = C.write_json_exclusive(gap_path, report)
+                    gap_location = str(gap_path)
+                except Exception:
+                    gap_sha = None
+        print("STAGE", C.dumps({
+            "stage": "p0-remaining-gap",
+            "mode": "verify" if verify_mode else "publish",
+            "error": str(exc),
+            "gap_report": gap_location,
+            "gap_report_sha256": gap_sha,
+            "staging_preserved": bool(state["staging"])}))
         return 2
 
 

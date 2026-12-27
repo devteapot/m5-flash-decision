@@ -212,7 +212,7 @@ def load_units(items_dir, measure, external, od, empty_norm_fix):
     units = []
     for split, (fname, sha) in sorted(S.P0_ITEMS_PINS.items()):
         path = items_dir / fname
-        C.verified_file(path, sha, f"p0 {split} items")
+        C.verified_private_file(path, sha, f"p0 {split} items", expect_mode=0o600)
         with open(path, "rb") as handle:
             for line in handle:
                 if not line.strip():
@@ -361,8 +361,6 @@ def main(argv=None):
     parser.add_argument("--out-dir", required=True, type=Path)
     args = parser.parse_args(argv)
     out_dir = args.out_dir
-    out_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
-    os.chmod(out_dir, 0o700)
     report = {
         "schema": "nl1-stage0-p0-quarantine-build-v1",
         "aggregate_only": True,
@@ -372,7 +370,13 @@ def main(argv=None):
         "status": "ERROR__NOT_A_VERDICT",
     }
     cross_checks = []  # collected across the build; included in GAP reports
+    created_out_dir = False
     try:
+        # Output-directory safety (hardening ruling c163e86d… finding 3):
+        # fresh absent directory, lstat symlink/ancestor rejection, mkdir
+        # 0700, never chmod a pre-existing directory.
+        C.safe_fresh_output_dir(out_dir, "quarantine out dir")
+        created_out_dir = True
         # ---- 1. pins --------------------------------------------------
         pins = {}
         for name, (path, sha) in (
@@ -380,17 +384,19 @@ def main(argv=None):
                 ("flagged_record", FLAGGED_RECORD_PIN),
                 ("p0_verify_report", P0_VERIFY_REPORT_PIN),
                 ("ruling", RULING_PIN), ("plan", PLAN_PIN)):
-            C.verified_file(path, sha, name)
+            C.verified_private_file(path, sha, name, expect_mode=0o600)
             pins[name] = {"path": str(path), "sha256": sha}
-        C.verified_file(S.P0_SOURCE_DATA_MANIFEST[0],
-                        S.P0_SOURCE_DATA_MANIFEST[1], "p0 source_data_manifest")
+        C.verified_private_file(S.P0_SOURCE_DATA_MANIFEST[0],
+                                S.P0_SOURCE_DATA_MANIFEST[1],
+                                "p0 source_data_manifest", expect_mode=0o600)
         pins["source_data_manifest"] = {
             "path": str(S.P0_SOURCE_DATA_MANIFEST[0]),
             "sha256": S.P0_SOURCE_DATA_MANIFEST[1]}
         items_pins = {}
         for split, (fname, sha) in sorted(S.P0_ITEMS_PINS.items()):
             path = args.items_dir / fname
-            C.verified_file(path, sha, f"p0 {split} items")
+            C.verified_private_file(path, sha, f"p0 {split} items",
+                                     expect_mode=0o600)
             items_pins[split] = {"path": str(path), "sha256": sha,
                                  "bytes": path.stat().st_size,
                                  "mode": C.mode_of(path)}
@@ -805,10 +811,19 @@ def main(argv=None):
             report["cross_checks_partial"] = cross_checks
         report["generated_utc"] = now_utc()
         report["tool"] = tool_record()
-        report_sha = C.write_json_exclusive(
-            out_dir / "p0-quarantine-report.json", report)
+        # Gap evidence is written only into a directory this process safely
+        # created (fresh, 0700); an unsafe/existing output path is never
+        # written into (hardening ruling c163e86d… finding 3).
+        report_sha = None
+        if created_out_dir:
+            try:
+                report_sha = C.write_json_exclusive(
+                    out_dir / "p0-quarantine-report.json", report)
+            except Exception:
+                report_sha = None
         print("STAGE", C.dumps({"stage": "p0-quarantine-gap",
                                 "error": str(exc),
+                                "out_dir_created": created_out_dir,
                                 "report_sha256": report_sha}))
         return 2
 

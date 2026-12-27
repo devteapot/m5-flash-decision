@@ -97,6 +97,124 @@ def verified_file(path, expected_sha, what):
     return path
 
 
+# ---------------------------------------------------------------------------
+# Input type/mode closure + output-directory safety + atomic publication
+# (lead P0-PUBLISH-HARDENING-RULING-2026-12-27.md, sha c163e86d…, findings
+# 1/3/4). Additive: verified_file above is unchanged for legacy callers.
+# ---------------------------------------------------------------------------
+
+def require_private_file_meta(path, what, expect_mode=0o600):
+    """lstat-based type/mode closure for private data/evidence files
+    (hardening ruling finding 1): reject symlinks, require a regular file,
+    require the exact expected mode. Does not follow symlinks, reads no
+    content."""
+    path = Path(path)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        raise PinFailure(f"{what} absent: {path}")
+    require(not stat.S_ISLNK(st.st_mode), f"{what} is a symlink: {path}")
+    require(stat.S_ISREG(st.st_mode), f"{what} is not a regular file: {path}")
+    mode = stat.S_IMODE(st.st_mode)
+    require(mode == expect_mode,
+            f"{what} mode {oct(mode)} != expected {oct(expect_mode)}: {path}")
+    return st
+
+
+def verified_private_file(path, expected_sha, what, expect_mode=0o600):
+    """Fail-closed private data/evidence input verification (hardening
+    ruling finding 1): lstat type/mode closure BEFORE reading, then
+    SHA-256. Private 0600 requirements are enforced exactly."""
+    require_private_file_meta(path, what, expect_mode=expect_mode)
+    return verified_file(path, expected_sha, what)
+
+
+def verified_source_file(path, expected_sha, what):
+    """Source-code input policy (hardening ruling finding 1): lstat regular
+    non-symlink file, not group/other-writable, then SHA-256. This declared
+    source-mode policy never weakens private 0600 requirements."""
+    path = Path(path)
+    try:
+        st = os.lstat(path)
+    except FileNotFoundError:
+        raise PinFailure(f"{what} absent: {path}")
+    require(not stat.S_ISLNK(st.st_mode), f"{what} is a symlink: {path}")
+    require(stat.S_ISREG(st.st_mode), f"{what} is not a regular file: {path}")
+    mode = stat.S_IMODE(st.st_mode)
+    require(mode & 0o022 == 0,
+            f"{what} source mode {oct(mode)} is group/other-writable: {path}")
+    return verified_file(path, expected_sha, what)
+
+
+def check_no_symlink_ancestors(path, what):
+    """lstat every existing ancestor of path up to the filesystem root;
+    reject symlink or non-directory ancestors (hardening ruling finding 3).
+    Not-yet-existing components are skipped (created later, safely)."""
+    path = Path(path).absolute()
+    for ancestor in (path, *path.parents):
+        try:
+            st = os.lstat(ancestor)
+        except FileNotFoundError:
+            continue
+        require(not stat.S_ISLNK(st.st_mode),
+                f"{what}: symlink ancestor {ancestor}")
+        require(stat.S_ISDIR(st.st_mode),
+                f"{what}: non-directory ancestor {ancestor}")
+
+
+def safe_fresh_output_dir(path, what):
+    """Output-directory safety (hardening ruling finding 3): the directory
+    must be ABSENT (fresh); lstat-reject final/parent symlinks and unsafe
+    ancestors; create with mkdir(mode=0o700) — never chmod a pre-existing
+    directory; verify the created directory by lstat."""
+    path = Path(path)
+    try:
+        os.lstat(path)
+        raise PinFailure(f"{what}: output directory already exists: {path}")
+    except FileNotFoundError:
+        pass
+    check_no_symlink_ancestors(path.parent, what)
+    try:
+        path.mkdir(mode=0o700)
+    except OSError as exc:
+        raise PinFailure(f"{what}: cannot create fresh output dir {path}: {exc}")
+    st = os.lstat(path)
+    require(stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode),
+            f"{what}: created path is not a real directory: {path}")
+    require(stat.S_IMODE(st.st_mode) == 0o700,
+            f"{what}: created dir mode {oct(stat.S_IMODE(st.st_mode))} != 0700")
+    return path
+
+
+def atomic_publish_dir(staging, final, what):
+    """Atomic publication (hardening ruling finding 4): final must be
+    absent, staging a real 0700 non-symlink directory on the same
+    filesystem; rename atomically; post-rename lstat verification. Never
+    overwrites an existing path."""
+    staging = Path(staging)
+    final = Path(final)
+    try:
+        os.lstat(final)
+        raise PinFailure(f"{what}: final directory already exists: {final}")
+    except FileNotFoundError:
+        pass
+    check_no_symlink_ancestors(final.parent, what)
+    st = os.lstat(staging)
+    require(stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode),
+            f"{what}: staging is not a real directory: {staging}")
+    require(stat.S_IMODE(st.st_mode) == 0o700,
+            f"{what}: staging mode != 0700: {staging}")
+    require(os.lstat(staging).st_dev == os.lstat(final.parent).st_dev,
+            f"{what}: staging and final parent on different filesystems")
+    os.rename(staging, final)
+    st = os.lstat(final)
+    require(stat.S_ISDIR(st.st_mode) and not stat.S_ISLNK(st.st_mode),
+            f"{what}: published dir is not a real directory: {final}")
+    require(stat.S_IMODE(st.st_mode) == 0o700,
+            f"{what}: published dir mode != 0700: {final}")
+    return final
+
+
 def load_module(name, path):
     spec = importlib.util.spec_from_file_location(name, path)
     module = importlib.util.module_from_spec(spec)
@@ -105,9 +223,11 @@ def load_module(name, path):
 
 
 def load_pinned_screen_modules():
-    """Load the pinned OD screen modules from THIS worktree, SHA-verified."""
+    """Load the pinned OD screen modules from THIS worktree, SHA-verified.
+    Source-mode policy (hardening ruling finding 1): lstat regular
+    non-symlink, not group/other-writable, then SHA."""
     for name, expected in MODULE_SHA256.items():
-        verified_file(OD_MEASURE / name, expected, f"module {name}")
+        verified_source_file(OD_MEASURE / name, expected, f"module {name}")
     measure = load_module("nl1_od_measure_compat",
                           OD_MEASURE / "od_external_measure_compat.py")
     external = load_module("nl1_od_external", OD_MEASURE / "external_disjoint.py")
@@ -218,7 +338,9 @@ def od_row_fields(row, measure):
 
 
 def load_od_rows():
-    verified_file(OD_PATH, OD_SHA256, "od reference")
+    # Private data file: lstat type/mode closure (0600) before reading
+    # (hardening ruling finding 1).
+    verified_private_file(OD_PATH, OD_SHA256, "od reference", expect_mode=0o600)
     rows = []
     with OD_PATH.open("rb") as handle:
         for line in handle:
