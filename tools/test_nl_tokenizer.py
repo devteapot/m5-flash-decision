@@ -938,5 +938,136 @@ class InflationTest(FixtureMixin, unittest.TestCase):
         self.assertNotEqual(r.returncode, 0)
 
 
+# ---------------------------------------------------------------------------
+# 9. pod-nl-native format_nl1.py tokenizer protocol (swap-in interface)
+# ---------------------------------------------------------------------------
+class ProtocolTest(FixtureMixin, unittest.TestCase):
+    """The module must drop into pod-nl-native's format_nl1.py
+    --tokenizer-module loader: build_tokenizer(vocab) -> object with .vocab
+    .base_tokenize .encode_base_token .spellings_of_base_token .encode_text
+    .spellings_of (their NL1-NATIVE-INTERFACE.md §4)."""
+
+    PROTOCOL_ATTRS = ("vocab", "base_tokenize", "encode_base_token",
+                      "spellings_of_base_token", "encode_text", "spellings_of")
+
+    def test_build_tokenizer_none_reproduces_published_fixture_sha(self):
+        import hashlib
+        tok = nt.build_tokenizer()
+        sha = hashlib.sha256(nt.canonical_vocab_bytes(tok.vocab)).hexdigest()
+        self.assertEqual(
+            sha, "890c3314c4f8b11be6daa81436cab5bf44f45f087485a86ab47b751a8c3d056a",
+            "build_tokenizer(None) must reproduce the published fixture vocab")
+        self.assertEqual(len(tok.vocab), 838)
+
+    def test_build_tokenizer_dict_and_path(self):
+        tok1 = nt.build_tokenizer(dict(self.vocab))
+        self.assertEqual(tok1.vocab, self.vocab)
+        path = self._tmp / "fixture" / "vocab.json"
+        tok2 = nt.build_tokenizer(str(path))
+        self.assertEqual(tok2.vocab, self.vocab)
+        tok3 = nt.build_tokenizer(path)
+        self.assertEqual(tok3.vocab, self.vocab)
+        with self.assertRaises(ValueError):
+            nt.build_tokenizer(123)
+
+    def test_protocol_attrs_and_vocab_validation(self):
+        fmt = load_module("_nl_tok_format_proto", FORMAT_PATH)
+        tok = nt.build_tokenizer(dict(self.vocab))
+        for attr in self.PROTOCOL_ATTRS:
+            self.assertTrue(hasattr(tok, attr), attr)
+        self.assertIsInstance(tok.vocab, dict)
+        fmt._validate_od_vocab(tok.vocab)  # their loader's validation
+        for attr in self.PROTOCOL_ATTRS[1:]:
+            self.assertTrue(callable(getattr(tok, attr)), attr)
+
+    def test_base_tokenize_byte_identical_to_format_py(self):
+        fmt = load_module("_nl_tok_format_proto2", FORMAT_PATH)
+        tok = nt.build_tokenizer(dict(self.vocab))
+        battery = ["Hello World!", "İ ß ①②③", "café\u0301 h\u0308ello",
+                   "a\x01b", "\U0001F600 x", "", "   ", "option 1 : x .",
+                   "日本語のテキスト 🎉🎊", "ß œuf µω"]
+        for text in battery:
+            self.assertEqual(tok.base_tokenize(text), fmt.tokenize(text),
+                             repr(text))
+        with self.assertRaises(TypeError):
+            tok.base_tokenize(123)
+
+    def test_encode_base_token_fail_closed(self):
+        tok = nt.build_tokenizer(dict(self.vocab))
+        for bad in ["\x01", "a\x02b", "x\x03y", "\ud800", "", "a b", "éx",
+                    "A1", " "]:
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                tok.encode_base_token(bad)
+        with self.assertRaises(ValueError):
+            tok.spellings_of_base_token("\x01")
+
+    def test_spellings_aligned_with_ids_and_classified(self):
+        tok = nt.build_tokenizer(dict(self.vocab))
+        for text in ["option 1 : café 中文 🎉 zzzqxx .",
+                     "the quick brown fox", "a1 x9z 12345",
+                     "".join(chr(c) for c in range(0x20, 0x7F))]:
+            ids = tok.encode_text(text)
+            spellings = tok.spellings_of(text)
+            self.assertEqual(len(ids), len(spellings), repr(text[:30]))
+            for tid, s in zip(ids, spellings):
+                self.assertEqual(tok.vocab[s], tid)
+                cls = nt.classify_spelling(s)
+                self.assertIn(cls, ("special", "atomic", "single", "mid",
+                                    "end", "byte"))
+                self.assertNotEqual(tid, tok.unk_id)
+            # per-base-token alignment too
+            for base in tok.base_tokenize(text):
+                self.assertEqual(len(tok.encode_base_token(base)),
+                                 len(tok.spellings_of_base_token(base)))
+
+    def test_role_spelling_emission_matches_incumbent(self):
+        """Their test_force_atomic_invariant_vs_incumbent logic: bare role
+        spellings appear in output exactly where the incumbent word-level
+        tokenizer emits them."""
+        fmt = load_module("_nl_tok_format_proto3", FORMAT_PATH)
+        tok = nt.build_tokenizer(dict(self.vocab))
+        role_spellings = ({"option", ":", "-", "."}
+                          | {str(d) for d in range(10)})
+        battery = SPAN_BATTERY + [
+            "option5", "5x", "x5", "a5", "5a", "option", "5", ":", "-", ".",
+            "10", "123", "optionoption", "üoption", "café 日本語 🚀 option",
+        ]
+        for text in battery:
+            base = fmt.tokenize(text)
+            inc = [t for t in base if t in role_spellings]
+            nl1 = [p for p in tok.spellings_of(text) if p in role_spellings]
+            self.assertEqual(inc, nl1, repr(text))
+
+    def test_arbitrary_unicode_deterministic_unk_free(self):
+        tok = nt.build_tokenizer(dict(self.vocab))
+        strs = ["café", "naïve", "日本語", "🚀", "έλληνικά", "h\u0308ello",
+                "①②③", "µω", "Ünïcödé", "日本語のテキスト", "🎉🎊", "é", "ß",
+                "œuf", "İ", "ﬃ", "𝑥𝑦𝑧"]
+        for text in strs + ["".join(strs)]:
+            ids1 = tok.encode_text(text)
+            ids2 = tok.encode_text(text)
+            self.assertEqual(ids1, ids2, repr(text))
+            self.assertNotIn(tok.unk_id, ids1)
+            self.assertTrue(ids1)
+            self.assertEqual(len(tok.spellings_of(text)), len(ids1))
+
+    def test_classify_spelling_fail_closed(self):
+        for bad in ["", "hello", "<0x41>", "##ing", nt.MID, nt.MID + "",
+                    nt.MID + "a b", nt.MID + "A1", nt.BYTE_NS + "FF",
+                    nt.BYTE_NS + "fff", nt.END]:
+            with self.assertRaises(ValueError, msg=repr(bad)):
+                nt.classify_spelling(bad)
+        self.assertEqual(nt.classify_spelling("[PAD]"), "special")
+        self.assertEqual(nt.classify_spelling("option"), "atomic")
+        self.assertEqual(nt.classify_spelling(nt.MID + "q"), "single")
+        self.assertEqual(nt.classify_spelling(nt.MID + "ing"), "mid")
+        self.assertEqual(nt.classify_spelling("ing" + nt.END), "end")
+        self.assertEqual(nt.classify_spelling(nt.byte_spelling(0x41)), "byte")
+        with self.assertRaises(ValueError):
+            nt.byte_spelling(256)
+        with self.assertRaises(ValueError):
+            nt.byte_spelling(-1)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

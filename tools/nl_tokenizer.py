@@ -500,64 +500,43 @@ class NlTokenizer:
         self.byte_ids = [None] * 256
         byte_seen = set()
         for spelling, tid in vocab.items():
-            if spelling in SPECIAL_TOKENS or spelling in FORCE_ATOMIC:
+            cls = classify_spelling(spelling)
+            if cls in ("special", "atomic"):
                 continue  # bare class
-            if spelling.startswith(BYTE_NS):
-                hexs = spelling[len(BYTE_NS):]
-                if len(hexs) != 2 or any(c not in "0123456789abcdef" for c in hexs):
-                    raise ValueError(f"malformed byte-entry spelling {spelling!r}")
-                b = int(hexs, 16)
+            if cls == "byte":
+                b = int(spelling[len(BYTE_NS):], 16)
                 if b in byte_seen:
                     raise ValueError(f"duplicate byte entry for 0x{b:02x}")
                 byte_seen.add(b)
                 self.byte_ids[b] = tid
                 continue
-            if spelling.startswith(MID):
+            if cls == "single":
                 content = spelling[len(MID):]
-                if not content:
-                    raise ValueError("empty mid-namespace content")
-                _check_text(content, "mid-namespace content")
-                content_bytes = content.encode("utf-8")
-                if len(content_bytes) == 1:
-                    # single-char fallback entry (level 2); byte-length
-                    # classification keeps the native C++ contract exact
-                    if content.isspace():
-                        raise ValueError("single-char fallback entry is whitespace")
-                    if content in self.single_ids:
-                        raise ValueError(f"duplicate single-char entry {content!r}")
-                    self.single_ids[content] = tid
-                else:
-                    # mid piece (level 1): content must be pure [a-z0-9] so
-                    # byte-level and code-point-level matching coincide
-                    if not all("0" <= c <= "9" or "a" <= c <= "z" for c in content):
-                        raise ValueError(
-                            f"mid-piece content not pure [a-z0-9]: {content!r}")
-                    self.mid_ids[spelling] = tid
+                if content in self.single_ids:
+                    raise ValueError(f"duplicate single-char entry {content!r}")
+                self.single_ids[content] = tid
                 continue
-            if spelling.endswith(END):
-                content = spelling[:-1]
-                if not content:
-                    raise ValueError("empty end-piece content")
-                _check_text(content, "end-piece content")
-                self.end_ids[spelling] = tid
+            if cls == "mid":
+                self.mid_ids[spelling] = tid
                 continue
-            raise ValueError(
-                f"unclassifiable bare spelling {spelling!r}: only specials and "
-                "FORCE_ATOMIC role spellings may be bare (role-collision guard)")
+            # cls == "end"
+            self.end_ids[spelling] = tid
         if any(b is None for b in self.byte_ids) or len(byte_seen) != 256:
             raise ValueError("all 256 byte entries are mandatory (UNK-unreachable "
                              "construction guarantee)")
         derive_roles(vocab, k_max)  # fail-closed role derivability
 
     # -- apply ---------------------------------------------------------------
-    def encode_token(self, tok: str) -> list[int]:
-        """Encode one base token; UNK is unreachable (explicit assertion).
+    def _encode_items(self, tok: str) -> list[tuple[int, str, str, str]]:
+        """Single source of truth: list of (id, spelling, kind, detail).
 
-        Fail-closed unless tok is a regex-reachable base token."""
+        kind is 'atomic'|'end'|'mid'|'single'|'byte'; detail is the matched
+        surface content. Fail-closed unless tok is a regex-reachable base
+        token; UNK unreachable (explicit assertion)."""
         _check_base_token(tok)
         vocab = self.vocab
         if tok in FORCE_ATOMIC:
-            return [vocab[tok]]  # guaranteed present (load-validated)
+            return [(vocab[tok], tok, "atomic", tok)]  # guaranteed present
         out = []
         i = 0
         n = len(tok)
@@ -570,39 +549,75 @@ class NlTokenizer:
             sp = tok[i:] + END
             pid = end_ids.get(sp)
             if pid is not None:
-                out.append(pid)
+                out.append((pid, sp, "end", tok[i:]))
                 i = n
                 break
             # Level 1b: mid piece, longest first (unique longest match: equal-
             # length matches are identical strings, so no tie-break is needed).
             matched = False
             for L in range(n - i - 1, 1, -1):
-                pid = mid_ids.get(MID + tok[i:i + L])
+                content = tok[i:i + L]
+                sp = MID + content
+                pid = mid_ids.get(sp)
                 if pid is not None:
-                    out.append(pid)
+                    out.append((pid, sp, "mid", content))
                     i += L
                     matched = True
                     break
             if matched:
                 continue
             # Level 2: single-char fallback (MID+c, guaranteed for [a-z0-9]).
-            sid = single_ids.get(tok[i])
+            c = tok[i]
+            sid = single_ids.get(c)
             if sid is not None:
-                out.append(sid)
+                out.append((sid, MID + c, "single", c))
                 i += 1
                 continue
             # Level 3: UTF-8 byte fallback (all 256 byte entries mandatory).
-            for b in tok[i].encode("utf-8"):
-                out.append(byte_ids[b])
+            for b in c.encode("utf-8"):
+                out.append((byte_ids[b], byte_spelling(b), "byte", c))
             i += 1
-        assert self.unk_id not in out, "UNK unreachable by construction"
+        assert self.unk_id not in [x[0] for x in out], \
+            "UNK unreachable by construction"
+        return out
+
+    def encode_token(self, tok: str) -> list[int]:
+        """Encode one base token; UNK is unreachable (explicit assertion).
+
+        Fail-closed unless tok is a regex-reachable base token."""
+        return [x[0] for x in self._encode_items(tok)]
+
+    # -- pod-nl-native format_nl1.py tokenizer protocol ----------------------
+    # (see docs/nl1-tokenizer-interface.md §4 and their
+    # evals/od-adapter/NL1-NATIVE-INTERFACE.md §4)
+    def base_tokenize(self, text: str) -> list[str]:
+        """Pinned regex pretokenization, byte-identical to format.py
+        `tokenize` for ALL inputs (pure TOKEN_RE over text.lower(); does not
+        raise). Fail-closed validation happens in encode_base_token."""
+        if not isinstance(text, str):
+            raise TypeError(f"text must be a str, got {type(text).__name__}")
+        return TOKEN_RE.findall(text.lower())
+
+    def encode_base_token(self, tok: str) -> list[int]:
+        """Protocol alias of encode_token: raises ValueError on unencodable
+        input (fail-closed, never silent UNK)."""
+        return self.encode_token(tok)
+
+    def spellings_of_base_token(self, tok: str) -> list[str]:
+        """Piece spellings aligned 1:1 with encode_base_token IDs."""
+        return [x[1] for x in self._encode_items(tok)]
+
+    def spellings_of(self, text: str) -> list[str]:
+        out = []
+        for tok in self.base_tokenize(text):
+            out.extend(self.spellings_of_base_token(tok))
         return out
 
     def encode_text(self, text: str) -> list[int]:
         """Base-tokenize (pinned regex) then encode each base token."""
         out = []
-        for tok in tokenize(text):
-            out.extend(self.encode_token(tok))
+        for tok in self.base_tokenize(text):
+            out.extend(self.encode_base_token(tok))
         assert self.unk_id not in out, "UNK unreachable by construction"
         return out
 
@@ -610,40 +625,7 @@ class NlTokenizer:
         """encode_token plus per-ID provenance: list of (id, kind, detail)
         where kind is 'atomic'|'end'|'mid'|'single'|'byte'. Test/support API
         used to prove role IDs appear only at whole-token atomic positions."""
-        _check_base_token(tok)
-        vocab = self.vocab
-        if tok in FORCE_ATOMIC:
-            return [(vocab[tok], "atomic", tok)]
-        out = []
-        i = 0
-        n = len(tok)
-        while i < n:
-            sp = tok[i:] + END
-            pid = self.end_ids.get(sp)
-            if pid is not None:
-                out.append((pid, "end", tok[i:]))
-                i = n
-                break
-            matched = False
-            for L in range(n - i - 1, 1, -1):
-                pid = self.mid_ids.get(MID + tok[i:i + L])
-                if pid is not None:
-                    out.append((pid, "mid", tok[i:i + L]))
-                    i += L
-                    matched = True
-                    break
-            if matched:
-                continue
-            sid = self.single_ids.get(tok[i])
-            if sid is not None:
-                out.append((sid, "single", tok[i]))
-                i += 1
-                continue
-            for b in tok[i].encode("utf-8"):
-                out.append((self.byte_ids[b], "byte", tok[i]))
-            i += 1
-        assert self.unk_id not in [x[0] for x in out]
-        return out
+        return [(x[0], x[2], x[3]) for x in self._encode_items(tok)]
 
 
 def load_vocab(path) -> dict:
@@ -677,6 +659,53 @@ def load_tokenizer(vocab_path, meta_path=None, k_max: int = K_MAX_DEFAULT,
         expected = derive_roles(vocab, k_max)
         if roles != expected:
             raise ValueError("meta option_roles do not match vocab-derived contract")
+    return NlTokenizer(vocab, k_max=k_max, vocab_target=vocab_target)
+
+
+# ---------------------------------------------------------------------------
+# pod-nl-native format_nl1.py protocol entry point
+# ---------------------------------------------------------------------------
+FIXTURE_MAX_SYMBOLS = 600  # pinned synthetic-fixture BPE budget (non-OD)
+
+
+def build_fixture_vocab(max_symbols: int = FIXTURE_MAX_SYMBOLS) -> dict:
+    """Deterministic synthetic-fixture vocab (non-OD; NOT for training).
+
+    With the pinned defaults this reproduces the published fixture vocab
+    byte-identically (see docs/nl1-tokenizer-interface.md §6 SHAs)."""
+    from collections import Counter
+    counts = Counter()
+    multibyte = set()
+    for line in synthetic_fixture_lines():
+        for tok in tokenize(line):
+            counts[tok] += 1
+            for ch in tok:
+                if ord(ch) >= 0x80:
+                    multibyte.add(ch)
+    if not counts:
+        raise ValueError("fixture corpus produced no base tokens")
+    symbols, _merges = train_bpe(dict(counts), max_symbols)
+    return assemble_vocab(symbols, multibyte)
+
+
+def build_tokenizer(vocab=None, k_max: int = K_MAX_DEFAULT,
+                    vocab_target: int = VOCAB_TARGET_DEFAULT) -> NlTokenizer:
+    """Standardized entry point required by pod-nl-native's format_nl1.py
+    tokenizer protocol (`--tokenizer-module`): build_tokenizer(vocab) ->
+    object exposing .vocab .base_tokenize .encode_base_token
+    .spellings_of_base_token .encode_text .spellings_of.
+
+    vocab: dict spelling->id, a path to a vocab.json, or None. None builds
+    the deterministic SYNTHETIC FIXTURE vocab (pinned FIXTURE_MAX_SYMBOLS;
+    for interface testing only — the final NL1 vocab is produced by
+    `train` on lead's approved non-OD manifest and passed in explicitly).
+    """
+    if vocab is None:
+        vocab = build_fixture_vocab()
+    elif isinstance(vocab, (str, Path)):
+        vocab = load_vocab(vocab)
+    if not isinstance(vocab, dict):
+        raise ValueError("vocab must be a dict, a path to vocab.json, or None")
     return NlTokenizer(vocab, k_max=k_max, vocab_target=vocab_target)
 
 
@@ -808,6 +837,53 @@ def sequence_inflation_stats(tok: NlTokenizer, documents: list[str]) -> dict:
 # ---------------------------------------------------------------------------
 def _sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
+
+
+def byte_spelling(b: int) -> str:
+    """Canonical spelling of the byte-fallback entry for byte value b."""
+    if isinstance(b, bool) or not isinstance(b, int) or not 0 <= b <= 255:
+        raise ValueError(f"byte out of range: {b!r}")
+    return BYTE_NS + format(b, "02x")
+
+
+def classify_spelling(spelling: str) -> str:
+    """Classify a vocab spelling: 'special' | 'atomic' | 'single' | 'mid' |
+    'end' | 'byte'. Fail-closed on malformed or unclassifiable bare
+    spellings (the role-collision guard: only specials and FORCE_ATOMIC role
+    spellings may be bare). Single source of truth shared by load validation
+    and the published spelling conventions."""
+    if not isinstance(spelling, str) or not spelling:
+        raise ValueError(f"invalid spelling {spelling!r}")
+    if spelling in SPECIAL_TOKENS:
+        return "special"
+    if spelling in FORCE_ATOMIC:
+        return "atomic"
+    if spelling.startswith(BYTE_NS):
+        hexs = spelling[len(BYTE_NS):]
+        if len(hexs) != 2 or any(c not in "0123456789abcdef" for c in hexs):
+            raise ValueError(f"malformed byte-entry spelling {spelling!r}")
+        return "byte"
+    if spelling.startswith(MID):
+        content = spelling[len(MID):]
+        if not content:
+            raise ValueError("empty mid-namespace content")
+        _check_text(content, "mid-namespace content")
+        if len(content.encode("utf-8")) == 1:
+            if content.isspace():
+                raise ValueError("single-char fallback entry is whitespace")
+            return "single"
+        if not all("0" <= c <= "9" or "a" <= c <= "z" for c in content):
+            raise ValueError(f"mid-piece content not pure [a-z0-9]: {content!r}")
+        return "mid"
+    if spelling.endswith(END):
+        content = spelling[:-1]
+        if not content:
+            raise ValueError("empty end-piece content")
+        _check_text(content, "end-piece content")
+        return "end"
+    raise ValueError(
+        f"unclassifiable bare spelling {spelling!r}: only specials and "
+        "FORCE_ATOMIC role spellings may be bare (role-collision guard)")
 
 
 def _read_corpus_files(paths) -> tuple[list[str], list[dict]]:

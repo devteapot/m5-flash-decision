@@ -208,3 +208,77 @@ fixture result (600-symbol fixture vocab, deliberately small):
 `fixture-synthetic/inflation.json` — mean 1.295 units/base token, p50 1.167,
 p95 2.0, p99 2.323, p99.9 2.396, max 2.5. Final T/B margin recommendation
 comes with the final vocab on the approved manifest.
+
+## 9. Swap-in protocol for pod-nl-native `format_nl1.py` (published)
+
+`tools/nl_tokenizer.py` now exposes the exact protocol their
+`NL1-NATIVE-INTERFACE.md` §4 requires — point `--tokenizer-module` at this
+file (it is standalone: no `import format`, no side effects at import):
+
+```python
+build_tokenizer(vocab=None, k_max=8, vocab_target=16645) -> NlTokenizer
+# vocab: dict spelling->id | path to vocab.json | None
+# None  -> deterministic SYNTHETIC FIXTURE vocab (pinned FIXTURE_MAX_SYMBOLS=600;
+#          reproduces the published fixture SHA 890c3314… byte-identically;
+#          interface testing only, NOT the final vocab)
+```
+
+Object protocol (all present on `NlTokenizer`):
+
+| Protocol attr | Implementation | Notes |
+|---|---|---|
+| `.vocab` | dict spelling→id | passes their `fmt._validate_od_vocab` |
+| `.base_tokenize(text)` | pure `TOKEN_RE.findall(text.lower())` | byte-identical to `format.py tokenize` for ALL inputs (does not raise; fail-closed lives in encode) |
+| `.encode_base_token(tok)` | = `encode_token` | raises `ValueError` on unencodable input (namespace chars U+0001/2/3, surrogates, non-base-token strings) — fail-closed, never silent UNK |
+| `.spellings_of_base_token(tok)` | piece spellings aligned 1:1 with IDs | each spelling classifies via `classify_spelling()` |
+| `.encode_text(text)` | base_tokenize + per-token encode | deterministic, UNK-free |
+| `.spellings_of(text)` | aligned with `encode_text` | `len(spellings_of(t)) == len(encode_text(t))` |
+
+Module-level helpers for their convention-coupled test lines:
+`END`/`MID`/`BYTE_NS` (namespace constants), `byte_spelling(b)`,
+`classify_spelling(spelling) -> 'special'|'atomic'|'single'|'mid'|'end'|'byte'`
+(fail-closed), `FORCE_ATOMIC`, `FORCE_ATOMIC_ORDER`, `SPECIAL_TOKENS`.
+
+### Mock ↔ real spelling-convention mapping
+
+| Concept | Their mock (`nl1_mock_tokenizer.py`) | This module (real) |
+|---|---|---|
+| mid-word namespace prefix | `SENTINEL = "##"` | `MID = "\x02"` (U+0002) |
+| end-of-token marker | internal `EOW="\x01"`, stripped at assembly (no end-piece class; word-start bare pieces match at position 0 only) | `END = "\x01"` kept IN the spelling: end pieces are `content+"\x01"`, matched as whole-remaining-suffix |
+| byte-fallback spellings | `"<0x%02X>"` (ASCII) | `BYTE_NS+"%02x"` = `"\x03"+"ff"` etc. (U+0003 prefix + lowercase hex; round-trips exactly through the native JSON parser — `\u0003` decodes exactly, cp<0x80) |
+| single-char fallback | `SENTINEL+ch` continuation entries | `MID+c` for c ∈ `[a-z0-9]` (36 guaranteed entries) |
+| FORCE_ATOMIC | `{"option",":","-",".","0".."9"}` | identical set and order |
+
+Both convention sets satisfy their §1 requirements (namespace prefix cannot
+collide with bare role spellings; byte entries atomic; specials 0-4). The real
+module's conventions are proven disjoint by control-char structure and
+round-trip exactly through `src/common.h` parse_json (verified against
+production `parse_vocab`/`load_roles` in the C++ harness).
+
+### Pathological-input difference (documented, fail-closed direction)
+
+Input text containing U+0001/U+0002/U+0003 or lone surrogates: the mock
+encodes these via byte fallback; this module **raises ValueError**
+(namespace chars are reserved; mission requires malformed-input fail-closed).
+`base_tokenize` itself never raises (byte-identical to `format.py tokenize`),
+so their producer guard sees the same base tokens; the row is rejected at
+encode time. Their published batteries (UNICODE_STRS, ADVERSARIAL_STATES)
+contain no such chars.
+
+### Their test lines that are convention-coupled (update at swap-in)
+
+In `evals/od-adapter/test_format_nl1.py` (their package-D commit ee93046):
+1. `test_no_role_spelling_collisions` (~line 239): `spelling.startswith(mock.SENTINEL) or spelling.startswith("<0x")` → replace with `nt.classify_spelling(spelling) in ("single","mid","end","byte")` (import this module as `nt`); the bare-piece branch then only sees specials/atomic.
+2. `test_oov_incumbent_unk_vs_nl1_byte_fallback` (~line 345): degraded-vocab filter `not k.startswith("<0x")` → `nt.classify_spelling(k) != "byte"`; and `mock.MockNl1Tokenizer(degraded)` → `nt.NlTokenizer(degraded, vocab_target=len(degraded))` (re-indexed contiguously as they already do). Expect `ValueError` on `encode_text("🚀")` — verified: my load validation rejects vocabs missing byte entries.
+3. `test_native_piece_guard_subset_relation` (~line 305): the expected divergence set `["option xy : z", "the option 1 : first option 2 : second"]` was **re-verified unchanged with this real module** (see proof below) — no edit needed, but re-run to confirm against the final vocab.
+4. Any other `mock.` references → import this module instead (`mock.FORCE_ATOMIC` → `nt.FORCE_ATOMIC`, etc.).
+
+### Swap-in proof (run 2026-12-27, against their package-D commit ee93046 files, read-only copies in /tmp)
+
+- Their `load_tokenizer_module(this file, None)` + `validate_tokenizer_protocol`: **PASS**; `build_tokenizer(None)` vocab SHA = `890c3314…` = published fixture.
+- Their loader with explicit fixture `vocab.json` dict: **PASS**.
+- Protocol differential vs incumbent on 33 inputs (their ADVERSARIAL_STATES + OOV_WORDS + UNICODE_STRS + İ/ﬃ/𝑥𝑦𝑧): `base_tokenize` == `fmt.tokenize`, deterministic, UNK-free, spellings↔ids aligned, role-spelling emission == incumbent: **all OK**.
+- Their `test_native_piece_guard_subset_relation` logic with this module's spellings: no dangerous divergence; base-reject∧piece-accept set = `["option xy : z", "the option 1 : first option 2 : second"]` — **identical to their mock's expected set**.
+- End-to-end: their `format_nl1.py` CLI with `--tokenizer-module` = this file + `--vocab` = fixture vocab.json built 24 synthetic items; all A1 binary invariants hold (CLS first, DECIDE at len−1, PAD-right, seps == k+2, targets sum to 1); production C++ `validate_sequence_spans` (ASan/UBSan harness, production `load_roles` on their emitted vocab.json/meta.json): **SPAN PASS on all 24 emitted rows** — the native guard accepts every row this tokenizer + their formatter emit.
+
+Evidence: `swap-in-compat.md` + `swap-in-proof.json` in the evidence root.
