@@ -349,6 +349,18 @@ def build_parser() -> argparse.ArgumentParser:
                         help="colab CLI auth provider (default: adc)")
     parser.add_argument("--exec-timeout", type=float, default=3600.0,
                         help="Local timeout (s) for the remote exec call")
+    parser.add_argument("--lm-device-probe", action="store_true",
+                        help="Opt-in test-only LM device probe mode (delegate: "
+                             "tools/lm_device_probe_run.py). Compiles and runs "
+                             "the LM device probe package on the Colab VM and "
+                             "downloads the result artifact to --probe-out. "
+                             "Default runs are unchanged and never ship or "
+                             "download probe artifacts")
+    parser.add_argument("--probe-out", default=None, metavar="LOCAL_DIR",
+                        help="Probe mode only: local directory (0700) for the "
+                             "downloaded probe result artifact (0600), "
+                             "verified against the remote size/sha256 markers "
+                             "before the session stops")
     return parser
 
 
@@ -435,6 +447,13 @@ def build_run_command(args) -> str:
 def main():
     parser = build_parser()
     args = parser.parse_args()
+    if getattr(args, "lm_device_probe", False):
+        # Opt-in test-only LM device probe (tools/lm_device_probe_run.py
+        # delegate). Default runs never reach this branch; every default code
+        # path below is unchanged.
+        sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+        import lm_device_probe_run
+        sys.exit(lm_device_probe_run.main(args))
     validate_args(parser, args)
 
     auth = args.auth
