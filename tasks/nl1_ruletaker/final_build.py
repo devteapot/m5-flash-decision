@@ -44,6 +44,8 @@ Subcommands:
   arm-manifest --arm A --tag {a,b}      per-arm manifest over all split dirs
   compare --arm A                 double-build byte-identity compare
   crosscheck --arm A --split S    len.bin/meta vs scan agreement
+  spotcheck --arm A --split S     independent binary-content spot check
+  crosscheck --arm A --split S    len.bin/meta vs scan agreement
 """
 from __future__ import annotations
 
@@ -916,6 +918,78 @@ def cmd_compare(arm: str) -> int:
     return 0 if all_identical else 2
 
 
+def spotcheck_dir(arm: str, split: str, items: list[dict], items_sha: str,
+                  out_dir: Path, fmt, fnl, tok) -> dict:
+    """Aggregate-only binary-content spot check of one built split dir."""
+    n = len(items)
+    meta = json.loads((out_dir / "meta.json").read_text())
+    t = meta["max_seq_len"]
+    tokens_raw = (out_dir / f"{split}_tokens.bin").read_bytes()
+    lens = struct.unpack(f"<{n}i", (out_dir / f"{split}_len.bin").read_bytes())
+    ks = struct.unpack(f"<{n}i", (out_dir / f"{split}_k.bin").read_bytes())
+    targets_raw = (out_dir / f"{split}_target.bin").read_bytes()
+    outcomes = struct.unpack(f"<{n}i", (out_dir / f"{split}_outcome.bin").read_bytes())
+    if len(tokens_raw) != n * t * 2:
+        raise PinError(f"tokens.bin size {len(tokens_raw)} != {n * t * 2}")
+    roles = fmt.build_option_roles(tok.vocab, K_MAX)
+    cls_id, decide_id, pad_id = fmt.CLS_ID, roles["decide_id"], fmt.PAD_ID
+
+    sample = sorted(set(range(min(50, n))) | set(range(0, n, 1000)) | {n - 1})
+    checked = 0
+    token_mismatch = layout_bad = len_bad = k_bad = target_bad = outcome_bad = 0
+    for idx in sample:
+        item = items[idx]
+        ids, valid_len = fnl.format_a1_row(item, tok, t)
+        row = struct.unpack_from(f"<{t}H", tokens_raw, idx * t * 2)
+        checked += 1
+        if list(row[:valid_len]) != ids[:valid_len] or any(row[valid_len:]):
+            token_mismatch += 1
+        if row[0] != cls_id or row[valid_len - 1] != decide_id:
+            layout_bad += 1
+        if lens[idx] != valid_len:
+            len_bad += 1
+        k = len(fmt.options(item["question"]))
+        if ks[idx] != k:
+            k_bad += 1
+        trow = struct.unpack_from(f"<{K_MAX}f", targets_raw, idx * K_MAX * 4)
+        expect_t = list(item["target"]) + [0.0] * (K_MAX - len(item["target"]))
+        if list(trow) != expect_t:
+            target_bad += 1
+        if outcomes[idx] != item["outcome"]:
+            outcome_bad += 1
+    ok = (token_mismatch == 0 and layout_bad == 0 and len_bad == 0
+          and k_bad == 0 and target_bad == 0 and outcome_bad == 0)
+    return {"schema": "nl1-ruletaker-final-spotcheck-v1", "arm": arm,
+            "split": split, "rows": n, "rows_checked": checked,
+            "max_seq_len": t,
+            "sample": "first 50 + every 1000th + last row (deterministic)",
+            "token_row_mismatches": token_mismatch, "layout_violations": layout_bad,
+            "len_mismatches": len_bad, "k_mismatches": k_bad,
+            "target_mismatches": target_bad, "outcome_mismatches": outcome_bad,
+            "items_sha256": items_sha, "ok": ok}
+
+
+def cmd_spotcheck(arm: str, split: str, build_dir: Path | None = None) -> int:
+    """Independent binary-content spot check of a built split (aggregate-only).
+
+    For a deterministic sample of rows, re-encodes the item with the arm
+    tokenizer and verifies the tokens.bin row byte-for-byte, plus len/k/
+    target/outcome bins and the A1 layout invariants (CLS at 0, DECIDE at
+    len-1, PAD tail). Emits counts and booleans only.
+    """
+    fmt, fnl, tok, vocab_sha, role_image = load_arm(arm)
+    items, items_sha = load_items(split)
+    out_dir = build_dir or (DATA / f"final-{arm}-build-a" / split)
+    out = spotcheck_dir(arm, split, items, items_sha, out_dir, fmt, fnl, tok)
+    if out["max_seq_len"] != T:
+        raise PinError(f"spotcheck: build max_seq_len {out['max_seq_len']} != {T}")
+    path = write_evidence(f"spotcheck-{arm}-{split}.json", out)
+    print(json.dumps({"evidence": str(path), "arm": arm, "split": split,
+                      "rows_checked": out["rows_checked"], "ok": out["ok"]},
+                     indent=1))
+    return 0 if out["ok"] else 2
+
+
 # ---------------------------------------------------------------------------
 # crosscheck — built len.bin / meta vs scan lengths
 # ---------------------------------------------------------------------------
@@ -979,6 +1053,9 @@ def main() -> int:
     p_x = sub.add_parser("crosscheck")
     p_x.add_argument("--arm", required=True, choices=ARMS)
     p_x.add_argument("--split", required=True, choices=("train", "val", "test"))
+    p_s = sub.add_parser("spotcheck")
+    p_s.add_argument("--arm", required=True, choices=ARMS)
+    p_s.add_argument("--split", required=True, choices=("train", "val", "test"))
     args = ap.parse_args()
 
     EVIDENCE.mkdir(parents=True, exist_ok=True)
@@ -998,6 +1075,8 @@ def main() -> int:
         return cmd_arm_manifest(args.arm, args.tag)
     if args.cmd == "crosscheck":
         return cmd_crosscheck(args.arm, args.split)
+    if args.cmd == "spotcheck":
+        return cmd_spotcheck(args.arm, args.split)
     return 2
 
 

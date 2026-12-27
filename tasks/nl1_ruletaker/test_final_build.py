@@ -225,6 +225,34 @@ class TestBuildAndScan(unittest.TestCase):
             self.assertEqual(json.dumps(m, sort_keys=True),
                              json.dumps(m2, sort_keys=True))
 
+    def test_spotcheck_dir_tiny(self):
+        fmt, fnl = fb.load_producer()
+        tok = fnl.WordLevelTokenizer(tiny_vocab())
+        items = [tiny_item("rb-1", True), tiny_item("rb-2", False),
+                 tiny_item("rb-3", True)]
+        with tempfile.TemporaryDirectory() as d:
+            out = Path(d)
+            targets = [list(it["target"]) for it in items]
+            outcomes = [it["outcome"] for it in items]
+            fnl.build_split(items, tok, 64, "val", out, targets=targets,
+                            outcomes=outcomes, k_max=8)
+            fnl.write_vocab_json(tok, out)
+            with open(out / "meta.json", "w", encoding="utf-8") as handle:
+                json.dump({"max_seq_len": 64}, handle)
+            res = fb.spotcheck_dir("incumbent", "val", items, "0" * 64, out,
+                                   fmt, fnl, tok)
+            self.assertTrue(res["ok"])
+            self.assertEqual(res["rows_checked"], 3)
+            self.assertEqual(res["max_seq_len"], 64)
+            # tamper detection: flip one token byte in row 0
+            raw = bytearray((out / "val_tokens.bin").read_bytes())
+            raw[10] ^= 0xFF
+            (out / "val_tokens.bin").write_bytes(bytes(raw))
+            res2 = fb.spotcheck_dir("incumbent", "val", items, "0" * 64, out,
+                                    fmt, fnl, tok)
+            self.assertFalse(res2["ok"])
+            self.assertGreaterEqual(res2["token_row_mismatches"], 1)
+
 
 class TestEvidenceWrites(unittest.TestCase):
     def test_write_evidence_permissions(self):
