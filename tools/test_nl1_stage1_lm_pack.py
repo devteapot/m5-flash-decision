@@ -383,6 +383,53 @@ class BuildTests(unittest.TestCase):
                 self.assertEqual(set(json.loads(line)), expected_keys)
 
 
+    def test_probe_mode_deterministic_full_rows(self):
+        out = self.tmp / "inc-probe-src"
+        r = self._build("incumbent", out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        probe = self.tmp / "inc-probe"
+        r = run_producer(["probe", "--build-dir", str(out),
+                          "--out-dir", str(probe),
+                          "--train-rows", "3", "--val-rows", "2"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        report = json.loads((probe / "probe-report.json").read_text())
+        self.assertEqual(report["rows"], {"train": 3, "val": 2})
+        # every selected row is full-length and byte-verified against the
+        # source shard (the producer fails closed otherwise)
+        for split in ("train", "val"):
+            raw = (probe / f"{split}_len.bin").read_bytes()
+            import struct as st
+            lens = st.unpack(f"<{len(raw)//4}i", raw)
+            self.assertTrue(all(n == P.T_SEQ for n in lens))
+            toks = (probe / f"{split}_tokens.bin").read_bytes()
+            self.assertEqual(len(toks), len(lens) * P.T_SEQ * 2)
+        self.assertEqual(sha256_file(probe / "vocab.json"), INC_VOCAB_SHA)
+        # probe pack is a complete loadable pack dir (both splits present)
+        self.assertTrue((probe / "train_tokens.bin").exists())
+        self.assertTrue((probe / "val_tokens.bin").exists())
+        self.assertTrue((probe / "meta.json").exists())
+        # deterministic: same selection on a second extraction
+        probe2 = self.tmp / "inc-probe2"
+        r = run_producer(["probe", "--build-dir", str(out),
+                          "--out-dir", str(probe2),
+                          "--train-rows", "3", "--val-rows", "2"])
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for f in ("train_tokens.bin", "val_tokens.bin", "meta.json",
+                  "vocab.json"):
+            self.assertEqual(sha256_file(probe / f), sha256_file(probe2 / f), f)
+
+    def test_probe_mode_short_full_rows_stops(self):
+        out = self.tmp / "inc-probe-short-src"
+        r = self._build("incumbent", out)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        probe = self.tmp / "inc-probe-short"
+        r = run_producer(["probe", "--build-dir", str(out),
+                          "--out-dir", str(probe),
+                          "--train-rows", "1000000", "--val-rows", "2"])
+        self.assertEqual(r.returncode, 2)
+        self.assertIn("PROBE_ROWS_SHORT", r.stderr)
+
+
 class HostLoaderTests(unittest.TestCase):
     """Compile the production-loader host test and run it on producer
     output for both arms."""

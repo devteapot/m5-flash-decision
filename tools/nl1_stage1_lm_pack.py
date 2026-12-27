@@ -59,6 +59,7 @@ import sys
 import time
 from datetime import datetime, timezone
 from multiprocessing import Pool
+from pathlib import Path
 
 T_SEQ = 4096                 # frozen max_seq_len (T4096)
 K_MAX = 8                    # frozen k_max
@@ -176,6 +177,119 @@ def split_of(record: dict) -> str:
     """Preregistered split rule nl1-stage1-split-v1 (arm-independent)."""
     bucket = int(record["sha256"][:8], 16) % 100
     return "train" if bucket < TRAIN_BUCKET_MAX else "val"
+
+
+# ---------------------------------------------------------------------------
+# probe mode: deterministic probe pack from a built pack dir
+# ---------------------------------------------------------------------------
+
+def cmd_probe(args) -> int:
+    """Extract a deterministic probe pack from a built pack dir.
+
+    Selects the first --train-rows full-length (len == T) train rows and
+    the first --val-rows full-length val rows, in pack row order, and
+    writes a complete probe pack dir (train+val+meta+vocab). Every
+    selected row's bytes are verified byte-identical to the source shard
+    slice (fail closed on any mismatch). Emits an aggregate probe report
+    with exact SHAs; no text, no paths beyond the pack-internal names.
+    """
+    build_dir = args.build_dir
+    report = json.loads((Path(build_dir) / "report.json").read_text())
+    meta_bytes = None
+    vocab_bytes = None
+    out_rows = {}
+    link_counts = {}
+    for split, want in (("train", args.train_rows), ("val", args.val_rows)):
+        links_path = Path(build_dir) / f"row-links-{split}.jsonl"
+        selected = []
+        if links_path.exists():
+            with open(links_path, "r", encoding="utf-8") as fh:
+                for line in fh:
+                    rec = json.loads(line)
+                    if rec["len"] != T_SEQ:
+                        continue
+                    selected.append(rec)
+                    if len(selected) >= want:
+                        break
+        if len(selected) < want:
+            raise PackError("PROBE_ROWS_SHORT",
+                            f"{split}: got {len(selected)} full rows, want {want}")
+        # Verify each selected row byte-identical to its shard slice and
+        # collect the row bytes.
+        shard_cache = {}
+        rows_bytes = []
+        lens = []
+        for rec in selected:
+            shard = rec["shard"]
+            if shard not in shard_cache:
+                d = Path(build_dir) / f"{split}-shard-{shard:03d}"
+                toks = (d / f"{split}_tokens.bin").read_bytes()
+                ln = (d / f"{split}_len.bin").read_bytes()
+                shard_cache[shard] = (toks, ln, d)
+                if meta_bytes is None:
+                    meta_bytes = (d / "meta.json").read_bytes()
+                    vocab_bytes = (d / "vocab.json").read_bytes()
+            toks, ln, d = shard_cache[shard]
+            off = rec["row_in_shard"]
+            row = toks[off * T_SEQ * 2:(off + 1) * T_SEQ * 2]
+            if len(row) != T_SEQ * 2:
+                raise PackError("PROBE_SLICE_SHORT", f"{split} row {rec['row']}")
+            if struct.unpack("<i", ln[off * 4:(off + 1) * 4])[0] != T_SEQ:
+                raise PackError("PROBE_LEN_MISMATCH", f"{split} row {rec['row']}")
+            if sha256_bytes(row[:rec["len"] * 2]) != rec["row_sha256"]:
+                raise PackError("PROBE_ROW_SHA_MISMATCH",
+                                f"{split} row {rec['row']}")
+            rows_bytes.append(row)
+            lens.append(T_SEQ)
+        out_rows[split] = (rows_bytes, lens, selected)
+        link_counts[split] = len(selected)
+
+    if meta_bytes is None or vocab_bytes is None:
+        raise PackError("PROBE_NO_ROWS")
+    if sha256_bytes(vocab_bytes) != report["pins"]["vocab_sha256"]:
+        raise PackError("PROBE_VOCAB_MISMATCH")
+    if sha256_bytes(meta_bytes) != report["meta_sha256"]:
+        raise PackError("PROBE_META_MISMATCH")
+
+    fresh_dir(args.out_dir)
+    for split in ("train", "val"):
+        rows_bytes, lens, selected = out_rows[split]
+        write_exclusive(str(Path(args.out_dir) / f"{split}_tokens.bin"),
+                        b"".join(rows_bytes))
+        write_exclusive(str(Path(args.out_dir) / f"{split}_len.bin"),
+                        b"".join(struct.pack("<i", n) for n in lens))
+    write_exclusive(str(Path(args.out_dir) / "meta.json"), meta_bytes)
+    write_exclusive(str(Path(args.out_dir) / "vocab.json"), vocab_bytes)
+
+    probe_report = {
+        "schema": "nl1-stage1-probe-pack-v1",
+        "aggregate_only": True,
+        "source_build_dir": str(build_dir),
+        "source_build_report_sha256": sha256_file(
+            str(Path(build_dir) / "report.json")),
+        "arm": report["arm"],
+        "pins": report["pins"],
+        "selection": ("first N full-length (len==T) rows per split in pack "
+                      "row order; byte-identical slices of the full "
+                      "deterministic pack (verified per row)"),
+        "rows": {split: link_counts[split] for split in ("train", "val")},
+        "selected_row_ordinals": {
+            split: [r["row"] for r in out_rows[split][2]]
+            for split in ("train", "val")},
+        "files_sha256": {
+            f: sha256_file(str(Path(args.out_dir) / f))
+            for f in sorted(os.listdir(args.out_dir))},
+        "meta_sha256": sha256_bytes(meta_bytes),
+        "vocab_sha256": sha256_bytes(vocab_bytes),
+        "generated_utc": now_utc(),
+        "producer_sha256": sha256_file(os.path.abspath(__file__)),
+    }
+    write_exclusive(str(Path(args.out_dir) / "probe-report.json"),
+                    json.dumps(probe_report, indent=1, sort_keys=True).encode("utf-8"))
+    print(json.dumps({"mode": "probe", "out_dir": args.out_dir,
+                      "rows": probe_report["rows"],
+                      "files_sha256": probe_report["files_sha256"]}))
+    return 0
 
 
 # ---------------------------------------------------------------------------
@@ -659,6 +773,13 @@ def main(argv=None) -> int:
                      default=DEFAULT_MAX_PACK_BYTES)
     p_b.add_argument("--jobs", type=int, default=16)
     p_b.set_defaults(func=cmd_build)
+
+    p_pr = sub.add_parser("probe")
+    p_pr.add_argument("--build-dir", required=True)
+    p_pr.add_argument("--out-dir", required=True)
+    p_pr.add_argument("--train-rows", type=int, default=64)
+    p_pr.add_argument("--val-rows", type=int, default=16)
+    p_pr.set_defaults(func=cmd_probe)
 
     args = parser.parse_args(argv)
     try:
