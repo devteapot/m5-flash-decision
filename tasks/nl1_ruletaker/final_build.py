@@ -768,6 +768,14 @@ def build_split_manifest(arm: str, split: str, meta: dict, items_sha: str,
 def cmd_build(arm: str, tag: str, split: str) -> int:
     if tag not in ("a", "b"):
         raise PinError("build tag must be a or b")
+    if split == "train":
+        raise PinError(
+            "unsharded train build forbidden under lead addendum "
+            "RULETAKER-TRAIN-SHARDING-ADDENDUM-2026-12-27.md (SHA256 "
+            "3595716f7823e640097057e8c0b0af6bdd86c2cc342aed734022dd963ad26a64): "
+            "train exceeds the PLAN§6 768 MiB pack target at T=4096; use "
+            "shard_build.py build-shard (train-shard-000/001) or build-fullref "
+            "(evidence-only reference)")
     fmt, fnl, tok, vocab_sha, role_image = load_arm(arm)
     items, items_sha = load_items(split)
 
