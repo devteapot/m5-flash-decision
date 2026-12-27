@@ -628,8 +628,67 @@ class NlTokenizer:
         return [(x[0], x[2], x[3]) for x in self._encode_items(tok)]
 
 
+def validate_interchange_json_bytes(data) -> bytes:
+    """Fail-closed guard for every interchange JSON (lead instruction:
+    "Preserve ensure_ascii=False/raw UTF-8 in every interchange JSON; C++ \\u
+    decoding is not Unicode-safe").
+
+    The native C++ JSON parser (src/common.h) decodes \\uXXXX escapes exactly
+    only for code points < 0x80 and replaces cp >= 0x80 with '?' — so any
+    interchange JSON carrying non-ASCII content MUST be raw UTF-8
+    (json.dumps(..., ensure_ascii=False)). This guard rejects bytes containing
+    a \\u escape with code point >= 0x80 (string-aware scan; escaped
+    backslashes handled correctly, so a literal "\\u00e9" text inside a string
+    is NOT a false positive) and bytes that are not valid UTF-8. Escapes with
+    cp < 0x80 (e.g. \\u0001 for the namespace chars) are allowed — the C++
+    parser decodes those exactly. Returns data unchanged when compliant.
+    """
+    if not isinstance(data, (bytes, bytearray)):
+        raise TypeError("interchange JSON must be bytes")
+    data = bytes(data)
+    data.decode("utf-8")  # strict: fail closed on invalid UTF-8
+    i, n = 0, len(data)
+    in_str = False
+    while i < n:
+        c = data[i]
+        if not in_str:
+            if c == 0x22:  # '"'
+                in_str = True
+            i += 1
+            continue
+        if c == 0x22:
+            in_str = False
+            i += 1
+            continue
+        if c == 0x5C:  # backslash
+            if i + 1 >= n:
+                raise ValueError("truncated escape in interchange JSON")
+            e = data[i + 1]
+            if e == 0x75:  # 'u'
+                hex4 = data[i + 2:i + 6]
+                if len(hex4) != 4:
+                    raise ValueError("bad \\u escape in interchange JSON")
+                try:
+                    cp = int(hex4.decode("ascii"), 16)
+                except (ValueError, UnicodeDecodeError):
+                    raise ValueError("bad \\u escape hex in interchange JSON")
+                if cp >= 0x80:
+                    raise ValueError(
+                        f"unsafe \\u{cp:04x} escape (cp >= 0x80): the native C++ "
+                        "JSON parser is not Unicode-safe (decodes it as '?'); "
+                        "write every interchange JSON with ensure_ascii=False "
+                        "(raw UTF-8)")
+                i += 6
+                continue
+            i += 2  # any other single-char escape (\\ \" \/ \b \f \n \r \t)
+            continue
+        i += 1
+    return data
+
+
 def load_vocab(path) -> dict:
     data = Path(path).read_bytes()
+    validate_interchange_json_bytes(data)
     vocab = json.loads(data.decode("utf-8"))
     if not isinstance(vocab, dict):
         raise ValueError("vocab.json root must be an object")
@@ -638,6 +697,7 @@ def load_vocab(path) -> dict:
 
 def load_meta(path) -> dict:
     data = Path(path).read_bytes()
+    validate_interchange_json_bytes(data)
     meta = json.loads(data.decode("utf-8"))
     if not isinstance(meta, dict):
         raise ValueError("meta.json root must be an object")
@@ -1187,7 +1247,8 @@ def cmd_apply(args) -> int:
         raise ValueError(f"out already exists (fail-closed): {out_path}")
     with open(out_path, "w", encoding="utf-8") as handle:
         for doc in documents:
-            handle.write(json.dumps(tok.encode_text(doc)) + "\n")
+            handle.write(json.dumps(tok.encode_text(doc),
+                                    ensure_ascii=False) + "\n")
     print(json.dumps({"documents": len(documents),
                       "out_sha256": _sha256_bytes(out_path.read_bytes())}, indent=1))
     return 0

@@ -20,12 +20,17 @@ from the synthetic fixture build.
 | `meta.json` | `json.dumps(meta, ensure_ascii=False, sort_keys=True, separators=(",",":"))` | root fields + `option_roles` |
 | `train_report.json` | same canonical JSON form | hyperparameters, input SHAs, merge SHA, output SHAs (provenance; not read by native code) |
 
-**CRITICAL JSON constraint:** all interchange JSON must be written with
-`ensure_ascii=False` (raw UTF-8). The production C++ JSON parser
-(`src/common.h`) decodes `\uXXXX` escapes **exactly only for cp < 0x80** and
-replaces cp ≥ 0x80 with `?` — so `ensure_ascii=True` output would corrupt any
-non-ASCII spelling. Raw UTF-8 bytes pass through the parser byte-exactly, and
-our namespace chars U+0001/U+0002/U+0003 round-trip exactly via `\u0001` etc.
+**CRITICAL JSON constraint (lead instruction, enforced):** all interchange
+JSON must be written with `ensure_ascii=False` (raw UTF-8). The production
+C++ JSON parser (`src/common.h`) decodes `\uXXXX` escapes **exactly only for
+cp < 0x80** and replaces cp ≥ 0x80 with `?` — so `ensure_ascii=True` output
+would parse differently on the C++ side (silent vocab corruption). Raw UTF-8
+bytes pass through the parser byte-exactly, and the namespace chars
+U+0001/U+0002/U+0003 round-trip exactly via `\u0001` etc. Enforcement:
+`validate_interchange_json_bytes(data)` (fail-closed on invalid UTF-8 and on
+any `\u` escape with cp ≥ 0x80; string-aware, escaped-backslash safe) is
+called by `load_vocab`/`load_meta`, and all CLI-emitted JSON is guard-checked
+by test. See `docs/nl1-tokenizer-addenda.md` Addendum C.
 
 ## 2. Token-id map (vocab spelling classes)
 

@@ -1341,5 +1341,90 @@ class NumericParsingTest(FixtureMixin, unittest.TestCase):
                 state, "pick one .", ["alpha ."], self.tok, K_MAX), state)
 
 
+# ---------------------------------------------------------------------------
+# 11. Interchange JSON encoding guard (lead instruction: ensure_ascii=False /
+# raw UTF-8 everywhere; C++ \u decoding is not Unicode-safe)
+# ---------------------------------------------------------------------------
+class InterchangeJsonGuardTest(FixtureMixin, unittest.TestCase):
+    def test_guard_accepts_canonical_emissions(self):
+        data = nt.canonical_vocab_bytes(self.vocab)
+        nt.validate_interchange_json_bytes(data)
+        nt.validate_interchange_json_bytes(nt.canonical_meta_bytes(self.meta))
+        # namespace chars ride as \u0001..\u0003 (cp < 0x80: C++ decodes exactly)
+        self.assertIn(b"\\u0001", data)
+        self.assertIn(b"\\u0002", data)
+        self.assertIn(b"\\u0003", data)
+        nt.validate_interchange_json_bytes(data)
+        # raw UTF-8 multibyte spellings present and allowed
+        self.assertIn("é".encode("utf-8"), data)
+
+    def test_guard_rejects_unsafe_u_escapes_and_loader_enforces(self):
+        # simulate ensure_ascii=True output for non-ASCII spellings
+        bad = json.dumps({"é": 5, "[PAD]": 0}, ensure_ascii=True).encode("utf-8")
+        self.assertIn(b"\\u00e9", bad)
+        with self.assertRaises(ValueError):
+            nt.validate_interchange_json_bytes(bad)
+        p = self._tmp / "bad_vocab.json"
+        p.write_bytes(bad)
+        with self.assertRaises(ValueError):
+            nt.load_vocab(p)
+        # surrogate-pair escapes (emoji) also rejected
+        bad2 = json.dumps({"😀": 5}, ensure_ascii=True).encode("utf-8")
+        with self.assertRaises(ValueError):
+            nt.validate_interchange_json_bytes(bad2)
+        p2 = self._tmp / "bad_meta.json"
+        p2.write_bytes(bad2)
+        with self.assertRaises(ValueError):
+            nt.load_meta(p2)
+
+    def test_guard_no_false_positive_on_escaped_backslash(self):
+        # literal text "\u00e9" inside a string (escaped backslash) is not an escape
+        data = json.dumps({"literal": "\\u00e9"}, ensure_ascii=False).encode("utf-8")
+        nt.validate_interchange_json_bytes(data)
+        # low escapes (cp < 0x80) are allowed — C++ decodes them exactly
+        data2 = json.dumps({"a": "\x01\x02\x03"}, ensure_ascii=False).encode("utf-8")
+        self.assertIn(b"\\u0001", data2)
+        nt.validate_interchange_json_bytes(data2)
+
+    def test_guard_rejects_invalid_utf8_and_non_bytes(self):
+        with self.assertRaises(ValueError):  # UnicodeDecodeError subclasses ValueError
+            nt.validate_interchange_json_bytes(b'{"a": "\xff"}')
+        with self.assertRaises(TypeError):
+            nt.validate_interchange_json_bytes("not bytes")
+        with self.assertRaises(ValueError):
+            nt.validate_interchange_json_bytes(b'{"a": "\\u12"}')  # truncated
+
+    def test_all_cli_emitted_json_compliant(self):
+        corpus = self._tmp / "guard_corpus.txt"
+        corpus.write_text("\n".join(self.lines[:50]) + "\n", encoding="utf-8")
+        out = self._tmp / "guard_train"
+        r = subprocess.run(
+            [sys.executable, str(REPO / "tools" / "nl_tokenizer.py"), "train",
+             "--corpus", str(corpus), "--out-dir", str(out),
+             "--max-symbols", "120", "--k-max", str(K_MAX)],
+            cwd=REPO, capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for f in ("vocab.json", "meta.json", "train_report.json"):
+            nt.validate_interchange_json_bytes((out / f).read_bytes())
+        infl = self._tmp / "guard_infl.json"
+        r = subprocess.run(
+            [sys.executable, str(REPO / "tools" / "nl_tokenizer.py"), "inflate",
+             "--vocab", str(out / "vocab.json"), "--meta", str(out / "meta.json"),
+             "--k-max", str(K_MAX), "--input", str(corpus), "--out", str(infl)],
+            cwd=REPO, capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        nt.validate_interchange_json_bytes(infl.read_bytes())
+        appl = self._tmp / "guard_apply.jsonl"
+        r = subprocess.run(
+            [sys.executable, str(REPO / "tools" / "nl_tokenizer.py"), "apply",
+             "--vocab", str(out / "vocab.json"), "--meta", str(out / "meta.json"),
+             "--k-max", str(K_MAX), "--input", str(corpus), "--out", str(appl)],
+            cwd=REPO, capture_output=True, text=True, timeout=120)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        for line in appl.read_bytes().split(b"\n"):
+            if line:
+                nt.validate_interchange_json_bytes(line)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
