@@ -22,8 +22,12 @@ Checks (preregistration section 6):
      exact-verified; max cross-split J reported; every C3 edge in the
      grouping report re-verified (J >= 0.80, intra-split, same group)
   7. deterministic order: build-a == build-b byte identity (all files,
-     both arms); row-links src ordinals non-decreasing per split;
-     shard row ranges contiguous and complete
+     both arms; report.json compared on its deterministic subset —
+     generated_utc/elapsed_s removed — per the repo
+     test_double_build_byte_identity convention, since wall-clock fields
+     physically cannot be byte-identical across runs); row-links src
+     ordinals non-decreasing per split; shard row ranges contiguous and
+     complete
   8. pins/perms: dirs 0700 / files 0600 under the evidence root; shard
      dir bytes <= max_pack_bytes (recomputed)
   9. controls from artifacts: proven pair same group+split; negative
@@ -616,12 +620,42 @@ def main(argv=None) -> int:
     bb_ok = True
     bb_detail = {}
     for arm in ("nl1", "incumbent"):
-        sa = dir_file_shas(cfg["packs"][arm]["build-a"])
-        sb = dir_file_shas(cfg["packs"][arm]["build-b"])
-        same = sa == sb
-        bb_detail[arm] = {"files_a": len(sa), "files_b": len(sb),
-                          "byte_identical": same,
-                          "differing": sorted(set(sa) ^ set(sb))[:10]}
+        da = cfg["packs"][arm]["build-a"]
+        db = cfg["packs"][arm]["build-b"]
+        sa = dir_file_shas(da)
+        sb = dir_file_shas(db)
+        # report.json carries wall-clock metadata (generated_utc,
+        # elapsed_s) that physically cannot be byte-identical across two
+        # runs; per the established repo convention
+        # (tools/test_nl1_stage1_lm_pack.py test_double_build_byte_identity)
+        # it is compared on its deterministic subset (both keys removed).
+        # Every other file is compared byte-wise.
+        differing = sorted(k for k in set(sa) | set(sb)
+                           if sa.get(k) != sb.get(k))
+        non_report = [k for k in differing if k != "report.json"]
+        report_det_equal = None
+        if "report.json" in sa and "report.json" in sb:
+            ra = json.loads(open(os.path.join(da, "report.json"),
+                                 "r", encoding="utf-8").read())
+            rb = json.loads(open(os.path.join(db, "report.json"),
+                                 "r", encoding="utf-8").read())
+            for k in ("generated_utc", "elapsed_s"):
+                ra.pop(k, None)
+                rb.pop(k, None)
+            report_det_equal = (ra == rb)
+        same = (set(sa) == set(sb) and not non_report
+                and report_det_equal is not False)
+        bb_detail[arm] = {
+            "files_a": len(sa), "files_b": len(sb),
+            "byte_identical_except_report_wallclock": same,
+            "differing_files": differing,
+            "non_report_differing": non_report,
+            "report_deterministic_subset_equal": report_det_equal,
+            "convention": ("report.json compared on deterministic subset "
+                           "(generated_utc/elapsed_s removed) per repo "
+                           "test_double_build_byte_identity convention; all "
+                           "other files byte-wise"),
+        }
         if not same:
             bb_ok = False
     check("double_build_byte_identity", bb_ok, bb_detail)
