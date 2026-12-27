@@ -1837,6 +1837,15 @@ public:
     // off_ssm_D_ are -1 sentinels on full-attention layers)
     int off_ssm_wdown_ = 0, off_ssm_Ud_ = 0, off_ssm_Ub_ = 0, off_ssm_Uc_ = 0;
     std::vector<int> off_ssm_A_, off_ssm_D_;
+    // Option A auxiliary LM head (pod-nl1-lm-design, lead Stage-1 ruling
+    // 2026-12-27; implementation seat pod-nl1-lm-cuda). off_lm_head_ is the
+    // -1 sentinel when lm_mode==0 (incumbent layout unchanged); when
+    // lm_mode==1 it is the [d_model, vocab_size] tail appended at the very END
+    // (off_lm_head_ == base num_params). The tail already flows through
+    // num_params for buffer sizing/upload, zero_grad, the final AdamW segment
+    // [off_ln_final_, num_params) in step(), and checkpoint save/load binding.
+    int off_lm_head_ = -1;
+    int lm_mode_ = 0;
 
     // Capacity (buffers are sized for max_B_ x max_T_; grown on demand)
     int max_B_ = 0, max_T_ = 0, max_bt_ = 0;
@@ -2071,7 +2080,27 @@ public:
         off_ssm_wdown_ = lay.off_ssm_wdown; off_ssm_Ud_ = lay.off_ssm_Ud;
         off_ssm_Ub_ = lay.off_ssm_Ub; off_ssm_Uc_ = lay.off_ssm_Uc;
         off_ssm_A_ = lay.off_ssm_A; off_ssm_D_ = lay.off_ssm_D;
+        off_lm_head_ = lay.off_lm_head;  // Option A: -1 sentinel when lm_mode==0
+        lm_mode_ = cfg.lm_mode;
         num_params = lay.num_params;
+
+        // Option A atomic-wiring gate (lead ruling R1, 2026-12-27): the LM
+        // device forward/backward/loss kernels are NOT compiled or verified on
+        // this seat (no nvcc/GPU available; see the implementation evidence).
+        // R1 requires flag + forward + backward + loss + optimizer to land and
+        // be tested TOGETHER before lm_mode=1 is reachable, so that an unwired
+        // head is never left to zero-gradient weight decay. Until the device
+        // kernels are compiled under nvcc and validated at the lead probe GO,
+        // lm_mode!=0 fails closed here rather than silently running an
+        // unwired head. The host-proven math the kernels must reproduce lives
+        // in src/lm_head.h (proven in tools/lm_entry_cpu_test.cpp); the
+        // separate fail-closed LM data/meta entry point lives in src/lm_data.h.
+        // Default lm_mode==0 is byte-identical and unaffected.
+        if (cfg.lm_mode != 0)
+            fail("lm_mode=1 LM device path is not compiled/verified on this "
+                 "seat (no nvcc); it requires the lead probe GO. Refusing to "
+                 "run an unwired head (lead ruling R1). Host-proven LM math: "
+                 "src/lm_head.h; LM data entry point: src/lm_data.h.");
 
         // Host-side initialization, fixed RNG draw order (deterministic).
         std::vector<float> host_params;
