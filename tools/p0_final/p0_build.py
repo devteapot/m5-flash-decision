@@ -44,13 +44,18 @@ def shas_of_dir(directory: Path) -> dict:
 
 
 def run_cli(argv: list[str], log_path: Path) -> tuple[int, str]:
-    proc = subprocess.run([sys.executable] + argv, cwd=str(C.REPO_ROOT),
-                          capture_output=True, text=True, timeout=3600)
+    try:
+        proc = subprocess.run([sys.executable] + argv, cwd=str(C.REPO_ROOT),
+                              capture_output=True, text=True, timeout=3600)
+        code, stderr = proc.returncode, proc.stderr
+        stdout = proc.stdout
+    except subprocess.TimeoutExpired as exc:
+        code, stderr, stdout = 124, f"TIMEOUT after 3600s: {exc}", ""
     log_path.parent.mkdir(parents=True, exist_ok=True)
     log_path.write_text(
-        "ARGV: " + " ".join(argv) + "\n\nSTDOUT:\n" + proc.stdout
-        + "\nSTDERR:\n" + proc.stderr, encoding="utf-8")
-    return proc.returncode, proc.stderr
+        "ARGV: " + " ".join(argv) + "\n\nSTDOUT:\n" + stdout
+        + "\nSTDERR:\n" + stderr, encoding="utf-8")
+    return code, stderr
 
 
 def main() -> int:
