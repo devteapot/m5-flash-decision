@@ -361,6 +361,28 @@ def build_parser() -> argparse.ArgumentParser:
                              "downloaded probe result artifact (0600), "
                              "verified against the remote size/sha256 markers "
                              "before the session stops")
+    parser.add_argument("--lm-full-corpus-stage", default=None,
+                        metavar="PACK_BUILD_DIR",
+                        help="Opt-in deterministic full-shard staging mode "
+                             "(delegate: tools/nl1_fullcorpus_stage_run.py). "
+                             "Verifies an approved sharded LM pack build dir "
+                             "fail-closed, uploads EACH shard as its own "
+                             "deterministic tarball within the 768MiB "
+                             "per-upload cap, remotely assembles the complete "
+                             "train/val data in exact deterministic order "
+                             "(train shard-000 then shard-001..., row order "
+                             "within each shard unchanged; val is shard-000) "
+                             "by byte-exact concatenation, and runs the "
+                             "canonical build+train against the assembled "
+                             "data/. Default runs are unchanged and never "
+                             "stage shards")
+    parser.add_argument("--stage-manifest-only", default=None,
+                        metavar="OUT_JSON",
+                        help="With --lm-full-corpus-stage: only verify the "
+                             "pack and write the deterministic staging "
+                             "manifest (0600) to OUT_JSON, printing its "
+                             "SHA256 and all staging SHAs; no session, no "
+                             "upload, no GPU")
     return parser
 
 
@@ -447,6 +469,15 @@ def build_run_command(args) -> str:
 def main():
     parser = build_parser()
     args = parser.parse_args()
+    if getattr(args, "lm_full_corpus_stage", None):
+        # Opt-in deterministic full-shard staging (tools/nl1_fullcorpus_stage_run.py
+        # delegate). Default runs never reach this branch; every default code
+        # path below is unchanged.
+        sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+        import nl1_fullcorpus_stage_run
+        sys.exit(nl1_fullcorpus_stage_run.main(args))
+    if getattr(args, "stage_manifest_only", None):
+        parser.error("--stage-manifest-only requires --lm-full-corpus-stage")
     if getattr(args, "lm_device_probe", False):
         # Opt-in test-only LM device probe (tools/lm_device_probe_run.py
         # delegate). Default runs never reach this branch; every default code
