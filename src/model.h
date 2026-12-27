@@ -3,6 +3,7 @@
 // v2 (Jev-style): deltas from v1 logged in docs/interface-changes.md (IC-1, IC-9).
 
 #include "common.h"
+#include <stdexcept>
 #include <utility>
 #include <tuple>
 
@@ -145,6 +146,12 @@ struct ModelConfig {
     int max_seq_len = 256;
     int k_max = 8;           // v2: max options; readout head emits k_max logits
     int pad_id = 0;          // v2: PAD token id
+    int unk_id = -1;         // Option A LM label gate (pod-nl1-lm-device): UNK
+                             // token id, -1 = none. Read ONLY by the lm_mode=1
+                             // label-validity gate (lm_head::label_valid); the
+                             // decision path never reads it. Runtime/identity-
+                             // neutral: absent from checkpoint_context_from_
+                             // config, so checkpoint identity is unchanged.
     int sep_id = -1;         // Gem4: state-boundary token id; required at init
     int decide_id = 0;       // v2: DECIDE token id (readout position)
     float brier_aux = 0.0f;  // v2: auxiliary Brier loss weight (0 = off)
@@ -221,6 +228,7 @@ inline ModelConfig model_config_from_meta(const MetaInfo& meta) {
     cfg.max_seq_len = meta.max_seq_len;
     cfg.k_max = meta.k_max;
     cfg.pad_id = meta.pad_id;
+    cfg.unk_id = meta.unk_id;
     cfg.sep_id = meta.sep_id;
     cfg.decide_id = meta.decide_id;
     cfg.option_roles = meta.option_roles;
@@ -258,6 +266,41 @@ struct BatchResult {
     int num_examples = 0;   // examples in this batch
 };
 
+// Option A LM batch result (pod-nl1-lm-device, lead Stage-1 ruling
+// 2026-12-27). The model returns the loss SUM over predicted positions and
+// the predicted-position count; the driver derives the token-weighted mean
+// (corpus val_lm_nll = total sum / total count, never a mean of per-batch
+// means) and the perplexity on the host.
+struct LmBatchResult {
+    double loss_sum = 0.0;  // sum of per-position full-vocab cross-entropy
+    int64_t predicted = 0;  // predicted-position count M (labels t+1, t < len-1)
+};
+
+// Option A mode gates (R2; pod-nl1-lm-device). Decision entry points
+// (train_batch/eval_probs) reject LM mode; LM entry points
+// (train_lm_batch/eval_lm_nll) reject decision mode. Single host-testable
+// source of truth called by the CudaModel entry points and the host proof
+// suite. Any lm_mode outside {0, 1} is rejected by both gates (defense in
+// depth; param_init::compute_layout also fails closed on it).
+inline bool decision_entry_allowed(int lm_mode, std::string* error) {
+    if (lm_mode == 0) return true;
+    if (error) {
+        *error = "decision entry point (train_batch/eval_probs) called with "
+                 "lm_mode=" + std::to_string(lm_mode) +
+                 "; decision entries require lm_mode=0";
+    }
+    return false;
+}
+inline bool lm_entry_allowed(int lm_mode, std::string* error) {
+    if (lm_mode == 1) return true;
+    if (error) {
+        *error = "LM entry point (train_lm_batch/eval_lm_nll) called with "
+                 "lm_mode=" + std::to_string(lm_mode) +
+                 "; LM entries require lm_mode=1";
+    }
+    return false;
+}
+
 class Model {
 public:
     ModelConfig config;
@@ -294,6 +337,36 @@ public:
     virtual void load(const std::string& path) = 0;
     virtual std::string device_name() const = 0;
     virtual float peak_memory_mb() const = 0;
+
+    // Option A LM entry points (pod-nl1-lm-device, lead Stage-1 ruling
+    // 2026-12-27 R2): a SEPARATE fail-closed path, distinct from the decision
+    // entry points above. tokens: uint16 [batch * seq_len] PAD-right beyond
+    // lens[b]; lens: [batch] valid lengths in [1, seq_len]. Predicts token
+    // t+1 from position t within the same row only (t in [0, len-1)); full-
+    // vocab softmax cross-entropy from the final trunk hidden states and the
+    // off_lm_head tail; token-weighted (sum / predicted count). Rejects PAD,
+    // UNK, out-of-range labels and zero-predicted batches fail-closed.
+    // train_lm_batch also backpropagates to W_lm and the trunk (decision-head
+    // backward does not run in LM mode). The base-class defaults fail closed
+    // (throw) so existing decision-only Model implementations remain SOURCE
+    // COMPATIBLE and can never silently run an LM path; CudaModel overrides
+    // both and additionally hard-exits on a mode-gate violation.
+    virtual LmBatchResult train_lm_batch(const uint16_t* tokens,
+                                         const int32_t* lens,
+                                         int batch, int seq_len) {
+        (void)tokens; (void)lens; (void)batch; (void)seq_len;
+        throw std::runtime_error(
+            "train_lm_batch: LM entry point not implemented by this model "
+            "(decision-only implementation)");
+    }
+    virtual LmBatchResult eval_lm_nll(const uint16_t* tokens,
+                                      const int32_t* lens,
+                                      int batch, int seq_len) {
+        (void)tokens; (void)lens; (void)batch; (void)seq_len;
+        throw std::runtime_error(
+            "eval_lm_nll: LM entry point not implemented by this model "
+            "(decision-only implementation)");
+    }
 };
 
 Model* create_model();

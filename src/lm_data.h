@@ -41,6 +41,7 @@
 
 #include "common.h"  // read_uint16s/read_int32s/file_exists/parse_json/meta_detail/option_roles
 #include "model.h"   // ModelConfig, checkpoint_context_from_config
+#include "lm_head.h"  // lm_head::label_valid (predicted-position label gate)
 
 #include <string>
 #include <vector>
@@ -61,6 +62,8 @@ struct LmMetaInfo {
     int k_max = 0;            // identity field (same-arm role image binding)
     int pad_id = -1;          // required
     int unk_id = -1;          // optional (-1 = none)
+    int sep_id = -1;          // required (same-arm role image; config init)
+    int decide_id = -1;       // required (same-arm role image; config init)
     int lm_mode_required = 0; // must be exactly 1 for an LM pack
     OptionRoles option_roles; // same-arm role image (checkpoint identity)
     std::string vocab_sha256;
@@ -100,10 +103,10 @@ inline LmMetaInfo load_lm_meta(const std::string& dir) {
                                          "unk_token", false, -1);
     m.lm_mode_required = meta_detail::get_int(root, {"lm_mode_required"},
                                               "lm_mode_required", false, 0);
-    const int sep_id    = meta_detail::get_int(root, {"sep_token", "sep_id", "sep"},
-                                               "sep_token", true, -1);
-    const int decide_id = meta_detail::get_int(root, {"decide_token", "decide_id", "decide"},
-                                               "decide_token", true, -1);
+    m.sep_id    = meta_detail::get_int(root, {"sep_token", "sep_id", "sep"},
+                                       "sep_token", true, -1);
+    m.decide_id = meta_detail::get_int(root, {"decide_token", "decide_id", "decide"},
+                                       "decide_token", true, -1);
 
     // LM pack gate: this entry point serves ONLY packs that declare
     // lm_mode_required=1. Absent/0 (legacy decision pack) fails closed.
@@ -120,9 +123,9 @@ inline LmMetaInfo load_lm_meta(const std::string& dir) {
         fail("pad token id out of range [0, vocab_size)");
     if (m.unk_id >= m.vocab_size || m.unk_id < -1)
         fail("unk token id out of range");
-    if (sep_id < 0 || sep_id >= m.vocab_size)
+    if (m.sep_id < 0 || m.sep_id >= m.vocab_size)
         fail("sep token id out of range [0, vocab_size)");
-    if (decide_id < 0 || decide_id >= m.vocab_size)
+    if (m.decide_id < 0 || m.decide_id >= m.vocab_size)
         fail("decide token id out of range [0, vocab_size)");
 
     // Same-arm identity: vocab.json bytes -> vocab_sha256; option_roles
@@ -133,10 +136,31 @@ inline LmMetaInfo load_lm_meta(const std::string& dir) {
     option_roles_detail::validate_unique_keys(vocab_root);
     m.vocab_sha256 = option_roles_detail::sha256_hex(vocab_bytes);
     m.option_roles = option_roles_detail::load_roles(
-        root, vocab_root, m.vocab_size, m.k_max, sep_id, decide_id,
+        root, vocab_root, m.vocab_size, m.k_max, m.sep_id, m.decide_id,
         m.vocab_sha256);
     m.role_image_sha256 = m.option_roles.role_image_sha256;
     return m;
+}
+
+// ModelConfig for the LM driver path (pod-nl1-lm-device): mirrors
+// model_config_from_meta (model.h) field-for-field from the LM meta and sets
+// lm_mode=1, so the layout appends the off_lm_head tail and the checkpoint
+// identity binds the layout-derived num_params (cross-mode load rejection
+// preserved). Runtime-only fields (d_model, lrs, compute_dtype, init_batch)
+// are set by the driver exactly like the decision path.
+inline ModelConfig model_config_from_lm_meta(const LmMetaInfo& m) {
+    ModelConfig cfg;
+    cfg.vocab_size = m.vocab_size;
+    cfg.max_seq_len = m.max_seq_len;
+    cfg.k_max = m.k_max;
+    cfg.pad_id = m.pad_id;
+    cfg.unk_id = m.unk_id;
+    cfg.sep_id = m.sep_id;
+    cfg.decide_id = m.decide_id;
+    cfg.option_roles = m.option_roles;
+    cfg.vocab_sha256 = m.vocab_sha256;
+    cfg.lm_mode = 1;
+    return cfg;
 }
 
 // Same-arm binding proof: an LM pack and a decision pack must bind the SAME
@@ -222,6 +246,66 @@ struct LmDataset {
     const uint16_t* seq_tokens(int i) const { return &tokens[(size_t)i * max_seq_len]; }
     int seq_len(int i) const { return lens[i]; }
 };
+
+// ---------------------------------------------------------------------------
+// Predicted-position list builder (pod-nl1-lm-device). Host-side single
+// source of truth for the exact position list the device LM kernels consume
+// (CudaModel::validate_lm_inputs calls this; the host proof suite calls it
+// directly). Fail-closed checks, in order:
+//   - lens[b] in [1, T] for every row
+//   - every token id in the full B*T batch (including padding) < vocab_size
+//   - PAD-right structure: every position t >= lens[b] is pad_id
+//   - label validity at every predicted position t in [0, len-1): the label
+//     tokens[b*T+t+1] must pass lm_head::label_valid (rejects out-of-range,
+//     PAD, and UNK labels; padding is never read as a label because t+1 <=
+//     len-1 stays inside the valid region)
+//   - at least one predicted position in the batch (zero-predicted rejected)
+// Appends the flat positions b*T+t to `out` in ascending (b, t) order — the
+// fixed order every device reduction consumes. Throws std::runtime_error on
+// any violation; callers fail closed.
+// ---------------------------------------------------------------------------
+inline void build_lm_positions(const uint16_t* tokens, const int32_t* lens,
+                               int B, int T, int vocab_size, int pad_id,
+                               int unk_id, std::vector<int32_t>& out) {
+    out.clear();
+    if (B < 1 || T < 1) fail("batch/seq_len must be positive");
+    for (int b = 0; b < B; b++) {
+        if (lens[b] < 1 || lens[b] > T)
+            fail("lens[" + std::to_string(b) + "]=" + std::to_string(lens[b]) +
+                 " out of range [1, " + std::to_string(T) + "]");
+    }
+    const int64_t bt = (int64_t)B * T;
+    for (int64_t i = 0; i < bt; i++) {
+        if ((int)tokens[i] >= vocab_size)
+            fail("token id " + std::to_string((int)tokens[i]) +
+                 " at flat index " + std::to_string((int64_t)i) +
+                 " >= vocab_size " + std::to_string(vocab_size));
+    }
+    for (int b = 0; b < B; b++) {
+        const uint16_t* row = tokens + (size_t)b * T;
+        for (int t = lens[b]; t < T; t++) {
+            if ((int)row[t] != pad_id)
+                fail("example " + std::to_string(b) + ": non-PAD token " +
+                     std::to_string((int)row[t]) +
+                     " in padding region at " + std::to_string(t) +
+                     " (PAD-right structure violated)");
+        }
+    }
+    for (int b = 0; b < B; b++) {
+        const uint16_t* row = tokens + (size_t)b * T;
+        for (int t = 0; t < lens[b] - 1; t++) {
+            const int label = (int)row[t + 1];
+            if (!lm_head::label_valid(label, vocab_size, pad_id, unk_id))
+                fail("invalid LM label " + std::to_string(label) +
+                     " at example " + std::to_string(b) + " position " +
+                     std::to_string(t + 1) +
+                     " (pad/unk/out-of-range labels are rejected fail-closed)");
+            out.push_back((int32_t)((size_t)b * T + t));
+        }
+    }
+    if (out.empty())
+        fail("zero predicted positions in batch (every row has len < 2)");
+}
 
 // ---------------------------------------------------------------------------
 // Narrow grammar gate (R2/R4).

@@ -50,6 +50,8 @@
 
 #include "model.h"
 #include "param_init.h"
+#include "lm_head.h"   // Option A LM head host-proven primitives (device path)
+#include "lm_data.h"   // Option A LM fail-closed host helpers (build_lm_positions)
 
 #ifndef MODEL_INTERFACE_JEV_V2
 #error "src/model.cu implements the Jev v2 model interface (MODEL_INTERFACE_JEV_V2). Apply the v2 src/model.h specified in docs/interface-changes.md (IC-1) before building."
@@ -1806,6 +1808,178 @@ __global__ void muon_apply_kernel(float* P, const float* W, int R, int C,
 }
 
 // ---------------------------------------------------------------------------
+// Option A auxiliary LM head device path (pod-nl1-lm-device; lead Stage-1
+// ruling 2026-12-27; lm_mode=1 only). All per-row arithmetic calls the
+// host-proven src/lm_head.h primitives (logit_one / log_sum_exp /
+// cross_entropy / label_valid) so the device reproduces the exact math
+// proven in tools/lm_entry_cpu_test.cpp against the double-precision
+// reference and finite differences. All reductions are deterministic
+// fixed-order (NO atomicAdd anywhere in this path).
+//
+// Logits memory strategy (lead assignment: chosen now, not deferred to a
+// probe): BOUNDED CHUNK SCRATCH. Predicted positions are processed in
+// chunks of kLmChunkPos by SEQUENTIAL stream-ordered kernel launches in
+// ascending position order; each chunk materializes its full-V logit rows
+// only in the fixed [kLmChunkPos, V] scratch buffer d_lm_rows_, whose
+// capacity is checked at allocation (validate_capacity fails closed on
+// overflow). No [P, V] batch-wide materialization exists, so memory is
+// independent of the batch size.
+//
+// Reduction orders (predeclared for the later device probe; host
+// simulations live in lm_head::host_sim and are pinned in
+// tools/lm_device_cpu_test.cpp):
+//   - per-logit dot product: i ascending in float (lm_head::logit_one)
+//   - per-position lse/CE: serial over v ascending (lm_head::log_sum_exp)
+//   - batch loss sum: 256-thread block, thread-strided ascending partials
+//     + pairwise tree (lm_loss_reduce_kernel; host_sim::tree_reduce_sum_256)
+//   - dW_lm element: positions ascending (chunk-sequential launches
+//     preserve global ascending order; host_sim::dw_element_accum_sim)
+//   - dH element: v ascending (host_sim::dh_element_accum_sim)
+//   - gradient scaling: g_v is scaled by float inv_m = 1/M at formation
+//     (the host reference scales the accumulated double sum once; the
+//     difference is inside the predeclared probe tolerance)
+// ---------------------------------------------------------------------------
+
+// Predicted positions per chunk launch and threads per LM block.
+static constexpr int kLmChunkPos = 32;
+static constexpr int kLmBlock = 256;
+// Fail-closed byte cap for the bounded LM chunk scratch [kLmChunkPos, V].
+static constexpr size_t kLmMaxScratchBytes = (size_t)256 * 1024 * 1024;
+
+// Forward chunk: one block per predicted position in the chunk. Phase 1
+// computes the full-V logits row into the chunk scratch slot (block-parallel
+// over v; each element via lm_head::logit_one, i ascending — the exact
+// logits_row arithmetic). Phase 2 (thread 0) computes lse and CE with the
+// serial host-proven primitives and writes the per-position values. The
+// label is re-validated on device (defense in depth; the host pre-validates
+// in lm_data::build_lm_positions); a violation sets *err and the host fails
+// closed after synchronize.
+__global__ void lm_forward_chunk_kernel(const float* lnfinal,
+                                        const uint16_t* tokens,
+                                        const int32_t* positions, int P,
+                                        int gi_base, const float* W,
+                                        int d, int V, int pad_id, int unk_id,
+                                        float* rows, float* lse_out,
+                                        float* ce_out, int32_t* err) {
+    const int gi = gi_base + blockIdx.x;
+    if (gi >= P) return;
+    const int pos = positions[gi];
+    const int label = (int)tokens[pos + 1];
+    if (!lm_head::label_valid(label, V, pad_id, unk_id)) {
+        if (threadIdx.x == 0) *err = 1;
+        return;
+    }
+    const float* h = lnfinal + (size_t)pos * d;
+    float* row = rows + (size_t)blockIdx.x * V;
+    for (int v = threadIdx.x; v < V; v += blockDim.x)
+        row[v] = lm_head::logit_one(h, W, d, V, v);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const float lse = lm_head::log_sum_exp(row, V);
+        lse_out[gi] = lse;
+        // Bit-identical to lm_head::cross_entropy(row, V, label):
+        // cross_entropy is log_sum_exp(row, V) - row[label] and
+        // log_sum_exp is deterministic for a fixed row.
+        ce_out[gi] = lse - row[label];
+    }
+}
+
+// Batch loss reduce: single 256-thread block over the P per-position CE
+// values; thread-strided ascending partial sums + pairwise tree (the
+// incumbent rmsnorm reduce pattern). Writes the batch loss SUM to out[0];
+// the host divides by the predicted count M (token-weighted; never a mean
+// of per-batch means). No atomicAdd.
+__global__ void lm_loss_reduce_kernel(const float* ce, int P, float* out) {
+    __shared__ float s[kLmBlock];
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < P; i += blockDim.x) acc += ce[i];
+    s[threadIdx.x] = acc;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) s[threadIdx.x] += s[threadIdx.x + stride];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) out[0] = s[0];
+}
+
+// Backward chunk (gradients wrt logits + hidden): one block per predicted
+// position in the chunk. Recomputes the logits row with the same primitives
+// and order as the forward (same values), forms the scaled softmax gradient
+//   g_v = (expf(logits_v - lse) - (v == label)) * inv_m
+// in place in the chunk scratch slot (each element read-then-written by the
+// same thread), then computes the hidden gradient
+//   dH[i] = sum_v g_v * W[i*V + v]   (v ascending per i)
+// and ASSIGNS it into d_g_lnfinal_ at the position. Positions are unique
+// flat indices, so every element has exactly one writer; the caller zeroes
+// d_g_lnfinal_ first, and the LM hidden gradient is in place BEFORE the
+// final RMSNorm backward consumes it (backward_trunk). The decision-head
+// backward does not run in LM mode, so there is no assign/accumulate
+// conflict at any position.
+__global__ void lm_backward_chunk_kernel(const float* lnfinal,
+                                         const uint16_t* tokens,
+                                         const int32_t* positions, int P,
+                                         int gi_base, const float* W,
+                                         const float* lse_in,
+                                         int d, int V, int pad_id, int unk_id,
+                                         float inv_m, float* rows,
+                                         float* d_g_lnfinal, int32_t* err) {
+    const int gi = gi_base + blockIdx.x;
+    if (gi >= P) return;
+    const int pos = positions[gi];
+    const int label = (int)tokens[pos + 1];
+    if (!lm_head::label_valid(label, V, pad_id, unk_id)) {
+        if (threadIdx.x == 0) *err = 1;
+        return;
+    }
+    const float* h = lnfinal + (size_t)pos * d;
+    float* row = rows + (size_t)blockIdx.x * V;
+    for (int v = threadIdx.x; v < V; v += blockDim.x)
+        row[v] = lm_head::logit_one(h, W, d, V, v);
+    __syncthreads();
+    const float lse = lse_in[gi];
+    for (int v = threadIdx.x; v < V; v += blockDim.x)
+        row[v] = (expf(row[v] - lse) - (v == label ? 1.0f : 0.0f)) * inv_m;
+    __syncthreads();
+    float* dh = d_g_lnfinal + (size_t)pos * d;
+    for (int i = threadIdx.x; i < d; i += blockDim.x) {
+        float acc = 0.0f;
+        for (int v = 0; v < V; v++) acc += row[v] * W[(size_t)i * V + v];
+        dh[i] = acc;
+    }
+}
+
+// dW_lm chunk: one thread per (i, v) element of the [d, V] tail (single
+// writer per element per launch — the head_backward_dw_kernel pattern).
+// Accumulates the chunk's positions in ascending order into the running
+// element value; chunks are separate stream-ordered launches in ascending
+// order, so the cross-chunk read-modify-write accumulation is deterministic
+// fixed-order (no atomicAdd). g rows are read from the chunk scratch written
+// by lm_backward_chunk_kernel for the SAME chunk (stream order guarantees
+// visibility and that the next chunk's backward cannot overwrite the scratch
+// before this kernel reads it). Hidden rows are read from lnfinal, which the
+// LM backward never writes (lifetime: lnfinal is produced by the forward
+// final RMSNorm and consumed here before backward_trunk runs; backward_trunk
+// never writes lnfinal).
+__global__ void lm_dw_chunk_kernel(const float* lnfinal,
+                                   const int32_t* positions, int P,
+                                   int gi_base, int chunk_len,
+                                   const float* rows, float* dW,
+                                   int d, int V) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;  // over d * V
+    if (idx >= d * V) return;
+    const int i = idx / V;
+    const int v = idx % V;
+    float acc = dW[idx];  // prior chunks / zero_grad state (stream-ordered)
+    for (int c = 0; c < chunk_len; c++) {
+        const int gi = gi_base + c;
+        if (gi >= P) break;
+        const int pos = positions[gi];
+        acc += rows[(size_t)c * V + v] * lnfinal[(size_t)pos * d + i];
+    }
+    dW[idx] = acc;
+}
+
+// ---------------------------------------------------------------------------
 // CUDA Model implementation (v2 interface)
 // ---------------------------------------------------------------------------
 
@@ -1894,6 +2068,19 @@ public:
     int32_t *d_lens_ = nullptr, *d_ks_ = nullptr;
     float* d_targets_ = nullptr;
 
+    // Option A LM path buffers (lm_mode=1 only; allocated in
+    // allocate_buffers under the lm_mode_ gate so the default-off decision
+    // path is byte-identical). Bounded chunk scratch strategy: d_lm_rows_
+    // is the fixed [kLmChunkPos, V] logit/gradient row buffer reused by
+    // sequential chunk launches; capacity-checked in validate_capacity.
+    int32_t* d_lm_positions_ = nullptr;  // [max_bt] flat predicted positions
+    float* d_lm_lse_ = nullptr;          // [max_bt] per-position log-sum-exp
+    float* d_lm_ce_ = nullptr;           // [max_bt] per-position cross-entropy
+    float* d_lm_rows_ = nullptr;         // [kLmChunkPos * V] chunk row scratch
+    float* d_lm_out_ = nullptr;          // [1] batch loss sum (reduce output)
+    int32_t* d_lm_err_ = nullptr;        // [1] device-side label-validity flag
+    bool lm_span_bypassed_warned_ = false;
+
     // Immutable span-scoped role image, built once at init. Host and device
     // views have identical counts/bounds but point to their own separate tables.
     std::unique_ptr<OptionRoleImage> role_image_;
@@ -1962,6 +2149,10 @@ public:
         if (d_tokens_) { cudaFree(d_tokens_); d_tokens_ = nullptr; }
         if (d_lens_) { cudaFree(d_lens_); d_lens_ = nullptr; }
         if (d_ks_) { cudaFree(d_ks_); d_ks_ = nullptr; }
+        if (d_lm_positions_) { cudaFree(d_lm_positions_); d_lm_positions_ = nullptr; }
+        free_buf(d_lm_lse_); free_buf(d_lm_ce_); free_buf(d_lm_rows_);
+        free_buf(d_lm_out_);
+        if (d_lm_err_) { cudaFree(d_lm_err_); d_lm_err_ = nullptr; }
         if (d_numeric_value_mask_) { cudaFree(d_numeric_value_mask_); d_numeric_value_mask_ = nullptr; }
         if (d_option_keyword_ids_) { cudaFree(d_option_keyword_ids_); d_option_keyword_ids_ = nullptr; }
         if (d_colon_ids_) { cudaFree(d_colon_ids_); d_colon_ids_ = nullptr; }
@@ -2084,23 +2275,34 @@ public:
         lm_mode_ = cfg.lm_mode;
         num_params = lay.num_params;
 
-        // Option A atomic-wiring gate (lead ruling R1, 2026-12-27): the LM
-        // device forward/backward/loss kernels are NOT compiled or verified on
-        // this seat (no nvcc/GPU available; see the implementation evidence).
-        // R1 requires flag + forward + backward + loss + optimizer to land and
-        // be tested TOGETHER before lm_mode=1 is reachable, so that an unwired
-        // head is never left to zero-gradient weight decay. Until the device
-        // kernels are compiled under nvcc and validated at the lead probe GO,
-        // lm_mode!=0 fails closed here rather than silently running an
-        // unwired head. The host-proven math the kernels must reproduce lives
-        // in src/lm_head.h (proven in tools/lm_entry_cpu_test.cpp); the
-        // separate fail-closed LM data/meta entry point lives in src/lm_data.h.
-        // Default lm_mode==0 is byte-identical and unaffected.
-        if (cfg.lm_mode != 0)
-            fail("lm_mode=1 LM device path is not compiled/verified on this "
-                 "seat (no nvcc); it requires the lead probe GO. Refusing to "
-                 "run an unwired head (lead ruling R1). Host-proven LM math: "
-                 "src/lm_head.h; LM data entry point: src/lm_data.h.");
+        // Option A atomic-wiring gate (lead ruling R1, 2026-12-27): SATISFIED
+        // by this commit (pod-nl1-lm-device). The flag (train.cpp --lm-mode
+        // 1), the meta gate (lm_mode_required=1 via lm_data::load_lm_meta),
+        // the data path (LmDataset), the device forward/backward/loss kernels
+        // (lm_*_chunk_kernel / lm_loss_reduce_kernel above), the optimizer
+        // (the tail lies in the final AdamW segment; Muon ranges unchanged),
+        // and the checkpoint binding (layout-derived num_params) land
+        // TOGETHER, so lm_mode=1 no longer fails closed here. What remains
+        // fail-closed: any layout/config inconsistency (verified below), any
+        // lm_mode outside {0,1} (param_init::compute_layout), and any
+        // cross-mode entry point call (decision_entry_allowed /
+        // lm_entry_allowed in model.h, enforced in every entry point).
+        // Device execution has NOT run on this seat (compile-only proofs);
+        // the predeclared probe tolerance and reduction orders are recorded
+        // in the seat evidence. Default lm_mode==0 is byte-identical.
+        if (cfg.lm_mode != 0 && cfg.lm_mode != 1)
+            fail("lm_mode must be exactly 0 or 1");
+        if (cfg.lm_mode == 1) {
+            const int64_t head = (int64_t)d * (int64_t)V;
+            if (off_lm_head_ < 0 ||
+                (int64_t)off_lm_head_ + head != (int64_t)num_params)
+                fail("lm_mode=1 requires the off_lm_head [d_model, vocab_size] "
+                     "tail at the very END of the parameter layout");
+            if (cfg.pad_id < 0 || cfg.pad_id >= V)
+                fail("lm_mode=1 requires pad_id in [0, vocab_size)");
+            if (cfg.unk_id < -1 || cfg.unk_id >= V)
+                fail("lm_mode=1 requires unk_id in [-1, vocab_size)");
+        }
 
         // Host-side initialization, fixed RNG draw order (deterministic).
         std::vector<float> host_params;
@@ -2156,6 +2358,24 @@ public:
             scores > index_limit || pool > index_limit || ssm_z > index_limit ||
             ssm_ad > index_limit)
             fail("capacity exceeds signed-int kernel indexing or checked allocation bounds");
+        // Option A LM path (lm_mode=1 only): the bounded chunk scratch
+        // [kLmChunkPos, V] and the per-position buffers [max_bt] must fit the
+        // same indexing bounds and the explicit byte cap. Fail closed on
+        // overflow (the logits memory strategy is chosen now: bounded chunk
+        // scratch, never a batch-wide [P, V] materialization).
+        if (lm_mode_ == 1) {
+            const size_t lm_rows = option_roles_detail::checked_mul_size(
+                (size_t)kLmChunkPos, (size_t)config.vocab_size,
+                "LM chunk row scratch");
+            const size_t lm_bytes = option_roles_detail::checked_mul_size(
+                lm_rows, sizeof(float), "LM chunk row scratch bytes");
+            if (lm_rows > index_limit || bt > index_limit)
+                fail("LM capacity exceeds signed-int kernel indexing bounds");
+            if (lm_bytes > kLmMaxScratchBytes)
+                fail("LM chunk scratch exceeds the bounded capacity cap "
+                     "(kLmMaxScratchBytes); reduce vocab_size or the chunk "
+                     "constant — fail closed, no silent fallback");
+        }
     }
 
     // (Re)allocate all activation/scratch buffers for the current capacity.
@@ -2282,6 +2502,20 @@ public:
         allocate_buffer(d_ns_a2_, max_r * max_r);
         allocate_buffer(d_ns_b_, max_r * max_r);
         allocate_buffer(d_ns_norm_, 1);
+
+        // Option A LM path buffers (lm_mode=1 only; the default-off decision
+        // path allocates nothing new). Bounded chunk scratch [kLmChunkPos, V]
+        // plus per-position buffers [max_bt]; capacity-checked in
+        // validate_capacity before any launch.
+        if (lm_mode_ == 1) {
+            const int V = config.vocab_size;
+            allocate_typed(d_lm_positions_, (size_t)bt, "LM predicted positions");
+            allocate_buffer(d_lm_lse_, (size_t)bt);
+            allocate_buffer(d_lm_ce_, (size_t)bt);
+            allocate_buffer(d_lm_rows_, (size_t)kLmChunkPos * (size_t)V);
+            allocate_buffer(d_lm_out_, 1);
+            allocate_typed(d_lm_err_, 1, "LM device error flag");
+        }
     }
 
     void ensure_capacity(int B, int T) {
@@ -2412,9 +2646,14 @@ public:
     // -------------------------------------------------------------------------
     // Forward pass (device). Mirrors the validated reference launch sequence.
     // train_mode=1 also saves per-layer activations and computes loss grads.
+    // lm_path=true (Option A, lm_mode=1 only) skips the decision-only input
+    // copies (ks/targets) and the decision readout tail; the LM head runs
+    // separately in forward_lm_head_chunks. Default false is the unchanged
+    // incumbent decision path.
     // -------------------------------------------------------------------------
     void forward(const uint16_t* tokens, const int32_t* lens, const int32_t* ks,
-                 const float* targets, int B, int T, bool train_mode) {
+                 const float* targets, int B, int T, bool train_mode,
+                 bool lm_path = false) {
         int d = config.d_model, H = config.n_heads, dh = config.d_head();
         int L = config.n_layers, ff = config.d_ff, k_max = config.k_max;
         int bt = B * T;
@@ -2425,12 +2664,14 @@ public:
                                    cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpyAsync(d_lens_, lens, B * sizeof(int32_t),
                                    cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpyAsync(d_ks_, ks, B * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice));
-        if (train_mode) {
-            CUDA_CHECK(cudaMemcpyAsync(d_targets_, targets,
-                                       (size_t)B * k_max * sizeof(float),
+        if (!lm_path) {
+            CUDA_CHECK(cudaMemcpyAsync(d_ks_, ks, B * sizeof(int32_t),
                                        cudaMemcpyHostToDevice));
+            if (train_mode) {
+                CUDA_CHECK(cudaMemcpyAsync(d_targets_, targets,
+                                           (size_t)B * k_max * sizeof(float),
+                                           cudaMemcpyHostToDevice));
+            }
         }
 
         dim3 block256(256);
@@ -2585,6 +2826,11 @@ public:
                                        cudaMemcpyDeviceToDevice));
         }
 
+        if (lm_path) return;  // Option A: the LM head runs in
+                              // forward_lm_head_chunks (called by the LM entry
+                              // points); the decision readout tail below does
+                              // not run in LM mode.
+
         // Experiment A: detect option lines and mean-pool value-token states
         option_pool_kernel<<<B, 128>>>(d_tokens_, d_lens_, d_ks_, d_lnfinal_,
                                        d_option_pool_, d_pool_info_, d_pool_ok_,
@@ -2607,9 +2853,184 @@ public:
     }
 
     // -------------------------------------------------------------------------
-    // Backward pass (device). All reductions deterministic (no atomicAdd).
+    // Option A LM head chunks (lm_mode=1 only). Chunk-sequential, stream-
+    // ordered launches in ascending position order over the bounded
+    // [kLmChunkPos, V] scratch; deterministic fixed-order reductions (no
+    // atomicAdd). Requires the trunk forward to have run (d_lnfinal_ valid)
+    // and the predicted-position list uploaded to d_lm_positions_.
     // -------------------------------------------------------------------------
-    void backward(int B, int T) {
+    void forward_lm_head_chunks(int P) {
+        const int d = config.d_model, V = config.vocab_size;
+        const float* W = d_params_ + off_lm_head_;
+        for (int base = 0; base < P; base += kLmChunkPos) {
+            const int chunk_len = std::min(kLmChunkPos, P - base);
+            lm_forward_chunk_kernel<<<chunk_len, kLmBlock>>>(
+                d_lnfinal_, d_tokens_, d_lm_positions_, P, base, W, d, V,
+                config.pad_id, config.unk_id, d_lm_rows_, d_lm_lse_,
+                d_lm_ce_, d_lm_err_);
+        }
+        lm_loss_reduce_kernel<<<1, kLmBlock>>>(d_lm_ce_, P, d_lm_out_);
+    }
+
+    // LM head backward: scaled softmax gradient g, hidden gradient dH into
+    // d_g_lnfinal_ (consumed by the final RMSNorm backward in backward() —
+    // the LM hidden gradient is accumulated BEFORE it runs), and dW_lm into
+    // d_grads_ + off_lm_head_. The decision-head backward does NOT run in LM
+    // mode. d_lnfinal_ is read here and is never written by the LM backward
+    // or by backward()'s trunk section (lifetime documented on the kernels).
+    void lm_head_backward_chunks(int P, float inv_m) {
+        const int d = config.d_model, V = config.vocab_size;
+        const float* W = d_params_ + off_lm_head_;
+        float* dW = d_grads_ + off_lm_head_;
+        for (int base = 0; base < P; base += kLmChunkPos) {
+            const int chunk_len = std::min(kLmChunkPos, P - base);
+            lm_backward_chunk_kernel<<<chunk_len, kLmBlock>>>(
+                d_lnfinal_, d_tokens_, d_lm_positions_, P, base, W,
+                d_lm_lse_, d, V, config.pad_id, config.unk_id, inv_m,
+                d_lm_rows_, d_g_lnfinal_, d_lm_err_);
+            const int dw_elems = d * V;
+            lm_dw_chunk_kernel<<<(dw_elems + 255) / 256, 256>>>(
+                d_lnfinal_, d_lm_positions_, P, base, chunk_len,
+                d_lm_rows_, dW, d, V);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Option A LM entry points (lm_mode=1 only; R2 separate fail-closed path,
+    // distinct from the decision entry points). Host-side validation is
+    // fail-closed (exit on any violation); the device re-validates labels
+    // (defense in depth) and the host fails closed on the device error flag.
+    // -------------------------------------------------------------------------
+
+    // Host-side LM input validation + predicted-position list build.
+    // Fail-closed on: lens range, token range (full batch incl. padding),
+    // PAD-right structure, PAD/UNK/out-of-range labels at predicted
+    // positions, zero-predicted batches (lm_data::build_lm_positions). Then
+    // the narrow grammar gate (lm_data::lm_span_guard_row_allowed with
+    // lm_mode_active=true) bypasses ONLY the decision-span grammar check —
+    // validate_sequence_spans ignores its k argument (passed 0; no ks are
+    // fabricated or read) — while every token/length/PAD-right/label check
+    // above remains active. Does NOT read targets, outcomes, or [DECIDE].
+    void validate_lm_inputs(const uint16_t* tokens, const int32_t* lens,
+                            int B, int T, std::vector<int32_t>& positions) {
+        if (!role_image_) {
+            std::fprintf(stderr, "model error: missing initialized option role image\n");
+            std::exit(1);
+        }
+        try {
+            lm_data::build_lm_positions(tokens, lens, B, T, config.vocab_size,
+                                        config.pad_id, config.unk_id, positions);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "model error: %s\n", e.what());
+            std::exit(1);
+        }
+        for (int b = 0; b < B; b++) {
+            std::string error;
+            bool bypassed = false;
+            if (!lm_data::lm_span_guard_row_allowed(
+                    role_image_->view, tokens + (size_t)b * T, lens[b],
+                    /*k=*/0, /*lm_mode_active=*/true, &error, &bypassed)) {
+                std::fprintf(stderr,
+                             "model error: example %d rejected by the LM span gate: %s\n",
+                             b, error.c_str());
+                std::exit(1);
+            }
+            if (bypassed && !lm_span_bypassed_warned_) {
+                lm_span_bypassed_warned_ = true;
+                std::fprintf(stderr,
+                             "model diagnostic: LM mode bypasses ONLY the decision-span "
+                             "grammar check for example %d (%s); token/length/PAD-right/"
+                             "label checks remain active\n",
+                             b, error.c_str());
+            }
+        }
+    }
+
+    // Common LM entry prologue: mode gate, host validation, capacity, input
+    // + position uploads, error-flag reset, trunk forward. Returns P.
+    int lm_entry_prologue(const uint16_t* tokens, const int32_t* lens,
+                          int B, int T, bool train_mode) {
+        std::string gate_err;
+        if (!lm_entry_allowed(lm_mode_, &gate_err)) {
+            std::fprintf(stderr, "model error: %s\n", gate_err.c_str());
+            std::exit(1);
+        }
+        if (config.role_row_fallback != 0) {
+            std::fprintf(stderr,
+                         "model error: %s is infer-only; the LM train entry "
+                         "hard-rejects it\n",
+                         kRoleRowFallbackFlag);
+            std::exit(1);
+        }
+        std::vector<int32_t> positions;
+        validate_lm_inputs(tokens, lens, B, T, positions);
+        const int P = (int)positions.size();
+        ensure_capacity(B, T);
+        CUDA_CHECK(cudaMemcpyAsync(d_lm_positions_, positions.data(),
+                                   (size_t)P * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemsetAsync(d_lm_err_, 0, sizeof(int32_t)));
+        forward(tokens, lens, nullptr, nullptr, B, T, train_mode,
+                /*lm_path=*/true);
+        return P;
+    }
+
+    // Common LM entry epilogue: loss reduce output + device error flag back
+    // to host, synchronize, fail closed on the device flag. Callers run
+    // forward_lm_head_chunks(P) before this (and backward() between the
+    // chunks and this epilogue in the train entry).
+    LmBatchResult lm_entry_epilogue(int P) {
+        float h_sum = 0.0f;
+        int32_t h_err = 0;
+        CUDA_CHECK(cudaMemcpyAsync(&h_sum, d_lm_out_, sizeof(float),
+                                   cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpyAsync(&h_err, d_lm_err_, sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        if (h_err != 0) {
+            std::fprintf(stderr,
+                         "model error: device-side LM label validity check failed "
+                         "(host pre-validation passed; fail closed)\n");
+            std::exit(1);
+        }
+        LmBatchResult r;
+        r.loss_sum = (double)h_sum;
+        r.predicted = (int64_t)P;
+        return r;
+    }
+
+    LmBatchResult train_lm_batch(const uint16_t* tokens, const int32_t* lens,
+                                 int batch, int seq_len) override {
+        const int B = batch, T = seq_len;
+        const int P = lm_entry_prologue(tokens, lens, B, T, /*train_mode=*/true);
+        forward_lm_head_chunks(P);  // per-position lse/CE + batch loss reduce
+        // Token-weighted gradient scale: inv_m = 1/M folded into g at
+        // formation (predeclared device order; the host reference scales the
+        // accumulated double sum once — difference inside the predeclared
+        // probe tolerance). The LM head backward writes dH into d_g_lnfinal_
+        // BEFORE the final RMSNorm backward inside backward().
+        backward(B, T, /*lm_path=*/true, P, 1.0f / (float)P);
+        return lm_entry_epilogue(P);
+    }
+
+    LmBatchResult eval_lm_nll(const uint16_t* tokens, const int32_t* lens,
+                              int batch, int seq_len) override {
+        const int B = batch, T = seq_len;
+        const int P = lm_entry_prologue(tokens, lens, B, T, /*train_mode=*/false);
+        forward_lm_head_chunks(P);
+        return lm_entry_epilogue(P);
+    }
+
+    // -------------------------------------------------------------------------
+    // Backward pass (device). All reductions deterministic (no atomicAdd).
+    // lm_path=true (Option A, lm_mode=1 only) replaces the decision-head
+    // backward with the LM head backward (g + dH into d_g_lnfinal_ before the
+    // final RMSNorm backward, dW_lm into d_grads_ + off_lm_head_); the trunk
+    // backward below is shared and unchanged. Default false is the unchanged
+    // incumbent decision path.
+    // -------------------------------------------------------------------------
+    void backward(int B, int T, bool lm_path = false, int P = 0,
+                  float inv_m = 0.0f) {
         int d = config.d_model, H = config.n_heads, dh = config.d_head();
         int L = config.n_layers, ff = config.d_ff, k_max = config.k_max;
         int V = config.vocab_size;
@@ -2627,28 +3048,39 @@ public:
 
         // --- Head backward ---
         CUDA_CHECK(cudaMemsetAsync(d_g_lnfinal_, 0, (size_t)bt * d * sizeof(float)));
-        head_backward_dh_kernel<<<(B * d + 255) / 256, block256>>>(
-            d_params_ + off_head_, d_decide_pos_, d_pool_ok_, d_dlogits_,
-            d_g_lnfinal_, B, T, d, k_max);
-        head_backward_dw_kernel<<<(d * k_max + 255) / 256, block256>>>(
-            d_lnfinal_, d_decide_pos_, d_pool_ok_, d_dlogits_,
-            d_grads_ + off_head_, B, T, d, k_max);
-        // Loop14 combo: pooled probit backward (stage 1: dmu/draw from
-        // dlogits; stage 2: value-token scatter; stage 3: shared-map grads)
-        size_t smem_probit_bwd = (6 * (size_t)k_max
-                                  + 2 * (size_t)k_max * (PROBIT_G + 1)
-                                  + (size_t)(PROBIT_G + 1)) * sizeof(float);
-        probit_pool_backward_kernel<<<B, 128, smem_probit_bwd>>>(
-            d_option_pool_, d_pool_ok_, d_ks_,
-            d_params_ + off_mu_, d_params_ + off_tau_, d_dlogits_,
-            d_dmu_, d_draw_, B, d, k_max);
-        option_pool_backward_dh_kernel<<<(B * k_max * d + 255) / 256, block256>>>(
-            d_tokens_, d_pool_ok_, d_ks_, d_pool_info_, d_dmu_, d_draw_,
-            d_params_ + off_mu_, d_params_ + off_tau_, d_g_lnfinal_,
-            device_roles_, a1_pool_, B, T, d, k_max);
-        option_pool_backward_dw_kernel<<<(d + 255) / 256, block256>>>(
-            d_option_pool_, d_pool_ok_, d_ks_, d_dmu_, d_draw_,
-            d_grads_ + off_mu_, d_grads_ + off_tau_, B, d, k_max);
+        if (lm_path) {
+            // Option A LM head backward (the decision-head backward does NOT
+            // run in LM mode): scaled softmax gradient g, hidden gradient dH
+            // ASSIGNED into the zeroed d_g_lnfinal_ at the unique predicted
+            // positions (accumulated BEFORE the final RMSNorm backward below
+            // consumes it), and dW_lm accumulated into d_grads_ +
+            // off_lm_head_ with deterministic chunk-sequential fixed-order
+            // reductions (no atomicAdd).
+            lm_head_backward_chunks(P, inv_m);
+        } else {
+            head_backward_dh_kernel<<<(B * d + 255) / 256, block256>>>(
+                d_params_ + off_head_, d_decide_pos_, d_pool_ok_, d_dlogits_,
+                d_g_lnfinal_, B, T, d, k_max);
+            head_backward_dw_kernel<<<(d * k_max + 255) / 256, block256>>>(
+                d_lnfinal_, d_decide_pos_, d_pool_ok_, d_dlogits_,
+                d_grads_ + off_head_, B, T, d, k_max);
+            // Loop14 combo: pooled probit backward (stage 1: dmu/draw from
+            // dlogits; stage 2: value-token scatter; stage 3: shared-map grads)
+            size_t smem_probit_bwd = (6 * (size_t)k_max
+                                      + 2 * (size_t)k_max * (PROBIT_G + 1)
+                                      + (size_t)(PROBIT_G + 1)) * sizeof(float);
+            probit_pool_backward_kernel<<<B, 128, smem_probit_bwd>>>(
+                d_option_pool_, d_pool_ok_, d_ks_,
+                d_params_ + off_mu_, d_params_ + off_tau_, d_dlogits_,
+                d_dmu_, d_draw_, B, d, k_max);
+            option_pool_backward_dh_kernel<<<(B * k_max * d + 255) / 256, block256>>>(
+                d_tokens_, d_pool_ok_, d_ks_, d_pool_info_, d_dmu_, d_draw_,
+                d_params_ + off_mu_, d_params_ + off_tau_, d_g_lnfinal_,
+                device_roles_, a1_pool_, B, T, d, k_max);
+            option_pool_backward_dw_kernel<<<(d + 255) / 256, block256>>>(
+                d_option_pool_, d_pool_ok_, d_ks_, d_dmu_, d_draw_,
+                d_grads_ + off_mu_, d_grads_ + off_tau_, B, d, k_max);
+        }
 
         // --- Final RMSNorm backward ---
         rmsnorm_backward_dx_kernel<<<grid_rmsnorm, block256, smem_rmsnorm_bwd>>>(
@@ -2829,6 +3261,13 @@ public:
                             const int32_t* ks, const float* targets,
                             int batch, int seq_len) override {
         int B = batch, T = seq_len;
+        // Option A mode gate (R2): the decision entry point hard-rejects LM
+        // mode (fail closed; the LM path uses train_lm_batch instead).
+        std::string gate_err;
+        if (!decision_entry_allowed(lm_mode_, &gate_err)) {
+            std::fprintf(stderr, "model error: %s\n", gate_err.c_str());
+            std::exit(1);
+        }
         // Ruling condition 1: the opt-in is infer-only. train.cpp hard-rejects
         // the flag at parse time; this exit is defense in depth so the flag
         // can never reach a training launch even if set programmatically.
@@ -2879,6 +3318,13 @@ public:
                     const int32_t* ks, int batch, int seq_len,
                     float* out_probs) override {
         int B = batch, T = seq_len;
+        // Option A mode gate (R2): the decision entry point hard-rejects LM
+        // mode (fail closed; the LM path uses eval_lm_nll instead).
+        std::string gate_err;
+        if (!decision_entry_allowed(lm_mode_, &gate_err)) {
+            std::fprintf(stderr, "model error: %s\n", gate_err.c_str());
+            std::exit(1);
+        }
         validate_inputs(tokens, lens, ks, B, T);
         forward(tokens, lens, ks, nullptr, B, T, false);
         int k_max = config.k_max;

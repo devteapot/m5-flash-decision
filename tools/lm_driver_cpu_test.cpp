@@ -1,0 +1,179 @@
+// lm_driver_cpu_test.cpp — host-only driver proof harness for the Option A
+// LM path (pod-nl1-lm-device). Includes the REAL src/train.cpp driver main
+// unchanged, with create_model() backed by a FakeModel that:
+//   - computes num_params via the production param_init::compute_layout
+//     (LM mode includes the off_lm_head tail),
+//   - keeps the production fill_host_params init values,
+//   - implements train_lm_batch/eval_lm_nll as a REAL host computation: the
+//     predicted-position list via lm_data::build_lm_positions (the exact
+//     fail-closed helper CudaModel uses) and the full-vocab token-weighted
+//     loss via lm_head::reference on hidden rows taken from the production
+//     token-embedding rows (a deterministic stand-in trunk) with W_lm = the
+//     production off_lm_head tail,
+//   - enforces the same mode gates as CudaModel (decision_entry_allowed /
+//     lm_entry_allowed) with exit(1),
+//   - saves/loads through the exact production identity-checked
+//     encode_checkpoint/decode_checkpoint path, so cross-mode checkpoint
+//     rejection is exercised honestly at driver level.
+//
+// The Python driver (tools/test_lm_driver.py) asserts the argv gates, the
+// meta gates (both directions), the decision-only flag rejections, the
+// corpus token-weighted val_lm_nll aggregation (never a mean of per-batch
+// means), the host-derived perplexity, the zero-predicted fail-closed path,
+// and the cross-mode checkpoint load rejections.
+//
+// No CUDA, no GPU. Build (host compiler, ASan/UBSan recommended):
+//   g++ -std=c++17 -Wall -Wextra -Werror -I <repo>
+//       tools/lm_driver_cpu_test.cpp -o /tmp/lm_driver_cpu_test
+
+#include "src/train.cpp"
+#include "src/param_init.h"
+#include "src/lm_head.h"
+#include "src/lm_data.h"
+
+namespace {
+
+int g_step_calls = 0;
+
+class FakeModel final : public Model {
+public:
+    void init(const ModelConfig& cfg, uint64_t seed) override {
+        config = cfg;
+        layout_ = param_init::compute_layout(cfg);
+        num_params = layout_.num_params;
+        param_init::fill_host_params(cfg, layout_, seed, host_params_);
+        std::printf("FAKE_EVENT init params=%d seed=%llu lm_mode=%d\n", num_params,
+                    (unsigned long long)seed, cfg.lm_mode);
+    }
+
+    // Decision entries: same mode gate as CudaModel (exit 1 on violation).
+    BatchResult train_batch(const uint16_t*, const int32_t*,
+                            const int32_t*, const float*, int batch,
+                            int seq_len) override {
+        std::string err;
+        if (!decision_entry_allowed(config.lm_mode, &err)) {
+            std::fprintf(stderr, "model error: %s\n", err.c_str());
+            std::exit(1);
+        }
+        std::printf("FAKE_EVENT train_batch steps=%d batch=%d seq_len=%d\n",
+                    g_step_calls, batch, seq_len);
+        BatchResult r;
+        r.nll = 0.5f;
+        r.brier = 0.25f;
+        r.num_examples = batch;
+        return r;
+    }
+
+    void eval_probs(const uint16_t*, const int32_t*, const int32_t* ks,
+                    int batch, int, float* out) override {
+        std::string err;
+        if (!decision_entry_allowed(config.lm_mode, &err)) {
+            std::fprintf(stderr, "model error: %s\n", err.c_str());
+            std::exit(1);
+        }
+        std::printf("FAKE_EVENT eval steps=%d batch=%d\n", g_step_calls, batch);
+        for (int b = 0; b < batch; b++)
+            for (int k = 0; k < config.k_max; k++)
+                out[(size_t)b * config.k_max + k] =
+                    k < ks[b] ? 1.0f / (float)ks[b] : 0.0f;
+    }
+
+    // LM entries: real host computation (see header). Mode gate first.
+    LmBatchResult train_lm_batch(const uint16_t* tokens, const int32_t* lens,
+                                 int batch, int seq_len) override {
+        std::printf("FAKE_LM_EVENT train_lm_batch steps=%d batch=%d seq_len=%d\n",
+                    g_step_calls, batch, seq_len);
+        return lm_forward_host(tokens, lens, batch, seq_len);
+    }
+
+    LmBatchResult eval_lm_nll(const uint16_t* tokens, const int32_t* lens,
+                              int batch, int seq_len) override {
+        LmBatchResult r = lm_forward_host(tokens, lens, batch, seq_len);
+        std::printf("FAKE_LM_EVENT eval_lm_nll steps=%d batch=%d predicted=%lld "
+                    "loss_sum=%.9g\n", g_step_calls, batch,
+                    (long long)r.predicted, r.loss_sum);
+        return r;
+    }
+
+    void zero_grad() override {}
+
+    void step(float) override {
+        g_step_calls++;
+        std::printf("FAKE_EVENT step steps=%d\n", g_step_calls);
+    }
+
+    void save(const std::string& path) const override {
+        // REAL identity-checked checkpoint under this config's context
+        // (LM mode binds the layout-derived num_params incl. the tail).
+        std::printf("FAKE_EVENT save steps=%d path=%s\n", g_step_calls,
+                    path.c_str());
+        std::vector<float> params;
+        param_init::fill_host_params(config, layout_, /*seed=*/999ull, params);
+        const auto bytes = option_roles_detail::encode_checkpoint(
+            checkpoint_context_from_config(config, num_params),
+            params.data(), params.size() * sizeof(float));
+        write_bytes(path, bytes.data(), bytes.size());
+    }
+
+    void load(const std::string& path) override {
+        std::printf("FAKE_EVENT load steps=%d path=%s\n", g_step_calls,
+                    path.c_str());
+        // Exact production identity-checked decode (same call CudaModel::load
+        // makes): cross-mode checkpoints fail closed on num_params.
+        auto data = read_bytes(path);
+        const auto payload = option_roles_detail::decode_checkpoint(
+            data, checkpoint_context_from_config(config, num_params));
+        std::printf("FAKE_EVENT load_ok steps=%d bytes=%zu\n", g_step_calls,
+                    payload.size);
+    }
+
+    std::string device_name() const override { return "host-fake"; }
+    float peak_memory_mb() const override { return 0.0f; }
+
+private:
+    // Real host LM forward: predicted positions via the production
+    // fail-closed helper; loss via lm_head::reference on embedding-row
+    // hidden states with the production W_lm tail.
+    LmBatchResult lm_forward_host(const uint16_t* tokens, const int32_t* lens,
+                                  int B, int T) {
+        std::string err;
+        if (!lm_entry_allowed(config.lm_mode, &err)) {
+            std::fprintf(stderr, "model error: %s\n", err.c_str());
+            std::exit(1);
+        }
+        std::vector<int32_t> positions;
+        try {
+            lm_data::build_lm_positions(tokens, lens, B, T, config.vocab_size,
+                                        config.pad_id, config.unk_id, positions);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "model error: %s\n", e.what());
+            std::exit(1);
+        }
+        const int d = config.d_model, V = config.vocab_size;
+        // Hidden rows: production token-embedding row of the token at each
+        // position (deterministic stand-in trunk; the LM head math itself is
+        // the production host-proven reference).
+        std::vector<float> H((size_t)B * T * d);
+        for (int pos = 0; pos < B * T; pos++) {
+            const int tok = (int)tokens[pos];
+            std::memcpy(&H[(size_t)pos * d],
+                        &host_params_[(size_t)layout_.off_tok_emb + (size_t)tok * d],
+                        (size_t)d * sizeof(float));
+        }
+        const float* W = host_params_.data() + layout_.off_lm_head;
+        const lm_head::ReferenceResult ref = lm_head::reference(
+            H.data(), B, T, d, W, V, tokens, lens, config.pad_id,
+            config.unk_id);
+        LmBatchResult r;
+        r.loss_sum = ref.loss * (double)ref.predicted;  // sum = mean * count
+        r.predicted = ref.predicted;
+        return r;
+    }
+
+    param_init::Layout layout_;
+    std::vector<float> host_params_;
+};
+
+}  // namespace
+
+Model* create_model() { return new FakeModel(); }

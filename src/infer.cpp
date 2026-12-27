@@ -26,6 +26,7 @@
 #include "common.h"
 #include "model.h"
 #include "temperature.h"
+#include "lm_data.h"  // Option A reciprocal LM-pack gate (pod-nl1-lm-device)
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -227,6 +228,24 @@ int main(int argc, char** argv) {
                      "a1_pool_required=1 but --a1-pool was not passed; "
                      "A1-formatted data requires the A1 position-indexed "
                      "readout\n");
+        return 1;
+    }
+
+    // Option A reciprocal gate (pod-nl1-lm-device, R2): the decision infer
+    // entry rejects an LM pack (meta lm_mode_required=1) even though no LM
+    // flag exists here. Meta-gated: absent/0 = legacy behavior unchanged.
+    int pack_lm_required = 0;
+    try {
+        pack_lm_required = lm_data::lm_mode_required_of(args.data_dir);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "meta load error: %s\n", e.what());
+        return 1;
+    }
+    if (pack_lm_required == 1) {
+        std::fprintf(stderr, "data error: meta.json declares "
+                     "lm_mode_required=1 (LM pack); the decision infer entry "
+                     "rejects LM packs (use the --lm-mode 1 train driver "
+                     "path for LM evaluation)\n");
         return 1;
     }
 

@@ -57,15 +57,24 @@ namespace lm_head {
 // Per-row device/host primitives (the exact arithmetic the kernels reproduce).
 // ---------------------------------------------------------------------------
 
+// One logit element: logits[v] = sum_i h[i] * W[i*V + v], accumulated over i
+// ascending in float. This is the exact per-element arithmetic of logits_row;
+// the CUDA kernels compute each element with this same primitive (block-
+// parallel over v) so every logit element reproduces the host-proven dot
+// product order bit-for-bit (modulo the build's float contraction flags,
+// which the predeclared probe tolerance covers).
+M5_LM_HOST_DEVICE float logit_one(const float* h, const float* W, int d, int V,
+                                   int v) {
+    float s = 0.0f;
+    for (int i = 0; i < d; i++) s += h[i] * W[(int64_t)i * V + v];
+    return s;
+}
+
 // Full-V logits for one position: logits[v] = sum_i h[i] * W[i*V + v].
 // h: [d]; W: [d*V] row-major (the off_lm_head storage order); out: [V].
 M5_LM_HOST_DEVICE void logits_row(const float* h, const float* W, int d, int V,
                                   float* out) {
-    for (int v = 0; v < V; v++) {
-        float s = 0.0f;
-        for (int i = 0; i < d; i++) s += h[i] * W[(int64_t)i * V + v];
-        out[v] = s;
-    }
+    for (int v = 0; v < V; v++) out[v] = logit_one(h, W, d, V, v);
 }
 
 // Numerically stable full-V log-sum-exp: max + log(sum(exp(logits - max))).
@@ -186,6 +195,60 @@ inline double reference_value(const float* H, int B, int T, int d,
                               const int32_t* lens, int pad_id, int unk_id) {
     return reference(H, B, T, d, W, V, tokens, lens, pad_id, unk_id).loss;
 }
+
+// ---------------------------------------------------------------------------
+// Host simulations of the device fixed-order reductions (pod-nl1-lm-device).
+// The CUDA kernels reduce with deterministic fixed orders (no atomicAdd);
+// these host functions replicate those exact orders in float so the proof
+// suite can pin (a) determinism, (b) the order itself, and (c) the
+// predeclared probe tolerance vs the double-precision reference. They are
+// host-only (guarded) and are NOT called by the device kernels.
+// ---------------------------------------------------------------------------
+namespace host_sim {
+
+// Replicates lm_loss_reduce_kernel (src/model.cu): one 256-thread block over
+// P per-position CE values; each thread accumulates its strided subset in
+// ascending index order, then a pairwise tree reduce over the 256 slots
+// (stride 128, 64, ..., 1). Bit-exact replication of the device order when
+// the device block dim is 256.
+inline float tree_reduce_sum_256(const float* vals, int n) {
+    float partial[256];
+    for (int t = 0; t < 256; t++) {
+        float acc = 0.0f;
+        for (int i = t; i < n; i += 256) acc += vals[i];
+        partial[t] = acc;
+    }
+    for (int stride = 128; stride > 0; stride >>= 1)
+        for (int t = 0; t < stride; t++) partial[t] += partial[t + stride];
+    return partial[0];
+}
+
+// Replicates the per-element dW_lm accumulation order of
+// lm_dw_chunk_kernel: for one (i, v) element, positions are accumulated in
+// ascending global position index (chunk-sequential launches preserve the
+// global ascending order), each contribution g_p[v] * h_p[i] added in float
+// to the running element value. g_rows[p*V+v] holds the scaled gradient
+// g_p[v]; H[p*d+i] the hidden row of predicted position p.
+inline float dw_element_accum_sim(const float* g_rows, const float* H,
+                                  int P, int d, int V, int i, int v,
+                                  float initial) {
+    float acc = initial;
+    for (int p = 0; p < P; p++)
+        acc += g_rows[(size_t)p * V + v] * H[(size_t)p * d + i];
+    return acc;
+}
+
+// Replicates the per-element dH accumulation order of
+// lm_backward_chunk_kernel: for one hidden element i of predicted position
+// p, the gradient sums g_p[v] * W[i*V+v] over v ascending in float.
+inline float dh_element_accum_sim(const float* g_row, const float* W,
+                                  int V, int i) {
+    float acc = 0.0f;
+    for (int v = 0; v < V; v++) acc += g_row[v] * W[(size_t)i * V + v];
+    return acc;
+}
+
+}  // namespace host_sim
 
 #endif  // !defined(__CUDACC__)
 
