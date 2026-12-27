@@ -550,25 +550,66 @@ def cmd_shard_manifest(arm: str, tag: str) -> int:
     return 0
 
 
-def cmd_compare_sharded(arm: str) -> int:
-    """Double-build byte identity over the sharded pack layout.
+# Disclosed path/tag metadata allowed to differ between double-build
+# manifests (lead ruling on commit 4772330). Everything else — row ranges,
+# pins, recorded file SHAs, rows, meta_summary, items — must match
+# field-for-field exactly.
+MANIFEST_DIFF_ALLOWLIST = frozenset({
+    # argv embeds --tag and the builder script path (seat worktree).
+    "reproduction_argv",
+    # Seat evidence-root path of the pinned incumbent vocab copy; differs only
+    # when one side was built by the prior seat (pod-nl-rule-final evidence
+    # root) and the other by this seat (pod-nl-rule-shards root) — disclosed
+    # in commit 4772330 (EVIDENCE routed to the seat mission root). The vocab
+    # content pin (pins.tokenizer.vocab_sha256) must still match exactly.
+    "pins.tokenizer.vocab_source_copy",
+})
 
-    Every pack artifact file inside each entry dir must be byte-identical
-    between build-a and build-b. A per-entry manifest.json that embeds
-    reproduction_argv is tag-specific build metadata (the addendum requires
-    reproduction argv in the evidence, and argv contains --tag plus the
-    builder script path), so it is recorded per tag with both SHAs and not
-    required byte-identical — the same precedent as cmd_compare's arm-level
-    manifest. Tag-independent manifests (no reproduction_argv, e.g. val/test
-    built by final_build.cmd_build) are still required byte-identical.
+
+def _manifest_diff_paths(ma: dict, mb: dict, prefix: str = "") -> list[str]:
+    """Sorted dotted paths of every field-level difference between manifests."""
+    diffs = []
+    for k in sorted(set(ma) | set(mb)):
+        path = f"{prefix}{k}"
+        if k not in ma or k not in mb:
+            diffs.append(path)
+            continue
+        va, vb = ma[k], mb[k]
+        if isinstance(va, dict) and isinstance(vb, dict):
+            diffs.extend(_manifest_diff_paths(va, vb, path + "."))
+        elif va != vb:
+            diffs.append(path)
+    return diffs
+
+
+def _get_dotted(obj: dict, dotted: str):
+    cur = obj
+    for part in dotted.split("."):
+        if not isinstance(cur, dict) or part not in cur:
+            return None
+        cur = cur[part]
+    return cur
+
+
+def cmd_compare_sharded(arm: str) -> int:
+    """Double-build byte identity over the sharded pack layout (lead ruling).
+
+    Non-manifest files must be byte-identical between build-a and build-b.
+    Per-entry manifest.json files are compared field-for-field and must match
+    exactly except disclosed path/tag metadata (MANIFEST_DIFF_ALLOWLIST);
+    row ranges, pins and recorded file SHAs must be exact, and each
+    manifest's recorded file SHAs/bytes are verified against the independently
+    rehashed artifacts. Both manifest SHAs and the full field diff (with
+    per-side values) are recorded in the evidence.
     """
     verify_addendum()
     dir_a = fb.DATA / f"final-{arm}-build-a"
     dir_b = fb.DATA / f"final-{arm}-build-b"
     entries = ["train-shard-000", "train-shard-001", "val", "test"]
     per_file = {}
-    manifest_shas_per_tag = {}
-    all_identical = True
+    manifest_diffs = {}
+    artifacts_ok = True
+    manifests_ok = True
     for name in entries:
         da, db = dir_a / name, dir_b / name
         if not da.is_dir() or not db.is_dir():
@@ -576,27 +617,58 @@ def cmd_compare_sharded(arm: str) -> int:
         fa = sorted(p.name for p in da.iterdir() if p.is_file())
         fb_ = sorted(p.name for p in db.iterdir() if p.is_file())
         if fa != fb_:
-            all_identical = False
+            artifacts_ok = False
+        actual_a = {}
+        actual_b = {}
         for fn in sorted(set(fa) | set(fb_)):
+            if fn == "manifest.json":
+                continue  # compared field-for-field below
             pa, pb = da / fn, db / fn
             ha = fb.sha256_file(pa) if pa.exists() else None
             hb = fb.sha256_file(pb) if pb.exists() else None
+            actual_a[fn] = {"sha256": ha,
+                            "bytes": pa.stat().st_size if pa.exists() else None}
+            actual_b[fn] = {"sha256": hb,
+                            "bytes": pb.stat().st_size if pb.exists() else None}
             ident = ha is not None and ha == hb
-            if fn == "manifest.json":
-                ma = json.loads(pa.read_text()) if pa.exists() else {}
-                mb = json.loads(pb.read_text()) if pb.exists() else {}
-                tag_metadata = ("reproduction_argv" in ma) or ("reproduction_argv" in mb)
-                per_file[f"{name}/{fn}"] = {
-                    "sha256_a": ha, "sha256_b": hb, "identical": ident,
-                    "tag_specific_metadata": tag_metadata}
-                if tag_metadata:
-                    manifest_shas_per_tag[name] = {"a": ha, "b": hb}
-                else:
-                    all_identical = all_identical and ident
-                continue
             per_file[f"{name}/{fn}"] = {"sha256_a": ha, "sha256_b": hb,
                                         "identical": ident}
-            all_identical = all_identical and ident
+            artifacts_ok = artifacts_ok and ident
+        pa, pb = da / "manifest.json", db / "manifest.json"
+        ha = fb.sha256_file(pa) if pa.exists() else None
+        hb = fb.sha256_file(pb) if pb.exists() else None
+        if ha is None or hb is None:
+            manifests_ok = False
+            entry = {"sha256_a": ha, "sha256_b": hb, "identical": False,
+                     "error": "manifest.json missing on one side"}
+            per_file[f"{name}/manifest.json"] = entry
+            manifest_diffs[name] = entry
+            continue
+        ma = json.loads(pa.read_text())
+        mb = json.loads(pb.read_text())
+        diffs = _manifest_diff_paths(ma, mb)
+        disallowed = [d for d in diffs if d not in MANIFEST_DIFF_ALLOWLIST]
+        rec_a = {k: {"sha256": v.get("sha256"), "bytes": v.get("bytes")}
+                 for k, v in (ma.get("files") or {}).items()}
+        rec_b = {k: {"sha256": v.get("sha256"), "bytes": v.get("bytes")}
+                 for k, v in (mb.get("files") or {}).items()}
+        recorded_match_actual = (rec_a == actual_a) and (rec_b == actual_b)
+        entry = {
+            "sha256_a": ha, "sha256_b": hb,
+            "byte_identical": ha == hb,
+            "diff_fields": diffs,
+            "allowed_diff_fields": [d for d in diffs if d in MANIFEST_DIFF_ALLOWLIST],
+            "disallowed_diff_fields": disallowed,
+            "diff_values": {d: {"a": _get_dotted(ma, d), "b": _get_dotted(mb, d)}
+                            for d in diffs},
+            "recorded_file_shas_match_actual_bytes": recorded_match_actual,
+            "match_except_disclosed": not disallowed and recorded_match_actual,
+        }
+        per_file[f"{name}/manifest.json"] = entry
+        manifest_diffs[name] = entry
+        if disallowed or not recorded_match_actual:
+            manifests_ok = False
+    all_identical = artifacts_ok and manifests_ok
     partials = {}
     for tag, root in (("a", dir_a), ("b", dir_b)):
         p = root / "train"
@@ -607,15 +679,23 @@ def cmd_compare_sharded(arm: str) -> int:
            "addendum_sha256": ADDENDUM_SHA,
            "dir_a": str(dir_a), "dir_b": str(dir_b),
            "entries_compared": entries, "files_compared": len(per_file),
-           "scope": "byte identity required over all pack artifact files; "
-                    "per-entry manifest.json embedding reproduction_argv is "
-                    "tag-specific build metadata recorded per tag (both SHAs)",
-           "manifest_sha256_per_tag": manifest_shas_per_tag,
-           "all_identical": all_identical, "preserved_partial_train_dirs": partials,
+           "scope": "non-manifest files byte-identical; manifests equal "
+                    "field-for-field except disclosed path/tag metadata "
+                    "(manifest_diff_allowlist); row ranges, pins and recorded "
+                    "file SHAs exact and verified against rehashed bytes; "
+                    "manifest SHAs + full field diff recorded",
+           "manifest_diff_allowlist": sorted(MANIFEST_DIFF_ALLOWLIST),
+           "artifacts_byte_identical": artifacts_ok,
+           "manifests_match_except_disclosed": manifests_ok,
+           "manifest_diffs": manifest_diffs,
+           "all_identical": all_identical,
+           "preserved_partial_train_dirs": partials,
            "per_file": per_file}
     path = fb.write_evidence(f"double-build-sharded-{arm}.json", out)
     print(json.dumps({"evidence": str(path), "arm": arm,
                       "files_compared": len(per_file),
+                      "artifacts_byte_identical": artifacts_ok,
+                      "manifests_match_except_disclosed": manifests_ok,
                       "all_identical": all_identical}, indent=1))
     return 0 if all_identical else 2
 

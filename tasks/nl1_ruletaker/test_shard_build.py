@@ -226,5 +226,174 @@ class TestScanDict(unittest.TestCase):
         self.assertEqual(ry["rejection_yield"], 0.0)
 
 
+class TestCompareSharded(unittest.TestCase):
+    """Lead ruling on commit 4772330: non-manifest files byte-identical;
+    manifests field-for-field equal except disclosed path/tag metadata
+    (reproduction_argv, pins.tokenizer.vocab_source_copy); row ranges, pins
+    and recorded file SHAs exact and verified against rehashed bytes;
+    manifest SHAs + full field diff recorded."""
+
+    def setUp(self):
+        import hashlib as hl
+        self.hl = hl
+        self.tmp = Path(tempfile.mkdtemp())
+        self.ev = self.tmp / "ev"
+        self.ev.mkdir()
+        self._old_data = fb.DATA
+        self._old_we = fb.write_evidence
+        fb.DATA = self.tmp
+        fb.write_evidence = self._write_ev
+
+    def tearDown(self):
+        fb.DATA = self._old_data
+        fb.write_evidence = self._old_we
+
+    def _write_ev(self, name, obj):
+        p = self.ev / name
+        p.write_text(json.dumps(obj, indent=1, sort_keys=True) + "\n")
+        return p
+
+    def _mkentry(self, root, name, manifest, files):
+        """Entry dir whose manifest records the actual file SHAs/bytes
+        (manifest.json itself excluded, as build_pack_dir writes it last)."""
+        d = root / name
+        d.mkdir(parents=True, exist_ok=True)
+        for fn, content in files.items():
+            (d / fn).write_bytes(content)
+        m = dict(manifest)
+        m["files"] = {fn: {"sha256": self.hl.sha256(c).hexdigest(),
+                           "bytes": len(c)} for fn, c in files.items()}
+        (d / "manifest.json").write_text(
+            json.dumps(m, indent=1, sort_keys=True) + "\n")
+        return m
+
+    def _mkarm(self, arm, tag, shard_extra=None, vocab_source_copy=None):
+        root = self.tmp / f"final-{arm}-build-{tag}"
+        tok = {"vocab_sha256": "vocabpin", "role_image_sha256": "rolepin"}
+        if vocab_source_copy is not None:
+            tok["vocab_source_copy"] = vocab_source_copy
+        base = {"schema": "nl1-ruletaker-shard-pack-manifest-v1", "arm": arm,
+                "rows": 2, "max_seq_len": 4096, "k_max": 8,
+                "row_range": {"start_ordinal": 0, "end_ordinal_exclusive": 2,
+                              "rows": 2, "global_ordinals_first": 0,
+                              "global_ordinals_last": 1, "total_split_rows": 4},
+                "pins": {"native_commit": "nc", "tokenizer": tok}}
+        sm = dict(base)
+        sm["shard_id"] = "000"
+        sm["reproduction_argv"] = ["shard_build.py", "build-shard", "--arm", arm,
+                                   "--tag", tag, "--shard", "000"]
+        if shard_extra:
+            sm.update(shard_extra)
+        self._mkentry(root, "train-shard-000", sm,
+                      {"train-shard-000_tokens.bin": b"T0", "meta.json": b"M0"})
+        sm1 = dict(sm)
+        sm1["shard_id"] = "001"
+        self._mkentry(root, "train-shard-001", sm1,
+                      {"train-shard-001_tokens.bin": b"T1", "meta.json": b"M1"})
+        # val/test: tag-independent manifests (no reproduction_argv)
+        self._mkentry(root, "val", {"arm": arm, "split": "val", "rows": 2},
+                      {"val_tokens.bin": b"V", "meta.json": b"MV"})
+        self._mkentry(root, "test", {"arm": arm, "split": "test", "rows": 2},
+                      {"test_tokens.bin": b"X", "meta.json": b"MX"})
+        return root
+
+    def _run(self, arm="nl1"):
+        rc = sb.cmd_compare_sharded(arm)
+        out = json.loads((self.ev / f"double-build-sharded-{arm}.json").read_text())
+        return rc, out
+
+    def test_pass_argv_only_diff(self):
+        self._mkarm("nl1", "a")
+        self._mkarm("nl1", "b")
+        rc, out = self._run()
+        self.assertEqual(rc, 0)
+        self.assertTrue(out["artifacts_byte_identical"])
+        self.assertTrue(out["manifests_match_except_disclosed"])
+        self.assertTrue(out["all_identical"])
+        md = out["manifest_diffs"]["train-shard-000"]
+        self.assertEqual(md["diff_fields"], ["reproduction_argv"])
+        self.assertEqual(md["allowed_diff_fields"], ["reproduction_argv"])
+        self.assertEqual(md["disallowed_diff_fields"], [])
+        self.assertTrue(md["recorded_file_shas_match_actual_bytes"])
+        self.assertIn("--tag", md["diff_values"]["reproduction_argv"]["a"])
+        self.assertNotEqual(md["sha256_a"], md["sha256_b"])  # SHAs recorded
+        # val/test manifests: no argv -> byte-identical, empty diff
+        self.assertEqual(out["manifest_diffs"]["val"]["diff_fields"], [])
+        self.assertTrue(out["manifest_diffs"]["val"]["byte_identical"])
+
+    def test_pass_disclosed_vocab_source_copy(self):
+        # incumbent shard-000: tag-a built by prior seat (old evidence root),
+        # tag-b by this seat (seat root) — disclosed path metadata only
+        self._mkarm("incumbent", "a",
+                    vocab_source_copy="/old/root/inputs/incumbent-vocab.json")
+        self._mkarm("incumbent", "b",
+                    vocab_source_copy="/seat/root/inputs/incumbent-vocab.json")
+        rc, out = self._run("incumbent")
+        self.assertEqual(rc, 0)
+        md = out["manifest_diffs"]["train-shard-000"]
+        self.assertEqual(sorted(md["diff_fields"]),
+                         ["pins.tokenizer.vocab_source_copy", "reproduction_argv"])
+        self.assertEqual(md["disallowed_diff_fields"], [])
+        self.assertEqual(md["diff_values"]["pins.tokenizer.vocab_source_copy"]["a"],
+                         "/old/root/inputs/incumbent-vocab.json")
+
+    def test_fail_pin_divergence(self):
+        self._mkarm("nl1", "a")
+        self._mkarm("nl1", "b", shard_extra={
+            "pins": {"native_commit": "nc",
+                     "tokenizer": {"vocab_sha256": "DIFFERENT", "role_image_sha256": "rolepin"}}})
+        rc, out = self._run()
+        self.assertEqual(rc, 2)
+        self.assertFalse(out["all_identical"])
+        md = out["manifest_diffs"]["train-shard-000"]
+        self.assertIn("pins.tokenizer.vocab_sha256", md["disallowed_diff_fields"])
+
+    def test_fail_row_range_divergence(self):
+        self._mkarm("nl1", "a")
+        self._mkarm("nl1", "b", shard_extra={
+            "row_range": {"start_ordinal": 0, "end_ordinal_exclusive": 3,
+                          "rows": 3, "global_ordinals_first": 0,
+                          "global_ordinals_last": 2, "total_split_rows": 4}})
+        rc, out = self._run()
+        self.assertEqual(rc, 2)
+        md = out["manifest_diffs"]["train-shard-000"]
+        self.assertTrue(any(d.startswith("row_range")
+                            for d in md["disallowed_diff_fields"]))
+
+    def test_fail_recorded_sha_vs_actual(self):
+        self._mkarm("nl1", "a")
+        root_b = self._mkarm("nl1", "b")
+        # tamper: manifest records a wrong SHA for an artifact
+        mp = root_b / "train-shard-000" / "manifest.json"
+        m = json.loads(mp.read_text())
+        m["files"]["train-shard-000_tokens.bin"]["sha256"] = "0" * 64
+        mp.write_text(json.dumps(m, indent=1, sort_keys=True) + "\n")
+        rc, out = self._run()
+        self.assertEqual(rc, 2)
+        md = out["manifest_diffs"]["train-shard-000"]
+        self.assertFalse(md["recorded_file_shas_match_actual_bytes"])
+        self.assertFalse(md["match_except_disclosed"])
+
+    def test_fail_artifact_byte_divergence(self):
+        self._mkarm("nl1", "a")
+        root_b = self._mkarm("nl1", "b")
+        (root_b / "val" / "val_tokens.bin").write_bytes(b"V-TAMPERED")
+        rc, out = self._run()
+        self.assertEqual(rc, 2)
+        self.assertFalse(out["artifacts_byte_identical"])
+        self.assertFalse(out["per_file"]["val/val_tokens.bin"]["identical"])
+
+    def test_fail_manifest_field_removed(self):
+        self._mkarm("nl1", "a")
+        root_b = self._mkarm("nl1", "b")
+        mp = root_b / "test" / "manifest.json"
+        m = json.loads(mp.read_text())
+        del m["rows"]
+        mp.write_text(json.dumps(m, indent=1, sort_keys=True) + "\n")
+        rc, out = self._run()
+        self.assertEqual(rc, 2)
+        self.assertIn("rows", out["manifest_diffs"]["test"]["disallowed_diff_fields"])
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
