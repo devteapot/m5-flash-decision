@@ -244,7 +244,17 @@ byte-fallbacks them).
   proven in the integration suite.
 - **Addendum C (interchange JSON encoding)**: every interchange JSON MUST be
   `ensure_ascii=False` raw UTF-8; the C++ parser decodes `\uXXXX` exactly
-  only for cp<0x80 and replaces cp≥0x80 with '?'. format_nl1.py now writes
-  meta.json and the reject-yield report with `ensure_ascii=False`
-  (encoding="utf-8"); vocab.json was already raw UTF-8. Their
+  only for cp<0x80 and replaces cp≥0x80 with '?' (src/common.h
+  json_detail::Parser::string; raw non-escape bytes pass through as-is).
+  All format_nl1.py / nl1_transfer_proof.py / test-fixture JSON writers use
+  `ensure_ascii=False` + `encoding="utf-8"` (audited 2026-12-27; vocab.json
+  was already raw UTF-8). Note: Python's json always escapes cp<0x20 control
+  chars as `\u00XX` even with ensure_ascii=False — safe, since cp<0x80
+  escapes decode exactly. Pinned in evals/od-repr/test_nl1_json_encoding.py
+  (6 tests): producer raw-UTF-8 writes; production C++ parse round-trip of
+  every spelling byte-exactly via the harness `vocab-echo` oracle mode
+  (plain + ASan/UBSan); hazard characterization — escaped cp≥0x80 spellings
+  corrupt SILENTLY to '?' (entry count and file SHA unchanged) while escaped
+  collision pairs fail closed at validate_unique_keys; full CLI end-to-end
+  (main() writes → C++ parses → span guard accepts). Their
   `validate_interchange_json_bytes(data)` is the reference guard.

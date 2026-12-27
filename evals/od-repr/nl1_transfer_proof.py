@@ -517,8 +517,10 @@ def prove_arm(binary: str, san_env: dict, arm_name: str, arm: dict,
     data_dir = work / f"{arm_name}_data"
     meta = f1.build_split(items, tok, 512, "val", data_dir, k_max=K_MAX)
     f1.write_vocab_json(tok, data_dir)
-    with open(data_dir / "meta.json", "w") as f:
-        json.dump(meta, f, indent=2)
+    with open(data_dir / "meta.json", "w", encoding="utf-8") as f:
+        # Addendum C: interchange JSON is raw UTF-8 (ensure_ascii=False);
+        # the C++ parser decodes \uXXXX only for cp<0x80 ('?' otherwise).
+        json.dump(meta, f, indent=2, ensure_ascii=False)
     rc, out, err = run_harness(binary, ["span-guard", str(data_dir), "val"], san_env)
     check("P5_span_guard_accepts_all_rows", rc == 0 and "SPAN_GUARD_OK" in out,
           {"rc": rc, "out": out[-160:], "err": err[-160:]})
@@ -537,8 +539,8 @@ def prove_arm(binary: str, san_env: dict, arm_name: str, arm: dict,
     with open(tamper_dir / "meta.json") as f:
         tampered = json.load(f)
     tampered["option_roles"]["sep_id"] = tampered["option_roles"]["decide_id"]
-    with open(tamper_dir / "meta.json", "w") as f:
-        json.dump(tampered, f, indent=2)
+    with open(tamper_dir / "meta.json", "w", encoding="utf-8") as f:
+        json.dump(tampered, f, indent=2, ensure_ascii=False)
     rc, out, err = run_harness(binary, ["span-guard", str(tamper_dir), "val"], san_env)
     check("N2b_meta_role_tamper_rejected", rc == 1,
           {"rc": rc, "err": err[-160:]})
@@ -638,8 +640,9 @@ def run_proof(work_dir: Path, out_path: Path | None,
     record["failed_checks"] = sum(1 for c in all_checks if not c.get("pass"))
 
     if out_path is not None:
-        out_path.write_text(json.dumps(record, indent=1, sort_keys=True) + "\n",
-                            encoding="utf-8")
+        out_path.write_text(
+            json.dumps(record, indent=1, sort_keys=True, ensure_ascii=False)
+            + "\n", encoding="utf-8")
     return record
 
 

@@ -47,6 +47,12 @@
 //       when the data declares the A1 readout mandatory but the runtime flag
 //       is not set. Absent/0 field = legacy (exit 0). This mirrors the
 //       meta-gated check added to src/train.cpp and src/infer.cpp.
+//   vocab-echo <vocab_path> <k_max>
+//       Parse-fidelity oracle (Addendum C pin): echoes VOCAB_SIZE,
+//       VOCAB_SHA256 and per-ID parsed-spelling content SHAs
+//       (VOCAB_ENTRY <id> <sha256>) through the production parse path, so
+//       tests can prove raw-UTF-8 round-trip and characterize \u-escape
+//       corruption (cp>=0x80 decodes to '?' in src/common.h Parser::string).
 
 #include "src/param_init.h"
 
@@ -140,6 +146,22 @@ int cmd_roles(const std::string& vocab_path, int k_max) {
     const std::string identity = option_roles_detail::checkpoint_identity_sha256(
         info.roles.role_image_sha256, info.vocab_sha256);
     std::cout << "CHECKPOINT_IDENTITY " << identity << "\n";
+    return 0;
+}
+
+int cmd_vocab_echo(const std::string& vocab_path, int k_max) {
+    // Parse-fidelity oracle (pod-nl-tokenizer Addendum C pin): echo every
+    // PARSED spelling's content SHA per token ID, so tests can compare the
+    // C++-parsed spelling bytes against Python's vocab byte-exactly
+    // (raw UTF-8 round-trip) and characterize \u-escape corruption.
+    const VocabInfo info = load_vocab_info(vocab_path, k_max);
+    std::cout << "VOCAB_SIZE " << info.vocab.size() << "\n";
+    std::cout << "VOCAB_SHA256 " << info.vocab_sha256 << "\n";
+    std::map<int, std::string> by_id;
+    for (const auto& kv : info.vocab) by_id[kv.second] = kv.first;
+    for (const auto& kv : by_id)
+        std::cout << "VOCAB_ENTRY " << kv.first << " "
+                  << option_roles_detail::sha256_hex(kv.second) << "\n";
     return 0;
 }
 
@@ -351,6 +373,8 @@ int main(int argc, char** argv) {
     try {
         if (mode == "roles" && argc == 4)
             return cmd_roles(argv[2], std::stoi(argv[3]));
+        if (mode == "vocab-echo" && argc == 4)
+            return cmd_vocab_echo(argv[2], std::stoi(argv[3]));
         if (mode == "layout" && argc >= 4) {
             Arch arch;
             parse_arch(argc, argv, 4, &arch);

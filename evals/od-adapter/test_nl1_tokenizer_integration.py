@@ -396,8 +396,8 @@ class TestFormatNl1WithReferenceTokenizer(unittest.TestCase):
             meta = f1.build_split(self.items, self.tok, 512, "val", d,
                                  k_max=K_MAX)
             f1.write_vocab_json(self.tok, d)
-            with open(Path(d) / "meta.json", "w") as f:
-                json.dump(meta, f, indent=2)
+            with open(Path(d) / "meta.json", "w", encoding="utf-8") as f:
+                json.dump(meta, f, indent=2, ensure_ascii=False)
             rc, out, err = proof.run_harness(
                 str(self.harness), ["span-guard", d, "val"])
             self.assertEqual(rc, 0, err + out)

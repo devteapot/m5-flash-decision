@@ -525,8 +525,10 @@ class TestDoubleBuild(Nl1TestBase):
                                  (Path(d2) / name).read_bytes(), name)
             self.assertEqual(m1, m2)
             # meta contains no timestamps/randomness
-            meta_bytes = json.dumps(m1, indent=2, sort_keys=True)
-            self.assertEqual(meta_bytes, json.dumps(m2, indent=2, sort_keys=True))
+            meta_bytes = json.dumps(m1, indent=2, sort_keys=True,
+                                     ensure_ascii=False)
+            self.assertEqual(meta_bytes, json.dumps(m2, indent=2, sort_keys=True,
+                                                    ensure_ascii=False))
 
     def test_item_fixture_determinism(self):
         self.assertEqual(si.make_items(10, seed=42), si.make_items(10, seed=42))

@@ -554,7 +554,8 @@ def build_split(items: list[dict], tok, max_seq_len: int, split: str,
         span_count += len(spans)
         for span in spans:
             span_digest.update(json.dumps(
-                span, sort_keys=True, separators=(",", ":")).encode("utf-8"))
+                span, sort_keys=True, separators=(",", ":"),
+                ensure_ascii=False).encode("utf-8"))
         k = len(fmt.options(item["question"]))
         if not (1 <= k <= k_max):
             raise ValueError(f"item {item.get('id', idx)}: K={k} outside [1, {k_max}]")

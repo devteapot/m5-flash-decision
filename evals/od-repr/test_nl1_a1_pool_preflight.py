@@ -80,14 +80,16 @@ class TestA1PoolPreflight(unittest.TestCase):
         meta = json.loads(meta_path.read_text())
         meta.pop("a1_pool_required", None)
         meta.pop("guard_intersection", None)
-        meta_path.write_text(json.dumps(meta, indent=2))
+        meta_path.write_text(json.dumps(meta, indent=2, ensure_ascii=False),
+                             encoding="utf-8")
         # malformed variant: a1_pool_required=2 must fail load_meta
         cls.malformed = root / "malformed_data"
         shutil.copytree(cls.fixture["data"], cls.malformed)
         mp = cls.malformed / "meta.json"
         m2 = json.loads(mp.read_text())
         m2["a1_pool_required"] = 2
-        mp.write_text(json.dumps(m2, indent=2))
+        mp.write_text(json.dumps(m2, indent=2, ensure_ascii=False),
+                      encoding="utf-8")
 
     @classmethod
     def tearDownClass(cls):

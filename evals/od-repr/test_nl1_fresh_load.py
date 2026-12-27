@@ -117,8 +117,8 @@ def build_fixture(root: Path, gen_binary: Path) -> dict:
     items = si.make_items(6, seed=31)
     for split in ("train", "val"):
         meta = f1.build_split(items, tok, MAX_SEQ_LEN, split, data, k_max=K_MAX)
-        with open(data / "meta.json", "w") as f:
-            json.dump(meta, f, indent=2)
+        with open(data / "meta.json", "w", encoding="utf-8") as f:
+            json.dump(meta, f, indent=2, ensure_ascii=False)
 
     # Matching Stage-1 synthetic checkpoint under this vocab+arch identity.
     good = root / "stage1_good.bin"
