@@ -234,8 +234,14 @@ def main() -> int:
     A("- No model training, no shape probe, no rig/main merge, no external "
       "data, no RuleTaker combination, no recipe/mixture/steps set.")
     A("- Held publisher code `a835e36`/`d226491` not executed.")
-    A("- All new JSONL-reading scripts passed `rig-jsonl-lint` before "
-      "execution (6/6 files PASS); 12/12 unit tests OK (synthetic fixtures).")
+    A("- All new scripts passed `rig-jsonl-lint` before execution (7/7 "
+      "files PASS; log `logs/jsonl-lint-final.log`); 12/12 unit tests OK "
+      "(synthetic fixtures; log `logs/unit-tests-final.log`). An independent "
+      "post-build spot-check (outside the build scripts) re-verified A1 "
+      "binary structure (CLS=2, DECIDE at len-1, PAD-right, K bounds), the "
+      "emitted vocab.json SHA against the final pin, and byte identity of "
+      "all 6 combos x 5 files across build-1/build-2 (log "
+      "`logs/independent-spot-check.log`).")
     A("- Reports are aggregate-only (no raw row text, item IDs, or token "
       "strings); raw packs and item maps are private 0600 under the 0700 "
       "evidence root; all interchange JSON written raw UTF-8 "
