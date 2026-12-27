@@ -60,6 +60,8 @@ SEND_FILES = [
     "src/common.h",
     "src/option_roles.h",
     "src/model.h",
+    "src/lm_head.h",
+    "src/lm_data.h",
     "src/param_init.h",
     "src/temperature.h",
     "src/model.cu",
