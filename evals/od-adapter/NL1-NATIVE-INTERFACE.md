@@ -171,12 +171,26 @@ Required semantics (all proven in test_format_nl1.py):
   kernel, launcher, or driver change; only data files (vocab.json, meta.json,
   binaries) and argv pins (`--a1-pool 1`, `--strict-seq-len`, T/B/steps).
 
-## 7. Mock fixture status
+## 7. Reference tokenizer status
 
-evals/od-adapter/nl1_mock_tokenizer.py is a MOCK implementing this interface
-(synthetic corpus, deterministic char-BPE, `##` sentinel namespace, `<0xXX>`
-byte spellings, FORCE_ATOMIC role spellings). It exists so package D is
-test-complete before the final tokenizer lands. When pod-nl-tokenizer
-publishes its final module: swap `--tokenizer-module`, re-run
-evals/od-adapter/test_format_nl1.py and evals/od-repr/nl1_transfer_proof.py,
-rehash all inputs, and route the integrated independent review.
+evals/od-adapter/nl1_mock_tokenizer.py remains as the MOCK fixture (synthetic
+corpus, deterministic char-BPE, `##` sentinel namespace, `<0xXX>` byte
+spellings) and its test suite (test_format_nl1.py) stays mock-specific.
+
+**Published reference (supersedes the mock for integration)**: pod-nl-tokenizer
+shipped `tools/nl_tokenizer.py` @ rig/pod-nl-tokenizer commit
+`44736ba792d94b34cf018ad559d1a58c5b19442c` (superseding 42b37a7) with the
+exact `build_tokenizer(vocab)` swap-in protocol of §4 — point
+`--tokenizer-module` at that file directly (no adapter needed). Integration
+proven in evals/od-adapter/test_nl1_tokenizer_integration.py (20 tests,
+commit-pinned fail-closed): production C++ parse_vocab/derive_roles reproduce
+their published fixture SHAs (vocab 890c3314…, role image fce46c08…) exactly
+through the U+0001/2/3 namespace spellings; their published meta.json
+(max_seq_len=4096) loads natively with T=4096 binaries; the full 164-check
+transfer proof passes with the reference tokenizer as the NL1 arm.
+Documented behavioral differences (their spec §7/§9, all fail-closed or
+producer-mitigated): §7.1 span-guard permissive divergence family (rejected
+at format time by the producer base-token guard — verified), §7.2 multi-digit
+numeric pieces outside the numeric mask (irrelevant for A1 readout), §9
+namespace chars in input raise at encode time (row rejected; mock
+byte-fallbacks them).
