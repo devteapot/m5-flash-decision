@@ -385,6 +385,17 @@ def build_parser() -> argparse.ArgumentParser:
                              "manifest (0600) to OUT_JSON, printing its "
                              "SHA256 and all staging SHAs; no session, no "
                              "upload, no GPU")
+    parser.add_argument("--causal-attn-probe", action="store_true",
+                        help="Opt-in test-only causal-attention device probe "
+                             "mode (delegate: tools/causal_attn_probe_run.py). "
+                             "Builds the existing reviewed CMake "
+                             "causal_attn_device_probe target for sm75 (T4) "
+                             "with production flags on the Colab VM and runs "
+                             "it; requires the CAUSAL_ATTN_DEVICE_PROBE_OK "
+                             "marker and exits nonzero fail-closed on any "
+                             "build/run/marker failure. Ships no data/, no "
+                             "checkpoint, no artifact. Default runs are "
+                             "unchanged")
     return parser
 
 
@@ -471,6 +482,16 @@ def build_run_command(args) -> str:
 def main():
     parser = build_parser()
     args = parser.parse_args()
+    if getattr(args, "causal_attn_probe", False):
+        # Opt-in test-only causal-attention device probe
+        # (tools/causal_attn_probe_run.py delegate). Dispatched first so any
+        # invocation carrying this flag is validated by the delegate (which
+        # rejects combinations with other mode flags); runs without the flag
+        # never reach this branch and every default code path below is
+        # unchanged.
+        sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+        import causal_attn_probe_run
+        sys.exit(causal_attn_probe_run.main(args))
     if getattr(args, "lm_full_corpus_stage", None):
         # Opt-in deterministic full-shard staging (tools/nl1_fullcorpus_stage_run.py
         # delegate). Default runs never reach this branch; every default code
