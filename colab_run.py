@@ -50,6 +50,11 @@ REMOTE_WORKDIR = "/content/m5-flash-decision"
 REMOTE_TARBALL = "/content/m5-flash-decision.tar.gz"
 REMOTE_CHECKPOINT = REMOTE_WORKDIR + "/checkpoint.bin"
 
+# D1 fix (lead ruling 2026-12-28, lead-entry-denied-20261228.md): fail-closed
+# --init-from allowlist enforcement, wired into the real submit path.
+sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+import stage2_init_guard  # noqa: E402
+
 # Repo files needed for the remote build (data/ is added separately).
 FILE_PATHS = [
     "CMakeLists.txt",
@@ -81,11 +86,14 @@ def run_colab(auth, args, timeout=120):
     )
 
 
-def make_tarball(dest, include_checkpoint=False):
+def make_tarball(dest, include_checkpoint=False, init_file=None):
     """Pack the repo files needed for the remote build into a single tar.gz.
 
     With include_checkpoint=True (infer runs) the local checkpoint file is
     shipped as checkpoint.bin at the tarball root, mirroring modal_run.py.
+    With init_file set (an allowlist-verified --init-from submit) the init
+    file is shipped as init.bin; the remote runner verifies its SHA256
+    against the expected pin BEFORE any build/train step (D1 fix).
     """
     count = 0
     with tarfile.open(dest, "w:gz") as tar:
@@ -106,6 +114,9 @@ def make_tarball(dest, include_checkpoint=False):
             if os.path.isfile(full):
                 tar.add(full, arcname="checkpoint.bin")
                 count += 1
+        if init_file:
+            tar.add(init_file, arcname=stage2_init_guard.REMOTE_INIT_NAME)
+            count += 1
     return count
 
 
@@ -234,6 +245,24 @@ with tarfile.open(TARBALL) as t:
 os.remove(TARBALL)
 os.chdir(WORKDIR)
 print("extracted repo to", WORKDIR, flush=True)
+
+# 1b. Authenticated init delivery (D1 fix): verify the shipped init file's
+# SHA256 against the allowlist-pinned value BEFORE any build/train step.
+INIT_EXPECT_SHA = __INIT_EXPECT_SHA__
+if INIT_EXPECT_SHA:
+    p = os.path.join(WORKDIR, "init.bin")
+    if not os.path.isfile(p):
+        print("INIT_FROM_REMOTE_ERROR=init.bin missing", flush=True)
+        sys.exit(3)
+    with open(p, "rb") as f:
+        data = f.read()
+    sha = hashlib.sha256(data).hexdigest()
+    print("INIT_FROM_REMOTE_SIZE=" + str(len(data)), flush=True)
+    print("INIT_FROM_REMOTE_SHA256=" + sha, flush=True)
+    if sha != INIT_EXPECT_SHA:
+        print("INIT_FROM_REMOTE_ERROR=sha256 mismatch", flush=True)
+        sys.exit(3)
+    print("INIT_FROM_REMOTE_VERIFIED=1", flush=True)
 
 # 2. Toolchain (Colab images ship cmake/g++; install only if missing)
 missing = [t for t in ("cmake", "g++", "make") if shutil.which(t) is None]
@@ -433,6 +462,14 @@ def validate_args(parser, args) -> None:
     if args.role_row_fallback and not args.infer:
         parser.error("--role-row-fallback is infer-only (od-review-2 ruling); "
                      "training runs hard-reject it")
+    # D1 fix: fail-closed --init-from allowlist enforcement at submit time.
+    # Default runs (no --init-from) are unchanged. On success the matched
+    # entry is stashed for main() (delivery + remote verification).
+    try:
+        args._init_entry = stage2_init_guard.check_init_submit(
+            REPO_ROOT, args.train_args or "")
+    except stage2_init_guard.InitGuardError as e:
+        parser.error(f"init-from submit rejected by stage2_init_guard: {e}")
 
 
 def build_run_command(args) -> str:
@@ -514,6 +551,21 @@ def main():
     auth = args.auth
     session = args.session
 
+    # D1 fix: authenticated init delivery. Rewrite --init-from to the shipped
+    # tarball name and ensure --init-from-sha256 travels in the remote command;
+    # the runner template verifies the delivered bytes before any step.
+    init_local = None
+    init_expect_sha = None
+    if getattr(args, "_init_entry", None):
+        init_expect_sha = args._init_entry["sha256"]
+        init_local = os.path.abspath(
+            stage2_init_guard.extract_init_from(args.train_args or "")["path"])
+        args.train_args = stage2_init_guard.rewrite_init_args_for_remote(
+            args.train_args or "", init_expect_sha)
+        print(f"init-from delivery: shipping {init_local} as "
+              f"{stage2_init_guard.REMOTE_INIT_NAME} "
+              f"(sha256 {init_expect_sha}, allowlist-verified)")
+
     run_cmd = build_run_command(args)
 
     tmpdir = tempfile.mkdtemp(prefix="colab_run_")
@@ -521,7 +573,8 @@ def main():
     runner_path = os.path.join(tmpdir, "runner.py")
     try:
         # 1. Pack the repo
-        n = make_tarball(tarball_path, include_checkpoint=args.infer)
+        n = make_tarball(tarball_path, include_checkpoint=args.infer,
+                         init_file=init_local)
         size_kb = os.path.getsize(tarball_path) / 1024
         print(f"packed {n} files into tarball ({size_kb:.0f} KB)")
 
@@ -537,6 +590,8 @@ def main():
             workdir=REMOTE_WORKDIR, tarball=REMOTE_TARBALL, run_cmd=run_cmd)
         runner_src = runner_src.replace(
             "__WANT_CHECKPOINT__", repr(bool(args.checkpoint_out)))
+        runner_src = runner_src.replace(
+            "__INIT_EXPECT_SHA__", repr(init_expect_sha))
         with open(runner_path, "w") as f:
             f.write(runner_src)
 

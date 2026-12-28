@@ -30,6 +30,7 @@
 #include "model.h"
 #include "lm_data.h"  // Option A LM meta/data entry (pod-nl1-lm-device)
 #include <cstdio>
+#include <cctype>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -99,6 +100,15 @@ struct TrainArgs {
     // arm1_warmstart (src/warm_start.h). Optimizer state (AdamW m/v) stays
     // zeroed from init: a fresh optimizer over warm-started parameters.
     std::string init_from;
+    // D1 fix (lead ruling 2026-12-28, lead-entry-denied-20261228.md): exact
+    // SHA256 pin for the init file. When --init-from is present the submit
+    // path wrappers always pass this flag; the binary verifies the file
+    // bytes against it inside load_init_from BEFORE any training step and
+    // fails closed on mismatch. Optional for direct (non-submit) invocations
+    // so existing host tests keep their default-off behavior; when absent
+    // with --init-from present, an INIT_FROM_SHA256_UNVERIFIED=1 marker is
+    // printed for log audits.
+    std::string init_from_sha256;
     // Option A auxiliary LM head (pod-nl1-lm-device, lead Stage-1 ruling
     // 2026-12-27). 0 = incumbent decision path (default; byte-identical).
     // 1 = LM path: requires BOTH this flag and meta lm_mode_required=1
@@ -176,6 +186,7 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         }
         else if (a == "--a1-pool") args.a1_pool = true;
         else if (a == "--init-from") args.init_from = next();
+        else if (a == "--init-from-sha256") args.init_from_sha256 = next();
         else if (a == "--lm-mode") args.lm_mode = std::stoi(next());
         else if (a == "--lm-allow-zero-predicted")
             args.lm_allow_zero_predicted = std::stoi(next());
@@ -594,7 +605,42 @@ bool eval_lm_probe_rows(Model* model, const lm_data::LmDataset& data,
 // error (the caller exits); no output when --init-from is absent (default-off
 // byte-identical). Single textual model->load site shared by both paths.
 bool load_init_from(Model* model, const TrainArgs& args, const ModelConfig& cfg) {
-    if (args.init_from.empty()) return true;
+    if (args.init_from.empty()) {
+        // Fail closed on a dangling pin: --init-from-sha256 without
+        // --init-from is a config error, never silently ignored.
+        if (!args.init_from_sha256.empty()) {
+            std::fprintf(stderr,
+                         "--init-from-sha256 requires --init-from; "
+                         "refusing to train\n");
+            return false;
+        }
+        return true;
+    }
+    // D1 fix: exact-SHA verification of the init file bytes BEFORE the load
+    // and before any training step. The submit-path wrappers always pass
+    // --init-from-sha256; a mismatch fails closed (caller exits 1).
+    if (!args.init_from_sha256.empty()) {
+        std::string actual;
+        try {
+            actual = option_roles_detail::sha256_hex(read_bytes(args.init_from));
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "init-from sha256 read error: %s\n", e.what());
+            return false;
+        }
+        std::string expect = args.init_from_sha256;
+        for (auto& c : expect) c = (char)std::tolower((unsigned char)c);
+        std::printf("init_from_sha256_expected: %s\n", expect.c_str());
+        std::printf("init_from_sha256_actual: %s\n", actual.c_str());
+        if (actual != expect) {
+            std::fprintf(stderr,
+                         "init-from sha256 mismatch: file %s != pinned %s; "
+                         "refusing to train\n", actual.c_str(), expect.c_str());
+            return false;
+        }
+        std::printf("init_from_sha256_verified: 1\n");
+    } else {
+        std::printf("INIT_FROM_SHA256_UNVERIFIED=1\n");
+    }
     try {
         model->load(args.init_from);
     } catch (const std::exception& e) {

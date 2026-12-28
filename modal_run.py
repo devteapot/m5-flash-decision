@@ -53,6 +53,11 @@ import tempfile
 
 REPO_ROOT = os.path.dirname(os.path.abspath(__file__))
 
+# D1 fix (lead ruling 2026-12-28, lead-entry-denied-20261228.md): fail-closed
+# --init-from allowlist enforcement, wired into the real submit path.
+sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+import stage2_init_guard  # noqa: E402
+
 # Files sent to the remote machine (relative to repo root).
 SEND_FILES = [
     "CMakeLists.txt",
@@ -97,6 +102,8 @@ WANT_CHECKPOINT = __WANT_CHECKPOINT__
 SAVE_TO_VOLUME = __SAVE_TO_VOLUME__
 RUN_TAG = __RUN_TAG__
 VOLUME_MOUNT = __VOLUME_MOUNT__
+INIT_EXPECT_SHA = __INIT_EXPECT_SHA__
+INIT_FILE = __INIT_FILE__
 
 
 @app.function(image=cuda_image, gpu=__GPU__, timeout=9000, cpu=8.0, memory=32768,
@@ -118,6 +125,24 @@ def run_experiment(command: str, files_blob: bytes, want_checkpoint: bool,
     print(f"[modal] workdir: {workdir}", flush=True)
     print(f"[modal] command: {command}", flush=True)
     subprocess.run(["nvidia-smi"], check=False)
+
+    # Authenticated init delivery (D1 fix): verify the shipped init file's
+    # SHA256 against the allowlist-pinned value BEFORE any build/train step.
+    if INIT_EXPECT_SHA:
+        import hashlib
+        p = os.path.join(workdir, "init.bin")
+        if not os.path.isfile(p):
+            print("INIT_FROM_REMOTE_ERROR=init.bin missing", flush=True)
+            return 3
+        with open(p, "rb") as f:
+            data = f.read()
+        sha = hashlib.sha256(data).hexdigest()
+        print(f"INIT_FROM_REMOTE_SIZE={len(data)}", flush=True)
+        print(f"INIT_FROM_REMOTE_SHA256={sha}", flush=True)
+        if sha != INIT_EXPECT_SHA:
+            print("INIT_FROM_REMOTE_ERROR=sha256 mismatch", flush=True)
+            return 3
+        print("INIT_FROM_REMOTE_VERIFIED=1", flush=True)
 
     # Inherit stdout/stderr so output streams live back to the local terminal.
     result = subprocess.run(["bash", "-c", command], cwd=workdir)
@@ -191,6 +216,21 @@ def main():
         else:
             print(f"[modal] warning: local checkpoint {ckpt_rel} not found",
                   flush=True)
+
+    # Authenticated init delivery (D1 fix): ship the allowlist-verified init
+    # file as init.bin; the remote function verifies its SHA256 before any
+    # build/train step.
+    init_rel = __INIT_FILE__
+    if init_rel:
+        full = os.path.join(REPO_ROOT, init_rel) if not os.path.isabs(init_rel) else init_rel
+        if os.path.isfile(full):
+            with open(full, "rb") as f:
+                files["init.bin"] = f.read()
+            print(f"[modal] shipping init {init_rel} -> init.bin", flush=True)
+        else:
+            print(f"[modal] INIT_FROM_ERROR: local init file {init_rel} not found",
+                  flush=True)
+            sys.exit(3)
 
     print(f"[modal] shipping {len(files)} files "
           f"({sum(len(v) for v in files.values()) / 1e6:.1f} MB raw)", flush=True)
@@ -380,6 +420,8 @@ def checkpoint_to_ship(args):
 def render_app_source(args, command, run_tag, save_to_volume) -> str:
     """Render the self-contained Modal app source for this run."""
     ship = checkpoint_to_ship(args)
+    init_entry = getattr(args, "_init_entry", None)
+    init_local = getattr(args, "_init_local", None)
     return (APP_TEMPLATE
             .replace("__REPO_ROOT__", repr(REPO_ROOT))
             .replace("__COMMAND__", repr(command))
@@ -390,7 +432,10 @@ def render_app_source(args, command, run_tag, save_to_volume) -> str:
             .replace("__VOLUME_NAME__", repr(args.volume))
             .replace("__VOLUME_MOUNT__", repr(VOLUME_MOUNT))
             .replace("__SEND_FILES__", repr(SEND_FILES))
-            .replace("__CHECKPOINT_FILE__", repr(ship)))
+            .replace("__CHECKPOINT_FILE__", repr(ship))
+            .replace("__INIT_EXPECT_SHA__",
+                     repr(init_entry["sha256"] if init_entry else None))
+            .replace("__INIT_FILE__", repr(init_local)))
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -530,6 +575,22 @@ def main():
     parser = build_parser()
     args = parser.parse_args()
     validate_args(parser, args)
+
+    # D1 fix: fail-closed --init-from allowlist enforcement at submit time,
+    # plus authenticated delivery rewrite (remote name + sha flag).
+    try:
+        args._init_entry = stage2_init_guard.check_init_submit(
+            REPO_ROOT, args.train_args or "")
+    except stage2_init_guard.InitGuardError as e:
+        parser.error(f"init-from submit rejected by stage2_init_guard: {e}")
+    args._init_local = None
+    if args._init_entry:
+        args._init_local = os.path.abspath(
+            stage2_init_guard.extract_init_from(args.train_args or "")["path"])
+        args.train_args = stage2_init_guard.rewrite_init_args_for_remote(
+            args.train_args or "", args._init_entry["sha256"])
+        print(f"init-from delivery: shipping {args._init_local} as init.bin "
+              f"(sha256 {args._init_entry['sha256']}, allowlist-verified)")
 
     # Standalone fetch mode: no build, no GPU run.
     if args.fetch_checkpoint:

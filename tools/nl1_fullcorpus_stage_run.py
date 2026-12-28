@@ -1224,6 +1224,23 @@ def _validate_args(args) -> str:
         if args.time_budget is None or args.time_budget <= 0:
             return ("--time-budget is required for a full-corpus staging run "
                     "(the pool's single time budget remains authoritative)")
+    # D1 fix (lead ruling 2026-12-28, lead-entry-denied-20261228.md): the
+    # reviewer proved plain full-corpus runs left --init-from completely
+    # ungated here. Enforce the fail-closed allowlist; default runs (no
+    # --init-from) are unchanged.
+    try:
+        sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+        import stage2_init_guard
+    except ImportError as e:
+        if "--init-from" in (getattr(args, "train_args", "") or ""):
+            return f"stage2_init_guard unavailable ({e}); --init-from rejected"
+        return None
+    try:
+        stage2_init_guard.check_init_submit(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+            getattr(args, "train_args", "") or "")
+    except stage2_init_guard.InitGuardError as e:
+        return f"init-from submit rejected by stage2_init_guard: {e}"
     return None
 
 

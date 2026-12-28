@@ -36,11 +36,85 @@ Identity formula replica (cross-check anchor for the C++ harness):
 from __future__ import annotations
 
 import hashlib
+import json
 import os
 import stat
+import subprocess
+import tempfile
 from pathlib import Path
 
 HEAD = "cef509c7dc0a0f60868e3e74164728e45a0b92b7"
+
+# Stripped Stage-2 init pins BOUND IN CODE (D2 fix, lead ruling
+# 2026-12-28 lead-entry-denied-20261228.md): previously these lived only in
+# the private evidence REPORT, so a forged manifest could pass G4. They are
+# now constants here; gate_stripped additionally RE-DERIVES the strip from
+# the verified source through the production harness and requires byte
+# equality (derivation-bound G4). NOTE: under the 2026-12-28 entry-GO denial
+# these artifacts are NON-CANDIDATES (evidence only) until a new lead GO.
+STRIPPED_INIT = {
+    "nl1": {
+        "path": Path("/home/carlid/dev/m5-rig/private/pod-stage2-prep-evidence"
+                     "/stripped/nl1-seed101-stage2init.bin"),
+        "sha256": "8510a46a61d62b6498c7b1ccdf2a48b00b21ce5b6cf8b81617deb8b8299fae22",
+    },
+    "incumbent": {
+        "path": Path("/home/carlid/dev/m5-rig/private/pod-stage2-prep-evidence"
+                     "/stripped/incumbent-seed101-stage2init.bin"),
+        "sha256": "82c1301cebdbc80ce03121d7f357acfc806b2cefbeefdf48f9460ac6a8478a4b",
+    },
+}
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+STRIP_HARNESS_SRC = REPO_ROOT / "tools" / "stage2_prep_cpu_test.cpp"
+_strip_bin_cache: dict = {}
+
+
+def tooling_commit() -> str:
+    """D4 fix: the commit that actually contains this tooling (live), so
+    manifests bind the prep commit, not just the src base."""
+    try:
+        return subprocess.run(["git", "-C", str(REPO_ROOT), "rev-parse", "HEAD"],
+                              capture_output=True, text=True,
+                              timeout=15).stdout.strip() or "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _strip_harness() -> Path:
+    """Build (once per process) the production strip harness from the
+    committed source; used by derivation-bound G4."""
+    key = tooling_commit()
+    if key not in _strip_bin_cache:
+        tmp = Path(tempfile.mkdtemp(prefix="stage2-strip-harness-"))
+        out = tmp / "strip_harness"
+        cmd = ["g++", "-std=c++17", "-O1", "-Wall", "-Wextra", "-Werror",
+               "-I", str(REPO_ROOT), str(STRIP_HARNESS_SRC), "-o", str(out)]
+        p = subprocess.run(cmd, capture_output=True, text=True, timeout=300)
+        if p.returncode != 0:
+            raise LineageError("strip harness build failed: " + p.stderr[-400:])
+        _strip_bin_cache[key] = out
+    return _strip_bin_cache[key]
+
+
+def rederive_strip(arm: str, out_path: Path) -> str:
+    """Re-derive the strip from the VERIFIED source through the production
+    harness (derivation-bound G4). Returns the derived SHA256."""
+    if arm not in VERIFIED_STAGE1:
+        raise LineageError(f"unknown arm: {arm}")
+    record = VERIFIED_STAGE1[arm]
+    gate_source_file(record["checkpoint"])
+    bin_path = _strip_harness()
+    arch = [str(ARCH["d_model"]), str(ARCH["n_heads"]),
+            str(ARCH["n_layers"]), str(ARCH["d_ff"])]
+    p = subprocess.run([str(bin_path), "strip", str(record["pack_shard"]),
+                        str(record["checkpoint"]), str(out_path)] + arch,
+                       capture_output=True, text=True, timeout=600)
+    if p.returncode != 0:
+        raise LineageError(f"strip re-derivation failed: {p.stdout[-300:]} "
+                           f"{p.stderr[-300:]}")
+    os.chmod(out_path, 0o600)
+    return sha256_file(out_path)
 
 STAGE1_ROOT = Path("/home/carlid/dev/m5-rig/private/lead-nl1-stage1-r3-v1")
 CHECKPOINT_DIR = STAGE1_ROOT / "checkpoints"
@@ -220,11 +294,19 @@ def gate_checkpoint_dir() -> None:
         gate_source_file(record["checkpoint"])
 
 
-def gate_stripped(path: Path, manifest: dict) -> dict:
-    """G4: a stripped init-from checkpoint must be manifest-bound.
+def gate_stripped(path: Path, manifest: dict,
+                  rederive: bool = True) -> dict:
+    """G4 (derivation-bound, D2 fix): a stripped init-from checkpoint must be
+    manifest-bound AND re-derivable from the verified source in code.
 
     The manifest must bind the exact stripped SHA256 to a G1/G2-passed
     verified source (nl1-transfer-manifest-v2 pattern, lead ruling R3).
+    Additionally (lead ruling 2026-12-28, blocker D2): the stripped SHA pin
+    is bound in code (STRIPPED_INIT) and the strip is RE-DERIVED from the
+    verified source through the production harness; the candidate file must
+    be byte-identical to the re-derivation. A forged manifest (e.g. one
+    stamping a quarantined-derived strip) fails here because the
+    re-derivation from the verified source produces different bytes.
     """
     path = Path(path)
     if manifest.get("schema") != "nl1-transfer-manifest-v2":
@@ -245,6 +327,24 @@ def gate_stripped(path: Path, manifest: dict) -> dict:
     digest = sha256_file(path)
     if digest == QUARANTINED_SHA256 or digest not in {manifest["stripped_checkpoint_sha256"]}:
         raise LineageError(f"stripped checkpoint SHA256 mismatch: {digest}")
+    # D2: stripped SHA pin bound in code + derivation re-check.
+    pin = STRIPPED_INIT.get(arm)
+    if pin is None:
+        raise LineageError(f"no code-bound stripped pin for arm {arm}")
+    if path != pin["path"]:
+        raise LineageError(f"stripped path != code-bound pin: {path}")
+    if digest != pin["sha256"]:
+        raise LineageError(
+            f"stripped SHA256 {digest} != code-bound pin {pin['sha256']}")
+    if manifest.get("stripped_checkpoint_sha256") != pin["sha256"]:
+        raise LineageError("manifest stripped SHA != code-bound pin")
+    if rederive:
+        with tempfile.TemporaryDirectory(prefix="stage2-g4-rederive-") as td:
+            derived = rederive_strip(arm, Path(td) / "rederived.bin")
+        if derived != digest:
+            raise LineageError(
+                f"derivation-bound G4: re-derived strip {derived} != "
+                f"candidate {digest} (forged or mutated artifact)")
     return manifest
 
 
@@ -256,16 +356,21 @@ def build_train_args(init_from: Path | None = None,
     then returns immediately and prints nothing (src/train.cpp:596-598), the
     default-off byte-identical path. When init_from is given it must be
     either a G1/G2-passed verified Stage-1 source or a G4 manifest-bound
-    stripped checkpoint.
+    stripped checkpoint, and the --init-from-sha256 flag is appended
+    automatically from the gate result (D1 fix: the binary verifies the file
+    bytes against it before any training step).
     """
     flags = [STAGE1_TRAIN_ARGS]
     if init_from is not None:
         init_from = Path(init_from)
         if manifest is not None:
             gate_stripped(init_from, manifest)
+            sha = manifest["stripped_checkpoint_sha256"]
         else:
-            gate_source_file(init_from)
+            _, record = gate_source_file(init_from)
+            sha = record["sha256"]
         flags.append(f"--init-from {init_from}")
+        flags.append(f"--init-from-sha256 {sha}")
     return " ".join(flags)
 
 
@@ -298,13 +403,22 @@ def build_stage2_extra(arm: str, checkpoint_out: Path, seed: int,
 def transfer_manifest(arm: str, stripped_sha256: str,
                       stripped_path: Path) -> dict:
     """nl1-transfer-manifest-v2-pattern record binding the strip (R3):
-    source job/step/arch + exact source and stripped checkpoint SHA256."""
+    source job/step/arch + exact source and stripped checkpoint SHA256.
+    D4 fix: also binds tooling_commit (the commit containing this tooling,
+    read live) alongside the src-base head pin."""
     if arm not in VERIFIED_STAGE1:
         raise LineageError(f"unknown arm: {arm}")
     _, record = gate_source_file(VERIFIED_STAGE1[arm]["checkpoint"])
+    pin = STRIPPED_INIT.get(arm)
+    if pin is None or stripped_sha256 != pin["sha256"] \
+            or Path(stripped_path) != pin["path"]:
+        raise LineageError(
+            "transfer_manifest: stripped sha/path must match the code-bound "
+            "STRIPPED_INIT pin (D2 fix)")
     return {
         "schema": "nl1-transfer-manifest-v2",
         "head": HEAD,
+        "tooling_commit": tooling_commit(),
         "arm": arm,
         "source_job": record["job"],
         "source_step": record["steps"],
@@ -318,3 +432,69 @@ def transfer_manifest(arm: str, stripped_sha256: str,
         "stripped_checkpoint_sha256": stripped_sha256,
         "entry": "fresh-process --init-from at optimizer step 0 (lead ruling R3)",
     }
+
+
+def build_decision_extra(arm: str, data_dir: Path, checkpoint_out: Path,
+                         seed: int, max_steps: int, lr: float = 0.0003,
+                         init_from: Path | None = None,
+                         manifest: dict | None = None,
+                         a1_pool: bool = False) -> str:
+    """D3 fix: runnable DECISION-mode Stage-2 argv template (the ruled R3
+    strip->decision-context entry). Unlike build_stage2_extra (LM-mode
+    full-corpus staging shape), this emits the decision-path shape:
+    --data <assembled decision pack dir> with --init-from delivered via the
+    submit-path wrappers (which ship the file as init.bin and verify its
+    SHA256 remotely before any step).
+
+    Preconditions (fail-closed, checked here):
+      - init_from, when given, passes gate_stripped (derivation-bound G4) or
+        gate_source_file, and the --init-from-sha256 flag is appended from
+        the gate result;
+      - data_dir must exist and contain decision-format meta.json +
+        vocab.json (the assembled RuleTaker CWA K=2 pack: train shards
+        concatenated in addendum order into train_*.bin, plus val_*);
+      - a1_pool must be set when the pack meta declares a1_pool_required.
+    seed/max_steps/lr remain explicit lead-addendum values, never defaulted.
+    """
+    if arm not in VERIFIED_STAGE1:
+        raise LineageError(f"unknown arm: {arm}")
+    data_dir = Path(data_dir)
+    if not (data_dir / "meta.json").is_file() or not (data_dir / "vocab.json").is_file():
+        raise LineageError(
+            f"decision data dir {data_dir} lacks meta.json/vocab.json; "
+            f"assemble the decision pack first (train shards in addendum "
+            f"order, then val)")
+    meta = json.loads((data_dir / "meta.json").read_text())
+    if meta.get("lm_mode_required") == 1:
+        raise LineageError("data dir declares lm_mode_required=1 (LM pack); "
+                           "decision-mode entry requires a decision pack")
+    if meta.get("a1_pool_required") and not a1_pool:
+        raise LineageError("pack meta declares a1_pool_required; pass "
+                           "a1_pool=True (--a1-pool)")
+    train_flags = []
+    if init_from is not None:
+        init_from = Path(init_from)
+        if manifest is not None:
+            gate_stripped(init_from, manifest)
+            sha = manifest["stripped_checkpoint_sha256"]
+        else:
+            _, record = gate_source_file(init_from)
+            sha = record["sha256"]
+        train_flags.append(f"--init-from {init_from}")
+        train_flags.append(f"--init-from-sha256 {sha}")
+    if a1_pool:
+        train_flags.append("--a1-pool")
+    train_args = " ".join(train_flags) if train_flags else ""
+    # NOTE: colab_run/modal_run hardcode `--data data`, so the operator must
+    # assemble data_dir into the submit worktree's data/ before submit (train
+    # shards concatenated in addendum order, then val); time-budget is passed
+    # via pool --time-budget. This template emits only the --extra argv.
+    return (
+        f"--checkpoint-out {checkpoint_out} "
+        f"--batch-size 1 --seq-len {ARCH['max_seq_len']} "
+        f"--d-model {ARCH['d_model']} --n-heads {ARCH['n_heads']} "
+        f"--n-layers {ARCH['n_layers']} --d-ff {ARCH['d_ff']} "
+        f"--lr {lr} --seed {seed} --max-steps {max_steps} "
+        f"--compute-dtype fp32"
+        + (f" --train-args '{train_args}'" if train_args else "")
+    )

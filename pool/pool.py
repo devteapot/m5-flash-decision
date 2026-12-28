@@ -83,6 +83,24 @@ def log(msg):
 
 def submit(args):
     ensure_dirs()
+    # D1 fix (lead ruling 2026-12-28, lead-entry-denied-20261228.md): enforce
+    # the fail-closed --init-from allowlist at queue entry, before anything
+    # is written. Default runs (no --init-from) are unchanged.
+    init_entry = None
+    try:
+        sys.path.insert(0, os.path.join(POOL_DIR, "..", "tools"))
+        import stage2_init_guard
+    except ImportError as e:
+        if "--init-from" in (args.extra or ""):
+            sys.exit(f"error: stage2_init_guard unavailable ({e}); "
+                     f"--init-from submits are rejected fail-closed")
+        stage2_init_guard = None
+    if stage2_init_guard is not None:
+        try:
+            init_entry = stage2_init_guard.check_init_submit(
+                os.path.abspath(args.worktree), args.extra or "")
+        except stage2_init_guard.InitGuardError as e:
+            sys.exit(f"error: init-from submit rejected by stage2_init_guard: {e}")
     job = {
         "id": uuid.uuid4().hex[:8],
         "worktree": os.path.abspath(args.worktree),
@@ -92,6 +110,8 @@ def submit(args):
         "extra": args.extra,
         "desc": args.desc,
         "submitted": time.time(),
+        "init_guard": ("allowlisted:" + init_entry["sha256"]) if init_entry
+                      else "no-init-from",
     }
     path = os.path.join(QUEUE, job["id"] + ".json")
     with open(path, "w") as f:

@@ -476,8 +476,12 @@ class TestDefaultOff(Stage2PrepBase):
 
     def test_source_anchors_default_off_noop(self):
         train = (REPO / "src" / "train.cpp").read_text()
-        # load_init_from returns immediately and prints nothing when absent.
-        self.assertIn("if (args.init_from.empty()) return true;", train)
+        # load_init_from returns immediately and prints nothing when absent
+        # (D1 hardening: a dangling --init-from-sha256 without --init-from
+        # fails closed instead of being silently ignored; the empty/empty
+        # default path still returns true with no output).
+        self.assertIn("if (args.init_from.empty()) {", train)
+        self.assertIn("--init-from-sha256 requires --init-from", train)
         # Exactly two call sites (decision + LM paths), both after init.
         self.assertEqual(train.count("load_init_from(model, args, cfg)"), 2)
         # The init-from load sits after model->init in both paths.
@@ -545,25 +549,28 @@ class TestStripLineage(Stage2PrepBase):
         self.assertFalse(out.exists())
 
     def test_manifest_bound_init_from_chain(self):
+        """Honest chain on the CODE-BOUND pinned stripped artifacts (D2 fix:
+        gate_stripped now re-derives the strip from the verified source and
+        requires the code-bound pin, so only the pinned artifacts pass)."""
         arm = "nl1"
         record = lin.VERIFIED_STAGE1[arm]
-        tag, exe, san = self.builds[0]
-        out = self.tmp / f"{arm}-stripped-chain.bin"
-        p = run_harness(exe, ["strip", record["pack_shard"],
-                              record["checkpoint"], out] + ARCH_ARGS, san,
-                        timeout=600)
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        pin = lin.STRIPPED_INIT[arm]
+        out = pin["path"]
+        self.assertTrue(out.is_file(), f"pinned stripped artifact missing: {out}")
         out_sha = lin.sha256_file(out)
+        self.assertEqual(out_sha, pin["sha256"])
         manifest = lin.transfer_manifest(arm, out_sha, out)
         self.assertEqual(manifest["source_checkpoint_sha256"], record["sha256"])
         self.assertEqual(manifest["source_job"], record["job"])
         self.assertEqual(manifest["source_step"], 9000)
         self.assertEqual(manifest["lm_num_params"], lin.LM_NUM_PARAMS)
         self.assertEqual(manifest["dec_num_params"], lin.DEC_NUM_PARAMS)
-        # G4 gate chain passes on the honest manifest.
+        self.assertIn("tooling_commit", manifest)  # D4 fix
+        # G4 gate chain passes on the honest manifest (with re-derivation).
         lin.gate_stripped(out, manifest)
         args = lin.build_train_args(init_from=out, manifest=manifest)
         self.assertIn(f"--init-from {out}", args)
+        self.assertIn(f"--init-from-sha256 {out_sha}", args)  # D1 fix
         # Tampered manifest: wrong stripped SHA -> rejected.
         bad = dict(manifest)
         bad["stripped_checkpoint_sha256"] = "0" * 64
@@ -574,9 +581,60 @@ class TestStripLineage(Stage2PrepBase):
         bad2["source_checkpoint_sha256"] = "0" * 64
         with self.assertRaises(lin.LineageError):
             lin.gate_stripped(out, bad2)
-        # Stripped output is a new derived artifact: not any pinned SHA.
-        self.assertNotIn(out_sha, lin.verified_sha256s())
-        self.assertNotEqual(out_sha, lin.QUARANTINED_SHA256)
+
+    def test_g4_forgery_rejected(self):
+        """D2 executable negative: a quarantined-derived strip with a
+        hand-forged manifest (simulating the reviewer's attack) must fail
+        gate_stripped — both at the code-bound pin and at re-derivation."""
+        arm = "nl1"
+        record = lin.VERIFIED_STAGE1[arm]
+        tag, exe, san = self.builds[0]
+        # Forge: strip the QUARANTINED source with the production harness
+        # (temp forensic artifact, deleted with the temp dir; never a
+        # candidate). The harness itself does not SHA-gate; the lineage
+        # gates do — this test proves they hold.
+        forged = self.tmp / "forged-quarantined-strip.bin"
+        p = run_harness(exe, ["strip", record["pack_shard"],
+                              lin.QUARANTINED_PATH, forged] + ARCH_ARGS, san,
+                        timeout=600)
+        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        forged_sha = lin.sha256_file(forged)
+        self.assertNotEqual(forged_sha, lin.STRIPPED_INIT[arm]["sha256"])
+        os.chmod(forged, 0o600)
+        # Hand-forged manifest (attacker writes the JSON directly, bypassing
+        # transfer_manifest which now refuses non-pinned strips).
+        forged_manifest = {
+            "schema": "nl1-transfer-manifest-v2",
+            "head": lin.HEAD,
+            "arm": arm,
+            "source_job": record["job"],
+            "source_step": 9000,
+            "source_checkpoint": str(record["checkpoint"]),
+            "source_checkpoint_sha256": record["sha256"],
+            "source_identity_sha256": record["identity_sha256"],
+            "architecture": dict(lin.ARCH),
+            "lm_num_params": lin.LM_NUM_PARAMS,
+            "dec_num_params": lin.DEC_NUM_PARAMS,
+            "stripped_checkpoint": str(forged),
+            "stripped_checkpoint_sha256": forged_sha,
+            "entry": "fresh-process --init-from at optimizer step 0",
+        }
+        with self.assertRaises(lin.LineageError):
+            lin.gate_stripped(forged, forged_manifest)
+        # transfer_manifest itself refuses to mint a non-pinned strip.
+        with self.assertRaises(lin.LineageError):
+            lin.transfer_manifest(arm, forged_sha, forged)
+        # Mutated-body copy of the verified source: production decode accepts
+        # it (no payload checksum), but every lineage gate must reject it.
+        data = bytearray(record["checkpoint"].read_bytes())
+        data[100] ^= 0xFF  # one body float flipped, header intact
+        mutated = self.tmp / "mutated-body.bin"
+        mutated.write_bytes(bytes(data))
+        os.chmod(mutated, 0o600)
+        self.assertEqual(lin.rejection_reason(mutated),
+                         "SHA256 not in verified allowlist")
+        with self.assertRaises(lin.LineageError):
+            lin.gate_source_file(mutated)
 
 
 # ---------------------------------------------------------------------------
