@@ -386,16 +386,14 @@ def build_parser() -> argparse.ArgumentParser:
                              "SHA256 and all staging SHAs; no session, no "
                              "upload, no GPU")
     parser.add_argument("--causal-attn-probe", action="store_true",
-                        help="Opt-in test-only causal-attention device probe "
-                             "mode (delegate: tools/causal_attn_probe_run.py). "
-                             "Builds the existing reviewed CMake "
-                             "causal_attn_device_probe target for sm75 (T4) "
-                             "with production flags on the Colab VM and runs "
-                             "it; requires the CAUSAL_ATTN_DEVICE_PROBE_OK "
-                             "marker and exits nonzero fail-closed on any "
-                             "build/run/marker failure. Ships no data/, no "
-                             "checkpoint, no artifact. Default runs are "
-                             "unchanged")
+                        help="Opt-in causal-attention device probe. Standalone "
+                             "mode is synthetic and ships no data/checkpoint. "
+                             "With --lm-full-corpus-stage it builds and runs "
+                             "the reviewed causal_attn_device_probe target "
+                             "before real-data training; that combined mode "
+                             "requires --lm-sanity-probe 1 in --train-args and "
+                             "fails closed on device/NLL/identity/counter/"
+                             "envelope marker failures. Default runs unchanged")
     return parser
 
 
@@ -445,6 +443,11 @@ def build_run_command(args) -> str:
     dtype_arg = f"--compute-dtype {compute_dtype}" if compute_dtype else ""
     build_cmd = (f"cmake -B build -S . -DCMAKE_BUILD_TYPE=Release{arch_arg} && "
                  "cmake --build build -j$(nproc)")
+    integrated_causal_probe = (getattr(args, "causal_attn_probe", False) and
+                               getattr(args, "lm_full_corpus_stage", None))
+    if integrated_causal_probe:
+        build_cmd += (" && cmake --build build --target causal_attn_device_probe "
+                      "-j$(nproc) && ./build/causal_attn_device_probe")
     if args.build_only:
         return build_cmd
     if args.infer:
@@ -482,23 +485,21 @@ def build_run_command(args) -> str:
 def main():
     parser = build_parser()
     args = parser.parse_args()
-    if getattr(args, "causal_attn_probe", False):
-        # Opt-in test-only causal-attention device probe
-        # (tools/causal_attn_probe_run.py delegate). Dispatched first so any
-        # invocation carrying this flag is validated by the delegate (which
-        # rejects combinations with other mode flags); runs without the flag
-        # never reach this branch and every default code path below is
-        # unchanged.
-        sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
-        import causal_attn_probe_run
-        sys.exit(causal_attn_probe_run.main(args))
     if getattr(args, "lm_full_corpus_stage", None):
         # Opt-in deterministic full-shard staging (tools/nl1_fullcorpus_stage_run.py
-        # delegate). Default runs never reach this branch; every default code
-        # path below is unchanged.
+        # delegate). When --causal-attn-probe is also present, this delegate
+        # owns the combined real-data NLL + device-invariance path; standalone
+        # synthetic probe mode still dispatches below and rejects combinations.
         sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
         import nl1_fullcorpus_stage_run
         sys.exit(nl1_fullcorpus_stage_run.main(args))
+    if getattr(args, "causal_attn_probe", False):
+        # Standalone opt-in test-only synthetic causal-attention device probe
+        # (tools/causal_attn_probe_run.py delegate). The delegate rejects
+        # combinations with other mode flags; default paths are unchanged.
+        sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+        import causal_attn_probe_run
+        sys.exit(causal_attn_probe_run.main(args))
     if getattr(args, "stage_manifest_only", None):
         parser.error("--stage-manifest-only requires --lm-full-corpus-stage")
     if getattr(args, "lm_device_probe", False):

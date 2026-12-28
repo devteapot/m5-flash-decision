@@ -67,8 +67,10 @@ manifest + all staging SHAs with NO session, NO upload, NO GPU.
 
 import hashlib
 import json
+import math
 import os
 import re
+import shlex
 import stat
 import sys
 import tarfile
@@ -1048,12 +1050,165 @@ def _retain_checkpoint(args, colab_run, auth, session, text: str) -> int:
     return 0
 
 
+def verify_integrated_probe(text: str, manifest: dict,
+                            expected_steps: int):
+    """Fail-closed verification of the combined real-data/device probe log.
+
+    Returns (error_or_None, details_or_None). The numeric envelope is the one
+    pinned in private/lead-nl1-remediation-v1/PROBE-DESIGN.md before submit.
+    """
+    try:
+        def require(condition, message):
+            if not condition:
+                raise ValueError(message)
+
+        markers = {}
+        device_checks = []
+        for raw_line in text.splitlines():
+            line = raw_line.strip()
+            if line.startswith(("LM_PROBE_", "LM_SANITY_PROBE_")) and "=" in line:
+                key, value = line.split("=", 1)
+                require(key not in markers, f"duplicate integrated marker {key}")
+                markers[key] = value
+            match = re.fullmatch(r"CAUSAL_ATTN_DEVICE_PROBE_OK checks=(\d+)", line)
+            if match:
+                device_checks.append(int(match.group(1)))
+        require(len(device_checks) == 1 and device_checks[0] > 0,
+                "exact CAUSAL_ATTN_DEVICE_PROBE_OK device marker required "
+                "(host-sim does not count)")
+        require(markers.get("LM_SANITY_PROBE_MARKERS_OK") == "1",
+                "LM_SANITY_PROBE_MARKERS_OK=1 missing")
+
+        float_keys = (
+            "LM_PROBE_INITIAL_TRAIN_NLL", "LM_PROBE_FINAL_TRAIN_NLL",
+            "LM_PROBE_INITIAL_VAL_NLL", "LM_PROBE_FINAL_VAL_NLL",
+        )
+        int_keys = (
+            "LM_PROBE_TRAIN_SOURCE_ROW",
+            "LM_PROBE_INITIAL_TRAIN_ROWS", "LM_PROBE_FINAL_TRAIN_ROWS",
+            "LM_PROBE_INITIAL_TRAIN_PREDICTED", "LM_PROBE_FINAL_TRAIN_PREDICTED",
+            "LM_PROBE_INITIAL_VAL_ROWS", "LM_PROBE_FINAL_VAL_ROWS",
+            "LM_PROBE_INITIAL_VAL_PREDICTED", "LM_PROBE_FINAL_VAL_PREDICTED",
+            "LM_PROBE_INITIAL_VAL_ZERO_ROWS", "LM_PROBE_FINAL_VAL_ZERO_ROWS",
+        )
+        values = {}
+        for key in float_keys:
+            require(key in markers, f"missing {key}")
+            values[key] = float(markers[key])
+            require(math.isfinite(values[key]), f"nonfinite {key}")
+        for key in int_keys:
+            require(key in markers, f"missing {key}")
+            values[key] = int(markers[key])
+
+        def colon_matches(name):
+            return re.findall(rf"(?m)^{re.escape(name)}:\s*(\S+)\s*$", text)
+
+        def colon_one(name):
+            found = colon_matches(name)
+            require(len(found) == 1, f"expected exactly one {name}: metric")
+            return found[0]
+
+        steps = int(colon_one("num_steps"))
+        require(steps == expected_steps and steps > 0,
+                f"num_steps {steps} != expected {expected_steps}")
+        final_val_printed = float(colon_one("val_lm_nll"))
+        final_train_printed = float(colon_one("train_lm_nll"))
+        require(math.isfinite(final_val_printed) and
+                math.isfinite(final_train_printed),
+                "nonfinite final autoresearch NLL metric")
+        require(abs(final_val_printed - values["LM_PROBE_FINAL_VAL_NLL"]) <= 1e-6,
+                "val_lm_nll and LM_PROBE_FINAL_VAL_NLL disagree")
+        require(int(colon_one("val_predicted")) ==
+                values["LM_PROBE_FINAL_VAL_PREDICTED"],
+                "val_predicted and final probe counter disagree")
+
+        loaded = re.findall(
+            r"(?m)^loaded \(LM\): (\d+) train examples, (\d+) val examples, "
+            r"max_seq_len=(\d+)\s*$", text)
+        require(len(loaded) == 1, "expected exactly one loaded (LM) identity line")
+        train_rows, val_rows, max_seq_len = map(int, loaded[0])
+        require(train_rows == manifest["splits"]["train"]["rows_total"] and
+                val_rows == manifest["splits"]["val"]["rows_total"] and
+                max_seq_len == manifest["max_seq_len"],
+                "loaded LM rows/shape differ from the pinned stage manifest")
+        require(colon_one("role_image_sha256") ==
+                manifest["report_pins"]["role_image_sha256"],
+                "role image identity mismatch")
+        require(colon_one("vocab_sha256") == manifest["vocab_sha256"],
+                "vocab identity mismatch")
+        lm_meta = re.findall(r"(?m)^lm_meta: vocab_size=(\d+) ", text)
+        require(len(lm_meta) == 1 and int(lm_meta[0]) == manifest["vocab_size"],
+                "LM meta vocab_size mismatch")
+
+        require(values["LM_PROBE_TRAIN_SOURCE_ROW"] >= 0 and
+                values["LM_PROBE_TRAIN_SOURCE_ROW"] < train_rows,
+                "probe train source row out of range")
+        require(values["LM_PROBE_INITIAL_TRAIN_ROWS"] == 1 and
+                values["LM_PROBE_FINAL_TRAIN_ROWS"] == 1,
+                "probe train row counter must be exactly one")
+        require(values["LM_PROBE_INITIAL_VAL_ROWS"] == val_rows and
+                values["LM_PROBE_FINAL_VAL_ROWS"] == val_rows,
+                "initial/final probe val did not visit the full probe pack")
+        for split in ("TRAIN", "VAL"):
+            initial = values[f"LM_PROBE_INITIAL_{split}_PREDICTED"]
+            final = values[f"LM_PROBE_FINAL_{split}_PREDICTED"]
+            require(initial > 0 and initial == final,
+                    f"initial/final {split.lower()} predicted counter mismatch")
+        require(values["LM_PROBE_INITIAL_VAL_ZERO_ROWS"] ==
+                values["LM_PROBE_FINAL_VAL_ZERO_ROWS"],
+                "initial/final val zero-row counter mismatch")
+
+        initial_val = values["LM_PROBE_INITIAL_VAL_NLL"]
+        final_val = values["LM_PROBE_FINAL_VAL_NLL"]
+        ln_v = math.log(manifest["vocab_size"])
+        lower = max(1.0, 0.10 * ln_v)
+        upper = ln_v + 1.0
+        require(lower <= final_val <= upper,
+                f"final val NLL {final_val} outside [{lower},{upper}]")
+        require(final_val >= 0.10 * initial_val,
+                f"final val NLL {final_val} collapsed from initial {initial_val}")
+        return None, {
+            "causal_checks": device_checks[0], "steps": steps,
+            "train_rows": train_rows, "val_rows": val_rows,
+            "val_predicted": values["LM_PROBE_FINAL_VAL_PREDICTED"],
+            "initial_train_nll": values["LM_PROBE_INITIAL_TRAIN_NLL"],
+            "final_train_nll": values["LM_PROBE_FINAL_TRAIN_NLL"],
+            "initial_val_nll": initial_val, "final_val_nll": final_val,
+            "ln_v": ln_v, "envelope_lower": lower, "envelope_upper": upper,
+        }
+    except (KeyError, TypeError, ValueError) as e:
+        return str(e), None
+
+
 def _validate_args(args) -> str:
     """Delegate validation. Returns an error string, or None when OK."""
     if not getattr(args, "lm_full_corpus_stage", None):
         return "--lm-full-corpus-stage PACK_BUILD_DIR is required"
     if getattr(args, "lm_device_probe", False):
         return "--lm-device-probe and --lm-full-corpus-stage are mutually exclusive"
+    if getattr(args, "causal_attn_probe", False):
+        if getattr(args, "stage_manifest_only", None):
+            return "--causal-attn-probe cannot be combined with manifest-only mode"
+        if getattr(args, "checkpoint_out", None):
+            return "integrated causal probe does not retain a checkpoint"
+        if getattr(args, "max_steps", 0) <= 0:
+            return "integrated causal probe requires --max-steps > 0"
+        try:
+            train_tokens = shlex.split(getattr(args, "train_args", "") or "")
+        except ValueError as e:
+            return f"invalid --train-args: {e}"
+        for flag, want in (("--lm-mode", "1"), ("--lm-sanity-probe", "1")):
+            if train_tokens.count(flag) != 1:
+                return f"integrated causal probe requires exactly one {flag} {want}"
+            index = train_tokens.index(flag)
+            if index + 1 >= len(train_tokens) or train_tokens[index + 1] != want:
+                return f"integrated causal probe requires {flag} {want}"
+        if "--init-from" in train_tokens:
+            return "integrated causal probe requires fresh initialization"
+        if "--eval-batches" in train_tokens:
+            index = train_tokens.index("--eval-batches")
+            if index + 1 >= len(train_tokens) or train_tokens[index + 1] != "0":
+                return "integrated causal probe requires full probe-pack val"
     for flag in ("infer", "build_only", "eval_only", "role_row_fallback",
                  "a1_pool", "strict_seq_len"):
         if getattr(args, flag, None):
@@ -1287,6 +1442,17 @@ def main(args) -> int:
                     print(f"LM_FULL_CORPUS_STAGE_OK head={head} "
                           f"manifest_sha256={msha} markers_verified="
                           f"{len(expected)}")
+        if rc == 0 and getattr(args, "causal_attn_probe", False):
+            probe_error, details = verify_integrated_probe(
+                result.stdout, manifest, args.max_steps)
+            if probe_error:
+                print(f"error: integrated causal probe verification failed: "
+                      f"{probe_error} (fail closed)", file=sys.stderr)
+                rc = 1
+            else:
+                print("LM_INTEGRATED_CAUSAL_PROBE_OK head=" + head +
+                      " manifest_sha256=" + msha + " details=" +
+                      json.dumps(details, sort_keys=True, separators=(",", ":")))
         # 10. Optional checkpoint retention must finish BEFORE the finally
         #    block stops the session. Missing/mismatched markers fail closed.
         if rc == 0 and getattr(args, "checkpoint_out", None):

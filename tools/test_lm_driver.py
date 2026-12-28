@@ -562,8 +562,67 @@ class TestLmDriver(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stderr)
         for absent in ("val_zero_predicted_rows", "train_zero_position_draws",
                        "train_zero_position_rows", "ZERO-POSITION",
-                       "lm_allow_zero_predicted", "eval_zero_predicted"):
+                       "lm_allow_zero_predicted", "eval_zero_predicted",
+                       "LM_PROBE_", "LM_SANITY_PROBE"):
             self.assertNotIn(absent, r.stdout)
+
+    def test_16_sanity_probe_initial_final_markers_and_counters(self):
+        out = Path(self.tmp.name) / "sanity.bin"
+        r = _run(self._train_argv(self.lm_pack, out, "--lm-mode", "1",
+                                  "--lm-sanity-probe", "1", "--eval-every", "1"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("LM_SANITY_PROBE_MARKERS_OK=1", r.stdout)
+        loaded = re.search(r"loaded \(LM\): (\d+) train examples, (\d+) val examples",
+                           r.stdout)
+        self.assertIsNotNone(loaded, r.stdout)
+        val_rows = int(loaded.group(2))
+        for split in ("TRAIN", "VAL"):
+            initial = re.search(rf"LM_PROBE_INITIAL_{split}_NLL=([0-9.]+)", r.stdout)
+            final = re.search(rf"LM_PROBE_FINAL_{split}_NLL=([0-9.]+)", r.stdout)
+            self.assertIsNotNone(initial, r.stdout)
+            self.assertIsNotNone(final, r.stdout)
+            # FakeModel.step deliberately leaves parameters unchanged.
+            self.assertEqual(float(initial.group(1)), float(final.group(1)))
+            ip = re.search(rf"LM_PROBE_INITIAL_{split}_PREDICTED=(\d+)", r.stdout)
+            fp = re.search(rf"LM_PROBE_FINAL_{split}_PREDICTED=(\d+)", r.stdout)
+            self.assertGreater(int(ip.group(1)), 0)
+            self.assertEqual(int(ip.group(1)), int(fp.group(1)))
+        self.assertEqual(int(re.search(r"LM_PROBE_INITIAL_TRAIN_ROWS=(\d+)", r.stdout).group(1)), 1)
+        self.assertEqual(int(re.search(r"LM_PROBE_FINAL_TRAIN_ROWS=(\d+)", r.stdout).group(1)), 1)
+        self.assertEqual(int(re.search(r"LM_PROBE_INITIAL_VAL_ROWS=(\d+)", r.stdout).group(1)), val_rows)
+        self.assertEqual(int(re.search(r"LM_PROBE_FINAL_VAL_ROWS=(\d+)", r.stdout).group(1)), val_rows)
+        self.assertEqual(int(re.search(r"num_steps:\s+(\d+)", r.stdout).group(1)), 3)
+
+    def test_17_sanity_probe_rejects_capped_val(self):
+        r = _run(self._train_argv(self.lm_pack, Path(self.tmp.name) / "cap.bin",
+                                  "--lm-mode", "1", "--lm-sanity-probe", "1",
+                                  "--eval-batches", "1"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("full probe-pack val", r.stderr)
+
+    def test_18_sanity_probe_requires_fresh_init_and_positive_steps(self):
+        cases = [
+            (self._train_argv(self.lm_pack, Path(self.tmp.name) / "init.bin",
+                              "--lm-mode", "1", "--lm-sanity-probe", "1",
+                              "--init-from", "missing.bin"), "fresh random initialization"),
+            (self._train_argv_z(self.lm_pack, Path(self.tmp.name) / "steps.bin",
+                                2, 0, "--lm-mode", "1", "--lm-sanity-probe", "1"),
+             "--max-steps > 0"),
+            (self._train_argv(self.lm_pack, Path(self.tmp.name) / "bad.bin",
+                              "--lm-mode", "1", "--lm-sanity-probe", "2"),
+             "--lm-sanity-probe must be exactly 0 or 1"),
+        ]
+        for argv, message in cases:
+            with self.subTest(message=message):
+                r = _run(argv)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn(message, r.stderr)
+
+    def test_19_sanity_probe_is_lm_only(self):
+        r = _run(self._train_argv(self.dec_pack, Path(self.tmp.name) / "dec.bin",
+                                  "--lm-sanity-probe", "1"))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("LM-path-only", r.stderr)
 
 
 if __name__ == "__main__":

@@ -124,6 +124,43 @@ class ParserDispatchTest(unittest.TestCase):
             self.assertEqual(ctx.exception.code, 2)
             self.assertEqual(captured, {})
 
+    def test_combined_fullcorpus_dispatch_and_build_order(self):
+        fake_stage = types.ModuleType("nl1_fullcorpus_stage_run")
+        fake_causal = types.ModuleType("causal_attn_probe_run")
+        captured = {"stage": 0, "causal": 0}
+
+        def stage_main(args):
+            captured["stage"] += 1
+            return 38
+
+        def causal_main(args):
+            captured["causal"] += 1
+            return 37
+
+        fake_stage.main = stage_main
+        fake_causal.main = causal_main
+        argv = ["colab_run.py", "--lm-full-corpus-stage", "/tmp/pack",
+                "--causal-attn-probe", "--gpu", "T4", "--time-budget", "60",
+                "--max-steps", "50", "--train-args",
+                "--lm-mode 1 --lm-sanity-probe 1"]
+        with mock.patch.object(sys, "argv", argv), \
+                mock.patch.dict(sys.modules, {"nl1_fullcorpus_stage_run": fake_stage,
+                                               "causal_attn_probe_run": fake_causal}):
+            with self.assertRaises(SystemExit) as ctx:
+                self.new.main()
+        self.assertEqual(ctx.exception.code, 38)
+        self.assertEqual(captured, {"stage": 1, "causal": 0})
+
+        args = self.new.build_parser().parse_args(argv[1:])
+        command = self.new.build_run_command(args)
+        self.assertIn("cmake --build build --target causal_attn_device_probe", command)
+        self.assertLess(command.index("./build/causal_attn_device_probe"),
+                        command.index("./build/train"))
+        standalone = self.new.build_parser().parse_args(
+            ["--causal-attn-probe", "--gpu", "T4", "--time-budget", "60"])
+        self.assertNotIn("causal_attn_device_probe",
+                         self.new.build_run_command(standalone))
+
 
 class DefaultRunnerUnchangedTest(unittest.TestCase):
     """Default colab_run.py behavior is identical to the base commit."""

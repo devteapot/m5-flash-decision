@@ -1120,6 +1120,21 @@ class TestDelegateShape(StageTestBase):
         self.assertIn("--checkpoint-out", stage._validate_args(ns))
         ns.checkpoint_out = None
         self.assertIsNone(stage._validate_args(ns))  # manifest-only needs no budget
+        ns.stage_manifest_only = None
+        ns.time_budget = 60.0
+        ns.max_steps = 50
+        ns.causal_attn_probe = True
+        ns.train_args = "--lm-mode 1 --lm-sanity-probe 1 --init-batch 1"
+        self.assertIsNone(stage._validate_args(ns))
+        ns.train_args = "--lm-mode 1"
+        self.assertIn("--lm-sanity-probe", stage._validate_args(ns))
+        ns.train_args = "--lm-mode 1 --lm-sanity-probe 1 --init-from old.bin"
+        self.assertIn("fresh initialization", stage._validate_args(ns))
+        ns.train_args = "--lm-mode 1 --lm-sanity-probe 1 --eval-batches 1"
+        self.assertIn("full probe-pack val", stage._validate_args(ns))
+        ns.train_args = "--lm-mode 1 --lm-sanity-probe 1"
+        ns.checkpoint_out = str(self.root / "held.bin")
+        self.assertIn("does not retain", stage._validate_args(ns))
 
     def test_checkpoint_retention_and_missing_marker_negative(self):
         import colab_run
@@ -1201,6 +1216,93 @@ class TestDelegateShape(StageTestBase):
         # reconstruction must run BEFORE any shard extraction
         self.assertLess(src.index("reconstruct_shard_tarballs(STAGE_DIR"),
                         src.index("t.extractall(STAGE_SRC"))
+
+
+class TestIntegratedProbeVerification(unittest.TestCase):
+    def setUp(self):
+        self.role = "5562ba7b2bb82795e5a182aba848e6f54866c85ff0cf4f82ea017ba925b134f0"
+        self.vocab = "86af9d57073a6885fa055c139b6776a1ea1c5dacdad1c2c0bf95c9d849288c7d"
+        self.manifest = {
+            "vocab_size": 16543,
+            "max_seq_len": 4096,
+            "vocab_sha256": self.vocab,
+            "report_pins": {"role_image_sha256": self.role},
+            "splits": {"train": {"rows_total": 64}, "val": {"rows_total": 16}},
+        }
+        self.log = f"""loaded (LM): 64 train examples, 16 val examples, max_seq_len=4096
+lm_meta: vocab_size=16543 max_seq_len=4096 k_max=8 pad=0 unk=1 sep=3 decide=4 lm_mode_required=1
+role_image_sha256: {self.role}
+vocab_sha256: {self.vocab}
+LM_PROBE_TRAIN_SOURCE_ROW=0
+LM_PROBE_INITIAL_TRAIN_NLL=9.500000000
+LM_PROBE_INITIAL_TRAIN_ROWS=1
+LM_PROBE_INITIAL_TRAIN_PREDICTED=100
+LM_PROBE_INITIAL_VAL_NLL=9.700000000
+LM_PROBE_INITIAL_VAL_ROWS=16
+LM_PROBE_INITIAL_VAL_PREDICTED=42801
+LM_PROBE_INITIAL_VAL_ZERO_ROWS=0
+LM_PROBE_FINAL_TRAIN_NLL=8.500000000
+LM_PROBE_FINAL_TRAIN_ROWS=1
+LM_PROBE_FINAL_TRAIN_PREDICTED=100
+LM_PROBE_FINAL_VAL_NLL=8.000000000
+LM_PROBE_FINAL_VAL_ROWS=16
+LM_PROBE_FINAL_VAL_PREDICTED=42801
+LM_PROBE_FINAL_VAL_ZERO_ROWS=0
+LM_SANITY_PROBE_MARKERS_OK=1
+num_steps:        50
+val_lm_nll:       8.000000
+train_lm_nll:     8.400000
+val_predicted:    42801
+CAUSAL_ATTN_DEVICE_PROBE_OK checks=45028
+"""
+
+    def test_valid_integrated_log(self):
+        error, details = stage.verify_integrated_probe(self.log, self.manifest, 50)
+        self.assertIsNone(error, error)
+        self.assertEqual(details["causal_checks"], 45028)
+        self.assertEqual(details["steps"], 50)
+        self.assertEqual(details["val_rows"], 16)
+        self.assertEqual(details["val_predicted"], 42801)
+        self.assertEqual(details["initial_val_nll"], 9.7)
+        self.assertEqual(details["final_val_nll"], 8.0)
+
+    def test_mutations_fail_closed(self):
+        cases = [
+            ("host-sim", self.log.replace(
+                "CAUSAL_ATTN_DEVICE_PROBE_OK checks=45028",
+                "CAUSAL_ATTN_PROBE_HOST_SIM_OK checks=45028"), "device marker"),
+            ("missing-nll", self.log.replace(
+                "LM_PROBE_FINAL_VAL_NLL=8.000000000\n", ""), "LM_PROBE_FINAL_VAL_NLL"),
+            ("nonfinite", self.log.replace(
+                "LM_PROBE_FINAL_VAL_NLL=8.000000000",
+                "LM_PROBE_FINAL_VAL_NLL=nan"), "nonfinite"),
+            ("steps", self.log.replace("num_steps:        50",
+                                       "num_steps:        49"), "num_steps"),
+            ("role", self.log.replace(self.role, "0" * 64), "role image"),
+            ("counter", self.log.replace(
+                "LM_PROBE_INITIAL_VAL_PREDICTED=42801",
+                "LM_PROBE_INITIAL_VAL_PREDICTED=42800"), "predicted counter"),
+            ("envelope", self.log.replace(
+                "LM_PROBE_FINAL_VAL_NLL=8.000000000",
+                "LM_PROBE_FINAL_VAL_NLL=0.500000000").replace(
+                "val_lm_nll:       8.000000", "val_lm_nll:       0.500000"),
+             "outside"),
+            ("collapse", self.log.replace(
+                "LM_PROBE_INITIAL_VAL_NLL=9.700000000",
+                "LM_PROBE_INITIAL_VAL_NLL=20.000000000").replace(
+                "LM_PROBE_FINAL_VAL_NLL=8.000000000",
+                "LM_PROBE_FINAL_VAL_NLL=1.500000000").replace(
+                "val_lm_nll:       8.000000", "val_lm_nll:       1.500000"),
+             "collapsed"),
+            ("duplicate-device", self.log +
+             "CAUSAL_ATTN_DEVICE_PROBE_OK checks=45028\n", "device marker"),
+        ]
+        for name, text, expected in cases:
+            with self.subTest(case=name):
+                error, details = stage.verify_integrated_probe(text, self.manifest, 50)
+                self.assertIsNotNone(error, name)
+                self.assertIsNone(details, name)
+                self.assertIn(expected, error)
 
 
 if __name__ == "__main__":

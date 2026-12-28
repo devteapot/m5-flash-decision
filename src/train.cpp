@@ -123,6 +123,11 @@ struct TrainArgs {
     // (ModelConfig::lm_allow_zero_predicted; absent from checkpoint identity
     // and layout).
     int lm_allow_zero_predicted = 0;
+    // Opt-in integrated sanity probe: evaluate one fixed train row and the
+    // complete probe-pack val split before and after training, with exact
+    // counters/markers for the canonical runner. Default 0 changes nothing.
+    // Requires LM mode, fresh initialization, max-steps > 0, and full val.
+    int lm_sanity_probe = 0;
 };
 
 void parse_args(int argc, char** argv, TrainArgs& args) {
@@ -174,6 +179,7 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         else if (a == "--lm-mode") args.lm_mode = std::stoi(next());
         else if (a == "--lm-allow-zero-predicted")
             args.lm_allow_zero_predicted = std::stoi(next());
+        else if (a == "--lm-sanity-probe") args.lm_sanity_probe = std::stoi(next());
         else throw std::runtime_error("unknown arg: " + a);
     }
     if (!args.time_budget_set)
@@ -190,6 +196,8 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
     if (args.lm_allow_zero_predicted != 0 && args.lm_allow_zero_predicted != 1)
         throw std::runtime_error(
             "--lm-allow-zero-predicted must be exactly 0 or 1");
+    if (args.lm_sanity_probe != 0 && args.lm_sanity_probe != 1)
+        throw std::runtime_error("--lm-sanity-probe must be exactly 0 or 1");
     if (!std::isfinite(args.lr) || args.lr <= 0.0f)
         throw std::runtime_error("--lr must be finite and > 0");
     if (!std::isfinite(args.muon_lr) || args.muon_lr <= 0.0f)
@@ -513,6 +521,71 @@ void load_lm_example(const lm_data::LmDataset& d, int idx, int T,
     batch_lens[slot] = len;
 }
 
+struct LmProbeEval {
+    double nll = 0.0;
+    long long predicted = 0;
+    long long rows = 0;
+    long long zero_rows = 0;
+};
+
+// Opt-in sanity-probe evaluation over an explicit deterministic row list.
+// This is eval-only (no RNG draw, optimizer, or parameter update), uses the
+// same production eval_lm_nll entry as final validation, and preserves the
+// corpus token-weighted aggregation and zero-predicted counter checks.
+bool eval_lm_probe_rows(Model* model, const lm_data::LmDataset& data,
+                        const std::vector<int>& indices, int B, int T,
+                        uint16_t pad_id, bool allow_zero_predicted,
+                        std::vector<uint16_t>& batch_tokens,
+                        std::vector<int32_t>& batch_lens,
+                        LmProbeEval& out) {
+    const int N = static_cast<int>(indices.size());
+    if (N <= 0 || B <= 0) {
+        std::fprintf(stderr, "LM probe error: empty row list or invalid batch\n");
+        return false;
+    }
+    double loss_sum = 0.0;
+    long long predicted = 0, rows = 0, zero_rows = 0;
+    const int num_batches = (N + B - 1) / B;
+    for (int bi = 0; bi < num_batches; bi++) {
+        const int bsz = std::min(B, N - bi * B);
+        int zero_pos_rows = 0;
+        long long expected_predicted = 0;
+        for (int b = 0; b < bsz; b++) {
+            const int idx = indices[bi * B + b];
+            load_lm_example(data, idx, T, pad_id, batch_tokens.data(),
+                            batch_lens.data(), b);
+            if (batch_lens[b] < 2) zero_pos_rows++;
+            else expected_predicted += batch_lens[b] - 1;
+        }
+        const LmBatchResult r = model->eval_lm_nll(
+            batch_tokens.data(), batch_lens.data(), bsz, T);
+        if (allow_zero_predicted &&
+            (long long)r.predicted != expected_predicted) {
+            std::fprintf(stderr, "LM probe error: predicted-count mismatch "
+                         "(model=%lld driver=%lld)\n",
+                         (long long)r.predicted, expected_predicted);
+            return false;
+        }
+        loss_sum += r.loss_sum;
+        predicted += (long long)r.predicted;
+        rows += bsz;
+        zero_rows += zero_pos_rows;
+    }
+    if (predicted <= 0) {
+        std::fprintf(stderr, "LM probe error: zero predicted positions\n");
+        return false;
+    }
+    out.nll = loss_sum / (double)predicted;
+    out.predicted = predicted;
+    out.rows = rows;
+    out.zero_rows = zero_rows;
+    if (!std::isfinite(out.nll)) {
+        std::fprintf(stderr, "LM probe error: nonfinite NLL\n");
+        return false;
+    }
+    return true;
+}
+
 // Shared opt-in init-from load (decision and LM paths): the exact production
 // identity-checked load path (CudaModel::load -> decode_checkpoint against
 // THIS model's role+vocab identity and layout-derived num_params), executed
@@ -537,6 +610,21 @@ bool load_init_from(Model* model, const TrainArgs& args, const ModelConfig& cfg)
 }
 
 int run_lm_training(const TrainArgs& args) {
+    if (args.lm_sanity_probe && args.eval_batches != 0) {
+        std::fprintf(stderr, "arg error: --lm-sanity-probe requires the full "
+                     "probe-pack val split (--eval-batches 0)\n");
+        return 1;
+    }
+    if (args.lm_sanity_probe && !args.init_from.empty()) {
+        std::fprintf(stderr, "arg error: --lm-sanity-probe requires fresh "
+                     "random initialization (no --init-from)\n");
+        return 1;
+    }
+    if (args.lm_sanity_probe && args.max_steps <= 0) {
+        std::fprintf(stderr, "arg error: --lm-sanity-probe requires "
+                     "--max-steps > 0\n");
+        return 1;
+    }
     // Decision-only flags are rejected in LM mode (fail closed; the LM path
     // is atomic with its own flag set).
     if (args.fit_temperature) {
@@ -657,6 +745,46 @@ int run_lm_training(const TrainArgs& args) {
     const uint16_t pad_id = (uint16_t)lm_meta.pad_id;
     std::vector<uint16_t> batch_tokens((size_t)B * T);
     std::vector<int32_t> batch_lens(B);
+
+    LmProbeEval initial_train_probe, initial_val_probe;
+    int probe_train_idx = -1;
+    std::vector<int> probe_train_rows, probe_val_rows;
+    if (args.lm_sanity_probe) {
+        for (int i = 0; i < train_data.num_examples; i++) {
+            if (train_data.seq_len(i) >= 2) { probe_train_idx = i; break; }
+        }
+        if (probe_train_idx < 0) {
+            std::fprintf(stderr, "LM probe error: no train row with len >= 2\n");
+            delete model;
+            return 1;
+        }
+        probe_train_rows.push_back(probe_train_idx);
+        probe_val_rows.reserve(val_data.num_examples);
+        for (int i = 0; i < val_data.num_examples; i++) probe_val_rows.push_back(i);
+        if (!eval_lm_probe_rows(model, train_data, probe_train_rows, B, T,
+                                pad_id, args.lm_allow_zero_predicted == 1,
+                                batch_tokens, batch_lens, initial_train_probe) ||
+            !eval_lm_probe_rows(model, val_data, probe_val_rows, B, T,
+                                pad_id, args.lm_allow_zero_predicted == 1,
+                                batch_tokens, batch_lens, initial_val_probe)) {
+            delete model;
+            return 1;
+        }
+        std::printf("LM_PROBE_TRAIN_SOURCE_ROW=%d\n", probe_train_idx);
+        std::printf("LM_PROBE_INITIAL_TRAIN_NLL=%.9f\n", initial_train_probe.nll);
+        std::printf("LM_PROBE_INITIAL_TRAIN_ROWS=%lld\n",
+                    (long long)initial_train_probe.rows);
+        std::printf("LM_PROBE_INITIAL_TRAIN_PREDICTED=%lld\n",
+                    (long long)initial_train_probe.predicted);
+        std::printf("LM_PROBE_INITIAL_VAL_NLL=%.9f\n", initial_val_probe.nll);
+        std::printf("LM_PROBE_INITIAL_VAL_ROWS=%lld\n",
+                    (long long)initial_val_probe.rows);
+        std::printf("LM_PROBE_INITIAL_VAL_PREDICTED=%lld\n",
+                    (long long)initial_val_probe.predicted);
+        std::printf("LM_PROBE_INITIAL_VAL_ZERO_ROWS=%lld\n",
+                    (long long)initial_val_probe.zero_rows);
+        std::fflush(stdout);
+    }
 
     Rng rng(args.seed + 1);
     Timer train_timer;
@@ -821,6 +949,41 @@ int run_lm_training(const TrainArgs& args) {
                     eval_predicted);
     }
 
+    if (args.lm_sanity_probe) {
+        LmProbeEval final_train_probe;
+        if (!eval_lm_probe_rows(model, train_data, probe_train_rows, B, T,
+                                pad_id, args.lm_allow_zero_predicted == 1,
+                                batch_tokens, batch_lens, final_train_probe)) {
+            delete model;
+            return 1;
+        }
+        if (!std::isfinite(val_lm_nll) ||
+            initial_train_probe.rows != final_train_probe.rows ||
+            initial_train_probe.predicted != final_train_probe.predicted ||
+            initial_val_probe.rows != eval_rows_visited ||
+            initial_val_probe.predicted != eval_predicted ||
+            initial_val_probe.zero_rows != eval_zero_predicted_rows) {
+            std::fprintf(stderr, "LM probe error: nonfinite final NLL or "
+                         "initial/final counter mismatch (fail closed)\n");
+            delete model;
+            return 1;
+        }
+        std::printf("LM_PROBE_FINAL_TRAIN_NLL=%.9f\n", final_train_probe.nll);
+        std::printf("LM_PROBE_FINAL_TRAIN_ROWS=%lld\n",
+                    (long long)final_train_probe.rows);
+        std::printf("LM_PROBE_FINAL_TRAIN_PREDICTED=%lld\n",
+                    (long long)final_train_probe.predicted);
+        std::printf("LM_PROBE_FINAL_VAL_NLL=%.9f\n", val_lm_nll);
+        std::printf("LM_PROBE_FINAL_VAL_ROWS=%lld\n",
+                    (long long)eval_rows_visited);
+        std::printf("LM_PROBE_FINAL_VAL_PREDICTED=%lld\n",
+                    (long long)eval_predicted);
+        std::printf("LM_PROBE_FINAL_VAL_ZERO_ROWS=%lld\n",
+                    (long long)eval_zero_predicted_rows);
+        std::printf("LM_SANITY_PROBE_MARKERS_OK=1\n");
+        std::fflush(stdout);
+    }
+
     // --- Save checkpoint (identity binds the layout-derived num_params,
     // which includes the off_lm_head tail in LM mode) ---
     try {
@@ -929,6 +1092,11 @@ int main(int argc, char** argv) {
         std::fprintf(stderr, "arg error: --lm-allow-zero-predicted is an "
                      "LM-path-only opt-in; it requires --lm-mode 1 (the "
                      "decision path is unchanged)\n");
+        return 1;
+    }
+    if (args.lm_mode == 0 && args.lm_sanity_probe != 0) {
+        std::fprintf(stderr, "arg error: --lm-sanity-probe is an LM-path-only "
+                     "opt-in; it requires --lm-mode 1\n");
         return 1;
     }
     if (args.lm_mode == 1) return run_lm_training(args);
