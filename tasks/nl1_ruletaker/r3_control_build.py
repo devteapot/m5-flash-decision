@@ -509,6 +509,23 @@ def main() -> int:
         ap.add_argument("--tag", required=True, choices=("a", "b"))
         args = ap.parse_args(sys.argv[2:])
         return cmd_concat_proof_streaming(args.tag)
+    if cmd == "build-fullref-v2":
+        # Rerun monolithic fullref to a NEW output path per lead direction
+        # (original OOM-killed at rig-bg 8 GiB; rerun with M5_BG_MEM_MAX=16G).
+        sb.verify_addendum()
+        fmt, fnl, tok, vocab_sha, role_image = fb.load_arm("incumbent")
+        items, items_sha = fb.load_items("train")
+        out_dir = MY_OUT / "final-incumbent-fullref-train-v2-16G"
+        manifest = sb.build_pack_dir("incumbent", tok, fmt, fnl, items,
+                                     items_sha, "train", out_dir,
+                                     0, len(items), len(items), None,
+                                     evidence_only=True)
+        print(json.dumps({"out_dir": str(out_dir), "arm": "incumbent",
+                          "rows": manifest["rows"], "evidence_only": True,
+                          "tokens_bin_bytes":
+                              manifest["files"]["train_tokens.bin"]["bytes"]},
+                         indent=1))
+        return 0
 
     # Delegate everything else to the patched final_build / shard_build.
     # Rewrite argv[0] so REPRO_ARGV records this seat's script path.
