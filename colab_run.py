@@ -61,6 +61,8 @@ FILE_PATHS = [
     "src/lm_head.h",
     "src/lm_data.h",
     "src/param_init.h",
+    "src/ab_plan.h",
+    "src/ab_loop.h",
     "src/temperature.h",
     "src/model.cu",
     "src/train.cpp",

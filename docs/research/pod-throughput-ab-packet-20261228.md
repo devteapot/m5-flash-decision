@@ -336,3 +336,18 @@ failures; with snapshot/restore → PASS; with a 1-ulp injected arm-B diff →
 still caught (ISSUES). Fix: `ab_snapshot_state()` / `ab_restore_state()` per
 pair + shared `src/ab_loop.h`. NO submit has been made; the GPU A/B hold is
 unchanged (exact-argv lead GO required).
+
+Preflight-gate defect (found 2026-12-28 ~16:15Z by running the rig's canonical
+`rig-argv-preflight` on the exact §5/§5b argvs, both providers — lead 16:05:41Z
+"preflight" gate): `ship_list_missing_header:src/ab_plan.h` and
+`ship_list_missing_header:src/ab_loop.h`. The packet's two new headers were
+absent from `modal_run.py` `SEND_FILES` and `colab_run.py` `FILE_PATHS`, so any
+remote build would have failed on missing headers (the preflight include-
+closure check parses the actual selected runner's literal list from the job
+worktree). Fixed in this commit by adding both headers to both lists;
+`src/ab_compare.h` stays host-only (no shipped source `#include`s it —
+verified via the preflight closure and grep). Post-fix preflight on the clean
+committed WT: PASS for both providers (evidence
+`ab-packet/preflight-gates-20261228.md`). No train/model/kernel code changed;
+the v1 WT (`f3ee549`) was checked and has no ship-list gap (its diff touches
+only already-shipped `src/` files plus a host-only tool).
