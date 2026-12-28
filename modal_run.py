@@ -58,6 +58,7 @@ SEND_FILES = [
     "CMakeLists.txt",
     "prepare.py",
     "src/common.h",
+    "src/causal_mask.h",
     "src/option_roles.h",
     "src/model.h",
     "src/lm_head.h",
@@ -68,6 +69,7 @@ SEND_FILES = [
     "src/train.cpp",
     "src/infer.cpp",
     "tools/ssm_scan_parallel_test.cu",
+    "tools/causal_attn_device_probe.cu",
 ]
 
 DEFAULT_VOLUME = "m5-checkpoints"
