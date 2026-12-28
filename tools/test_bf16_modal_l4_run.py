@@ -270,6 +270,8 @@ print(json.dumps(bound, sort_keys=True, allow_nan=False))
         for command in commands:
             self.assertIn("--strict-seq-len", command)
             self.assertIn("--a1-pool", command)
+            self.assertEqual(command[command.index("--init-from-sha256") + 1],
+                             local.INIT_SHA)
             self.assertNotIn("--od", command)
             self.assertNotIn("--pmc", command)
             self.assertNotIn("--split", command)
@@ -3019,7 +3021,9 @@ class TestIntegratedDriverAccounting(stage0.DriverFixture):
             command = [str(pin["train_bin"]), "--data", str(self.data),
                        "--time-budget", f"{stage0.CAPS['per_process_seconds']:g}",
                        *remote.driver.TRAIN_ARGUMENTS,
-                       "--init-from", str(self.data / "init_checkpoint.bin")]
+                       "--init-from", str(self.data / "init_checkpoint.bin"),
+                       "--init-from-sha256",
+                       stage0.sha(self.data / "init_checkpoint.bin")]
             if pin["compute_dtype_mode"] == "explicit":
                 command.extend(["--compute-dtype", precision])
             command.extend(["--output", str(self.output / f"repeat-{repeat}-{precision}.bin")])

@@ -36,6 +36,7 @@ No CUDA, no GPU, no OD/PMC/external data. Run from the repo root:
     python3 tools/test_lm_driver.py
 """
 
+import hashlib
 import math
 import os
 import re
@@ -153,6 +154,11 @@ class TestLmDriver(unittest.TestCase):
         return [str(self.train), "--data", str(data), "--time-budget", "60",
                 "--max-steps", str(max_steps), "--batch-size", str(batch),
                 *ARCH, "--seed", "42", "--output", str(out), *extra]
+
+    def _init_argv(self, checkpoint):
+        checkpoint = Path(checkpoint)
+        digest = hashlib.sha256(checkpoint.read_bytes()).hexdigest()
+        return ["--init-from", str(checkpoint), "--init-from-sha256", digest]
 
     def _make_pack(self, name, train_rows, val_rows):
         pack = Path(self.tmp.name) / name
@@ -273,23 +279,31 @@ class TestLmDriver(unittest.TestCase):
         r = _run(self._train_argv(self.dec_pack, dec_ckpt))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("FAKE_EVENT train_batch", r.stdout)  # decision path ran
-        # LM checkpoint loads in a second LM-mode run (same mode).
+        # R3: a missing content pin fails closed before any checkpoint load.
         r = _run(self._train_argv(self.lm_pack, root / "y.bin",
                                   "--lm-mode", "1",
                                   "--init-from", str(lm_ckpt)))
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("pin-required loading", r.stderr)
+        self.assertNotIn("FAKE_EVENT load_ok", r.stdout)
+        # LM checkpoint loads in a second LM-mode run when its pin is supplied.
+        r = _run(self._train_argv(self.lm_pack, root / "y.bin",
+                                  "--lm-mode", "1", *self._init_argv(lm_ckpt)))
         self.assertEqual(r.returncode, 0, r.stderr)
         self.assertIn("FAKE_EVENT load_ok", r.stdout)
-        # LM checkpoint rejected in a decision-mode run.
+        # Cross-mode calls supply each source checkpoint's own pin so rejection
+        # exercises checkpoint identity rather than the R3 argv gate.
         r = _run(self._train_argv(self.dec_pack, root / "y.bin",
-                                  "--init-from", str(lm_ckpt)))
+                                  *self._init_argv(lm_ckpt)))
         self.assertEqual(r.returncode, 1)
         self.assertIn("init-from load error", r.stderr)
+        self.assertNotIn("pin-required loading", r.stderr)
         # Decision checkpoint rejected in an LM-mode run.
         r = _run(self._train_argv(self.lm_pack, root / "y.bin",
-                                  "--lm-mode", "1",
-                                  "--init-from", str(dec_ckpt)))
+                                  "--lm-mode", "1", *self._init_argv(dec_ckpt)))
         self.assertEqual(r.returncode, 1)
         self.assertIn("init-from load error", r.stderr)
+        self.assertNotIn("pin-required loading", r.stderr)
 
     def test_08_infer_reciprocal_gate(self):
         root = Path(self.tmp.name)

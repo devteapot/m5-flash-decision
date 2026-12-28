@@ -1203,6 +1203,7 @@ class TestDelegateShape(StageTestBase):
             data_dir="/content/m5-flash-decision/data",
             run_cmd="cmake -B build -S . && ./build/train --data data",
             want_checkpoint=True,
+            init_expect_sha="a" * 64,
         )
         ast.parse(src)  # raises SyntaxError on a broken render
         self.assertIn("reconstruct_shard_tarballs", src)
@@ -1210,6 +1211,8 @@ class TestDelegateShape(StageTestBase):
         self.assertIn("assemble_stage", src)
         self.assertIn("STAGE_OK=1", src)
         self.assertIn("WANT_CHECKPOINT = True", src)
+        self.assertIn("INIT_EXPECT_SHA = " + repr("a" * 64), src)
+        self.assertIn("INIT_FROM_REMOTE_VERIFIED=1", src)
         self.assertIn("CHECKPOINT_REMOTE_SIZE=", src)
         self.assertIn("CHECKPOINT_REMOTE_SHA256=", src)
         self.assertIn("hashlib.sha256(data).hexdigest()", src)

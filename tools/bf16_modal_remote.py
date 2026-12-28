@@ -273,15 +273,22 @@ def training_commands(evidence):
     root = Path(evidence["remote_root"])
     data_dir = root / "data"
     output_dir = root / "output"
+    init_path = data_dir / "init_checkpoint.bin"
+    init_sha = evidence.get("init_checkpoint_sha256")
+    require(isinstance(init_sha, str) and re.fullmatch(r"[0-9a-f]{64}", init_sha),
+            "INIT_PIN_MISMATCH", "init checkpoint SHA-256 required")
     commands = []
     for repeat in range(4):
         precision = "fp32" if repeat % 2 == 0 else "bf16"
         pin = evidence["go_template"]["model_pins"][precision]
+        # R3: the pinned expected argv carries the same verified content hash
+        # that the shared driver computes from the verified init file.
         command = [str(root / f"{precision}-build" / "train"),
                    "--data", str(data_dir),
                    "--time-budget", f"{evidence['caps']['per_process_seconds']:g}",
                    *driver.TRAIN_ARGUMENTS,
-                   "--init-from", str(data_dir / "init_checkpoint.bin")]
+                   "--init-from", str(init_path),
+                   "--init-from-sha256", init_sha]
         if pin["compute_dtype_mode"] == "explicit":
             command.extend(["--compute-dtype", precision])
         command.extend(["--output", str(output_dir / f"repeat-{repeat}-{precision}.bin")])
