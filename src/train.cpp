@@ -123,6 +123,15 @@ struct TrainArgs {
     // (ModelConfig::lm_allow_zero_predicted; absent from checkpoint identity
     // and layout).
     int lm_allow_zero_predicted = 0;
+    // pod-throughput v1 (2026-12-28) opt-in iteration-speed flags; all default
+    // 0 = incumbent byte-identical, runtime-only (absent from checkpoint
+    // identity/layout). Require a matched-control GPU A/B before any merge.
+    //   --lm-head-tiled 1     Fix 1: tiled-matmul LM head (lm_mode=1 only)
+    //   --attn-softmax-par 1  Fix 2: 256-thread bit-identical row softmax
+    //   --embed-bwd-csr 1     Fix 3: host-CSR embed backward (lm_mode=1 only)
+    int lm_head_tiled = 0;
+    int attn_softmax_par = 0;
+    int embed_bwd_csr = 0;
     // Opt-in integrated sanity probe: evaluate one fixed train row and the
     // complete probe-pack val split before and after training, with exact
     // counters/markers for the canonical runner. Default 0 changes nothing.
@@ -179,6 +188,9 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         else if (a == "--lm-mode") args.lm_mode = std::stoi(next());
         else if (a == "--lm-allow-zero-predicted")
             args.lm_allow_zero_predicted = std::stoi(next());
+        else if (a == "--lm-head-tiled") args.lm_head_tiled = std::stoi(next());
+        else if (a == "--attn-softmax-par") args.attn_softmax_par = std::stoi(next());
+        else if (a == "--embed-bwd-csr") args.embed_bwd_csr = std::stoi(next());
         else if (a == "--lm-sanity-probe") args.lm_sanity_probe = std::stoi(next());
         else throw std::runtime_error("unknown arg: " + a);
     }
@@ -196,6 +208,16 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
     if (args.lm_allow_zero_predicted != 0 && args.lm_allow_zero_predicted != 1)
         throw std::runtime_error(
             "--lm-allow-zero-predicted must be exactly 0 or 1");
+    if (args.lm_head_tiled != 0 && args.lm_head_tiled != 1)
+        throw std::runtime_error("--lm-head-tiled must be exactly 0 or 1");
+    if (args.attn_softmax_par != 0 && args.attn_softmax_par != 1)
+        throw std::runtime_error("--attn-softmax-par must be exactly 0 or 1");
+    if (args.embed_bwd_csr != 0 && args.embed_bwd_csr != 1)
+        throw std::runtime_error("--embed-bwd-csr must be exactly 0 or 1");
+    if (args.lm_head_tiled && args.lm_mode != 1)
+        throw std::runtime_error("--lm-head-tiled 1 requires --lm-mode 1");
+    if (args.embed_bwd_csr && args.lm_mode != 1)
+        throw std::runtime_error("--embed-bwd-csr 1 requires --lm-mode 1");
     if (args.lm_sanity_probe != 0 && args.lm_sanity_probe != 1)
         throw std::runtime_error("--lm-sanity-probe must be exactly 0 or 1");
     if (!std::isfinite(args.lr) || args.lr <= 0.0f)
@@ -709,6 +731,9 @@ int run_lm_training(const TrainArgs& args) {
     cfg.compute_dtype = args.compute_dtype;
     cfg.init_batch = args.init_batch;
     cfg.lm_allow_zero_predicted = args.lm_allow_zero_predicted;
+    cfg.lm_head_tiled = args.lm_head_tiled;
+    cfg.attn_softmax_par = args.attn_softmax_par;
+    cfg.embed_bwd_csr = args.embed_bwd_csr;
 
     Model* model = create_model();
     model->init(cfg, args.seed);
@@ -722,6 +747,13 @@ int run_lm_training(const TrainArgs& args) {
                     "row, a zero-position row contributes 0 to both the loss "
                     "numerator and the predicted denominator, and a "
                     "zero-position train draw is a counted no-op)\n");
+    }
+    if (args.lm_head_tiled || args.attn_softmax_par || args.embed_bwd_csr) {
+        std::printf("pod-throughput v1 opt-in speed flags: lm_head_tiled=%d "
+                    "attn_softmax_par=%d embed_bwd_csr=%d (runtime-only; "
+                    "matched-control GPU A/B required before any merge)\n",
+                    args.lm_head_tiled, args.attn_softmax_par,
+                    args.embed_bwd_csr);
     }
     std::printf("role_image_sha256: %s\n", cfg.option_roles.role_image_sha256.c_str());
     std::printf("vocab_sha256: %s\n", cfg.vocab_sha256.c_str());
@@ -1188,6 +1220,7 @@ int main(int argc, char** argv) {
     cfg.compute_dtype = args.compute_dtype;
     cfg.a1_pool = args.a1_pool ? 1 : 0;
     cfg.init_batch = args.init_batch;
+    cfg.attn_softmax_par = args.attn_softmax_par;  // pod-throughput v1 Fix 2 (mode-agnostic)
 
     Model* model = create_model();
     model->init(cfg, args.seed);

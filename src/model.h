@@ -227,6 +227,28 @@ struct ModelConfig {
     // from_config binds only vocab_size/num_params/role+vocab sha256.
     int lm_allow_zero_predicted = 0;
 
+    // pod-throughput v1 (2026-12-28, branch rig/pod-throughput): opt-in
+    // iteration-speed paths targeting the ~4.7 h/run LM bottleneck (lead jobs
+    // 12cbf791 / b0a89a3b). ALL default 0 = incumbent byte-identical; each is
+    // runtime-only (absent from checkpoint identity/layout, same pattern as
+    // init_batch) and requires a matched-control GPU A/B plus the host-sim
+    // bit-identity proofs in private/pod-throughput-v1/ before any rig/main
+    // merge. Device execution has NOT run on the authoring seat (no GPU, no
+    // real nvcc; clang CUDA sm_75 syntax-checked).
+    //   lm_head_tiled=1 (lm_mode=1 only): Fix 1 — chunked tiled-matmul LM head
+    //     (gather + matmul_kernel logits + serial-order row stats + bounded
+    //     matmul dH/dW) replacing the per-position full-W-read chunk kernels.
+    //     Bit-identical by construction (per-element accumulation orders
+    //     preserved; bounded inner loops add no +0.0f on partial tiles).
+    //   attn_softmax_par=1: Fix 2 — 256-thread bit-identical row softmax
+    //     forward/backward replacing the 1-thread-per-block launches.
+    //   embed_bwd_csr=1 (LM path only): Fix 3 — host-built CSR (token ->
+    //     ascending valid-position list) embed backward replacing the
+    //     O(V*B*T*d) full-scan kernel; per-element order unchanged.
+    int lm_head_tiled = 0;
+    int attn_softmax_par = 0;
+    int embed_bwd_csr = 0;
+
     int d_head() const { return d_model / n_heads; }
 
     // Parameter count comes from param_init::compute_layout in model init:
