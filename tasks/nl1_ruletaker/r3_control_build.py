@@ -364,6 +364,15 @@ def main() -> int:
         ap.add_argument("--split", required=True, choices=("train", "val", "test"))
         args = ap.parse_args(sys.argv[2:])
         return fb.cmd_spotcheck("incumbent", args.split)
+    if cmd == "build-split":
+        # Unsharded val/test build via final_build.cmd_build (train is forbidden
+        # there by the sharding addendum; use build-shard for train).
+        import argparse
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--tag", required=True, choices=("a", "b"))
+        ap.add_argument("--split", required=True, choices=("val", "test"))
+        args = ap.parse_args(sys.argv[2:])
+        return fb.cmd_build("incumbent", args.tag, args.split)
 
     # shard_build subcommands — patch argv and delegate to sb.main()
     sb_argv = [sys.argv[0]] + sys.argv[1:]
