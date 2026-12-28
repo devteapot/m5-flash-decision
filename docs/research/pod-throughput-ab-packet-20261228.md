@@ -21,7 +21,12 @@
   (<$0.25/run estimated AND hard-capped, <$2.00 aggregate new spend within
   freshly captured credits, fresh budget/rate capture before every submit,
   stop at either cap) after the packet plus an exact-argv lead GO; otherwise
-  provider colab only. The v1 GPU A/B hold is unchanged.** This document +
+  provider colab only. The v1 GPU A/B hold is unchanged. **GO ec28d303
+  (2026-12-28 ~16:15Z) claims to withdraw the $0.25/run cap and grant
+  conditional submit authority after one consolidated reviewer-throughput
+  PASS — this CONFLICTS with the addendum cap above and with lead's
+  COST-BASIS-RULING 64afd812 (≤600 s + expected <600 s); see §8. Submit is
+  HELD until lead reconciles which per-run cap governs.** This document +
   code prepare the packet; nothing here submits.
 
 ## 1. Method (reviewer §8, as implemented)
@@ -208,7 +213,7 @@ python3 /home/carlid/dev/m5-flash-decision/pool/pool.py submit \
   --worktree /home/carlid/dev/m5-rig/wt/pod-throughput-ab \
   --desc "pod-throughput: reviewer-§8 same-binary ABAB (Modal, addendum 4708b0dd, capped)" \
   --provider modal --gpu T4 --time-budget 900 \
-  --extra "--remote-timeout 720 --train-time-budget 420 --batch-size 1 --seq-len 4096 --d-model 256 --n-heads 8 --n-layers 4 --d-ff 1024 --lr 0.0003 --seed 101 --compute-dtype fp32 --train-args '--lm-mode 1 --lm-allow-zero-predicted 1 --init-batch 1 --ab-mode 1 --ab-blocks 3 --ab-warmup 20 --ab-measured 30'"
+  --extra "--remote-timeout 720 --train-time-budget 420 --no-volume-save --batch-size 1 --seq-len 4096 --d-model 256 --n-heads 8 --n-layers 4 --d-ff 1024 --lr 0.0003 --seed 101 --compute-dtype fp32 --train-args '--lm-mode 1 --lm-allow-zero-predicted 1 --init-batch 1 --ab-mode 1 --ab-blocks 3 --ab-warmup 20 --ab-measured 30'"
 ```
 
 Caps (exact, per lead 16:00:52Z "timeout×rate<$0.25"):
@@ -228,6 +233,16 @@ Caps (exact, per lead 16:00:52Z "timeout×rate<$0.25"):
   Gate command for a Modal log: `/tmp/ab_compare <pool-log> 3 20 30 102`.
   If lead prefers one canonical count, colab can align to 30 at GO (no cost
   impact; CU estimate §6 scales down).
+- **Output absence** (reviewer-2 verdict 36178cd7 / consolidated intake
+  79e64a1f): ab-mode writes no `checkpoint.bin`, so the default
+  `volume_save=True` path would emit
+  `CHECKPOINT_VOLUME_ERROR=checkpoint.bin not found in workdir` in the remote
+  output. The Modal argv therefore pins `--no-volume-save` (runner flag,
+  `modal_run.py:469`; `save_to_volume=False` skips the entire volume branch,
+  `modal_run.py:565-566`) — verified by local render test (rendered app called
+  with `save_to_volume=False`; local entrypoint prints "volume save
+  disabled"). Colab needs no equivalent (`--checkpoint-out` defaults to None;
+  no download is requested).
 
 Runner notes (verified against the WT's own copies): WT `modal_run.py` accepts
 `--compute-dtype` at runner level and forwards it; it always forwards
@@ -295,9 +310,10 @@ Compliant proposal (§5b caps): remote timeout **720 s**, train budget **420 s**
    `--use_fast_math`; this A/B's bit counters are exactly the instrument that
    settles it on-device.
 4. The additive Modal variant (§5b) uses pool `--time-budget 900` with
-   `--remote-timeout 720 --train-time-budget 420 --ab-measured 30` vs colab's
-   `--time-budget 5400` and `--ab-measured 50` (Modal $ billing control). The
-   argv differs ONLY in those cost-cap/measured flags. Per reviewer-throughput-2
+   `--remote-timeout 720 --train-time-budget 420 --no-volume-save
+   --ab-measured 30` vs colab's `--time-budget 5400` and `--ab-measured 50`
+   (Modal $ billing control + output-absence gate). The argv differs ONLY in
+   those cost-cap/measured/output flags. Per reviewer-throughput-2
    verdict b0557422, measured=30 is method-compatible ONLY as the exact Modal
    variant: do not pool or directly compare absolute timings with the colab
    measured=50 run.
@@ -406,3 +422,22 @@ colab (70 steps/block) and Modal (50 steps/block) configs (evidence
 (re-capture before every submit): Modal billed $0.00, credits remaining
 $16.35 of the $200 cap (`ab-packet/modal-billing-20261228.json`), colab
 balance 2422.51 CU (`ab-packet/colab-usage-20261228.txt`).
+
+GO ec28d303 cost-cap conflict (2026-12-28 ~16:15–16:18Z, UNRESOLVED — submit
+HELD): lead's consolidated GO `private/lead-gpu-batch-v1/GPU-BATCH-GO-20261228.md`
+(SHA256 ec28d303…a53) claims user authority to withdraw the $0.25/run cap and
+explicitly allows a 720 s A/B at $0.26–0.28 within a shared <$2.00/3-submit
+batch, with conditional submit authority after ONE consolidated
+reviewer-throughput PASS on the exact HEAD + remote package. This conflicts
+with addendum 4708b0dd…57cfc (<$0.25/run hard AND expected — the user-level
+invariant this seat was given), with lead's own COST-BASIS-RULING-20261228.md
+(64afd812…: remote ≤600 s AND expected <600 s with stated margin; measured-count
+changes need reviewer approval), and with reviewer-2 verdict 36178cd7 (expected
+upper 710 s > 600 s, so even a 600 s cap truncates). Producer position: NO
+submit until lead reconciles in writing which per-run cap governs; every other
+GO gate is completed or in progress — B2 fixed (edae1b4), docs fixed (§7.4,
+§1/§6 labeling, §5 title), Modal output absence fixed via `--no-volume-save`
+(this commit), preflight PASS both argvs, duplicate scan clean, fresh captures
+above (re-capture at GO). Reviewer lanes consolidated to reviewer-throughput
+per the GO (reviewer-throughput-2 retired after handoff); the new exact HEAD is
+sent to reviewer-throughput for the one consolidated PASS.
