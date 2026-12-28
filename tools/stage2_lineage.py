@@ -311,8 +311,15 @@ def gate_stripped(path: Path, manifest: dict,
     path = Path(path)
     if manifest.get("schema") != "nl1-transfer-manifest-v2":
         raise LineageError("manifest schema != nl1-transfer-manifest-v2")
-    if manifest.get("head") != HEAD:
-        raise LineageError("manifest HEAD mismatch")
+    # T12 (D4): the manifest head pins the actual entry-tree commit (live at
+    # mint time), and the gate fails closed on mismatch with the tree used
+    # for the run (live now) — a manifest minted under a different tree
+    # cannot authorize a run under this one.
+    live = tooling_commit()
+    if manifest.get("head") != live:
+        raise LineageError(
+            f"T12: manifest head {manifest.get('head')} != current entry-tree "
+            f"commit {live}; manifest minted under a different tree")
     arm, record = gate_source_file(Path(manifest["source_checkpoint"]))
     if manifest.get("arm") != arm:
         raise LineageError("manifest arm != source arm")
@@ -364,6 +371,19 @@ def build_train_args(init_from: Path | None = None,
     if init_from is not None:
         init_from = Path(init_from)
         if manifest is not None:
+            # T11 (reviewer FIX-SPEC-D1-D4): a decision-context stripped init
+            # (dec num_params) is context-incompatible with this LM-mode arg
+            # shape (--lm-mode 1 expects lm num_params); load would fail
+            # closed on the num_params mismatch anyway, so reject at build
+            # time with a clear error. Use build_decision_extra for the ruled
+            # decision-mode entry.
+            if "--lm-mode 1" in STAGE1_TRAIN_ARGS:
+                raise LineageError(
+                    "T11: decision-context stripped init (dec num_params "
+                    f"{DEC_NUM_PARAMS}) is context-incompatible with the "
+                    f"LM-mode arg shape (--lm-mode 1 expects lm num_params "
+                    f"{LM_NUM_PARAMS}); use build_decision_extra for the "
+                    "ruled decision-mode entry")
             gate_stripped(init_from, manifest)
             sha = manifest["stripped_checkpoint_sha256"]
         else:
@@ -417,7 +437,8 @@ def transfer_manifest(arm: str, stripped_sha256: str,
             "STRIPPED_INIT pin (D2 fix)")
     return {
         "schema": "nl1-transfer-manifest-v2",
-        "head": HEAD,
+        "head": tooling_commit(),
+        "src_base": HEAD,
         "tooling_commit": tooling_commit(),
         "arm": arm,
         "source_job": record["job"],
@@ -474,12 +495,19 @@ def build_decision_extra(arm: str, data_dir: Path, checkpoint_out: Path,
     train_flags = []
     if init_from is not None:
         init_from = Path(init_from)
-        if manifest is not None:
-            gate_stripped(init_from, manifest)
-            sha = manifest["stripped_checkpoint_sha256"]
-        else:
-            _, record = gate_source_file(init_from)
-            sha = record["sha256"]
+        if manifest is None:
+            # T11 (symmetric): the decision-mode entry requires the
+            # manifest-bound stripped decision-context init; a verified
+            # Stage-1 LM source is context-incompatible (lm num_params vs dec
+            # num_params) and would fail closed at load — reject at build
+            # time with a clear error.
+            raise LineageError(
+                "T11: decision-mode entry requires the manifest-bound "
+                "stripped decision-context init; a verified Stage-1 LM source "
+                f"(lm num_params {LM_NUM_PARAMS}) is context-incompatible "
+                f"with the decision context (dec num_params {DEC_NUM_PARAMS})")
+        gate_stripped(init_from, manifest)
+        sha = manifest["stripped_checkpoint_sha256"]
         train_flags.append(f"--init-from {init_from}")
         train_flags.append(f"--init-from-sha256 {sha}")
     if a1_pool:

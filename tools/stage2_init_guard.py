@@ -11,21 +11,25 @@ into: pool/pool.py submit, colab_run.py, modal_run.py, and
 tools/nl1_fullcorpus_stage_run.py. Default runs (no --init-from) are
 byte-identical unchanged.
 
-Policy (fail closed):
+Policy (fail closed), in enforcement order:
   - No --init-from in the submit argv  -> allowed (default path unchanged).
   - --init-from present                -> ALL of the following required:
       1. an --init-from-sha256 <64-hex> flag in the same argv;
       2. a allowlist file <worktree>/stage2-init-allowlist.json that parses
          and whose schema matches;
-      3. an allowlist entry whose "path" equals the --init-from path
-         (absolute, exact string) — path AND sha are both pinned;
-      4. the local file exists, is a regular non-symlink file, mode 0600;
-      5. the file's current SHA256 equals the entry's sha256 AND the flag.
+      3. the file exists, is a regular non-symlink file, mode 0600;
+      4. the file's content SHA256 is NOT in the allowlist's denied_sha256
+         (quarantined/forensic artifacts — always rejected, independent of
+         any GO; backstopped at the decode choke point in src/option_roles.h);
+      5. an allowlist entry whose "path" equals the --init-from path
+         (absolute, exact string) — path AND sha are both pinned — and the
+         file's content SHA256 equals the entry's sha256 AND the flag;
+      6. the allowlist's "entry_go" is true. Under the 2026-12-28 entry-GO
+         denial the shipped allowlist has entry_go=false, so every
+         --init-from submit is rejected; pinned files get the distinct
+         reason "pin verified but entry GO withheld" (no false positives).
+         Only a lead-GO commit may set entry_go=true.
     Any failure rejects the submit before anything is queued/uploaded.
-  - Allowlist entries are added ONLY by lead-GO commits (the file is git-
-    tracked; the submit-time _git_identity_guard clean-tree check makes
-    tampering visible). Under the 2026-12-28 entry-GO denial the shipped
-    allowlist has zero entries, so every --init-from submit is rejected.
 
 Remote side (authenticated delivery + remote verification before any step):
   rewrite_init_args_for_remote() rewrites --init-from to the shipped
@@ -47,6 +51,20 @@ import stat
 ALLOWLIST_REL = "stage2-init-allowlist.json"
 ALLOWLIST_SCHEMA = "stage2-init-allowlist-v1"
 REMOTE_INIT_NAME = "init.bin"
+
+# Code-bound denylist (bind-in-code pattern, same philosophy as the D2
+# STRIPPED_INIT pins): known quarantined/forensic checkpoint SHA256s are
+# rejected here regardless of the allowlist file's content, so a forged
+# allowlist cannot authorize known-bad bytes at the submit path. Mirrors
+# src/option_roles.h denylisted_checkpoint_sha256 (decode choke point, T6).
+DENIED_SHA256 = frozenset({
+    # quarantined nl1-seed101 (held job 69759c0b; same header identity as the
+    # verified nl1 source, 28,490,914 decision-body bytes differ)
+    "78122bcd617bb5588df35744966caa1e5b837082ae08a45f5b57a2ec1eda299a",
+    # reviewer-stage2 forensic artifacts (evidence only, never candidates)
+    "5f4cfd969f29d82cba73d4bde56d58f9028f41c07689d911b2193d6619458c68",
+    "cb35b233da761ff8ddd88d6e7150e9e902e1411ae0347ae4cc17b551a53ea765",
+})
 
 
 class InitGuardError(ValueError):
@@ -116,7 +134,7 @@ def load_allowlist(worktree_root: str) -> dict:
     if not os.path.isfile(path):
         raise InitGuardError(
             f"no init allowlist at {path}; --init-from submits are rejected "
-            f"until a lead-GO commit adds entries")
+            f"until a lead-GO commit adds one")
     try:
         with open(path) as f:
             doc = json.load(f)
@@ -124,6 +142,9 @@ def load_allowlist(worktree_root: str) -> dict:
         raise InitGuardError(f"allowlist unreadable: {e}")
     if doc.get("schema") != ALLOWLIST_SCHEMA:
         raise InitGuardError(f"allowlist schema != {ALLOWLIST_SCHEMA}")
+    entry_go = doc.get("entry_go", False)
+    if not isinstance(entry_go, bool):
+        raise InitGuardError("allowlist entry_go must be a boolean")
     entries = doc.get("entries")
     if not isinstance(entries, list):
         raise InitGuardError("allowlist entries must be a list")
@@ -134,6 +155,11 @@ def load_allowlist(worktree_root: str) -> dict:
         if len(e["sha256"]) != 64 or any(c not in "0123456789abcdef"
                                          for c in e["sha256"]):
             raise InitGuardError("allowlist entry sha256 not 64-lowercase-hex")
+    denied = doc.get("denied_sha256", [])
+    if not isinstance(denied, list) or any(
+            not isinstance(d, str) or len(d) != 64
+            or any(c not in "0123456789abcdef" for c in d) for d in denied):
+        raise InitGuardError("allowlist denied_sha256 must be 64-lowercase-hex list")
     return doc
 
 
@@ -141,8 +167,12 @@ def check_init_submit(worktree_root: str, argv_string: str) -> dict | None:
     """Enforce the init allowlist for one submit argv.
 
     Returns the matched allowlist entry when an --init-from is present and
-    fully verified; returns None when no --init-from is present (default
-    path unchanged); raises InitGuardError on any violation (fail closed).
+    fully verified (pin match AND entry_go true); returns None when no
+    --init-from is present (default path unchanged); raises InitGuardError
+    on any violation (fail closed). Enforcement order: flag -> allowlist
+    parse -> file checks -> denylist -> pin match -> entry_go gate, so the
+    rejection reason distinguishes denylisted / unpinned / pin-verified-but-
+    GO-withheld (no false positives on verified pins).
     """
     info = extract_init_from(argv_string)
     if info is None:
@@ -156,19 +186,23 @@ def check_init_submit(worktree_root: str, argv_string: str) -> dict | None:
         raise InitGuardError("--init-from-sha256 must be 64 hex chars")
     sha_flag = sha_flag.lower()
     doc = load_allowlist(worktree_root)
-    entry = next((e for e in doc["entries"]
-                  if os.path.abspath(e["path"]) == path), None)
-    if entry is None:
-        raise InitGuardError(
-            f"init path not in allowlist: {path} (allowlist has "
-            f"{len(doc['entries'])} entries; entries are added only by "
-            f"lead-GO commits)")
     if not os.path.isfile(path) or os.path.islink(path):
         raise InitGuardError(f"init file missing or not a regular file: {path}")
     mode = stat.S_IMODE(os.lstat(path).st_mode)
     if mode != 0o600:
         raise InitGuardError(f"init file mode {oct(mode)} != 0600: {path}")
     actual = sha256_file(path)
+    denied = doc.get("denied_sha256", [])
+    if actual in DENIED_SHA256 or actual in denied:
+        raise InitGuardError(
+            f"init file SHA256 {actual} is denylisted (quarantined/forensic "
+            f"artifact); never a candidate, independent of any entry GO")
+    entry = next((e for e in doc["entries"]
+                  if os.path.abspath(e["path"]) == path), None)
+    if entry is None:
+        raise InitGuardError(
+            f"init path not in allowlist: {path} (allowlist has "
+            f"{len(doc['entries'])} pinned entries)")
     if actual != entry["sha256"]:
         raise InitGuardError(
             f"init file content SHA256 {actual} != allowlist pin "
@@ -176,6 +210,11 @@ def check_init_submit(worktree_root: str, argv_string: str) -> dict | None:
     if actual != sha_flag:
         raise InitGuardError(
             f"--init-from-sha256 flag {sha_flag} != file SHA256 {actual}")
+    if not doc.get("entry_go", False):
+        raise InitGuardError(
+            f"init pin verified ({entry.get('role', 'pinned')} {actual[:12]}…) "
+            f"but entry GO withheld (lead ruling 2026-12-28); no --init-from "
+            f"submit is authorized until a lead-GO commit sets entry_go=true")
     return entry
 
 

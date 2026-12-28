@@ -44,9 +44,11 @@ QUAR = lin.QUARANTINED_PATH
 VERIFIED_NL1 = lin.VERIFIED_STAGE1["nl1"]["checkpoint"]
 
 
-def make_allowlist(root: Path, entries: list[dict]) -> None:
+def make_allowlist(root: Path, entries: list[dict], entry_go: bool = True,
+                   denied: list[str] | None = None) -> None:
     (root / guard.ALLOWLIST_REL).write_text(json.dumps(
-        {"schema": guard.ALLOWLIST_SCHEMA, "entries": entries}, indent=1))
+        {"schema": guard.ALLOWLIST_SCHEMA, "entry_go": entry_go,
+         "entries": entries, "denied_sha256": denied or []}, indent=1))
 
 
 def entry_for(path: Path, sha: str | None = None) -> dict:
@@ -98,13 +100,72 @@ class TestGuardUnit(unittest.TestCase):
                 guard.load_allowlist(str(root))  # bad sha format
 
     def test_shipped_allowlist_denies_everything(self):
-        """Current state under the entry-GO denial: the committed allowlist
-        has zero entries, so ANY --init-from submit is rejected."""
+        """Shipped state under the entry-GO denial (T1/T2/T3): entry_go=false
+        so every --init-from submit is rejected; verified pins are RECOGNIZED
+        with the distinct 'entry GO withheld' reason (no false positives,
+        T3), while quarantined/forensic files hit the always-on code-bound
+        denylist (T1/T2). Pins are repo-tracked (T5/T9)."""
         doc = guard.load_allowlist(str(REPO))
-        self.assertEqual(doc["entries"], [])
-        with self.assertRaises(guard.InitGuardError):
+        self.assertFalse(doc["entry_go"])
+        self.assertEqual(len(doc["entries"]), 4)
+        self.assertIn(lin.QUARANTINED_SHA256, doc["denied_sha256"])
+        self.assertIn(lin.QUARANTINED_SHA256, guard.DENIED_SHA256)
+        # T1: quarantined init -> denylisted rejection
+        q_sha = guard.sha256_file(str(QUAR))
+        with self.assertRaises(guard.InitGuardError) as cm:
             guard.check_init_submit(
-                str(REPO), f"--init-from {VERIFIED_NL1} --init-from-sha256 {HEX64}")
+                str(REPO), f"--init-from {QUAR} --init-from-sha256 {q_sha}")
+        self.assertIn("denylisted", str(cm.exception))
+        # T3 shipped semantics: verified source pin recognized, GO withheld
+        v_sha = guard.sha256_file(str(VERIFIED_NL1))
+        with self.assertRaises(guard.InitGuardError) as cm:
+            guard.check_init_submit(
+                str(REPO),
+                f"--init-from {VERIFIED_NL1} --init-from-sha256 {v_sha}")
+        self.assertIn("entry GO withheld", str(cm.exception))
+        # T3 shipped semantics: verified stripped pin recognized, GO withheld
+        strip = lin.STRIPPED_INIT["nl1"]["path"]
+        s_sha = guard.sha256_file(str(strip))
+        with self.assertRaises(guard.InitGuardError) as cm:
+            guard.check_init_submit(
+                str(REPO), f"--init-from {strip} --init-from-sha256 {s_sha}")
+        self.assertIn("entry GO withheld", str(cm.exception))
+
+    def test_t3_mechanism_verified_pins_pass_under_go(self):
+        """T3 positive control at mechanism level: with entry_go=true (a
+        future lead-GO state), the REAL verified source and stripped pins
+        pass the guard — no false positives in pin matching."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            strip = lin.STRIPPED_INIT["nl1"]["path"]
+            v_sha = guard.sha256_file(str(VERIFIED_NL1))
+            s_sha = guard.sha256_file(str(strip))
+            make_allowlist(root, [entry_for(VERIFIED_NL1), entry_for(strip)],
+                           entry_go=True)
+            e1 = guard.check_init_submit(
+                str(root),
+                f"--init-from {VERIFIED_NL1} --init-from-sha256 {v_sha}")
+            self.assertEqual(e1["sha256"], v_sha)
+            e2 = guard.check_init_submit(
+                str(root), f"--init-from {strip} --init-from-sha256 {s_sha}")
+            self.assertEqual(e2["sha256"], s_sha)
+
+    def test_denylist_belt_forged_allowlist_cannot_authorize(self):
+        """A fully forged allowlist (entry_go=true, self-consistent entry for
+        the quarantined path, empty denied field) still cannot authorize a
+        denylisted file: the code-bound DENIED_SHA256 rejects it at the
+        guard, and the decode choke point (src/option_roles.h) rejects it at
+        load time — defense in depth at both layers."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            q_sha = guard.sha256_file(str(QUAR))
+            make_allowlist(root, [{"path": str(QUAR), "sha256": q_sha,
+                                   "role": "forged", "arm": "nl1"}],
+                           entry_go=True)
+            with self.assertRaises(guard.InitGuardError) as cm:
+                guard.check_init_submit(
+                    str(root), f"--init-from {QUAR} --init-from-sha256 {q_sha}")
+            self.assertIn("denylisted", str(cm.exception))
 
     def test_check_honest_and_attacks(self):
         with tempfile.TemporaryDirectory() as td:
@@ -146,19 +207,22 @@ class TestGuardUnit(unittest.TestCase):
             with self.assertRaises(guard.InitGuardError):
                 guard.check_init_submit(
                     str(root), f"--init-from {init} --init-from-sha256 {sha}")
-            # quarantined path even with a forged allowlist entry whose sha
-            # matches the quarantined file -> path is not the verified pin;
-            # the guard alone would accept a self-consistent entry, so the
-            # lineage gates (path+SHA pins in code) remain the backstop:
+            # quarantined path even with a forged self-consistent allowlist
+            # entry (entry_go=true, no denied field) -> the code-bound
+            # denylist rejects at the guard itself (previously the guard was
+            # mechanism-only and accepted it, leaving only the lineage gates
+            # as backstop); the lineage backstop still rejects independently:
             os.chmod(init, 0o600)
             q_sha = guard.sha256_file(str(QUAR))
             make_allowlist(root, [{"path": str(QUAR), "sha256": q_sha,
-                                   "role": "forged", "arm": "nl1"}])
-            entry = guard.check_init_submit(
-                str(root), f"--init-from {QUAR} --init-from-sha256 {q_sha}")
-            self.assertEqual(entry["role"], "forged")  # guard is mechanism-only
+                                   "role": "forged", "arm": "nl1"}],
+                           entry_go=True)
+            with self.assertRaises(guard.InitGuardError) as cm:
+                guard.check_init_submit(
+                    str(root), f"--init-from {QUAR} --init-from-sha256 {q_sha}")
+            self.assertIn("denylisted", str(cm.exception))
             with self.assertRaises(lin.LineageError):
-                lin.gate_source_file(QUAR)  # lineage backstop rejects
+                lin.gate_source_file(QUAR)  # lineage backstop still rejects
 
 
 class TestPoolSubmitRealPath(unittest.TestCase):
@@ -235,6 +299,30 @@ class TestPoolSubmitRealPath(unittest.TestCase):
             pool.submit(self._args(
                 f"--train-args '--init-from {init} --init-from-sha256 {sha}'"))
         self.assertEqual(list((self.root / "poolstate" / "queue").glob("*.json")), [])
+
+
+    def test_shipped_state_real_worktree_rejected(self):
+        """T1/T3 through the REAL pool.submit with the REAL submitting
+        worktree (shipped allowlist, entry_go=false): quarantined ->
+        denylisted; verified source -> pin verified but GO withheld.
+        Nothing is queued in either case."""
+        q_sha = guard.sha256_file(str(QUAR))
+        args = self._args(
+            f"--train-args '--init-from {QUAR} --init-from-sha256 {q_sha}'")
+        args.worktree = str(REPO)
+        with self.assertRaises(SystemExit) as cm:
+            pool.submit(args)
+        self.assertIn("denylisted", str(cm.exception.code))
+        v_sha = guard.sha256_file(str(VERIFIED_NL1))
+        args = self._args(
+            f"--train-args '--init-from {VERIFIED_NL1} "
+            f"--init-from-sha256 {v_sha}'")
+        args.worktree = str(REPO)
+        with self.assertRaises(SystemExit) as cm:
+            pool.submit(args)
+        self.assertIn("entry GO withheld", str(cm.exception.code))
+        self.assertEqual(list((self.root / "poolstate" / "queue").glob("*.json")),
+                         [])
 
 
 class TestColabRunRealPath(unittest.TestCase):
@@ -382,6 +470,59 @@ class TestModalRunRealPath(unittest.TestCase):
         self.assertIn("stage2_init_guard.check_init_submit", src)
         self.assertIn("rewrite_init_args_for_remote", src)
 
+    def test_t10_ruled_argv_parses_through_both_runners(self):
+        """T10(a): the ruled decision-mode argv (build_decision_extra with the
+        manifest-bound stripped dec-context init) parses through BOTH real
+        runners' parsers — colab_run AND modal_run (modal previously rejected
+        --checkpoint-out)."""
+        arm = "nl1"
+        pin = lin.STRIPPED_INIT[arm]
+        manifest = lin.transfer_manifest(arm, pin["sha256"], pin["path"])
+        with tempfile.TemporaryDirectory() as td:
+            pack = Path(td) / "pack"
+            pack.mkdir()
+            (pack / "meta.json").write_text(json.dumps({"lm_mode_required": 0}))
+            (pack / "vocab.json").write_text("{}")
+            out = Path(td) / "out.bin"
+            extra = lin.build_decision_extra(
+                arm, pack, out, seed=7, max_steps=100,
+                init_from=pin["path"], manifest=manifest)
+            tokens = shlex.split(extra)
+            self.assertIn("--checkpoint-out", tokens)
+            # colab_run parser
+            colab_args = colab_run.build_parser().parse_args(tokens)
+            self.assertEqual(colab_args.checkpoint_out, str(out))
+            self.assertIn("--init-from", colab_args.train_args)
+            self.assertIn("--init-from-sha256", colab_args.train_args)
+            # modal_run parser (previously rejected --checkpoint-out)
+            modal_args = modal_run.build_parser().parse_args(tokens)
+            self.assertEqual(modal_args.checkpoint_out, str(out))
+            self.assertIn("--init-from", modal_args.train_args)
+            self.assertIn("--init-from-sha256", modal_args.train_args)
+
+    def test_checkpoint_out_validation_and_render(self):
+        """--checkpoint-out wiring: requires volume save and a training run;
+        render carries WANT_CHECKPOINT=True so the remote saves the artifact."""
+        parser = modal_run.build_parser()
+        args = parser.parse_args(["--gpu", "T4", "--time-budget", "100",
+                                  "--checkpoint-out", "/tmp/out.bin",
+                                  "--no-volume-save"])
+        with self.assertRaises(SystemExit):
+            modal_run.validate_args(parser, args)
+        args = parser.parse_args(["--gpu", "T4", "--time-budget", "100",
+                                  "--checkpoint-out", "/tmp/out.bin",
+                                  "--infer"])
+        with self.assertRaises(SystemExit):
+            modal_run.validate_args(parser, args)
+        args = parser.parse_args(["--gpu", "T4", "--time-budget", "100",
+                                  "--checkpoint-out", "/tmp/out.bin"])
+        modal_run.validate_args(parser, args)  # must not raise
+        args._init_entry = None
+        args._init_local = None
+        src = modal_run.render_app_source(args, "echo hi", "tag", True)
+        compile(src, "<modal-app>", "exec")
+        self.assertIn("WANT_CHECKPOINT = True", src)
+
 
 class TestStageDelegateRealPath(unittest.TestCase):
     def _args(self, train_args: str):
@@ -421,10 +562,13 @@ class TestLineageDerivationBoundG4(unittest.TestCase):
     def test_transfer_manifest_binds_tooling_commit(self):
         pin = lin.STRIPPED_INIT["nl1"]
         m = lin.transfer_manifest("nl1", pin["sha256"], pin["path"])
-        self.assertEqual(m["tooling_commit"],
-                         subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"],
-                                        capture_output=True, text=True).stdout.strip())
-        self.assertEqual(m["head"], lin.HEAD)
+        live = subprocess.run(["git", "-C", str(REPO), "rev-parse", "HEAD"],
+                              capture_output=True, text=True).stdout.strip()
+        # T12: head pins the actual entry-tree commit (live), not the base
+        self.assertEqual(m["head"], live)
+        self.assertEqual(m["tooling_commit"], live)
+        self.assertEqual(m["src_base"], lin.HEAD)
+        self.assertNotEqual(m["head"], lin.HEAD)  # head != base (T12)
 
     def test_transfer_manifest_refuses_unpinned(self):
         with self.assertRaises(lin.LineageError):

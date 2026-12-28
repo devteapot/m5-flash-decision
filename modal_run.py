@@ -426,7 +426,8 @@ def render_app_source(args, command, run_tag, save_to_volume) -> str:
             .replace("__REPO_ROOT__", repr(REPO_ROOT))
             .replace("__COMMAND__", repr(command))
             .replace("__GPU__", repr(args.gpu))
-            .replace("__WANT_CHECKPOINT__", repr(bool(args.keep)))
+            .replace("__WANT_CHECKPOINT__",
+                     repr(bool(args.keep or getattr(args, "checkpoint_out", None))))
             .replace("__SAVE_TO_VOLUME__", repr(bool(save_to_volume)))
             .replace("__RUN_TAG__", repr(run_tag))
             .replace("__VOLUME_NAME__", repr(args.volume))
@@ -494,6 +495,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--eval-every", type=int, default=50, help="Print train metrics every N steps")
     parser.add_argument("--keep", action="store_true",
                         help="Download checkpoint.bin locally after the run (via Modal Volume)")
+    parser.add_argument("--checkpoint-out", metavar="LOCAL_PATH", default=None,
+                        help="After a training run, fetch the produced checkpoint from the "
+                             "Modal Volume to LOCAL_PATH with size+SHA256 verification "
+                             "(requires volume save; mirrors colab_run --checkpoint-out; "
+                             "D3/T10: lets the ruled decision-mode argv parse on modal)")
     parser.add_argument("--volume", default=DEFAULT_VOLUME,
                         help=f"Modal Volume for checkpoints (default {DEFAULT_VOLUME})")
     parser.add_argument("--no-volume-save", action="store_true",
@@ -525,6 +531,12 @@ def validate_args(parser, args) -> None:
         parser.error("--ssm-scan-test is mutually exclusive with other run modes")
     if ssm_scan_test and args.keep:
         parser.error("--ssm-scan-test does not produce a checkpoint; --keep is invalid")
+    checkpoint_out = getattr(args, "checkpoint_out", None)
+    if checkpoint_out and getattr(args, "no_volume_save", False):
+        parser.error("--checkpoint-out requires volume save (drop --no-volume-save)")
+    if checkpoint_out and (args.build_only or args.infer or args.fetch_checkpoint
+                           or ssm_scan_test):
+        parser.error("--checkpoint-out is only valid for training runs")
     compute_dtype = getattr(args, "compute_dtype", None)
     legacy_dtype = any(token == "--compute-dtype" or
                        token.startswith("--compute-dtype=")
@@ -637,7 +649,7 @@ def main():
         proc.wait()
         output = "".join(captured)
 
-        if args.keep:
+        if args.keep or getattr(args, "checkpoint_out", None):
             vol_path = vol_size = vol_sha = None
             for line in output.splitlines():
                 line = line.strip()
@@ -648,7 +660,8 @@ def main():
                 elif line.startswith("CHECKPOINT_VOLUME_SHA256="):
                     vol_sha = line.split("=", 1)[1]
             if vol_path:
-                ckpt_path = os.path.join(REPO_ROOT, "checkpoint.bin")
+                ckpt_path = (getattr(args, "checkpoint_out", None)
+                             or os.path.join(REPO_ROOT, "checkpoint.bin"))
                 ok = fetch_from_volume(args.volume, vol_path, ckpt_path,
                                        expect_size=vol_size, expect_sha256=vol_sha)
                 if not ok:
@@ -656,8 +669,13 @@ def main():
                           file=sys.stderr)
                     sys.exit(1)
             else:
-                print("warning: --keep requested but no CHECKPOINT_VOLUME_PATH "
+                which = ("--checkpoint-out" if getattr(args, "checkpoint_out", None)
+                         else "--keep")
+                print(f"warning: {which} requested but no CHECKPOINT_VOLUME_PATH "
                       "in run output (training may have failed)", file=sys.stderr)
+                if getattr(args, "checkpoint_out", None):
+                    # Explicit artifact request: missing output is a hard failure.
+                    sys.exit(1)
 
         sys.exit(proc.returncode)
     finally:

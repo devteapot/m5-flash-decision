@@ -47,6 +47,7 @@ from __future__ import annotations
 
 import atexit
 import hashlib
+import json
 import os
 import shutil
 import stat
@@ -61,6 +62,7 @@ REPO = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO / "tools"))
 
 import stage2_lineage as lin  # noqa: E402
+import stage2_init_guard as guard  # noqa: E402
 
 SRC = REPO / "tools" / "stage2_prep_cpu_test.cpp"
 DOC = REPO / "docs" / "stage2-prep-lineage.md"
@@ -385,18 +387,23 @@ class TestQuarantinedRejection(Stage2PrepBase):
         self.assertNotEqual(lin.sha256_file(lin.QUARANTINED_PATH),
                             lin.VERIFIED_STAGE1["nl1"]["sha256"])
 
-    def test_quarantined_decodes_under_nl1_lm_context(self):
-        """Honest negative control: production decode ACCEPTS the quarantined
-        bytes under the nl1 LM context (exit 1 = decoded when rejection was
-        expected). This pins why the SHA allowlist gate is load-bearing."""
+    def test_quarantined_decode_rejected_at_chokepoint(self):
+        """T6 (reviewer FIX-SPEC-D1-D4): after the D1 denylist fix, production
+        decode REJECTS the quarantined bytes under the nl1 LM context at the
+        universal decode choke point (src/option_roles.h decode_checkpoint).
+        History: at 33789f6 this decoded OK (DECODE_UNEXPECTED_OK) because
+        identity+num_params alone cannot distinguish the quarantined file;
+        the compiled-in exact-SHA denylist now fails it closed everywhere
+        (train load, infer, host harnesses)."""
         record = lin.VERIFIED_STAGE1["nl1"]
         for tag, exe, san in self.builds:
             p = run_harness(exe, ["expect-decode-fail", lin.QUARANTINED_PATH,
                                   lin.ARCH["vocab_size"], lin.LM_NUM_PARAMS,
                                   record["role_image_sha256"],
                                   record["vocab_sha256"]], san)
-            self.assertEqual(p.returncode, 1, tag + p.stdout + p.stderr)
-            self.assertIn("DECODE_UNEXPECTED_OK", p.stdout)
+            self.assertEqual(p.returncode, 0, tag + p.stdout + p.stderr)
+            self.assertIn("DECODE_REJECTED", p.stdout)
+            self.assertIn("denylisted", p.stdout)
 
     def test_lineage_gate_rejects_quarantined(self):
         self.assertEqual(lin.rejection_reason(lin.QUARANTINED_PATH),
@@ -549,10 +556,15 @@ class TestStripLineage(Stage2PrepBase):
         self.assertFalse(out.exists())
 
     def test_manifest_bound_init_from_chain(self):
-        """Honest chain on the CODE-BOUND pinned stripped artifacts (D2 fix:
-        gate_stripped now re-derives the strip from the verified source and
-        requires the code-bound pin, so only the pinned artifacts pass)."""
-        arm = "nl1"
+        """T8 honest chain on the CODE-BOUND pinned stripped artifacts, BOTH
+        arms (D2 fix: gate_stripped re-derives the strip from the verified
+        source and requires the code-bound pin, so only the pinned artifacts
+        pass)."""
+        for arm in ("nl1", "incumbent"):
+            with self.subTest(arm=arm):
+                self._honest_chain_one_arm(arm)
+
+    def _honest_chain_one_arm(self, arm: str):
         record = lin.VERIFIED_STAGE1[arm]
         pin = lin.STRIPPED_INIT[arm]
         out = pin["path"]
@@ -568,9 +580,22 @@ class TestStripLineage(Stage2PrepBase):
         self.assertIn("tooling_commit", manifest)  # D4 fix
         # G4 gate chain passes on the honest manifest (with re-derivation).
         lin.gate_stripped(out, manifest)
-        args = lin.build_train_args(init_from=out, manifest=manifest)
-        self.assertIn(f"--init-from {out}", args)
-        self.assertIn(f"--init-from-sha256 {out_sha}", args)  # D1 fix
+        # T11: the LM-shape builder now REFUSES this combination (dec-context
+        # strip under --lm-mode 1) at build time; the ruled decision-mode
+        # builder emits it instead (ruled R3 entry shape).
+        with self.assertRaises(lin.LineageError) as cm:
+            lin.build_train_args(init_from=out, manifest=manifest)
+        self.assertIn("T11", str(cm.exception))
+        with tempfile.TemporaryDirectory() as td:
+            pack = Path(td) / "pack"
+            pack.mkdir()
+            (pack / "meta.json").write_text(json.dumps({"lm_mode_required": 0}))
+            (pack / "vocab.json").write_text("{}")
+            extra = lin.build_decision_extra(
+                arm, pack, Path(td) / "out.bin", seed=7, max_steps=100,
+                init_from=out, manifest=manifest)
+        self.assertIn(f"--init-from {out}", extra)
+        self.assertIn(f"--init-from-sha256 {out_sha}", extra)  # D1 fix
         # Tampered manifest: wrong stripped SHA -> rejected.
         bad = dict(manifest)
         bad["stripped_checkpoint_sha256"] = "0" * 64
@@ -583,29 +608,49 @@ class TestStripLineage(Stage2PrepBase):
             lin.gate_stripped(out, bad2)
 
     def test_g4_forgery_rejected(self):
-        """D2 executable negative: a quarantined-derived strip with a
+        """D2/T7 executable negative: a forged strip with a self-consistent
         hand-forged manifest (simulating the reviewer's attack) must fail
-        gate_stripped — both at the code-bound pin and at re-derivation."""
+        gate_stripped at the code-bound pin. Defense in depth after the D1
+        denylist fix: (a) the production harness can no longer even PRODUCE
+        a quarantined-derived strip (the decode choke point denies the
+        source), and (b) the reviewer's exact forensic SHAs are code-bound
+        denylisted at both the submit guard and the decode choke point."""
         arm = "nl1"
         record = lin.VERIFIED_STAGE1[arm]
         tag, exe, san = self.builds[0]
-        # Forge: strip the QUARANTINED source with the production harness
-        # (temp forensic artifact, deleted with the temp dir; never a
-        # candidate). The harness itself does not SHA-gate; the lineage
-        # gates do — this test proves they hold.
+        # (a) The attack input can no longer be produced through the real
+        # tooling: stripping the QUARANTINED source now throws at the decode
+        # choke point (src/option_roles.h denylist) before any strip runs.
         forged = self.tmp / "forged-quarantined-strip.bin"
         p = run_harness(exe, ["strip", record["pack_shard"],
                               lin.QUARANTINED_PATH, forged] + ARCH_ARGS, san,
                         timeout=600)
-        self.assertEqual(p.returncode, 0, p.stdout + p.stderr)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("denylisted", p.stdout + p.stderr)
+        self.assertFalse(forged.exists())
+        # (b) The reviewer's exact forensic artifact SHAs are code-bound
+        # denylisted at the submit guard and (via src/option_roles.h) at the
+        # decode choke point.
+        for sha in ("78122bcd617bb5588df35744966caa1e5b837082ae08a45f5b57a2ec1eda299a",
+                    "5f4cfd969f29d82cba73d4bde56d58f9028f41c07689d911b2193d6619458c68",
+                    "cb35b233da761ff8ddd88d6e7150e9e902e1411ae0347ae4cc17b551a53ea765"):
+            self.assertIn(sha, guard.DENIED_SHA256)
+        # (c) Forged artifact (byte-mutated copy of the pinned strip) with a
+        # self-consistent hand-forged manifest claiming the verified source:
+        # gate_stripped rejects at the code-bound pin (re-derivation would
+        # fail too); transfer_manifest refuses to mint it.
+        pinned = lin.STRIPPED_INIT[arm]["path"]
+        data = bytearray(pinned.read_bytes())
+        data[len(data) // 2] ^= 0xFF
+        forged.write_bytes(bytes(data))
+        os.chmod(forged, 0o600)
         forged_sha = lin.sha256_file(forged)
         self.assertNotEqual(forged_sha, lin.STRIPPED_INIT[arm]["sha256"])
-        os.chmod(forged, 0o600)
         # Hand-forged manifest (attacker writes the JSON directly, bypassing
         # transfer_manifest which now refuses non-pinned strips).
         forged_manifest = {
             "schema": "nl1-transfer-manifest-v2",
-            "head": lin.HEAD,
+            "head": lin.tooling_commit(),
             "arm": arm,
             "source_job": record["job"],
             "source_step": 9000,
@@ -619,8 +664,9 @@ class TestStripLineage(Stage2PrepBase):
             "stripped_checkpoint_sha256": forged_sha,
             "entry": "fresh-process --init-from at optimizer step 0",
         }
-        with self.assertRaises(lin.LineageError):
+        with self.assertRaises(lin.LineageError) as cm:
             lin.gate_stripped(forged, forged_manifest)
+        self.assertIn("pin", str(cm.exception))
         # transfer_manifest itself refuses to mint a non-pinned strip.
         with self.assertRaises(lin.LineageError):
             lin.transfer_manifest(arm, forged_sha, forged)
@@ -654,6 +700,81 @@ class TestLineageDocConsistency(unittest.TestCase):
             self.assertIn(pin, text)
         self.assertIn(str(lin.LM_NUM_PARAMS), text)
         self.assertIn(str(lin.DEC_NUM_PARAMS), text)
+
+
+class TestFixSpecT11T12(Stage2PrepBase):
+    """Reviewer FIX-SPEC-D1-D4 acceptance tests T11 and T12."""
+
+    def _temp_decision_pack(self, root: Path) -> Path:
+        pack = root / "pack"
+        pack.mkdir()
+        (pack / "meta.json").write_text(json.dumps({"lm_mode_required": 0}))
+        (pack / "vocab.json").write_text("{}")
+        return pack
+
+    def test_t11_lm_mode_with_dec_context_strip_rejected_at_build(self):
+        """T11: --lm-mode 1 + --init-from <decision-context stripped file>
+        must be rejected at build time with a clear error (today it was
+        emittable and only failed closed at load on num_params)."""
+        arm = "nl1"
+        pin = lin.STRIPPED_INIT[arm]
+        manifest = lin.transfer_manifest(arm, pin["sha256"], pin["path"])
+        with self.assertRaises(lin.LineageError) as cm:
+            lin.build_train_args(init_from=pin["path"], manifest=manifest)
+        self.assertIn("T11", str(cm.exception))
+        self.assertIn("context-incompatible", str(cm.exception))
+
+    def test_t11_decision_mode_with_lm_source_rejected_at_build(self):
+        """T11 symmetric: decision-mode entry + verified LM source init is
+        context-incompatible (lm vs dec num_params) — rejected at build."""
+        with tempfile.TemporaryDirectory() as td:
+            pack = self._temp_decision_pack(Path(td))
+            with self.assertRaises(lin.LineageError) as cm:
+                lin.build_decision_extra(
+                    "nl1", pack, Path(td) / "out.bin", seed=1, max_steps=10,
+                    init_from=lin.VERIFIED_STAGE1["nl1"]["checkpoint"])
+            self.assertIn("T11", str(cm.exception))
+
+    def test_t11_ruled_combination_still_emittable(self):
+        """T10/T11 positive: the RULED combination (decision-mode builder +
+        manifest-bound stripped dec-context init) still emits, with the
+        --init-from-sha256 flag appended from the gate result."""
+        arm = "nl1"
+        pin = lin.STRIPPED_INIT[arm]
+        manifest = lin.transfer_manifest(arm, pin["sha256"], pin["path"])
+        with tempfile.TemporaryDirectory() as td:
+            pack = self._temp_decision_pack(Path(td))
+            extra = lin.build_decision_extra(
+                arm, pack, Path(td) / "out.bin", seed=7, max_steps=100,
+                init_from=pin["path"], manifest=manifest)
+            self.assertIn(f"--init-from {pin['path']}", extra)
+            self.assertIn(f"--init-from-sha256 {pin['sha256']}", extra)
+            self.assertNotIn("--lm-mode", extra)
+
+    def test_t12_manifest_head_tree_mismatch_fails_closed(self):
+        """T12: the gate fails closed when the manifest head does not match
+        the current entry-tree commit (manifest minted under another tree
+        cannot authorize a run under this one)."""
+        arm = "nl1"
+        pin = lin.STRIPPED_INIT[arm]
+        manifest = lin.transfer_manifest(arm, pin["sha256"], pin["path"])
+        self.assertEqual(manifest["head"], lin.tooling_commit())
+        # Honest manifest gates (head matches live tree) — rederive=False to
+        # keep this test fast; the derivation-bound path is covered by
+        # test_manifest_bound_init_from_chain.
+        lin.gate_stripped(pin["path"], manifest, rederive=False)
+        # Forged head (base commit instead of the entry-tree commit) -> reject
+        bad = dict(manifest)
+        bad["head"] = lin.HEAD
+        with self.assertRaises(lin.LineageError) as cm:
+            lin.gate_stripped(pin["path"], bad, rederive=False)
+        self.assertIn("T12", str(cm.exception))
+        # Forged head (arbitrary other commit) -> reject
+        bad2 = dict(manifest)
+        bad2["head"] = "0" * 40
+        with self.assertRaises(lin.LineageError) as cm:
+            lin.gate_stripped(pin["path"], bad2, rederive=False)
+        self.assertIn("T12", str(cm.exception))
 
 
 if __name__ == "__main__":

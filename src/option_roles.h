@@ -819,8 +819,36 @@ struct CheckpointPayload {
     bool legacy_role_only = false;
 };
 
+// D1/T6 fix (lead ruling 2026-12-28 lead-entry-denied-20261228.md; reviewer
+// FIX-SPEC-D1-D4 test T6): compiled-in denylist of known quarantined/forensic
+// checkpoint payloads, enforced at the universal decode choke point so EVERY
+// decode path (CudaModel::load in train/infer, host harnesses) fails closed on
+// these exact bytes. Identity+num_params decode alone CANNOT distinguish the
+// quarantined nl1 file (it shares the verified header identity and num_params;
+// 28,490,914 decision-body bytes differ), which is why the exact-SHA check is
+// load-bearing. The submit-path allowlist (stage2-init-allowlist.json) remains
+// the policy gate; this denylist is defense in depth and always on, independent
+// of any lead GO.
+inline bool denylisted_checkpoint_sha256(const std::vector<uint8_t>& data) {
+    static const char* const kDenylist[] = {
+        // quarantined nl1-seed101 (held job 69759c0b; same header identity as
+        // the verified nl1 source, differing decision-body bytes)
+        "78122bcd617bb5588df35744966caa1e5b837082ae08a45f5b57a2ec1eda299a",
+        // reviewer-stage2 forensic artifacts (evidence only, never candidates)
+        "5f4cfd969f29d82cba73d4bde56d58f9028f41c07689d911b2193d6619458c68",
+        "cb35b233da761ff8ddd88d6e7150e9e902e1411ae0347ae4cc17b551a53ea765",
+    };
+    const std::string digest = sha256_hex(data);
+    for (const char* bad : kDenylist) {
+        if (digest == bad) return true;
+    }
+    return false;
+}
+
 inline CheckpointPayload decode_checkpoint(const std::vector<uint8_t>& data,
                                            const CheckpointContext& ctx) {
+    if (denylisted_checkpoint_sha256(data))
+        fail("checkpoint SHA256 denylisted (quarantined/forensic artifact)");
     const std::string expected_identity = checkpoint_identity_sha256(ctx);
     const size_t expected_payload = checked_checkpoint_payload_size(ctx.num_params);
     const bool has_magic = data.size() >= kCheckpointMagic.size() &&

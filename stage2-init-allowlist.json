@@ -1,5 +1,36 @@
 {
   "schema": "stage2-init-allowlist-v1",
-  "note": "Fail-closed --init-from allowlist for the canonical submit path (pool/pool.py, colab_run.py, modal_run.py, tools/nl1_fullcorpus_stage_run.py; guard: tools/stage2_init_guard.py). Entries are added ONLY by lead-GO commits on the submitting branch; the submit-time clean-tree identity guard makes tampering visible. Under the 2026-12-28 entry-GO denial (ruling private/pod-stage2-prep-evidence/lead-entry-denied-20261228.md SHA256 97570e15353bb7ff2fd0902659fbd515e6a2cad41584c01f93b4bf89788ee8c5) NO init-from submit is authorized, so entries is empty and every --init-from submit is rejected fail-closed. Each entry pins BOTH the exact absolute path and the exact SHA256 of the init file; the submit argv must also carry --init-from-sha256 matching the file content. Verified Stage-1 source pins (for future lead-GO entries, NOT authorized now): nl1 c297afdef21d307e751db9febb0e5e11d45b2788c2ad81a3fbb23a384c9be8b3, incumbent 2f77f024c64aa62f60703b72389472fbb174d1195fc5e9dcdad43c91db96cf94. Quarantined 78122bcd617bb5588df35744966caa1e5b837082ae08a45f5b57a2ec1eda299a and all forensic artifacts are never candidates.",
-  "entries": []
+  "entry_go": false,
+  "note": "Fail-closed --init-from allowlist for the canonical submit path (pool/pool.py submit, colab_run.py validate_args, modal_run.py, tools/nl1_fullcorpus_stage_run.py; guard: tools/stage2_init_guard.py). Semantics, in enforcement order: (1) denied_sha256 is ALWAYS rejected — quarantined/forensic artifacts are never candidates, independent of any GO (backstopped at the universal decode choke point src/option_roles.h decode_checkpoint, reviewer FIX-SPEC-D1-D4 T6); (2) entries pin BOTH the exact absolute path and the exact SHA256 of known-verified init files (repo-tracked pins per T5/T9); the file must be a regular non-symlink mode-0600 file whose content SHA256 equals the entry pin and the --init-from-sha256 argv flag; (3) entry_go gates actual submits: false under the 2026-12-28 entry-GO denial (ruling private/pod-stage2-prep-evidence/lead-entry-denied-20261228.md SHA256 97570e15353bb7ff2fd0902659fbd515e6a2cad41584c01f93b4bf89788ee8c5), so every --init-from submit is rejected — pinned files with the distinct reason 'pin verified but entry GO withheld' (no false positives, T3), unpinned/denied files as not-in-allowlist/denylisted (T1/T2). Only a lead-GO commit may set entry_go=true. The verified pins below are recorded for that future GO; they are NOT authorized now. Default runs (no --init-from) are byte-identical unchanged (T4).",
+  "entries": [
+    {
+      "path": "/home/carlid/dev/m5-rig/private/lead-nl1-stage1-r3-v1/checkpoints/nl1-seed101.bin",
+      "sha256": "c297afdef21d307e751db9febb0e5e11d45b2788c2ad81a3fbb23a384c9be8b3",
+      "role": "verified-stage1-source",
+      "arm": "nl1"
+    },
+    {
+      "path": "/home/carlid/dev/m5-rig/private/lead-nl1-stage1-r3-v1/checkpoints/incumbent-seed101.bin",
+      "sha256": "2f77f024c64aa62f60703b72389472fbb174d1195fc5e9dcdad43c91db96cf94",
+      "role": "verified-stage1-source",
+      "arm": "incumbent"
+    },
+    {
+      "path": "/home/carlid/dev/m5-rig/private/pod-stage2-prep-evidence/stripped/nl1-seed101-stage2init.bin",
+      "sha256": "8510a46a61d62b6498c7b1ccdf2a48b00b21ce5b6cf8b81617deb8b8299fae22",
+      "role": "verified-stripped-stage2-init",
+      "arm": "nl1"
+    },
+    {
+      "path": "/home/carlid/dev/m5-rig/private/pod-stage2-prep-evidence/stripped/incumbent-seed101-stage2init.bin",
+      "sha256": "82c1301cebdbc80ce03121d7f357acfc806b2cefbeefdf48f9460ac6a8478a4b",
+      "role": "verified-stripped-stage2-init",
+      "arm": "incumbent"
+    }
+  ],
+  "denied_sha256": [
+    "78122bcd617bb5588df35744966caa1e5b837082ae08a45f5b57a2ec1eda299a",
+    "5f4cfd969f29d82cba73d4bde56d58f9028f41c07689d911b2193d6619458c68",
+    "cb35b233da761ff8ddd88d6e7150e9e902e1411ae0347ae4cc17b551a53ea765"
+  ]
 }
