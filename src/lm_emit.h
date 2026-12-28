@@ -30,9 +30,15 @@
 // callers fail closed. Default-off: nothing here runs unless the explicit
 // opt-in entry point (CudaModel::eval_lm_gold_logprobs, gated on
 // config.lm_emit_gold_logprobs) is called.
+//
+// Integration GO private/lead-lmpath-eval-v1/INTEGRATION-PACKET-GO-20261228.md
+// SHA 8c083bf96e0ca561f1a0b26471e6588b515cf542ef6f8dd39696144e35d915e4 adds
+// the EmissionBuffer below: the dedicated eval driver's emission-file writer
+// (additive; not called by any model code path).
 
 #include <cmath>
 #include <cstdint>
+#include <cstring>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -116,5 +122,85 @@ inline void assert_no_unk_gold_in_valid_region(const uint16_t* tokens,
         }
     }
 }
+
+}  // namespace lm_emit
+
+// ---------------------------------------------------------------------------
+// Emission-file writer (integration GO 8c083bf9…; pod-lmpath-kernel). The
+// dedicated eval driver (src/lm_gold_eval.cpp) consumes eval_lm_gold_logprobs
+// and writes one record per emitted predicted position, in the exact ascending
+// emission order, so the host aggregation (R1 float64 fixed-order) replays the
+// device order deterministically. Format (all little-endian):
+//   header: 9-byte magic "M5LPEMIT1" + u64 record count
+//   record: int32 row_index, int32 t (position within row), float32 gold lp
+// Row indices are pack row indices (NOT OD item ids — the host aggregator maps
+// row index -> pinned item id via the pinned order, keeping OD ids out of this
+// intermediate artifact). Fail-closed on: non-finite lp, negative row/t,
+// duplicate or misordered (row, t) records (strictly ascending emission order).
+// ---------------------------------------------------------------------------
+namespace lm_emit {
+
+// Fixed 9-byte magic + u64 LE record count header, then 12-byte records.
+inline constexpr char kEmissionMagicFull[9] = {'M', '5', 'L', 'P', 'E', 'M', 'I', 'T', '1'};
+inline constexpr size_t kEmissionHeaderBytes = 9 + 8;  // magic[9] + u64 count
+inline constexpr size_t kEmissionRecordBytes = 4 + 4 + 4;  // row, t, lp
+
+class EmissionBuffer {
+public:
+    // Append one emitted record. Fail-closed on non-finite lp, negative
+    // row/t, and any duplicate or misordered (row, t) vs the previous record
+    // (the emission order is strictly ascending (row, t)).
+    void append(int32_t row, int32_t t, float lp) {
+        if (!std::isfinite(lp))
+            fail("non-finite gold log-prob at row " + std::to_string(row) +
+                 " t " + std::to_string(t) + " (fail closed)");
+        if (row < 0 || t < 0)
+            fail("negative row/t in emission record (fail closed)");
+        if (count_ > 0) {
+            if (row < last_row_ || (row == last_row_ && t <= last_t_))
+                fail("emission records not strictly ascending at row " +
+                     std::to_string(row) + " t " + std::to_string(t) +
+                     " (duplicate/misordered; fail closed)");
+        }
+        append_i32(buf_, row);
+        append_i32(buf_, t);
+        append_f32(buf_, lp);
+        last_row_ = row;
+        last_t_ = t;
+        count_++;
+    }
+
+    uint64_t count() const { return count_; }
+
+    // Full file image: magic[9] + u64 LE count + records. Fail-closed on
+    // overflow of the count field (defense in depth).
+    std::vector<uint8_t> bytes() const {
+        std::vector<uint8_t> out;
+        out.reserve(kEmissionHeaderBytes + count_ * kEmissionRecordBytes);
+        out.insert(out.end(), kEmissionMagicFull, kEmissionMagicFull + 9);
+        append_u64(out, count_);
+        out.insert(out.end(), buf_.begin(), buf_.end());
+        return out;
+    }
+
+private:
+    static void append_i32(std::vector<uint8_t>& out, int32_t v) {
+        for (int i = 0; i < 4; i++) out.push_back((uint8_t)((v >> (8 * i)) & 0xff));
+    }
+    static void append_u64(std::vector<uint8_t>& out, uint64_t v) {
+        for (int i = 0; i < 8; i++) out.push_back((uint8_t)((v >> (8 * i)) & 0xff));
+    }
+    static void append_f32(std::vector<uint8_t>& out, float v) {
+        uint32_t bits;
+        static_assert(sizeof(bits) == sizeof(v), "float must be 32-bit");
+        std::memcpy(&bits, &v, sizeof(bits));
+        for (int i = 0; i < 4; i++) out.push_back((uint8_t)((bits >> (8 * i)) & 0xff));
+    }
+
+    std::vector<uint8_t> buf_;
+    uint64_t count_ = 0;
+    int32_t last_row_ = -1;
+    int32_t last_t_ = -1;
+};
 
 }  // namespace lm_emit

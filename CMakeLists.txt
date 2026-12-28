@@ -42,6 +42,16 @@ add_executable(infer src/infer.cpp)
 target_link_libraries(infer PRIVATE model_impl)
 target_include_directories(infer PRIVATE src)
 
+# Dedicated opt-in LM gold-logprob eval driver (pod-lmpath-kernel, lead
+# integration GO 8c083bf9…). The ONLY consumer of eval_lm_gold_logprobs;
+# runtime opt-in by construction (no existing flow invokes it). Eval-only:
+# no training, no --init-from; device runs require a separate exact-argv
+# lead GO reconciling eval-only checkpoint loading with the global
+# init-from hold.
+add_executable(lm_gold_eval src/lm_gold_eval.cpp)
+target_link_libraries(lm_gold_eval PRIVATE model_impl)
+target_include_directories(lm_gold_eval PRIVATE src)
+
 # Explicit same-process CUDA A/B test; normal train/infer builds exclude it.
 add_executable(ssm_scan_parallel_test EXCLUDE_FROM_ALL
     tools/ssm_scan_parallel_test.cu)
