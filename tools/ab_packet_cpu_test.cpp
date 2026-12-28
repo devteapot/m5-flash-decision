@@ -88,6 +88,14 @@ static void test_plan() {
     std::printf("PASS ab_plan\n");
 }
 
+static void replace_all(std::string& s, const std::string& from, const std::string& to) {
+    size_t pos = 0;
+    while ((pos = s.find(from, pos)) != std::string::npos) {
+        s.replace(pos, from.size(), to);
+        pos += to.size();
+    }
+}
+
 // Build a synthetic ABAB log for gate tests. bit_ok controls whether the B
 // arm matches A bit-for-bit; b_fast controls the timing ratio.
 static std::string make_log(bool bit_ok, double a_ms, double b_ms, int blocks = 3,
@@ -130,16 +138,9 @@ static std::string make_log(bool bit_ok, double a_ms, double b_ms, int blocks = 
     return log;
 }
 
-static ab_compare::Verdict eval_string(const std::string& log, ab_plan::Config cfg,
-                                       bool expect_parse_ok = true) {
+static ab_compare::Verdict eval_string(const std::string& log, ab_plan::Config cfg) {
     ab_compare::Log parsed;
-    std::string err;
-    const bool ok = ab_compare::parse(log, parsed, err);
-    CHECK(ok == expect_parse_ok, "parse ok flag");
-    if (!ok) {
-        std::printf("  parse err: %s\n", err.c_str());
-        return ab_compare::Verdict{};
-    }
+    ab_compare::parse(log, cfg, parsed);  // anomalies -> structural_errors -> ISSUES
     return ab_compare::evaluate(parsed, cfg);
 }
 
@@ -163,7 +164,7 @@ static void test_compare() {
         const std::string needle = "AB_DUMP 1 1 params aaaa";
         const size_t pos = log.find(needle);
         CHECK(pos != std::string::npos, "needle found");
-        log.replace(pos, needle.size(), "AB_DUMP 1 1 params zzzz");
+        log.replace(pos, needle.size(), "AB_DUMP 1 1 params bbbb");  // valid 64-hex, differs from A
         const auto v = eval_string(log, cfg);
         CHECK(!v.bit_ok, "params diff detected");
     }
@@ -196,11 +197,10 @@ static void test_compare() {
         const auto v = eval_string(log, cfg);
         CHECK(!v.bit_ok, "rng seed mismatch detected");
     }
-    // 7) garbage line -> parse error
+    // 7) malformed AB_STEP line -> structural error -> gate ISSUES (B2: never a silent PASS)
     {
-        ab_compare::Log parsed;
-        std::string err;
-        CHECK(!ab_compare::parse("AB_STEP x y z\n", parsed, err), "bad line rejected");
+        const auto v = eval_string("AB_STEP x y z\n", cfg);
+        CHECK(!v.bit_ok, "malformed AB_STEP rejected");
     }
     std::printf("PASS ab_compare gate\n");
 }
@@ -293,6 +293,175 @@ static void test_gate_hardening() {
         CHECK(!eval_string(log, cfg).bit_ok, "M1 measured-flag lie rejected");
     }
     std::printf("PASS ab_compare M1/M2 hardening\n");
+}
+
+// B2 hardening scenarios (reviewer-throughput-2 verdict b0557422 2026-12-28
+// 16:09:59Z, lead 16:10:11Z): every adversarial fixture that previously
+// false-PASSed (rc=0) must now fail closed, while valid logs in BOTH the
+// production emission order (grads dump mid-block, AB_DONE with note) and the
+// host-fixture order (dumps after steps, AB_DONE without note) still PASS.
+static void test_gate_b2() {
+    ab_plan::Config cfg;
+    cfg.blocks_per_arm = 3;
+    cfg.warmup = 2;
+    cfg.measured = 3;
+    cfg.rng_seed = 101;
+    const std::string good = make_log(true, 10.0, 5.0);
+    const char* pa = "aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111aaaa1111";
+    const char* ga = "cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333cccc3333";
+
+    auto gate_pass = [](const ab_compare::Verdict& v) {
+        return v.bit_ok && v.speed_ok && v.failures.empty();
+    };
+    auto expect_issues = [&](const std::string& log, const char* what) {
+        CHECK(!gate_pass(eval_string(log, cfg)), what);
+    };
+
+    // baseline: the unmutated fixture-order log still PASSes
+    CHECK(gate_pass(eval_string(good, cfg)), "B2 fixture-order baseline PASS");
+
+    // production emission order (src/ab_loop.h): grads dump between the last
+    // warmup step and the first measured step's AB_STEP line, params dump
+    // after the last step, AB_DONE with the production note -> must PASS.
+    {
+        std::string log;
+        char buf[512];
+        for (int b = 0; b < 6; b++) {
+            const int arm = b % 2;
+            const double ms = arm == 0 ? 10.0 : 5.0;
+            std::snprintf(buf, sizeof(buf), "AB_BLOCK %d %d rng_seed=101 warmup=2 measured=3\n",
+                          b, arm);
+            log += buf;
+            for (int s = 0; s < 5; s++) {
+                if (s == 2) {  // first measured step: grads dump precedes its AB_STEP line
+                    std::snprintf(buf, sizeof(buf), "AB_DUMP %d %d grads %s\n", b, arm, ga);
+                    log += buf;
+                }
+                std::snprintf(buf, sizeof(buf),
+                              "AB_STEP %d %d %d %d loss_sum=%.17g predicted=%d ms=%.3f\n", b,
+                              arm, s, s >= 2 ? 1 : 0, 1.5 + 0.25 * s, 100 + s, ms);
+                log += buf;
+            }
+            std::snprintf(buf, sizeof(buf), "AB_DUMP %d %d params %s\n", b, arm, pa);
+            log += buf;
+            std::snprintf(buf, sizeof(buf), "AB_BLOCK_END %d %d median_ms=%.3f n=3\n", b, arm,
+                          ms);
+            log += buf;
+        }
+        log += "AB_DONE blocks=6 arms=2 note=\"final eval and checkpoint save skipped "
+               "(reviewer §8 scope)\"\n";
+        CHECK(gate_pass(eval_string(log, cfg)), "B2 production-order log PASS");
+    }
+
+    // ordering / completion false-PASSes
+    {
+        std::string log = good;  // misordered-blocks: swap block 0 and block 1
+        const size_t p0 = log.find("AB_BLOCK 0 0 ");
+        const size_t p1 = log.find("AB_BLOCK 1 1 ");
+        const size_t p2 = log.find("AB_BLOCK 2 0 ");
+        CHECK(p0 != std::string::npos && p1 != std::string::npos && p2 != std::string::npos,
+              "B2 block anchors");
+        const std::string b0 = log.substr(p0, p1 - p0);
+        const std::string b1 = log.substr(p1, p2 - p1);
+        log.replace(p0, p2 - p0, b1 + b0);
+        expect_issues(log, "B2 misordered-blocks rejected");
+    }
+    {
+        std::string log = good;  // misordered-steps: step 0 line moved after step 1
+        const size_t s0 = log.find("AB_STEP 0 0 0 ");
+        const size_t e0 = log.find('\n', s0);
+        const std::string line0 = log.substr(s0, e0 - s0 + 1);
+        log.erase(s0, e0 - s0 + 1);
+        const size_t s1 = log.find("AB_STEP 0 0 1 ");
+        const size_t e1 = log.find('\n', s1);
+        log.insert(e1 + 1, line0);
+        expect_issues(log, "B2 misordered-steps rejected");
+    }
+    {
+        std::string log = good;  // done-first: AB_DONE moved to the top
+        const size_t d = log.find("AB_DONE ");
+        const size_t e = log.find('\n', d);
+        const std::string done = log.substr(d, e - d + 1);
+        log.erase(d, e - d + 1);
+        log.insert(0, done);
+        expect_issues(log, "B2 done-first rejected");
+    }
+    {
+        std::string log = good;  // abort-appended: contradictory AB_ABORT after AB_DONE
+        log += "AB_ABORT block=6 reason=time_budget_exceeded\n";
+        expect_issues(log, "B2 abort-appended rejected");
+    }
+
+    // artifact validity
+    {
+        std::string log = good;  // junk-sha: identical non-hex dump tokens
+        replace_all(log, pa, "junk");
+        replace_all(log, ga, "junk");
+        expect_issues(log, "B2 junk-sha rejected");
+    }
+
+    // numeric validity
+    {
+        std::string log = good;  // garbage-b-ms
+        replace_all(log, " ms=5.000\n", " ms=garbage\n");
+        expect_issues(log, "B2 garbage-b-ms rejected");
+    }
+    {
+        std::string log = good;  // negative-b-ms
+        replace_all(log, " ms=5.000\n", " ms=-5.000\n");
+        expect_issues(log, "B2 negative-b-ms rejected");
+    }
+    {
+        std::string log = good;  // inf-a-ms
+        replace_all(log, " ms=10.000\n", " ms=inf\n");
+        expect_issues(log, "B2 inf-a-ms rejected");
+    }
+    {
+        std::string log = good;  // nan-b-ms
+        replace_all(log, " ms=5.000\n", " ms=nan\n");
+        expect_issues(log, "B2 nan-b-ms rejected");
+    }
+    {
+        std::string log = good;  // garbage-loss-both
+        replace_all(log, "loss_sum=2.25", "loss_sum=garbage");
+        expect_issues(log, "B2 garbage-loss-both rejected");
+    }
+    {
+        std::string log = good;  // nan-loss-both
+        replace_all(log, "loss_sum=2.25", "loss_sum=nan");
+        expect_issues(log, "B2 nan-loss-both rejected");
+    }
+    {
+        std::string log = good;  // inf-loss-both
+        replace_all(log, "loss_sum=2.25", "loss_sum=inf");
+        expect_issues(log, "B2 inf-loss-both rejected");
+    }
+
+    // strict format
+    {
+        std::string log = good;  // bad-done-arms
+        const size_t p = log.find("AB_DONE blocks=6 arms=2");
+        CHECK(p != std::string::npos, "B2 done anchor");
+        log.replace(p, std::string("AB_DONE blocks=6 arms=2").size(),
+                    "AB_DONE blocks=6 arms=99");
+        expect_issues(log, "B2 bad-done-arms rejected");
+    }
+    {
+        std::string log = good;  // measured-flag-2
+        const size_t p = log.find("AB_STEP 0 0 2 1 ");
+        CHECK(p != std::string::npos, "B2 step anchor");
+        log.replace(p, std::string("AB_STEP 0 0 2 1 ").size(), "AB_STEP 0 0 2 2 ");
+        expect_issues(log, "B2 measured-flag-2 rejected");
+    }
+    {
+        std::string log = good;  // trailing-junk: extra token after ms
+        const size_t s = log.find("AB_STEP 0 0 0 ");
+        const size_t e = log.find('\n', s);
+        log.insert(e, " trailing");
+        expect_issues(log, "B2 trailing-junk rejected");
+    }
+    std::printf("PASS ab_compare B2 hardening (14 adversarial fixtures rejected; "
+                "production+fixture order PASS)\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -526,6 +695,7 @@ int main() {
     test_plan();
     test_compare();
     test_gate_hardening();
+    test_gate_b2();
     test_ab_loop_state_matching();
     std::printf("AB_PACKET_CPU_TEST %s failures=%d\n", g_fail == 0 ? "PASS" : "FAIL", g_fail);
     return g_fail == 0 ? 0 : 1;

@@ -34,7 +34,8 @@ drift), arm B = all three `1`. Blocks alternate A/B/A/B… (A first); each
 arm-block re-seeds the data RNG to `Rng(args.seed + 1)` — the lead-job stream
 for `--seed 101` (logged as `rng_seed=102`) — so both arms draw the identical
 row sequence. Per arm-block: 20 warmup steps discarded from timing, then 50
-timed steps; 3 blocks per arm (420 steps total). Per-block medians reported.
+timed steps (Colab variant; the additive Modal variant §5b uses 30 measured
+steps — see §5b/§6b); 3 blocks per arm. Per-block medians reported.
 
 Bit-counter gate per block pair (A block 2i vs B block 2i+1):
 - SHA256 of all params at block end (`AB_DUMP … params`),
@@ -174,7 +175,8 @@ into the repo tarball and the remote command hardcodes `--data data`).
   proofs re-run at blocks=3 (DEFECT 21 artifact failures / FIX PASS / CATCH 1
   failure). `AB_PACKET_CPU_TEST PASS failures=0`.
 
-## 5. Submit argv (DO NOT RUN before 6c606d1d collection + explicit lead GO)
+## 5. Submit argv (DO NOT RUN before an explicit lead GO with the exact argv;
+the 6c606d1d collection wait is NOT controlling per lead 16:00:52Z)
 
 ```bash
 python3 /home/carlid/dev/m5-flash-decision/pool/pool.py submit \
@@ -238,7 +240,8 @@ cost stays ≤ $0.2346 either way.
 
 ## 6. CU / time estimate (assumptions stated; not a measurement)
 
-- Steps: 2 arms × 3 blocks × (20 warmup + 50 measured) = 420 steps.
+- Steps (Colab variant): 2 arms × 3 blocks × (20 warmup + 50 measured) = 420
+  steps (Modal §5b/§6b variant: 30 measured → 300 steps).
 - Arm A at the measured incumbent 1.435 s/step → ~301 s; arm B at the
   projected 0.65–1.1 s/step → ~137–231 s. Train total ≈ 440–530 s.
 - Colab overhead: session create + repo/data tarball upload (~2.9 MB) +
@@ -291,9 +294,13 @@ Compliant proposal (§5b caps): remote timeout **720 s**, train budget **420 s**
    order-equivalence, not absolute device bit-identity under production
    `--use_fast_math`; this A/B's bit counters are exactly the instrument that
    settles it on-device.
-4. The additive Modal variant (§5b) uses `--time-budget 1800` vs colab's 5400
-   (Modal $ billing control; the expected duration fits both with margin).
-   All other argv is identical, so colab and Modal runs stay comparable.
+4. The additive Modal variant (§5b) uses pool `--time-budget 900` with
+   `--remote-timeout 720 --train-time-budget 420 --ab-measured 30` vs colab's
+   `--time-budget 5400` and `--ab-measured 50` (Modal $ billing control). The
+   argv differs ONLY in those cost-cap/measured flags. Per reviewer-throughput-2
+   verdict b0557422, measured=30 is method-compatible ONLY as the exact Modal
+   variant: do not pool or directly compare absolute timings with the colab
+   measured=50 run.
 
 ## 8. Pre-GO checklist status + defect record (2026-12-28, updated per lead 16:00:52Z)
 
@@ -351,3 +358,51 @@ committed WT: PASS for both providers (evidence
 `ab-packet/preflight-gates-20261228.md`). No train/model/kernel code changed;
 the v1 WT (`f3ee549`) was checked and has no ship-list gap (its diff touches
 only already-shipped `src/` files plus a host-only tool).
+
+Lead 16:10:11Z items (reviewer-throughput-2 verdict b0557422 accepted) — status:
+- **B2 gate false-PASSes — FIXED in this commit** (defect record below).
+- **doc §7.4 contradiction — FIXED in this commit**: §7 item 4 now matches
+  §5b (900/720/420/measured=30, argv differs only in cost-cap/measured flags);
+  §1/§6 measured=50 text labeled Colab-specific; §5 title no longer claims the
+  6c606d1d wait is controlling (lead 16:00:52Z).
+- **fresh credit+billed+aggregate guards**: captures exist (below); re-capture
+  before every submit; the exact GO must retain aggregate spend/run-count
+  guards (per-run hard cap × run count, stop at either cap).
+
+B2 gate false-PASS defect (verdict b0557422 2026-12-28 16:09:59Z; fixed in
+this commit): the M1/M2-hardened gate still false-PASSed 14 adversarial
+fixtures — misordered-blocks, misordered-steps, done-first, abort-appended,
+junk-sha, garbage-b-ms, negative-b-ms, inf-a-ms, garbage-loss-both,
+nan-loss-both, inf-loss-both, bad-done-arms, measured-flag-2, trailing-junk.
+Fixes in `src/ab_compare.h` (host-only header; `train.cpp`/`model.cu` do not
+include it, so production/device code is unchanged): strict protocol order
+(AB_BLOCK indices 0..total-1 in order; AB_STEP indices strictly ascending
+inside the open block; AB_DUMP inside the open block; AB_BLOCK_END only after
+all steps AND both dumps; AB_DONE only after all blocks are closed; no AB_
+line after AB_DONE — dump placement inside a block stays order-agnostic so
+both the production emission order (grads mid-block, params after steps,
+AB_DONE with note) and host-fixture order parse); every AB_ABORT rejected;
+strict complete-token parsing (exact token counts, pure decimal integers,
+full-token doubles, measured flag exactly 0|1); finite loss_sum (the
+predeclared NaN-payload policy applies to SHA dump bit patterns, not loss
+scalars — a NaN/inf loss means a diverged run); finite strictly-positive
+ms/median_ms; non-negative predicted; exactly 64-hex dump tokens; AB_DONE
+arms=2. Tool rc semantics: 2 = usage/argv/IO only; every log anomaly →
+AB_VERDICT ISSUES rc=1. Verified: host suite gains `test_gate_b2` (all 14
+fixtures rejected; production-order and fixture-order baselines PASS;
+`AB_PACKET_CPU_TEST PASS failures=0`); the reviewer's own fixture set re-run
+with the new tool: valid rc=0 PASS, ulp-loss rc=1, all 14 former false-PASSes
+rc=1 ISSUES, all previously-rejecting fixtures still rc=1, m2 argv rc=2
+(evidence `ab-packet/b2-fixture-matrix-20261228.txt`,
+`ab-packet/ab-suite-b2-20261228.txt`). B1 re-verified at packaging level:
+exact remote-package stage replay stages 17 files incl. `ab_plan.h` +
+`ab_loop.h` and `train.cpp` syntax-checks rc=0 in the staged set for BOTH
+runner lists (evidence `ab-packet/stage-replay-20261228.txt`). Draw
+simulation (exact production RNG sequence, Rng(102) reset per block): 0
+zero-predicted rows in the pack and every block's s==warmup draw is len=4096
+(predicted=4095>0), so the mid-block grads dump always fires for both the
+colab (70 steps/block) and Modal (50 steps/block) configs (evidence
+`ab-packet/draw-sim-20261228.txt`). Fresh GO-guard captures 2026-12-28
+(re-capture before every submit): Modal billed $0.00, credits remaining
+$16.35 of the $200 cap (`ab-packet/modal-billing-20261228.json`), colab
+balance 2422.51 CU (`ab-packet/colab-usage-20261228.txt`).

@@ -5,8 +5,13 @@
 // (reviewer §8; M2 fail-closed). Parses the same-binary ABAB log, applies the
 // reviewer-§8 gate (bit-identity on params/grads/loss per block pair + timing
 // threshold) with M1 structural fail-closed checks (duplicates, arm parity,
-// AB_DONE, step counts, measured flags), prints AB_GATE lines and
-// AB_VERDICT PASS|ISSUES. Exit 0 = PASS, 1 = ISSUES, 2 = usage/parse error.
+// AB_DONE, step counts, measured flags) and B2 hardening per
+// reviewer-throughput-2 verdict b0557422 (protocol order, AB_ABORT rejection,
+// strict complete-token parsing, finite numerics, 64-hex dumps, AB_DONE
+// arms=2, measured flags exactly 0|1). Every log anomaly is a structural
+// error -> AB_VERDICT ISSUES. Prints AB_GATE lines and AB_VERDICT PASS|ISSUES.
+// Exit 0 = PASS, 1 = ISSUES (any log anomaly or gate failure),
+// 2 = usage/argv/IO error only.
 
 #include <cstdio>
 #include <fstream>
@@ -41,11 +46,7 @@ int main(int argc, char** argv) {
     std::stringstream ss;
     ss << in.rdbuf();
     ab_compare::Log log;
-    std::string err;
-    if (!ab_compare::parse(ss.str(), log, err)) {
-        std::fprintf(stderr, "ab_compare: parse error: %s\n", err.c_str());
-        return 2;
-    }
+    ab_compare::parse(ss.str(), cfg, log);  // anomalies -> structural_errors -> ISSUES
     const ab_compare::Verdict v = ab_compare::evaluate(log, cfg);
     for (const auto& n : v.notes) std::printf("AB_GATE note %s\n", n.c_str());
     std::printf("AB_GATE bit_identity %s\n", v.bit_ok ? "PASS" : "FAIL");
