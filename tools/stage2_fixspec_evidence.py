@@ -332,7 +332,9 @@ def main() -> int:
     except Exception as e:
         record("R1", "FAIL", f"{e}")
 
-    # ---- O1: staging delegate rejects allowlisted init-from with clear error
+    # ---- O1: staging delegate DELIVERS an allowlisted init-from (stashes the
+    # entry, rewrites --init-from to init.bin + sha flag; main() ships the file
+    # in the repo tarball and the VM runner verifies the SHA before any step)
     try:
         import nl1_fullcorpus_stage_run as stage_run
         saved = guard.check_init_submit
@@ -350,9 +352,21 @@ def main() -> int:
             err = stage_run._validate_args(args)
         finally:
             guard.check_init_submit = saved
-        ok = err and "O1" in err and "direct colab/modal mode" in err
+        tokens = shlex.split(getattr(args, "train_args", "") or "")
+        ok = (err is None and getattr(args, "_init_entry", None)
+              and "init.bin" in tokens and "/x" not in tokens
+              and tokens[tokens.index("--init-from-sha256") + 1] == "a" * 64)
+        # remote side: rendered VM runner verifies init.bin before RUN_CMD
+        src = stage_run.VM_RUNNER_TEMPLATE.format(
+            workdir="/tmp/w", repo_tarball="/tmp/t.tar.gz", stage_dir="/tmp/s",
+            manifest_rel="m.json", stage_src="/tmp/w/.s", data_dir="/tmp/w/data",
+            run_cmd="echo TRAIN", want_checkpoint=False,
+            init_expect_sha="a" * 64)
+        compile(src, "<vm-runner>", "exec")
+        ok = ok and src.index("INIT_FROM_REMOTE_SHA256") < src.index('print("running:"')
         record("O1", "PASS" if ok else "FAIL",
-               f"delegate rejects allowlisted init-from: {(err or '')[:90]}")
+               "delegate delivers allowlisted init: entry stashed, argv rewritten "
+               "to init.bin + sha flag; VM runner verifies SHA before RUN_CMD")
     except Exception as e:
         record("O1", "FAIL", f"{e}")
 

@@ -946,6 +946,25 @@ os.remove(REPO_TARBALL)
 os.chdir(WORKDIR)
 print("extracted repo to", WORKDIR, flush=True)
 
+# O1 delivery (reviewer residual; hold-permitted iteration): verify the
+# shipped init file's SHA256 against the allowlist-pinned value BEFORE any
+# build/train step. init.bin arrives inside the repo tarball at WORKDIR root.
+INIT_EXPECT_SHA = {init_expect_sha!r}
+if INIT_EXPECT_SHA:
+    p = os.path.join(WORKDIR, "init.bin")
+    if not os.path.isfile(p):
+        print("INIT_FROM_REMOTE_ERROR=init.bin missing", flush=True)
+        sys.exit(3)
+    with open(p, "rb") as f:
+        idata = f.read()
+    isha = hashlib.sha256(idata).hexdigest()
+    print("INIT_FROM_REMOTE_SIZE=" + str(len(idata)), flush=True)
+    print("INIT_FROM_REMOTE_SHA256=" + isha, flush=True)
+    if isha != INIT_EXPECT_SHA:
+        print("INIT_FROM_REMOTE_ERROR=sha256 mismatch", flush=True)
+        sys.exit(3)
+    print("INIT_FROM_REMOTE_VERIFIED=1", flush=True)
+
 sys.path.insert(0, os.path.join(WORKDIR, "tools"))
 import nl1_fullcorpus_stage_run as stage
 
@@ -1242,17 +1261,18 @@ def _validate_args(args) -> str:
     except stage2_init_guard.InitGuardError as e:
         return f"init-from submit rejected by stage2_init_guard: {e}"
     if entry is not None:
-        # O1 fix (reviewer-stage2 residual): the staging delegate ships no
-        # init.bin and does not rewrite --init-from, so an allowlisted
-        # init-from would fail remotely on a missing file (fail-closed, but an
-        # broken honest path). Reject here with a clear error instead; init
-        # delivery is wired in direct colab/modal mode, which is also where the
-        # ruled decision-mode entry (build_decision_extra) lives.
-        return ("O1: full-corpus staging mode does not ship init files (no "
-                "init.bin delivery / --init-from rewrite); --init-from is "
-                "supported only in direct colab/modal mode — emit the ruled "
-                "decision-mode argv via tools/stage2_lineage.build_decision_extra "
-                "WITHOUT --lm-full-corpus-stage")
+        # O1 delivery fix (reviewer residual; hold-permitted iteration): the
+        # delegate now DELIVERS an allowlist-verified init — stash it for
+        # main(), which ships the file as init.bin in the repo tarball and
+        # rewrites --init-from to the shipped name with the sha flag; the VM
+        # runner verifies the delivered bytes before any build/train step
+        # (mirrors the colab_run/modal_run delivery wiring).
+        args._init_entry = entry
+        info = stage2_init_guard.extract_init_from(
+            getattr(args, "train_args", "") or "")
+        args._init_local = os.path.abspath(info["path"])
+        args.train_args = stage2_init_guard.rewrite_init_args_for_remote(
+            getattr(args, "train_args", "") or "", entry["sha256"])
     return None
 
 
@@ -1381,6 +1401,16 @@ def main(args) -> int:
             f.write(mbytes)
         os.chmod(manifest_local, 0o600)
         entries.append((manifest_local, MANIFEST_ARCNAME, "file"))
+        if getattr(args, "_init_local", None):
+            # O1 delivery: ship the allowlist-verified init as init.bin in the
+            # repo tarball (the VM runner verifies its SHA before any step).
+            if not os.path.isfile(args._init_local):
+                print("error: init file missing at ship time: "
+                      + str(args._init_local), file=sys.stderr)
+                return 2
+            entries.append((args._init_local, "init.bin", "file"))
+            print("shipping allowlist-verified init as init.bin (sha256 "
+                  + args._init_entry["sha256"] + ")")
         size = build_deterministic_tarball(repo_tar, entries)
         check_upload_cap(repo_tar)
         print(f"packed repo tarball ({size} bytes) sha256={sha256_file(repo_tar)}")
@@ -1436,6 +1466,8 @@ def main(args) -> int:
             data_dir=data_dir,
             run_cmd=run_cmd,
             want_checkpoint=bool(args.checkpoint_out),
+            init_expect_sha=(args._init_entry["sha256"]
+                             if getattr(args, "_init_entry", None) else None),
         )
         runner_path = os.path.join(tmpdir, "vm_runner.py")
         with open(runner_path, "w") as f:

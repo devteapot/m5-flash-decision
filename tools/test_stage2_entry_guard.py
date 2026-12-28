@@ -592,23 +592,82 @@ class TestStageDelegateRealPath(unittest.TestCase):
             self._args(f"--init-from {QUAR} --init-from-sha256 {q_sha}"))
         self.assertIsNotNone(err)
 
-    def test_o1_allowlisted_init_rejected_in_staging_mode(self):
-        """O1 (reviewer residual): even when the guard PASSES an init-from
-        (allowlisted entry), the staging delegate rejects with a clear error —
-        it ships no init.bin and never rewrites --init-from (the remote would
-        fail on a missing file). Init delivery lives in direct colab/modal
-        mode, where the ruled decision-mode entry is emitted."""
+    def test_o1_allowlisted_init_delivered_in_staging_mode(self):
+        """O1 delivery (reviewer residual; hold-permitted iteration): when the
+        guard PASSES an init-from (allowlisted entry), the staging delegate now
+        DELIVERS it — stashes the entry, rewrites --init-from to the shipped
+        init.bin name with the sha flag (main() ships the file in the repo
+        tarball and the VM runner verifies the SHA before any build/train
+        step). Previously the delegate neither shipped nor rewrote (remote
+        fail-closed on a missing file; honest path broken)."""
         saved = guard.check_init_submit
         guard.check_init_submit = lambda root, argv: {"sha256": HEX64,
                                                       "path": "/x"}
         try:
-            err = stage_run._validate_args(
-                self._args(f"--init-from /x --init-from-sha256 {HEX64}"))
+            args = self._args(f"--init-from /x --init-from-sha256 {HEX64}")
+            err = stage_run._validate_args(args)
         finally:
             guard.check_init_submit = saved
-        self.assertIsNotNone(err)
-        self.assertIn("O1", err)
-        self.assertIn("direct colab/modal mode", err)
+        self.assertIsNone(err)
+        self.assertEqual(args._init_entry["sha256"], HEX64)
+        self.assertEqual(args._init_local, "/x")
+        tokens = shlex.split(args.train_args)
+        self.assertIn("init.bin", tokens)
+        self.assertNotIn("/x", tokens)
+        i = tokens.index("--init-from-sha256")
+        self.assertEqual(tokens[i + 1], HEX64)
+
+    def test_o1_vm_runner_template_verifies_init_before_cmd(self):
+        """O1 delivery remote side: the VM runner template verifies the shipped
+        init.bin SHA256 BEFORE the build/train command runs (match passes;
+        mismatch/missing exit 3), and the rendered template compiles."""
+        src = stage_run.VM_RUNNER_TEMPLATE.format(
+            workdir="/tmp/w", repo_tarball="/tmp/t.tar.gz",
+            stage_dir="/tmp/stage", manifest_rel="manifest.json",
+            stage_src="/tmp/w/.stage_src", data_dir="/tmp/w/data",
+            run_cmd="echo TRAIN", want_checkpoint=False,
+            init_expect_sha=HEX64)
+        compile(src, "<vm-runner>", "exec")
+        self.assertLess(src.index("INIT_FROM_REMOTE_SHA256"),
+                        src.index('print("running:"'))
+        start = src.index("INIT_EXPECT_SHA =")
+        end = src.index('sys.path.insert(0, os.path.join(WORKDIR')
+        block = src[start:end]
+        import io
+        from contextlib import redirect_stdout
+        for case, expect_rc, expect_marker in (
+                ("match", None, "INIT_FROM_REMOTE_VERIFIED=1"),
+                ("mismatch", 3, "INIT_FROM_REMOTE_ERROR=sha256 mismatch"),
+                ("missing", 3, "INIT_FROM_REMOTE_ERROR=init.bin missing")):
+            with self.subTest(case=case):
+                with tempfile.TemporaryDirectory() as td:
+                    workdir = Path(td)
+                    ns = {"os": os, "sys": sys,
+                          "hashlib": __import__("hashlib"),
+                          "WORKDIR": str(workdir)}
+                    block_exec = block
+                    if case != "missing":
+                        content = b"remote-init-bytes"
+                        (workdir / "init.bin").write_bytes(content)
+                        if case == "match":
+                            import hashlib as hl
+                            ns["INIT_EXPECT_SHA"] = hl.sha256(content).hexdigest()
+                            block_exec = block.replace(
+                                "INIT_EXPECT_SHA = " + repr(HEX64),
+                                "INIT_EXPECT_SHA = " + repr(ns["INIT_EXPECT_SHA"]))
+                    buf = io.StringIO()
+                    rc = None
+                    try:
+                        with redirect_stdout(buf):
+                            exec(compile(block_exec, "<init-block>", "exec"), ns)
+                    except SystemExit as e:
+                        rc = e.code
+                    out = buf.getvalue()
+                    if expect_rc is None:
+                        self.assertIsNone(rc, out)
+                    else:
+                        self.assertEqual(rc, expect_rc, out)
+                    self.assertIn(expect_marker, out)
 
 
 class TestLineageDerivationBoundG4(unittest.TestCase):
