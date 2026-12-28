@@ -2954,6 +2954,26 @@ public:
         CUDA_CHECK(cudaMemset(d_grads_, 0, num_params * sizeof(float)));
     }
 
+    // pod-throughput A/B packet (reviewer-§8 bit-counter gate): SHA-256 of the
+    // raw device params/grads buffer (num_params little-endian float32 bytes),
+    // via the repo's own option_roles_detail::sha256_hex. Synchronous
+    // cudaMemcpy orders after all prior stream work. Called only by
+    // train.cpp --ab-mode 1; default-off runs never call it.
+    std::string ab_state_sha256(const char* what) override {
+        const float* src = nullptr;
+        if (std::strcmp(what, "params") == 0) src = d_params_;
+        else if (std::strcmp(what, "grads") == 0) src = d_grads_;
+        else
+            throw std::runtime_error(
+                "ab_state_sha256: what must be \"params\" or \"grads\"");
+        std::vector<float> host((size_t)num_params);
+        CUDA_CHECK(cudaMemcpy(host.data(), src, (size_t)num_params * sizeof(float),
+                              cudaMemcpyDeviceToHost));
+        return option_roles_detail::sha256_hex(
+            reinterpret_cast<const uint8_t*>(host.data()),
+            (size_t)num_params * sizeof(float));
+    }
+
     // Host-side input validation (cheap: O(B*T) for the token scan).
     void validate_inputs(const uint16_t* tokens, const int32_t* lens,
                          const int32_t* ks, int B, int T) {

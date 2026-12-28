@@ -402,6 +402,18 @@ public:
             "eval_lm_nll: LM entry point not implemented by this model "
             "(decision-only implementation)");
     }
+
+    // pod-throughput A/B packet (reviewer-§8 bit-counter gate): SHA-256 of a
+    // raw device state buffer. what = "params" (d_params_) or "grads"
+    // (d_grads_), num_params little-endian float32 bytes each, lowercase hex.
+    // Used only by train.cpp --ab-mode 1; default-off runs never call it.
+    // Default throws (decision-only implementations); CudaModel overrides.
+    virtual std::string ab_state_sha256(const char* what) {
+        (void)what;
+        throw std::runtime_error(
+            "ab_state_sha256: not implemented by this model "
+            "(decision-only implementation)");
+    }
 };
 
 Model* create_model();

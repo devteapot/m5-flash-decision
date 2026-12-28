@@ -1,0 +1,54 @@
+// pod-throughput A/B packet: compare-gate tool (host-only).
+// Usage: ab_compare <run.log> <blocks_per_arm> <warmup> <measured> <rng_seed>
+// All four config values are REQUIRED (explicit gate configuration; the
+// packet doc records the exact invocation). Parses the same-binary ABAB log,
+// applies the reviewer-§8 gate (bit-identity on params/grads/loss per block
+// pair + timing threshold), prints AB_GATE lines and AB_VERDICT PASS|ISSUES.
+// Exit 0 = PASS, 1 = ISSUES, 2 = usage/parse error.
+
+#include <cstdio>
+#include <fstream>
+#include <sstream>
+#include <string>
+
+#include "../src/ab_compare.h"
+
+int main(int argc, char** argv) {
+    if (argc != 6) {
+        std::fprintf(stderr,
+                     "usage: ab_compare <run.log> <blocks_per_arm> <warmup> "
+                     "<measured> <rng_seed>\n");
+        return 2;
+    }
+    ab_plan::Config cfg;
+    cfg.blocks_per_arm = std::atoi(argv[2]);
+    cfg.warmup = std::atoi(argv[3]);
+    cfg.measured = std::atoi(argv[4]);
+    cfg.rng_seed = std::strtoull(argv[5], nullptr, 10);
+    if (cfg.blocks_per_arm < 1 || cfg.warmup < 0 || cfg.measured < 1) {
+        std::fprintf(stderr, "ab_compare: bad config values\n");
+        return 2;
+    }
+    std::ifstream in(argv[1]);
+    if (!in) {
+        std::fprintf(stderr, "ab_compare: cannot open %s\n", argv[1]);
+        return 2;
+    }
+    std::stringstream ss;
+    ss << in.rdbuf();
+    ab_compare::Log log;
+    std::string err;
+    if (!ab_compare::parse(ss.str(), log, err)) {
+        std::fprintf(stderr, "ab_compare: parse error: %s\n", err.c_str());
+        return 2;
+    }
+    const ab_compare::Verdict v = ab_compare::evaluate(log, cfg);
+    for (const auto& n : v.notes) std::printf("AB_GATE note %s\n", n.c_str());
+    std::printf("AB_GATE bit_identity %s\n", v.bit_ok ? "PASS" : "FAIL");
+    std::printf("AB_GATE speed %s (B_median<=A_median*%.2f)\n",
+                v.speed_ok ? "PASS" : "FAIL", ab_plan::kSpeedupThreshold);
+    for (const auto& f : v.failures) std::printf("AB_GATE failure %s\n", f.c_str());
+    const bool pass = v.bit_ok && v.speed_ok && v.failures.empty();
+    std::printf("AB_VERDICT %s\n", pass ? "PASS" : "ISSUES");
+    return pass ? 0 : 1;
+}

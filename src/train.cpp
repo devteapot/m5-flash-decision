@@ -29,8 +29,10 @@
 #include "common.h"
 #include "model.h"
 #include "lm_data.h"  // Option A LM meta/data entry (pod-nl1-lm-device)
+#include "ab_plan.h"  // pod-throughput A/B packet: reviewer-§8 ABAB plan
 #include <cstdio>
 #include <cstring>
+#include <chrono>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -132,6 +134,18 @@ struct TrainArgs {
     int lm_head_tiled = 0;
     int attn_softmax_par = 0;
     int embed_bwd_csr = 0;
+    // pod-throughput A/B packet (2026-12-28, reviewer-§8 pre-registered
+    // same-binary interleaved ABAB method; see
+    // docs/research/pod-throughput-ab-packet-20261228.md). Default 0 changes
+    // nothing (the normal training loop below is byte-identical). When 1:
+    // run_lm_training executes the ABAB block plan instead of the normal
+    // loop and skips the final eval/checkpoint; both arms run in THIS
+    // binary via the runtime v1 flags (arm A = all 0, arm B = all 1).
+    // LM-mode only. NO GPU submit is authorized by this flag alone.
+    int ab_mode = 0;
+    int ab_blocks = 3;    // blocks per arm (reviewer §8: >= 3)
+    int ab_warmup = 20;   // per arm-block, discarded from timing
+    int ab_measured = 50; // per arm-block, timed steps
     // Opt-in integrated sanity probe: evaluate one fixed train row and the
     // complete probe-pack val split before and after training, with exact
     // counters/markers for the canonical runner. Default 0 changes nothing.
@@ -191,6 +205,10 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         else if (a == "--lm-head-tiled") args.lm_head_tiled = std::stoi(next());
         else if (a == "--attn-softmax-par") args.attn_softmax_par = std::stoi(next());
         else if (a == "--embed-bwd-csr") args.embed_bwd_csr = std::stoi(next());
+        else if (a == "--ab-mode") args.ab_mode = std::stoi(next());
+        else if (a == "--ab-blocks") args.ab_blocks = std::stoi(next());
+        else if (a == "--ab-warmup") args.ab_warmup = std::stoi(next());
+        else if (a == "--ab-measured") args.ab_measured = std::stoi(next());
         else if (a == "--lm-sanity-probe") args.lm_sanity_probe = std::stoi(next());
         else throw std::runtime_error("unknown arg: " + a);
     }
@@ -218,6 +236,27 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         throw std::runtime_error("--lm-head-tiled 1 requires --lm-mode 1");
     if (args.embed_bwd_csr && args.lm_mode != 1)
         throw std::runtime_error("--embed-bwd-csr 1 requires --lm-mode 1");
+    if (args.ab_mode != 0 && args.ab_mode != 1)
+        throw std::runtime_error("--ab-mode must be exactly 0 or 1");
+    if (args.ab_mode == 1) {
+        if (args.lm_mode != 1)
+            throw std::runtime_error("--ab-mode 1 requires --lm-mode 1");
+        if (args.ab_blocks < 1)
+            throw std::runtime_error("--ab-blocks must be >= 1 (reviewer §8 uses >= 3)");
+        if (args.ab_warmup < 0)
+            throw std::runtime_error("--ab-warmup must be >= 0");
+        if (args.ab_measured < 1)
+            throw std::runtime_error("--ab-measured must be >= 1");
+        if (args.lm_sanity_probe)
+            throw std::runtime_error("--ab-mode 1 is incompatible with --lm-sanity-probe");
+        if (args.max_steps > 0)
+            throw std::runtime_error("--ab-mode 1 is incompatible with --max-steps "
+                                     "(the ABAB block plan defines the step count)");
+        if (args.lr_warmup > 0 || args.lr_final >= 0.0f || args.muon_lr_final >= 0.0f)
+            throw std::runtime_error("--ab-mode 1 requires a constant LR (no "
+                                     "--lr-warmup/--lr-final/--muon-lr-final; block-local "
+                                     "step indexing would make schedule semantics ambiguous)");
+    }
     if (args.lm_sanity_probe != 0 && args.lm_sanity_probe != 1)
         throw std::runtime_error("--lm-sanity-probe must be exactly 0 or 1");
     if (!std::isfinite(args.lr) || args.lr <= 0.0f)
@@ -735,6 +774,21 @@ int run_lm_training(const TrainArgs& args) {
     cfg.attn_softmax_par = args.attn_softmax_par;
     cfg.embed_bwd_csr = args.embed_bwd_csr;
 
+    // pod-throughput A/B packet: in --ab-mode 1 both arms run in this one
+    // binary, so init with ALL v1 flags 1 (allocates the tiled LM scratch and
+    // CSR buffers up front; param layout is flag-independent) and with
+    // init_batch >= batch_size so ensure_capacity never reallocates mid-run
+    // (a realloc under arm-A flags would undersize arm-B scratch). The per
+    // arm-block loop below then sets the effective runtime flags per arm.
+    if (args.ab_mode == 1) {
+        cfg.lm_head_tiled = 1;
+        cfg.attn_softmax_par = 1;
+        cfg.embed_bwd_csr = 1;
+        cfg.init_batch = std::max(cfg.init_batch, args.batch_size);
+        std::printf("ab_mode: 1 (reviewer-§8 same-binary ABAB; init allocates "
+                    "both arms' scratch; effective flags set per arm-block)\n");
+    }
+
     Model* model = create_model();
     model->init(cfg, args.seed);
     if (args.init_batch != 32) {
@@ -836,6 +890,108 @@ int run_lm_training(const TrainArgs& args) {
                     "muon_lr_final=%.9g warmup=%d max_steps=%d\n",
                     args.lr, args.lr_final, args.muon_lr, args.muon_lr_final,
                     args.lr_warmup, args.max_steps);
+    }
+
+    // ------------------------------------------------------------------
+    // pod-throughput A/B packet: reviewer-§8 same-binary interleaved ABAB
+    // (pre-registered method; run only after lead GO — this flag alone
+    // authorizes nothing). ONE process, ONE build; arm A = all v1 flags 0
+    // (incumbent path in this same binary), arm B = all flags 1. Blocks
+    // alternate A/B/A/B...; each arm-block re-seeds the data RNG to
+    // Rng(args.seed + 1) — the lead-job stream for --seed 101 — so both arms
+    // draw the identical row sequence. Per arm-block: ab_warmup steps
+    // discarded from timing, then ab_measured timed steps. Bit counters per
+    // arm-block: SHA256 of all params at block end, SHA256 of d_grads_ after
+    // the first measured step's backward, and per-step loss_sum/predicted.
+    // The gate (tools/ab_compare.cpp) requires A-vs-B bit-identity on all of
+    // them plus B_median <= A_median * 0.75. Skips the normal loop, final
+    // eval, and checkpoint save (reviewer §8 scope).
+    // ------------------------------------------------------------------
+    if (args.ab_mode == 1) {
+        const ab_plan::Config abcfg{args.ab_blocks, args.ab_warmup, args.ab_measured,
+                                    (uint64_t)(args.seed + 1)};
+        std::printf("ab_plan: blocks_per_arm=%d warmup=%d measured=%d rng_seed=%llu "
+                    "total_steps=%d\n",
+                    args.ab_blocks, args.ab_warmup, args.ab_measured,
+                    (unsigned long long)abcfg.rng_seed,
+                    ab_plan::total_blocks(abcfg) * ab_plan::steps_per_block(abcfg));
+        for (int blk = 0; blk < ab_plan::total_blocks(abcfg); blk++) {
+            if (train_timer.elapsed() >= args.time_budget_sec) {
+                std::printf("AB_ABORT block=%d reason=time_budget_exceeded\n", blk);
+                std::fflush(stdout);
+                delete model;
+                return 3;
+            }
+            const int arm = ab_plan::block_arm(blk);
+            model->config.lm_head_tiled = arm;
+            model->config.attn_softmax_par = arm;
+            model->config.embed_bwd_csr = arm;
+            rng = Rng(args.seed + 1);  // same stream reset per arm-block
+            std::printf("AB_BLOCK %d %d rng_seed=%llu warmup=%d measured=%d\n", blk,
+                        arm, (unsigned long long)abcfg.rng_seed, args.ab_warmup,
+                        args.ab_measured);
+            std::fflush(stdout);
+            std::vector<double> measured_ms;
+            for (int s = 0; s < ab_plan::steps_per_block(abcfg); s++) {
+                const bool measured = s >= args.ab_warmup;
+                const auto t0 = std::chrono::steady_clock::now();
+                for (int b = 0; b < B; b++) {
+                    const int idx = rng.next_int(train_data.num_examples);
+                    load_lm_example(train_data, idx, T, pad_id, batch_tokens.data(),
+                                    batch_lens.data(), b);
+                }
+                long long expected_predicted = 0;
+                for (int b = 0; b < B; b++)
+                    if (batch_lens[b] >= 2) expected_predicted += batch_lens[b] - 1;
+                model->config.muon_lr = args.muon_lr;
+                model->zero_grad();
+                const LmBatchResult r = model->train_lm_batch(
+                    batch_tokens.data(), batch_lens.data(), B, T);
+                if (args.lm_allow_zero_predicted == 1 &&
+                    (long long)r.predicted != expected_predicted) {
+                    std::fprintf(stderr,
+                                 "ab error: LM predicted-count mismatch "
+                                 "(model=%lld driver=%lld) (fail closed)\n",
+                                 (long long)r.predicted, expected_predicted);
+                    delete model;
+                    return 1;
+                }
+                if (r.predicted > 0) {
+                    model->step(args.lr);
+                }
+                // else: zero-position draw no-op (opt-in): RNG consumed, step
+                // counted, forward/backward/optimizer skipped — as the normal
+                // loop; both arms see the same draws (same RNG reset).
+                const auto t1 = std::chrono::steady_clock::now();
+                const double ms =
+                    std::chrono::duration<double, std::milli>(t1 - t0).count();
+                if (r.predicted > 0 && measured && s == args.ab_warmup) {
+                    // d_grads_ after ONE backward (first measured step). Dumped
+                    // AFTER t1 so the D2H copy + host SHA256 stay outside the
+                    // step-timing window; step() only reads d_grads_ (Muon
+                    // momentum / AdamW never write it), so the bytes are the
+                    // post-backward gradients.
+                    std::printf("AB_DUMP %d %d grads %s\n", blk, arm,
+                                model->ab_state_sha256("grads").c_str());
+                    std::fflush(stdout);
+                }
+                std::printf("AB_STEP %d %d %d %d loss_sum=%.17g predicted=%lld ms=%.3f\n",
+                            blk, arm, s, measured ? 1 : 0, r.loss_sum,
+                            (long long)r.predicted, ms);
+                if (measured) measured_ms.push_back(ms);
+            }
+            std::printf("AB_DUMP %d %d params %s\n", blk, arm,
+                        model->ab_state_sha256("params").c_str());
+            std::printf("AB_BLOCK_END %d %d median_ms=%.3f n=%d\n", blk, arm,
+                        ab_plan::median(measured_ms), (int)measured_ms.size());
+            std::fflush(stdout);
+        }
+        std::printf("AB_DONE blocks=%d arms=2 note=\"final eval and checkpoint "
+                    "save skipped (reviewer §8 scope)\"\n",
+                    ab_plan::total_blocks(abcfg));
+        std::fflush(stdout);
+        delete model;
+        return 0;
     }
 
     while (train_timer.elapsed() < args.time_budget_sec &&
