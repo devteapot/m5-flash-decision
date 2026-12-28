@@ -5,13 +5,17 @@
 // (reviewer §8; M2 fail-closed). Parses the same-binary ABAB log, applies the
 // reviewer-§8 gate (bit-identity on params/grads/loss per block pair + timing
 // threshold) with M1 structural fail-closed checks (duplicates, arm parity,
-// AB_DONE, step counts, measured flags) and B2 hardening per
+// AB_DONE, step counts, measured flags), B2 hardening per
 // reviewer-throughput-2 verdict b0557422 (protocol order, AB_ABORT rejection,
 // strict complete-token parsing, finite numerics, 64-hex dumps, AB_DONE
-// arms=2, measured flags exactly 0|1). Every log anomaly is a structural
-// error -> AB_VERDICT ISSUES. Prints AB_GATE lines and AB_VERDICT PASS|ISSUES.
+// arms=2, measured flags exactly 0|1), and B2-CLI/B2-NARROWING per
+// reviewer-throughput verdict 7aeddf0e (strict complete-token CLI numerics
+// with range checks; every parsed log integer range-checked before narrowing
+// so 64-bit values cannot alias to valid 32-bit fields). Every log anomaly is
+// a structural error -> AB_VERDICT ISSUES. Prints AB_GATE lines and
+// AB_VERDICT PASS|ISSUES.
 // Exit 0 = PASS, 1 = ISSUES (any log anomaly or gate failure),
-// 2 = usage/argv/IO error only.
+// 2 = usage/argv/IO error only (including any malformed CLI numeric).
 
 #include <cstdio>
 #include <fstream>
@@ -28,14 +32,12 @@ int main(int argc, char** argv) {
         return 2;
     }
     ab_plan::Config cfg;
-    cfg.blocks_per_arm = std::atoi(argv[2]);
-    cfg.warmup = std::atoi(argv[3]);
-    cfg.measured = std::atoi(argv[4]);
-    cfg.rng_seed = std::strtoull(argv[5], nullptr, 10);
-    if (cfg.blocks_per_arm < 3 || cfg.warmup < 0 || cfg.measured < 1) {
+    std::string cli_err;
+    if (!ab_compare::parse_gate_numerics(argv[2], argv[3], argv[4], argv[5], cfg, cli_err)) {
+        std::fprintf(stderr, "ab_compare: %s\n", cli_err.c_str());
         std::fprintf(stderr,
-                     "ab_compare: blocks_per_arm must be >= 3 (reviewer §8), "
-                     "warmup >= 0, measured >= 1\n");
+                     "usage: ab_compare <run.log> <blocks_per_arm> <warmup> "
+                     "<measured> <rng_seed>\n");
         return 2;
     }
     std::ifstream in(argv[1]);

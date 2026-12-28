@@ -56,6 +56,17 @@
 //   - artifact validity: every AB_DUMP sha token must be exactly 64
 //     hexadecimal characters.
 //   - AB_DONE must carry arms=2 (and blocks==total, checked in evaluate).
+// B2-CLI / B2-NARROWING (reviewer-throughput verdict 7aeddf0e 2026-12-28):
+//   - the four required gate CLI numerics (blocks_per_arm, warmup, measured,
+//     rng_seed) are parsed by parse_gate_numerics(): complete decimal tokens
+//     only (no trailing junk/fractions), range-checked so ab_plan int
+//     arithmetic cannot overflow; any violation is a usage error (exit 2)
+//     BEFORE the log is opened.
+//   - every parsed log integer (block/arm/step/warmup/measured/n/done
+//     blocks/arms) is range-checked against its exact protocol field bounds
+//     via in_field() BEFORE any narrowing cast or arithmetic (including the
+//     warm+measured sum), so 64-bit values cannot alias to valid 32-bit
+//     fields; out-of-bounds lines are structural errors (exit 1 ISSUES).
 // Unknown uppercase "AB_" line kinds are structural errors (production emits
 // exactly the six kinds above; anything else in a run log is foreign).
 
@@ -177,6 +188,69 @@ inline bool strip_prefix(const std::string& tok, const char* prefix, std::string
     return true;
 }
 
+// B2-NARROWING (reviewer-throughput verdict 7aeddf0e): range-check helper.
+// Every parsed log integer is validated against its exact protocol field
+// bounds BEFORE any narrowing cast or arithmetic, so 64-bit values can never
+// alias to valid 32-bit fields (e.g. 2^32 + k narrowing to k).
+inline bool in_field(long long v, long long lo, long long hi) {
+    return v >= lo && v <= hi;
+}
+
+constexpr long long kInt32Max = 2147483647LL;
+
+// B2-CLI (verdict 7aeddf0e): strict complete-token parsing of the four required
+// gate CLI numerics. Every token must be pure decimal with NO trailing bytes,
+// range-checked against exact protocol bounds so ab_plan's int arithmetic
+// (total_blocks = 2*blocks, steps_per_block = warmup+measured) cannot overflow.
+// On failure err explains why; cfg is written only on success.
+inline bool parse_gate_numerics(const std::string& blocks_tok, const std::string& warmup_tok,
+                                const std::string& measured_tok, const std::string& seed_tok,
+                                ab_plan::Config& cfg, std::string& err) {
+    long long blocks = 0, warmup = 0, measured = 0;
+    unsigned long long seed = 0;
+    if (!parse_ll_tok(blocks_tok, blocks)) {
+        err = "blocks_per_arm is not a complete decimal token: '" + blocks_tok + "'";
+        return false;
+    }
+    if (!parse_ll_tok(warmup_tok, warmup)) {
+        err = "warmup is not a complete decimal token: '" + warmup_tok + "'";
+        return false;
+    }
+    if (!parse_ll_tok(measured_tok, measured)) {
+        err = "measured is not a complete decimal token: '" + measured_tok + "'";
+        return false;
+    }
+    if (!parse_u64_tok(seed_tok, seed)) {
+        err = "rng_seed is not a complete decimal token: '" + seed_tok + "'";
+        return false;
+    }
+    if (blocks < 3) {
+        err = "blocks_per_arm must be >= 3 (reviewer §8)";
+        return false;
+    }
+    if (blocks > kInt32Max / 2) {
+        err = "blocks_per_arm too large: 2*blocks must fit int32 (total_blocks)";
+        return false;
+    }
+    if (!in_field(warmup, 0, kInt32Max)) {
+        err = "warmup outside int32 protocol bounds";
+        return false;
+    }
+    if (!in_field(measured, 1, kInt32Max)) {
+        err = "measured outside int32 protocol bounds";
+        return false;
+    }
+    if (warmup + measured > kInt32Max) {
+        err = "warmup+measured overflows int32 (steps_per_block)";
+        return false;
+    }
+    cfg.blocks_per_arm = (int)blocks;  // safe: bounds-checked
+    cfg.warmup = (int)warmup;          // safe: bounds-checked
+    cfg.measured = (int)measured;      // safe: bounds-checked
+    cfg.rng_seed = seed;
+    return true;
+}
+
 // Parse the run log. Every anomaly is collected into out.structural_errors
 // (the gate then fails closed); this function itself never rejects a log.
 // cfg is required for protocol-order validation (total block count).
@@ -249,15 +323,23 @@ inline void parse(const std::string& text, const ab_plan::Config& cfg, Log& out)
                 structural("AB_DONE bad format");
                 continue;
             }
-            if (arms != 2) structural("AB_DONE arms != 2");
-            if (open_block != -1) structural("AB_DONE while a block is still open");
             const int total = ab_plan::total_blocks(cfg);
+            if (!in_field(blocks, 0, total)) {
+                structural("AB_DONE blocks outside protocol bounds [0," +
+                           std::to_string(total) + "]");
+                continue;
+            }
+            if (arms != 2) {
+                structural("AB_DONE arms != 2");
+                continue;
+            }
+            if (open_block != -1) structural("AB_DONE while a block is still open");
             if (expect_block != total)
                 structural("AB_DONE before all blocks complete (have " +
                            std::to_string(expect_block) + " of " + std::to_string(total) + ")");
             out.done_count++;
-            out.done_blocks = (int)blocks;
-            out.done_arms = (int)arms;
+            out.done_blocks = (int)blocks;  // safe: bounds-checked
+            out.done_arms = (int)arms;      // safe: == 2
             done_seen = true;
             continue;
         }
@@ -282,12 +364,30 @@ inline void parse(const std::string& text, const ab_plan::Config& cfg, Log& out)
                 structural("AB_BLOCK bad token");
                 continue;
             }
+            const int total = ab_plan::total_blocks(cfg);
+            if (!in_field(blk, 0, (long long)total - 1)) {
+                structural("AB_BLOCK block index outside protocol bounds [0," +
+                           std::to_string(total - 1) + "]");
+                continue;
+            }
+            if (!in_field(arm, 0, 1)) {
+                structural("AB_BLOCK arm outside protocol bounds {0,1}");
+                continue;
+            }
+            if (!in_field(warm, 0, kInt32Max) || !in_field(meas, 1, kInt32Max)) {
+                structural("AB_BLOCK warmup/measured outside int32 protocol bounds");
+                continue;
+            }
+            const long long per = warm + meas;  // long long arithmetic: cannot overflow
+            if (per > kInt32Max) {
+                structural("AB_BLOCK warmup+measured overflows int32 (steps_per_block)");
+                continue;
+            }
             if (blk != expect_block)
                 structural("AB_BLOCK out of protocol order (expected block " +
                            std::to_string(expect_block) + ")");
-            if (arm != ab_plan::block_arm((int)blk))
+            if (arm != ab_plan::block_arm((int)blk))  // cast safe: bounds-checked
                 structural("AB_BLOCK arm parity (block " + std::to_string(blk) + ")");
-            if (warm < 0 || meas < 1) structural("AB_BLOCK warmup/measured out of range");
             for (const auto& x : out.blocks)
                 if (x.block == (int)blk && x.arm == (int)arm)
                     structural("duplicate AB_BLOCK " + std::to_string(blk));
@@ -295,16 +395,16 @@ inline void parse(const std::string& text, const ab_plan::Config& cfg, Log& out)
                 structural("AB_BLOCK while block " + std::to_string(open_block) +
                            " still open");
             BlockRec b;
-            b.block = (int)blk;
-            b.arm = (int)arm;
+            b.block = (int)blk;      // safe: bounds-checked above
+            b.arm = (int)arm;        // safe: in {0,1}
             b.rng_seed = seed;
-            b.warmup = (int)warm;
-            b.measured = (int)meas;
+            b.warmup = (int)warm;    // safe: int32-bounded
+            b.measured = (int)meas;  // safe: int32-bounded
             out.blocks.push_back(b);
             open_block = (int)blk;
             open_arm = (int)arm;
             next_step = 0;
-            open_per_block = (int)(warm + meas);
+            open_per_block = (int)per;  // safe: overflow-checked long long sum
             open_grads = false;
             open_params = false;
         } else if (kw == "AB_STEP") {
@@ -318,6 +418,25 @@ inline void parse(const std::string& text, const ab_plan::Config& cfg, Log& out)
             if (!parse_ll_tok(tok[1], blk) || !parse_ll_tok(tok[2], arm) ||
                 !parse_ll_tok(tok[3], step)) {
                 structural("AB_STEP bad index token");
+                continue;
+            }
+            const int total = ab_plan::total_blocks(cfg);
+            if (!in_field(blk, 0, (long long)total - 1)) {
+                structural("AB_STEP block index outside protocol bounds");
+                continue;
+            }
+            if (!in_field(arm, 0, 1)) {
+                structural("AB_STEP arm outside protocol bounds {0,1}");
+                continue;
+            }
+            if (open_block != -1 && blk == open_block) {
+                if (!in_field(step, 0, (long long)open_per_block - 1)) {
+                    structural("AB_STEP step index outside protocol bounds [0," +
+                               std::to_string(open_per_block - 1) + "]");
+                    continue;
+                }
+            } else if (!in_field(step, 0, kInt32Max)) {
+                structural("AB_STEP step index outside int32 bounds");
                 continue;
             }
             if (tok[4] != "0" && tok[4] != "1")
@@ -335,12 +454,12 @@ inline void parse(const std::string& text, const ab_plan::Config& cfg, Log& out)
                 structural("AB_STEP ms not a complete number");
             else if (!std::isfinite(ms) || ms <= 0.0)
                 structural("AB_STEP ms not finite positive");
-            if (arm != ab_plan::block_arm((int)blk))
+            if (arm != ab_plan::block_arm((int)blk))  // cast safe: bounds-checked
                 structural("AB_STEP arm parity (block " + std::to_string(blk) + ")");
-            if (open_block == -1 || (int)blk != open_block || (int)arm != open_arm) {
+            if (open_block == -1 || blk != open_block || arm != open_arm) {
                 structural("AB_STEP outside the open block");
             } else {
-                if ((int)step != next_step)
+                if (step != (long long)next_step)  // no narrowing cast in comparison
                     structural("AB_STEP out of protocol order (expected step " +
                                std::to_string(next_step) + ")");
                 else
@@ -351,9 +470,9 @@ inline void parse(const std::string& text, const ab_plan::Config& cfg, Log& out)
                     structural("duplicate AB_STEP block " + std::to_string(blk) +
                                " step " + std::to_string(step));
             StepRec s;
-            s.block = (int)blk;
-            s.arm = (int)arm;
-            s.step = (int)step;
+            s.block = (int)blk;  // safe: bounds-checked above
+            s.arm = (int)arm;    // safe: in {0,1}
+            s.step = (int)step;  // safe: bounds-checked above
             s.measured = meas;
             s.loss_sum = loss;
             s.predicted = pred;
@@ -369,6 +488,15 @@ inline void parse(const std::string& text, const ab_plan::Config& cfg, Log& out)
                 structural("AB_DUMP bad index token");
                 continue;
             }
+            const int total = ab_plan::total_blocks(cfg);
+            if (!in_field(blk, 0, (long long)total - 1)) {
+                structural("AB_DUMP block index outside protocol bounds");
+                continue;
+            }
+            if (!in_field(arm, 0, 1)) {
+                structural("AB_DUMP arm outside protocol bounds {0,1}");
+                continue;
+            }
             const std::string& kind = tok[3];
             const std::string& hex = tok[4];
             if (kind != "params" && kind != "grads") structural("AB_DUMP unknown kind");
@@ -376,7 +504,7 @@ inline void parse(const std::string& text, const ab_plan::Config& cfg, Log& out)
                 structural("AB_DUMP sha not exactly 64 hexadecimal characters");
             if (arm != ab_plan::block_arm((int)blk))
                 structural("AB_DUMP arm parity (block " + std::to_string(blk) + ")");
-            if (open_block == -1 || (int)blk != open_block || (int)arm != open_arm) {
+            if (open_block == -1 || blk != open_block || arm != open_arm) {
                 structural("AB_DUMP outside the open block");
             } else {
                 if (kind == "grads") {
@@ -425,11 +553,24 @@ inline void parse(const std::string& text, const ab_plan::Config& cfg, Log& out)
                 structural("AB_BLOCK_END bad token");
                 continue;
             }
+            const int total = ab_plan::total_blocks(cfg);
+            if (!in_field(blk, 0, (long long)total - 1)) {
+                structural("AB_BLOCK_END block index outside protocol bounds");
+                continue;
+            }
+            if (!in_field(arm, 0, 1)) {
+                structural("AB_BLOCK_END arm outside protocol bounds {0,1}");
+                continue;
+            }
+            if (!in_field(n, 1, kInt32Max)) {
+                structural("AB_BLOCK_END n outside int32 protocol bounds");
+                continue;
+            }
             if (!std::isfinite(med) || med <= 0.0)
                 structural("AB_BLOCK_END median_ms not finite positive");
-            if (arm != ab_plan::block_arm((int)blk))
+            if (arm != ab_plan::block_arm((int)blk))  // cast safe: bounds-checked
                 structural("AB_BLOCK_END arm parity (block " + std::to_string(blk) + ")");
-            if (open_block == -1 || (int)blk != open_block || (int)arm != open_arm) {
+            if (open_block == -1 || blk != open_block || arm != open_arm) {
                 structural("AB_BLOCK_END outside the open block");
             } else {
                 if (next_step != open_per_block)
@@ -438,7 +579,7 @@ inline void parse(const std::string& text, const ab_plan::Config& cfg, Log& out)
                                std::to_string(open_per_block) + ")");
                 if (!open_grads || !open_params)
                     structural("AB_BLOCK_END before dumps complete");
-                if ((int)blk == expect_block) expect_block++;
+                if (blk == expect_block) expect_block++;  // long long vs int: no narrowing cast
                 open_block = -1;
             }
             bool found = false;

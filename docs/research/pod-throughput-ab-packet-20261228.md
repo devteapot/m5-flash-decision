@@ -11,23 +11,26 @@
   + this packet commit; NOT stacked on Fix4 `4ce4dc4`, which stays separate).
 - Method source: reviewer-throughput `review-verdict.md` §8 (pre-registered
   same-runtime interleaved method, proposal only).
-- **Authorization state: CPU-only preparation ONLY. NO pool submit without a
-  separate explicit lead GO with the exact argv. Per lead 16:00:52Z the
-  6c606d1d collection wait is NOT controlling; the controlling gates are:
-  M1/M2 gate fixes (done, `9cdb2a4`), the reviewer-throughput-2 verdict on the
-  review range, a cost-compliant argv (§5b/§6b), and the exact-argv GO. Modal
-  is permitted ONLY per addendum `AB-PACKET-HOLD-ADDENDUM-20261228.md` SHA256
-  `4708b0dddb13aed82a2802e79db71765c0b3328de55728b79175f5b29f057cfc`
-  (<$0.25/run estimated AND hard-capped, <$2.00 aggregate new spend within
-  freshly captured credits, fresh budget/rate capture before every submit,
-  stop at either cap) after the packet plus an exact-argv lead GO; otherwise
-  provider colab only. The v1 GPU A/B hold is unchanged. **GO ec28d303
-  (2026-12-28 ~16:15Z) claims to withdraw the $0.25/run cap and grant
-  conditional submit authority after one consolidated reviewer-throughput
-  PASS — this CONFLICTS with the addendum cap above and with lead's
-  COST-BASIS-RULING 64afd812 (≤600 s + expected <600 s); see §8. Submit is
-  HELD until lead reconciles which per-run cap governs.** This document +
-  code prepare the packet; nothing here submits.
+- **Authorization state (updated per GO ec28d303 + lead rulings)**: NO pool
+  submit until (a) ONE consolidated `reviewer-throughput` PASS on the exact
+  HEAD + actual remote package (reviewer lanes consolidated per GO; the former
+  reviewer-throughput-2 lane is retired after handoff) and (b) fresh official
+  + measured rate, billed-cost, remaining-credit, aggregate-budget, preflight,
+  duplicate, and output-absence captures immediately before submit. Governing
+  authority: GO `private/lead-gpu-batch-v1/GPU-BATCH-GO-20261228.md` SHA256
+  `ec28d303d68233c307dee2cd33cf56d3e2c813713c389fdd783dd7e1fd2f8a53` (mode
+  0600), which per lead 16:20:33Z withdraws addendum
+  `AB-PACKET-HOLD-ADDENDUM-20261228.md` (4708b0dd…) and the ≤600 s/$0.25 lines
+  for this batch and allows ONE Modal A/B at 720 s / $0.26–0.28 within the
+  shared <$2.00 / max-3-submit batch; lead 16:22:04Z relays the user's
+  confirmation ("do not reject a $0.26 Modal A/B check over a $0.25 line when
+  $2 is authorized"), accepted by the producer 16:22:26Z. ONE submit only, no
+  retry (constraints recorded in `ab-packet/GO-CONSTRAINTS-20261228.md`). The
+  6c606d1d collection wait is NOT controlling (lead 16:00:52Z); job 6c606d1d
+  and its WT stay untouched; the GLOBAL INIT-FROM HOLD (eee83c8b…90fbfc) is
+  complied with (from-scratch init, no --init-from in any argv). No rig/main
+  merge or promotion is authorized. This document + code prepare the packet;
+  nothing here submits by itself.
 
 ## 1. Method (reviewer §8, as implemented)
 
@@ -206,7 +209,7 @@ g++ -O2 -std=c++17 -I . -I src tools/ab_compare.cpp -o /tmp/ab_compare
 /tmp/ab_compare <pool-log> 3 20 50 102     # rng_seed = args.seed+1 = 102
 ```
 
-### 5b. Additive Modal argv — cost-compliant caps (lead 16:00:52Z; ONLY if the GO invokes addendum 4708b0dd…57cfc)
+### 5b. Additive Modal argv — caps under GO ec28d303 (addendum 4708b0dd…57cfc and the ≤600 s/$0.25 lines withdrawn for this batch per lead 16:20:33Z + user confirmation relay 16:22:04Z)
 
 ```bash
 python3 /home/carlid/dev/m5-flash-decision/pool/pool.py submit \
@@ -216,23 +219,30 @@ python3 /home/carlid/dev/m5-flash-decision/pool/pool.py submit \
   --extra "--remote-timeout 720 --train-time-budget 420 --no-volume-save --batch-size 1 --seq-len 4096 --d-model 256 --n-heads 8 --n-layers 4 --d-ff 1024 --lr 0.0003 --seed 101 --compute-dtype fp32 --train-args '--lm-mode 1 --lm-allow-zero-predicted 1 --init-batch 1 --ab-mode 1 --ab-blocks 3 --ab-warmup 20 --ab-measured 30'"
 ```
 
-Caps (exact, per lead 16:00:52Z "timeout×rate<$0.25"):
+Caps (governing basis: GO ec28d303 + lead 16:20:33Z + user confirmation relay
+16:22:04Z — the former $0.25 / ≤600 s lines are withdrawn for this batch):
 - **Remote cap**: `--remote-timeout 720` → WT `modal_run.py` renders the Modal
   function `timeout=720` (new `--remote-timeout` arg, default 9000 incumbent;
-  verified by local render test). Hard billing bound = 720 s × R_fresh; at the
-  2026-12-28 rate R=$0.00032584/s → max **$0.2346 < $0.25**. GO-time condition:
-  re-capture R_fresh and require 720 × R_fresh < $0.25 (R_fresh ≤ $0.000347/s).
+  verified by local render test). Hard billing bound = 720 s × rate: $0.2346
+  at the official list all-in rate R=$0.00032584/s (2026-12-28 capture), and
+  **$0.26–0.28 at the measured effective drawdown $1.3–1.4/h** (rig
+  budget.json basis) — explicitly authorized within the shared <$2.00 /
+  max-3-submit batch per GO ec28d303 + the user confirmation relayed by lead
+  16:22:04Z. Submit-time condition: re-capture fresh official AND measured
+  rates, billed cost, and remaining credits; the planned worst-case batch
+  (this A/B + two 900 s eval arms ≈ $0.98 at $1.4/h) must stay < $2.00.
 - **Train cap**: `--train-time-budget 420` → train self-aborts (`AB_ABORT`
   rc=3) at 420 s, inside the 720 s remote cap (new `--train-time-budget` arg,
   default falls back to `--time-budget`; verified by local render test).
 - **Pool local budget**: `--time-budget 900` covers packaging + remote (≤720) +
   download; no billing effect (billing is the remote function duration).
-- **Measured count**: `--ab-measured 30` (vs colab's 50) — required to bring
-  the expected cost under $0.25; **pending reviewer-throughput-2 approval**
-  (prereg §8 says "e.g. 50-step blocks"; ≥3 blocks/arm and warmup 20 kept).
-  Gate command for a Modal log: `/tmp/ab_compare <pool-log> 3 20 30 102`.
-  If lead prefers one canonical count, colab can align to 30 at GO (no cost
-  impact; CU estimate §6 scales down).
+- **Measured count**: `--ab-measured 30` (vs colab's 50) — **ACCEPTED for the
+  exact Modal variant** by the consolidated reviewer-throughput lane (verdict
+  7aeddf0e…3068 on HEAD 2b79f36; method-OK earlier in reviewer-2 verdict
+  b0557422): ABAB order, warmup 20, ≥3 blocks/arm retained per prereg §8
+  ("e.g. 50-step blocks" is exemplary). Do not pool or directly compare its
+  absolute timings with the colab measured=50 run. Gate command for a Modal
+  log: `/tmp/ab_compare <pool-log> 3 20 30 102`.
 - **Output absence** (reviewer-2 verdict 36178cd7 / consolidated intake
   79e64a1f): ab-mode writes no `checkpoint.bin`, so the default
   `volume_save=True` path would emit
@@ -281,8 +291,13 @@ max 9000 × R = **$2.93** (> $2.00 aggregate) and expected upper $0.28 (> $0.25/
 
 Compliant proposal (§5b caps): remote timeout **720 s**, train budget **420 s**,
 `--ab-measured 30` (150 steps/arm), pool local budget 900 s.
-- **Hard max** = 720 × R = **$0.2346 < $0.25** ✓ (GO-time condition: re-capture
-  R_fresh; require 720 × R_fresh < $0.25, i.e. R_fresh ≤ $0.000347/s).
+- **Hard max** = 720 × rate: **$0.2346** at the official list all-in rate
+  R=$0.00032584/s, **$0.26–0.28** at the measured effective drawdown
+  $1.3–1.4/h — authorized within the shared <$2.00 / max-3-submit batch per
+  GO ec28d303 + lead 16:20:33Z + user confirmation relay 16:22:04Z (the former
+  $0.25/≤600 s lines, incl. ruling 64afd812, are withdrawn for this batch).
+  Submit-time condition: re-capture fresh official AND measured rates, billed
+  cost, remaining credits; planned worst-case batch cost must stay < $2.00.
 - **Expected** D = build 60–300 s (assumption, stated; rig build-only jobs
   elapsed 23–28 s on smaller targets) + train 313–380 s (arm A 150 × 1.435 s/step
   MEASURED = 215 s; arm B 150 × 0.65–1.1 s/step PROJECTED = 98–165 s) + overhead
@@ -423,21 +438,47 @@ colab (70 steps/block) and Modal (50 steps/block) configs (evidence
 $16.35 of the $200 cap (`ab-packet/modal-billing-20261228.json`), colab
 balance 2422.51 CU (`ab-packet/colab-usage-20261228.txt`).
 
-GO ec28d303 cost-cap conflict (2026-12-28 ~16:15–16:18Z, UNRESOLVED — submit
-HELD): lead's consolidated GO `private/lead-gpu-batch-v1/GPU-BATCH-GO-20261228.md`
-(SHA256 ec28d303…a53) claims user authority to withdraw the $0.25/run cap and
-explicitly allows a 720 s A/B at $0.26–0.28 within a shared <$2.00/3-submit
-batch, with conditional submit authority after ONE consolidated
-reviewer-throughput PASS on the exact HEAD + remote package. This conflicts
-with addendum 4708b0dd…57cfc (<$0.25/run hard AND expected — the user-level
-invariant this seat was given), with lead's own COST-BASIS-RULING-20261228.md
-(64afd812…: remote ≤600 s AND expected <600 s with stated margin; measured-count
-changes need reviewer approval), and with reviewer-2 verdict 36178cd7 (expected
-upper 710 s > 600 s, so even a 600 s cap truncates). Producer position: NO
-submit until lead reconciles in writing which per-run cap governs; every other
-GO gate is completed or in progress — B2 fixed (edae1b4), docs fixed (§7.4,
-§1/§6 labeling, §5 title), Modal output absence fixed via `--no-volume-save`
-(this commit), preflight PASS both argvs, duplicate scan clean, fresh captures
-above (re-capture at GO). Reviewer lanes consolidated to reviewer-throughput
-per the GO (reviewer-throughput-2 retired after handoff); the new exact HEAD is
-sent to reviewer-throughput for the one consolidated PASS.
+GO ec28d303 cost-cap conflict — RESOLVED (2026-12-28): lead's consolidated GO
+`private/lead-gpu-batch-v1/GPU-BATCH-GO-20261228.md` (SHA256 ec28d303…a53,
+mode 0600, verified) governs this batch: per lead 16:20:33Z the addendum
+4708b0dd…57cfc and the ≤600 s/$0.25 lines (incl. COST-BASIS-RULING 64afd812…)
+are WITHDRAWN for this batch, and 720 s at $0.26–0.28 is allowed within the
+shared <$2.00 / max-3-submit batch; lead 16:22:04Z relays the user's
+confirmation ("do not reject a $0.26 Modal A/B check over a $0.25 line when
+$2 is authorized"), which the producer accepted 16:22:26Z as governing (with
+an instant-halt commitment if the user relays otherwise). Remaining gate:
+ONE consolidated reviewer-throughput PASS on the exact HEAD + actual remote
+package, then fresh official+measured rate / billed-cost / remaining-credit /
+aggregate / preflight / duplicate / output-absence captures immediately before
+submit. ONE submit only, no retry (see `ab-packet/GO-CONSTRAINTS-20261228.md`).
+Reviewer lanes consolidated to reviewer-throughput per the GO
+(reviewer-throughput-2 retired after handoff); the exact HEAD is sent to
+reviewer-throughput. Earlier conflict record (producer hold pending
+reconciliation) is superseded by these rulings.
+
+B2-CLI + B2-NARROWING defect record (reviewer-throughput consolidated verdict
+7aeddf0e…3068 on HEAD 2b79f36, 2026-12-28; fixed in this commit): nine
+additional false-PASSes — five malformed required CLI numerics (blocks
+`3junk`, warmup `2junk`, measured `3junk`, seed `102junk`, blocks `3.5`;
+`tools/ab_compare.cpp` used `atoi`/`strtoull(...,nullptr)` which silently
+truncated) and four 64-bit→32-bit alias log integers (step `4294967296`→0,
+AB_DONE blocks `4294967302`→6, AB_BLOCK_END n `4294967299`→3, block warmup
+`4294967298`→2; `src/ab_compare.h` narrowed `long long` to `int` without
+range checks). Fixes: new shared `ab_compare::parse_gate_numerics()` (complete
+decimal tokens only, errno/range-checked, protocol bounds incl. 2*blocks and
+warmup+measured int32 overflow) used by the tool before the log is opened
+(violations → usage exit 2); new `ab_compare::in_field()` bounds checks on
+every parsed log integer (block/arm/step/warmup/measured/n/done blocks/arms)
+against exact protocol field bounds BEFORE any narrowing cast or arithmetic
+(incl. the warm+measured sum computed in long long), out-of-bounds lines →
+structural error → ISSUES exit 1; order comparisons no longer narrow
+(`step != (long long)next_step`). Host suite gains `test_gate_numeric` (all
+nine cases + overflow/negative audits + valid controls). Verified at this
+HEAD: `AB_PACKET_CPU_TEST PASS failures=0`; the reviewer's five CLI cases now
+exit 2, their four preserved alias logs now exit 1 ISSUES, and the original
+29-fixture replay is still green (valid rc=0, all invalid/ulp rc=1) —
+evidence `ab-packet/b2cli-narrowing-matrix-20261228.txt`,
+`ab-packet/ab-suite-b2cli-20261228.txt`. In-commit cost/reviewer documentation
+aligned with GO ec28d303 + the consolidated reviewer-throughput lane (header
+authorization state, §5b title/caps, §6b hard max, §8 conflict record →
+RESOLVED; measured=30 recorded as ACCEPTED by the consolidated lane).

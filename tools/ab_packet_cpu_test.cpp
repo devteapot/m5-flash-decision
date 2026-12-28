@@ -464,6 +464,107 @@ static void test_gate_b2() {
                 "production+fixture order PASS)\n");
 }
 
+// B2-CLI + B2-NARROWING scenarios (reviewer-throughput verdict 7aeddf0e
+// 2026-12-28 on HEAD 2b79f36): the five malformed required CLI numerics must
+// be rejected (usage error) and the four 64-bit->32-bit alias log integers
+// must be ISSUES, never aliasing to valid fields; related cast/arithmetic
+// overflow audits included. Valid controls must still pass.
+static void test_gate_numeric() {
+    ab_plan::Config cfg;
+    cfg.blocks_per_arm = 3;
+    cfg.warmup = 2;
+    cfg.measured = 3;
+    cfg.rng_seed = 101;
+    const std::string good = make_log(true, 10.0, 5.0);
+    auto gate_pass = [](const ab_compare::Verdict& v) {
+        return v.bit_ok && v.speed_ok && v.failures.empty();
+    };
+    auto expect_issues = [&](const std::string& log, const char* what) {
+        CHECK(!gate_pass(eval_string(log, cfg)), what);
+    };
+
+    // B2-CLI: malformed required CLI numerics -> parse_gate_numerics rejects
+    {
+        ab_plan::Config c;
+        std::string err;
+        CHECK(!ab_compare::parse_gate_numerics("3junk", "2", "3", "102", c, err) && !err.empty(),
+              "B2-CLI blocks-trailing-junk rejected");
+        CHECK(!ab_compare::parse_gate_numerics("3", "2junk", "3", "102", c, err),
+              "B2-CLI warmup-trailing-junk rejected");
+        CHECK(!ab_compare::parse_gate_numerics("3", "2", "3junk", "102", c, err),
+              "B2-CLI measured-trailing-junk rejected");
+        CHECK(!ab_compare::parse_gate_numerics("3", "2", "3", "102junk", c, err),
+              "B2-CLI seed-trailing-junk rejected");
+        CHECK(!ab_compare::parse_gate_numerics("3.5", "2", "3", "102", c, err),
+              "B2-CLI blocks-fraction rejected");
+        // valid control + range audits
+        CHECK(ab_compare::parse_gate_numerics("3", "2", "3", "102", c, err) &&
+                  c.blocks_per_arm == 3 && c.warmup == 2 && c.measured == 3 && c.rng_seed == 102,
+              "B2-CLI valid numerics accepted");
+        CHECK(!ab_compare::parse_gate_numerics("2", "2", "3", "102", c, err),
+              "B2-CLI blocks<3 rejected (M2)");
+        CHECK(!ab_compare::parse_gate_numerics("3", "-1", "3", "102", c, err),
+              "B2-CLI negative warmup rejected");
+        CHECK(!ab_compare::parse_gate_numerics("3", "2", "0", "102", c, err),
+              "B2-CLI measured<1 rejected");
+        CHECK(!ab_compare::parse_gate_numerics("3", "2", "3", "18446744073709551616", c, err),
+              "B2-CLI seed u64 overflow rejected");
+        CHECK(!ab_compare::parse_gate_numerics("3", "2147483647", "2", "102", c, err),
+              "B2-CLI warmup+measured int32 overflow rejected");
+        CHECK(!ab_compare::parse_gate_numerics("1073741824", "2", "3", "102", c, err),
+              "B2-CLI 2*blocks int32 overflow rejected");
+    }
+
+    // B2-NARROWING: 64-bit log integers must not alias to valid 32-bit fields
+    {
+        std::string log = good;  // step-index-alias: 2^32 narrows to step 0
+        const size_t p = log.find("AB_STEP 0 0 0 ");
+        CHECK(p != std::string::npos, "B2-NARROWING step anchor");
+        log.replace(p, std::string("AB_STEP 0 0 0 ").size(), "AB_STEP 0 0 4294967296 ");
+        expect_issues(log, "B2-NARROWING step-index-alias rejected");
+    }
+    {
+        std::string log = good;  // done-blocks-alias: 2^32+6 narrows to 6
+        const size_t p = log.find("AB_DONE blocks=6");
+        CHECK(p != std::string::npos, "B2-NARROWING done anchor");
+        log.replace(p, std::string("AB_DONE blocks=6").size(), "AB_DONE blocks=4294967302");
+        expect_issues(log, "B2-NARROWING done-blocks-alias rejected");
+    }
+    {
+        std::string log = good;  // end-n-alias: 2^32+3 narrows to 3
+        const size_t p = log.find("n=3");
+        CHECK(p != std::string::npos, "B2-NARROWING n anchor");
+        log.replace(p, 3, "n=4294967299");
+        expect_issues(log, "B2-NARROWING end-n-alias rejected");
+    }
+    {
+        std::string log = good;  // block-warmup-alias: 2^32+2 narrows to 2
+        const size_t p = log.find("warmup=2");
+        CHECK(p != std::string::npos, "B2-NARROWING warmup anchor");
+        log.replace(p, std::string("warmup=2").size(), "warmup=4294967298");
+        expect_issues(log, "B2-NARROWING block-warmup-alias rejected");
+    }
+    {
+        std::string log = good;  // warm+measured arithmetic overflow audit
+        const std::string needle = "AB_BLOCK 0 0 rng_seed=101 warmup=2 measured=3";
+        const size_t p = log.find(needle);
+        CHECK(p != std::string::npos, "B2-NARROWING block anchor");
+        log.replace(p, needle.size(),
+                    "AB_BLOCK 0 0 rng_seed=101 warmup=2147483647 measured=2147483647");
+        expect_issues(log, "B2-NARROWING warm+measured overflow rejected");
+    }
+    {
+        std::string log = good;  // negative step index audit
+        const size_t p = log.find("AB_STEP 0 0 0 ");
+        log.replace(p, std::string("AB_STEP 0 0 0 ").size(), "AB_STEP 0 0 -1 ");
+        expect_issues(log, "B2-NARROWING negative step rejected");
+    }
+    // valid control still passes
+    CHECK(gate_pass(eval_string(good, cfg)), "B2-NARROWING valid control PASS");
+    std::printf("PASS ab_compare B2-CLI/B2-NARROWING (5 CLI + 4 alias + overflow audits "
+                "rejected; valid controls PASS)\n");
+}
+
 // ---------------------------------------------------------------------------
 // ab_loop shared-loop proof (mock driver). Runs the EXACT production block
 // loop (src/ab_loop.h) with arm A and arm B numerics bit-identical by
@@ -696,6 +797,7 @@ int main() {
     test_compare();
     test_gate_hardening();
     test_gate_b2();
+    test_gate_numeric();
     test_ab_loop_state_matching();
     std::printf("AB_PACKET_CPU_TEST %s failures=%d\n", g_fail == 0 ? "PASS" : "FAIL", g_fail);
     return g_fail == 0 ? 0 : 1;
