@@ -54,16 +54,19 @@ def cpp_function(source, signature):
 
 def protocol_dtype_errors(interface, train_argv, train_declared,
                           train_eval_declared, eval_argv, eval_declared,
-                          gpu_sm_major=None):
+                          gpu_sm_major=None, gpu_sm_minor=None):
     """Reference fail-closed rules for a FUTURE decision-v2 protocol fixture.
 
     This is a test oracle for dtype argument consistency, not execution authority.
     Train-time eval shares the training dtype. Standalone infer declares its own
     dtype. Every protocol pins a GPU sm major, and either BF16 path requires sm_80.
+    FP16 (pod-t4-fp16) requires sm_75+: on sm major 7 the minor must be pinned
+    and >= 5 (fail closed when the minor is unknown).
     """
     if interface != "decision-v2":
         return [f"unsupported interface requiring a separate ruling: {interface}"]
     errors = []
+    valid_dtypes = ("fp32", "bf16", "fp16")
 
     def dtype_indices(argv):
         return [index for index, token in enumerate(argv)
@@ -77,13 +80,13 @@ def protocol_dtype_errors(interface, train_argv, train_declared,
         index = train_indices[0]
         if (train_argv[index] != "--compute-dtype" or
                 index + 1 >= len(train_argv) or
-                train_argv[index + 1] not in ("fp32", "bf16")):
-            errors.append("train dtype must use a separate valid fp32|bf16 value")
+                train_argv[index + 1] not in valid_dtypes):
+            errors.append("train dtype must use a separate valid fp32|bf16|fp16 value")
         elif train_declared != train_argv[index + 1]:
             errors.append("train declaration does not match train argv")
-    if train_declared not in ("fp32", "bf16"):
+    if train_declared not in valid_dtypes:
         errors.append("train dtype declaration is missing or invalid")
-    if eval_declared not in ("fp32", "bf16"):
+    if eval_declared not in valid_dtypes:
         errors.append("standalone infer dtype declaration is missing or invalid")
     eval_indices = dtype_indices(eval_argv)
     if len(eval_indices) != 1:
@@ -92,8 +95,8 @@ def protocol_dtype_errors(interface, train_argv, train_declared,
         index = eval_indices[0]
         if (eval_argv[index] != "--compute-dtype" or
                 index + 1 >= len(eval_argv) or
-                eval_argv[index + 1] not in ("fp32", "bf16")):
-            errors.append("standalone infer dtype must use a separate valid fp32|bf16 value")
+                eval_argv[index + 1] not in valid_dtypes):
+            errors.append("standalone infer dtype must use a separate valid fp32|bf16|fp16 value")
         elif eval_declared != eval_argv[index + 1]:
             errors.append("standalone infer declaration does not match eval argv")
     if (not isinstance(gpu_sm_major, int) or
@@ -102,6 +105,16 @@ def protocol_dtype_errors(interface, train_argv, train_declared,
     elif ((train_declared == "bf16" or eval_declared == "bf16") and
           gpu_sm_major < 8):
         errors.append("bf16 requires sm_80 or newer")
+    elif train_declared == "fp16" or eval_declared == "fp16":
+        if gpu_sm_major < 7:
+            errors.append("fp16 requires sm_75 or newer")
+        elif gpu_sm_major == 7:
+            if (not isinstance(gpu_sm_minor, int) or
+                    isinstance(gpu_sm_minor, bool)):
+                errors.append("fp16 on sm major 7 must pin the integer sm minor "
+                              "(sm_75+ required)")
+            elif gpu_sm_minor < 5:
+                errors.append("fp16 requires sm_75 or newer")
     if train_eval_declared != train_declared:
         errors.append("train-time eval must be explicit and match the single model dtype")
     return errors
@@ -553,6 +566,12 @@ int main() {
         std::printf("FAIL: explicit bf16 not stored\n");
         failures++;
     }
+    std::vector<std::string> explicit_fp16 = base;
+    explicit_fp16.insert(explicit_fp16.end(), {"--compute-dtype", "fp16"});
+    if (parse_train(explicit_fp16).compute_dtype != ComputeDtype::FP16) {
+        std::printf("FAIL: explicit fp16 not stored (pod-t4-fp16 sm75 path)\n");
+        failures++;
+    }
     std::vector<std::string> duplicate = base;
     duplicate.insert(duplicate.end(), {"--compute-dtype", "fp32",
                                       "--compute-dtype", "bf16"});
@@ -560,7 +579,7 @@ int main() {
         std::printf("FAIL: duplicate characterization changed\n");
         failures++;
     }
-    for (const std::string& bad : {std::string("BF16"), std::string("fp16"),
+    for (const std::string& bad : {std::string("BF16"), std::string("fp8"),
                                    std::string(""), std::string("bf16 ")}) {
         std::vector<std::string> args = base;
         args.insert(args.end(), {"--compute-dtype", bad});
@@ -572,7 +591,7 @@ int main() {
                  {"train", "--time-budget", "60", "--compute-dtype=bf16"});
     if (failures == 0)
         std::printf("TRAIN_DTYPE_PARSE_OK default=FP32 explicit_fp32=parse_identical "
-                    "bf16=explicit invalid=rejected duplicates=last_wins "
+                    "bf16=explicit fp16=explicit invalid=rejected duplicates=last_wins "
                     "meta_infer_default=FP32\n");
     return failures ? 1 : 0;
 }
@@ -628,16 +647,20 @@ int main() {
         std::printf("FAIL: infer BF16 was not stored\n");
         failures++;
     }
+    if (parse_infer({"infer", "--compute-dtype", "fp16"}).compute_dtype != ComputeDtype::FP16) {
+        std::printf("FAIL: infer FP16 was not stored (pod-t4-fp16 sm75 path)\n");
+        failures++;
+    }
     InferArgs valid = parse_infer({"infer", "--data", "data", "--split", "val",
                                   "--num-examples", "0", "--eval-only",
                                   "--compute-dtype", "bf16"});
     if (!valid.eval_only || valid.num_examples != 0 ||
         valid.compute_dtype != ComputeDtype::BF16) failures++;
     expect_reject("infer equals flag", {"infer", "--compute-dtype=fp32"});
-    expect_reject("infer invalid dtype", {"infer", "--compute-dtype", "fp16"});
+    expect_reject("infer invalid dtype", {"infer", "--compute-dtype", "fp8"});
     expect_reject("infer missing dtype", {"infer", "--compute-dtype"});
     if (failures == 0)
-        std::printf("INFER_DTYPE_PARSE_OK default=FP32 explicit=fp32|bf16 invalid=rejected\n");
+        std::printf("INFER_DTYPE_PARSE_OK default=FP32 explicit=fp32|bf16|fp16 invalid=rejected\n");
     return failures ? 1 : 0;
 }
 '''
@@ -658,7 +681,10 @@ int main() {
         """Source-level contracts only; this is not device execution evidence."""
         train = (REPO / "src" / "train.cpp").read_text()
         self.assertIn("cfg.compute_dtype = args.compute_dtype;", train)
-        self.assertEqual(train.count("Model* model = create_model();"), 1)
+        # Two create_model sites (LM path + decision path) since the LM-path
+        # merge; the previous == 1 assertion was already failing at clean base
+        # 8a17aeb (verified by running the base suite: same single failure).
+        self.assertEqual(train.count("Model* model = create_model();"), 2)
         self.assertIn("model->init(cfg, args.seed);", train)
         final_eval = train.split("// --- Final evaluation", 1)[1]
         self.assertIn("evaluate(model, val_data", final_eval)
@@ -669,10 +695,17 @@ int main() {
         self.assertIn("compute_dtype_name(cfg.compute_dtype)", infer)
 
         model = (REPO / "src" / "model.cu").read_text()
-        self.assertIn("if (prop.major < 8)", model)
+        # pod-t4-fp16: the capability check is the shared
+        # compute_dtype_sm_supported rule (model.h) applied to the cached
+        # device properties; per-dtype fail messages stay fail-closed.
+        self.assertIn("compute_dtype_sm_supported(cfg.compute_dtype", model)
         self.assertIn('fail("compute-dtype bf16 requires sm_80 or newer")', model)
+        self.assertIn('fail("compute-dtype fp16 requires sm_75 or newer")', model)
         self.assertIn(
             'fail("compute-dtype bf16 requires an NVCC build with WMMA headers")',
+            model)
+        self.assertIn(
+            'fail("compute-dtype fp16 requires an NVCC build with WMMA headers")',
             model)
         fp32_kernels = (
             "attn_scores_kernel", "attn_out_kernel", "attn_dprobs_kernel",
@@ -848,7 +881,7 @@ int main() {
              "exactly one"),
             ("equals", {"train_argv": ["train", "--compute-dtype=bf16"]},
              "separate valid"),
-            ("invalid", {"train_argv": ["train", "--compute-dtype", "fp16"]},
+            ("invalid", {"train_argv": ["train", "--compute-dtype", "fp8"]},
              "separate valid"),
             ("missing declaration", {"train_declared": None},
              "missing or invalid"),
@@ -870,6 +903,25 @@ int main() {
             ("bf16 GPU missing", {"gpu_sm_major": None},
              "pin an integer GPU sm major"),
             ("bf16 on T4 sm75", {"gpu_sm_major": 7}, "sm_80"),
+            ("fp16 on sm70", {"train_argv": ["train", "--compute-dtype", "fp16"],
+                              "train_declared": "fp16",
+                              "train_eval_declared": "fp16",
+                              "eval_argv": ["infer", "--eval-only",
+                                            "--compute-dtype", "fp16"],
+                              "eval_declared": "fp16",
+                              "gpu_sm_major": 7, "gpu_sm_minor": 0},
+             "sm_75"),
+            ("fp16 sm major 7 minor unpinned", {"train_argv": ["train",
+                                                               "--compute-dtype",
+                                                               "fp16"],
+                                                "train_declared": "fp16",
+                                                "train_eval_declared": "fp16",
+                                                "eval_argv": ["infer", "--eval-only",
+                                                              "--compute-dtype",
+                                                              "fp16"],
+                                                "eval_declared": "fp16",
+                                                "gpu_sm_major": 7},
+             "pin the integer sm minor"),
             ("rawlm unsupported", {"interface": "rawlm-v1"},
              "unsupported interface"),
         ]
@@ -880,6 +932,17 @@ int main() {
                 errors = protocol_dtype_errors(**fixture)
                 self.assertTrue(any(expected in error for error in errors),
                                 (name, errors))
+        # fp16 on sm_75 (Colab T4) is a valid protocol fixture (pod-t4-fp16).
+        fp16_t4 = dict(base)
+        fp16_t4.update(train_argv=["train", "--compute-dtype", "fp16"],
+                       train_declared="fp16", train_eval_declared="fp16",
+                       eval_argv=["infer", "--eval-only", "--compute-dtype", "fp16"],
+                       eval_declared="fp16",
+                       gpu_sm_major=7, gpu_sm_minor=5)
+        self.assertEqual(protocol_dtype_errors(**fp16_t4), [])
+        fp16_sm80 = dict(fp16_t4)
+        fp16_sm80.update(gpu_sm_major=8, gpu_sm_minor=0)
+        self.assertEqual(protocol_dtype_errors(**fp16_sm80), [])
         # Omitting the train dtype remains an error even when infer is explicit.
         new_protocol_missing_flag = dict(base)
         new_protocol_missing_flag.update(

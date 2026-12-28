@@ -237,11 +237,11 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         throw std::runtime_error("--lm-head-tiled 1 requires --lm-mode 1");
     if (args.embed_bwd_csr && args.lm_mode != 1)
         throw std::runtime_error("--embed-bwd-csr 1 requires --lm-mode 1");
-    if (args.ab_mode != 0 && args.ab_mode != 1)
-        throw std::runtime_error("--ab-mode must be exactly 0 or 1");
-    if (args.ab_mode == 1) {
+    if (args.ab_mode != 0 && args.ab_mode != 1 && args.ab_mode != 2)
+        throw std::runtime_error("--ab-mode must be exactly 0, 1, or 2");
+    if (args.ab_mode == 1 || args.ab_mode == 2) {
         if (args.lm_mode != 1)
-            throw std::runtime_error("--ab-mode 1 requires --lm-mode 1");
+            throw std::runtime_error("--ab-mode 1/2 requires --lm-mode 1");
         if (args.ab_blocks < 3)
             throw std::runtime_error("--ab-blocks must be >= 3 (reviewer §8 prereg; M2)");
         if (args.ab_warmup < 0)
@@ -249,14 +249,28 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         if (args.ab_measured < 1)
             throw std::runtime_error("--ab-measured must be >= 1");
         if (args.lm_sanity_probe)
-            throw std::runtime_error("--ab-mode 1 is incompatible with --lm-sanity-probe");
+            throw std::runtime_error("--ab-mode 1/2 is incompatible with --lm-sanity-probe");
         if (args.max_steps > 0)
-            throw std::runtime_error("--ab-mode 1 is incompatible with --max-steps "
+            throw std::runtime_error("--ab-mode 1/2 is incompatible with --max-steps "
                                      "(the ABAB block plan defines the step count)");
         if (args.lr_warmup > 0 || args.lr_final >= 0.0f || args.muon_lr_final >= 0.0f)
-            throw std::runtime_error("--ab-mode 1 requires a constant LR (no "
+            throw std::runtime_error("--ab-mode 1/2 requires a constant LR (no "
                                      "--lr-warmup/--lr-final/--muon-lr-final; block-local "
                                      "step indexing would make schedule semantics ambiguous)");
+    }
+    if (args.ab_mode == 2) {
+        // Dtype ABAB (pod-t4-fp16): arm A = fp32, arm B = fp16, with the three
+        // verified v1 speed flags pinned ON in BOTH arms. The argv dtype is
+        // the arm-A (init) dtype and must be fp32; arm B is fp16 by definition.
+        if (args.compute_dtype != ComputeDtype::FP32)
+            throw std::runtime_error(
+                "--ab-mode 2 requires --compute-dtype fp32 (arm A; arm B is "
+                "fp16 by definition)");
+        if (args.lm_head_tiled != 1 || args.attn_softmax_par != 1 ||
+            args.embed_bwd_csr != 1)
+            throw std::runtime_error(
+                "--ab-mode 2 requires the verified v1 speed flags ON in both "
+                "arms: --lm-head-tiled 1 --attn-softmax-par 1 --embed-bwd-csr 1");
     }
     if (args.lm_sanity_probe != 0 && args.lm_sanity_probe != 1)
         throw std::runtime_error("--lm-sanity-probe must be exactly 0 or 1");
@@ -693,9 +707,21 @@ struct AbLoopDriver {
     uint64_t rng_seed_value;
 
     void set_arm(int arm) {
-        model->config.lm_head_tiled = arm;
-        model->config.attn_softmax_par = arm;
-        model->config.embed_bwd_csr = arm;
+        if (args.ab_mode == 2) {
+            // Dtype ABAB (pod-t4-fp16): the verified v1 speed flags stay
+            // pinned ON in both arms; the arm variable is the runtime GEMM
+            // dtype (arm A = fp32, arm B = fp16), read live from config at
+            // each matmul launch (same pattern as the v1 flags).
+            model->config.lm_head_tiled = 1;
+            model->config.attn_softmax_par = 1;
+            model->config.embed_bwd_csr = 1;
+            model->config.compute_dtype =
+                arm ? ComputeDtype::FP16 : ComputeDtype::FP32;
+        } else {
+            model->config.lm_head_tiled = arm;
+            model->config.attn_softmax_par = arm;
+            model->config.embed_bwd_csr = arm;
+        }
     }
     void snapshot_state() { model->ab_snapshot_state(); }
     void restore_state() { model->ab_restore_state(); }
@@ -885,17 +911,33 @@ int run_lm_training(const TrainArgs& args) {
     // init_batch >= batch_size so ensure_capacity never reallocates mid-run
     // (a realloc under arm-A flags would undersize arm-B scratch). The per
     // arm-block loop below then sets the effective runtime flags per arm.
-    if (args.ab_mode == 1) {
+    // --ab-mode 2 (pod-t4-fp16 dtype ABAB) uses the same init pinning; the
+    // per-arm toggle switches config.compute_dtype (arm A fp32 / arm B fp16)
+    // while the v1 speed flags stay pinned ON in both arms.
+    if (args.ab_mode == 1 || args.ab_mode == 2) {
         cfg.lm_head_tiled = 1;
         cfg.attn_softmax_par = 1;
         cfg.embed_bwd_csr = 1;
         cfg.init_batch = std::max(cfg.init_batch, args.batch_size);
-        std::printf("ab_mode: 1 (reviewer-§8 same-binary ABAB; init allocates "
-                    "both arms' scratch; effective flags set per arm-block)\n");
+        if (args.ab_mode == 1) {
+            std::printf("ab_mode: 1 (reviewer-§8 same-binary ABAB; init allocates "
+                        "both arms' scratch; effective flags set per arm-block)\n");
+        } else {
+            std::printf("ab_mode: 2 (pod-t4-fp16 dtype ABAB; arm A=fp32 arm B=fp16; "
+                        "v1 speed flags pinned ON in both arms; init allocates "
+                        "both arms' scratch)\n");
+        }
     }
 
     Model* model = create_model();
     model->init(cfg, args.seed);
+    if (args.ab_mode == 2 && !model->compute_dtype_supported(ComputeDtype::FP16)) {
+        std::fprintf(stderr,
+                     "ab-mode 2 requires device support for the fp16 arm "
+                     "(sm_75+); this device does not support it\n");
+        delete model;
+        return 1;
+    }
     if (args.init_batch != 32) {
         std::printf("init_batch: %d (opt-in; ensure_capacity grows on demand)\n",
                     args.init_batch);
@@ -1019,8 +1061,17 @@ int run_lm_training(const TrainArgs& args) {
     // The gate (tools/ab_compare.cpp) requires A-vs-B bit-identity on all of
     // them plus B_median <= A_median * 0.75. Skips the normal loop, final
     // eval, and checkpoint save (reviewer §8 scope).
+    //
+    // --ab-mode 2 (pod-t4-fp16 dtype ABAB) reuses the same loop and
+    // matched-control discipline, but the arm variable is the runtime GEMM
+    // dtype: arm A = fp32, arm B = fp16 (sm_75 WMMA), with the three verified
+    // v1 speed flags pinned ON in both arms. FP16 arithmetic is NOT
+    // bit-identical to FP32, so the mode-2 gate is tolerance-based (see
+    // tools/ab_dtype_compare.py): exact predicted-count equality per step,
+    // predeclared loss_sum tolerance at each pair's first step (identical
+    // start state + identical batch), and a predeclared speed ratio.
     // ------------------------------------------------------------------
-    if (args.ab_mode == 1) {
+    if (args.ab_mode >= 1) {
         const ab_plan::Config abcfg{args.ab_blocks, args.ab_warmup, args.ab_measured,
                                     (uint64_t)(args.seed + 1)};
         std::printf("ab_plan: blocks_per_arm=%d warmup=%d measured=%d rng_seed=%llu "

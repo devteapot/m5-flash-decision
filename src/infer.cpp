@@ -147,7 +147,7 @@ void parse_args(int argc, char** argv, InferArgs& args) {
                 "             [--num-examples N] [--seq-len T] [--strict-seq-len] [--eval-only] [--seed S]\n"
                 "             [--role-row-fallback] [--a1-pool]\n"
                 "             [--d-model D] [--n-heads H] [--n-layers L] [--d-ff F]\n"
-                "             [--compute-dtype fp32|bf16]\n"
+                "             [--compute-dtype fp32|bf16|fp16]\n"
                 "             [--temperature T] [--probs-full]\n"
                 "defaults: --data data --checkpoint checkpoint.bin --split val\n"
                 "          --num-examples 16 (0 = whole split) --seq-len 0 (meta)\n"
