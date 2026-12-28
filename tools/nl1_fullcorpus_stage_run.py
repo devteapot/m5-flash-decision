@@ -1236,11 +1236,23 @@ def _validate_args(args) -> str:
             return f"stage2_init_guard unavailable ({e}); --init-from rejected"
         return None
     try:
-        stage2_init_guard.check_init_submit(
+        entry = stage2_init_guard.check_init_submit(
             os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
             getattr(args, "train_args", "") or "")
     except stage2_init_guard.InitGuardError as e:
         return f"init-from submit rejected by stage2_init_guard: {e}"
+    if entry is not None:
+        # O1 fix (reviewer-stage2 residual): the staging delegate ships no
+        # init.bin and does not rewrite --init-from, so an allowlisted
+        # init-from would fail remotely on a missing file (fail-closed, but an
+        # broken honest path). Reject here with a clear error instead; init
+        # delivery is wired in direct colab/modal mode, which is also where the
+        # ruled decision-mode entry (build_decision_extra) lives.
+        return ("O1: full-corpus staging mode does not ship init files (no "
+                "init.bin delivery / --init-from rewrite); --init-from is "
+                "supported only in direct colab/modal mode — emit the ruled "
+                "decision-mode argv via tools/stage2_lineage.build_decision_extra "
+                "WITHOUT --lm-full-corpus-stage")
     return None
 
 

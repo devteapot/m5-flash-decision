@@ -150,6 +150,47 @@ class TestGuardUnit(unittest.TestCase):
                 str(root), f"--init-from {strip} --init-from-sha256 {s_sha}")
             self.assertEqual(e2["sha256"], s_sha)
 
+    def test_r1_clean_tree_check_blocks_tampered_allowlist(self):
+        """R1 (reviewer residual): the allowlist is read from the submitting
+        worktree; a modified-vs-HEAD or untracked allowlist is now REJECTED
+        (tamper-blocked, not just visible in git status). Non-git fixture
+        roots skip the check (isolated-fixture semantics preserved)."""
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            init = root / "init.bin"
+            init.write_bytes(b"honest")
+            os.chmod(init, 0o600)
+            sha = guard.sha256_file(str(init))
+            argv = f"--init-from {init} --init-from-sha256 {sha}"
+            # non-git root: clean-tree check skipped, mechanism passes
+            make_allowlist(root, [entry_for(init)], entry_go=True)
+            self.assertEqual(guard.check_init_submit(str(root), argv)["sha256"], sha)
+            # git-ify + commit -> still passes
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(root), "-c", "user.email=t@t",
+                            "-c", "user.name=t", "commit", "-qm", "init"], check=True)
+            self.assertEqual(guard.check_init_submit(str(root), argv)["sha256"], sha)
+            # tamper: modify the allowlist without committing -> REJECTED
+            with open(root / guard.ALLOWLIST_REL, "a") as f:
+                f.write(" ")
+            with self.assertRaises(guard.InitGuardError) as cm:
+                guard.check_init_submit(str(root), argv)
+            self.assertIn("modified vs HEAD", str(cm.exception))
+        # untracked allowlist inside a git repo -> also rejected (fail closed)
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            init = root / "init.bin"
+            init.write_bytes(b"honest")
+            os.chmod(init, 0o600)
+            sha = guard.sha256_file(str(init))
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            make_allowlist(root, [entry_for(init)], entry_go=True)  # never committed
+            with self.assertRaises(guard.InitGuardError) as cm:
+                guard.check_init_submit(
+                    str(root), f"--init-from {init} --init-from-sha256 {sha}")
+            self.assertIn("modified vs HEAD", str(cm.exception))
+
     def test_denylist_belt_forged_allowlist_cannot_authorize(self):
         """A fully forged allowlist (entry_go=true, self-consistent entry for
         the quarantined path, empty denied field) still cannot authorize a
@@ -550,6 +591,24 @@ class TestStageDelegateRealPath(unittest.TestCase):
         err = stage_run._validate_args(
             self._args(f"--init-from {QUAR} --init-from-sha256 {q_sha}"))
         self.assertIsNotNone(err)
+
+    def test_o1_allowlisted_init_rejected_in_staging_mode(self):
+        """O1 (reviewer residual): even when the guard PASSES an init-from
+        (allowlisted entry), the staging delegate rejects with a clear error —
+        it ships no init.bin and never rewrites --init-from (the remote would
+        fail on a missing file). Init delivery lives in direct colab/modal
+        mode, where the ruled decision-mode entry is emitted."""
+        saved = guard.check_init_submit
+        guard.check_init_submit = lambda root, argv: {"sha256": HEX64,
+                                                      "path": "/x"}
+        try:
+            err = stage_run._validate_args(
+                self._args(f"--init-from /x --init-from-sha256 {HEX64}"))
+        finally:
+            guard.check_init_submit = saved
+        self.assertIsNotNone(err)
+        self.assertIn("O1", err)
+        self.assertIn("direct colab/modal mode", err)
 
 
 class TestLineageDerivationBoundG4(unittest.TestCase):

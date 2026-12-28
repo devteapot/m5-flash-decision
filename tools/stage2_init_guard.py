@@ -49,6 +49,7 @@ import json
 import os
 import shlex
 import stat
+import subprocess
 
 ALLOWLIST_REL = "stage2-init-allowlist.json"
 ALLOWLIST_SCHEMA = "stage2-init-allowlist-v1"
@@ -165,6 +166,32 @@ def load_allowlist(worktree_root: str) -> dict:
     return doc
 
 
+def _require_allowlist_clean(worktree_root: str) -> None:
+    """R1 fix (reviewer-stage2 residual): the allowlist is read from the
+    SUBMITTING worktree, so require it to be unmodified vs HEAD — tampering is
+    blocked, not merely visible in `git status`. Non-git roots (isolated test
+    fixtures) skip the check; real submit worktrees are git worktrees. An
+    untracked allowlist also fails (porcelain '??') — fail closed."""
+    try:
+        r = subprocess.run(
+            ["git", "-C", worktree_root, "rev-parse", "--is-inside-work-tree"],
+            capture_output=True, text=True, timeout=15)
+    except Exception as e:
+        raise InitGuardError(f"allowlist clean-tree check unavailable: {e}")
+    if r.returncode != 0 or r.stdout.strip() != "true":
+        return  # not a git worktree (isolated fixture) — nothing to check
+    r2 = subprocess.run(
+        ["git", "-C", worktree_root, "status", "--porcelain", "--", ALLOWLIST_REL],
+        capture_output=True, text=True, timeout=15)
+    if r2.returncode != 0:
+        raise InitGuardError("allowlist clean-tree check failed (git status error)")
+    if r2.stdout.strip():
+        raise InitGuardError(
+            f"allowlist file {ALLOWLIST_REL} modified vs HEAD "
+            f"({r2.stdout.strip()}); tamper-visible changes are rejected — "
+            f"land changes via a reviewed lead-GO commit first")
+
+
 def check_init_submit(worktree_root: str, argv_string: str) -> dict | None:
     """Enforce the init allowlist for one submit argv.
 
@@ -188,6 +215,7 @@ def check_init_submit(worktree_root: str, argv_string: str) -> dict | None:
         raise InitGuardError("--init-from-sha256 must be 64 hex chars")
     sha_flag = sha_flag.lower()
     doc = load_allowlist(worktree_root)
+    _require_allowlist_clean(worktree_root)  # R1: tamper-blocked, not just visible
     if not os.path.isfile(path) or os.path.islink(path):
         raise InitGuardError(f"init file missing or not a regular file: {path}")
     mode = stat.S_IMODE(os.lstat(path).st_mode)

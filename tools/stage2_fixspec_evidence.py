@@ -22,6 +22,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import types
 from pathlib import Path
 
 TOOLS = Path(__file__).resolve().parent
@@ -301,6 +302,59 @@ def main() -> int:
                    f"{str(e)[:80]}")
     except Exception as e:
         record("T12", "FAIL", f"{e}")
+
+    # ---- R1: clean-tree check blocks tampered allowlists (reviewer residual)
+    try:
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            init = root / "init.bin"
+            init.write_bytes(b"honest")
+            os.chmod(init, 0o600)
+            sha = shasum(init)
+            argv = f"--init-from {init} --init-from-sha256 {sha}"
+            (root / guard.ALLOWLIST_REL).write_text(json.dumps({
+                "schema": guard.ALLOWLIST_SCHEMA, "entry_go": True,
+                "entries": [{"path": str(init), "sha256": sha}],
+                "denied_sha256": []}))
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            subprocess.run(["git", "-C", str(root), "add", "-A"], check=True)
+            subprocess.run(["git", "-C", str(root), "-c", "user.email=t@t",
+                            "-c", "user.name=t", "commit", "-qm", "init"], check=True)
+            ok_clean = guard.check_init_submit(str(root), argv)["sha256"] == sha
+            with open(root / guard.ALLOWLIST_REL, "a") as f:
+                f.write(" ")
+            try:
+                guard.check_init_submit(str(root), argv)
+                record("R1", "FAIL", "tampered allowlist accepted")
+            except guard.InitGuardError as e:
+                record("R1", "PASS" if (ok_clean and "modified vs HEAD" in str(e)) else "FAIL",
+                       f"committed allowlist passes; tampered rejected: {str(e)[:80]}")
+    except Exception as e:
+        record("R1", "FAIL", f"{e}")
+
+    # ---- O1: staging delegate rejects allowlisted init-from with clear error
+    try:
+        import nl1_fullcorpus_stage_run as stage_run
+        saved = guard.check_init_submit
+        guard.check_init_submit = lambda root, argv: {"sha256": "a" * 64,
+                                                      "path": "/x"}
+        try:
+            args = types.SimpleNamespace(
+                lm_full_corpus_stage="/pack", lm_device_probe=False,
+                causal_attn_probe=False, stage_manifest_only=None,
+                checkpoint_out="/tmp/out.bin", max_steps=10,
+                train_args=f"--init-from /x --init-from-sha256 {'a' * 64}",
+                infer=False, build_only=False, eval_only=False,
+                role_row_fallback=False, a1_pool=False, strict_seq_len=False,
+                probe_out=None, time_budget=100.0)
+            err = stage_run._validate_args(args)
+        finally:
+            guard.check_init_submit = saved
+        ok = err and "O1" in err and "direct colab/modal mode" in err
+        record("O1", "PASS" if ok else "FAIL",
+               f"delegate rejects allowlisted init-from: {(err or '')[:90]}")
+    except Exception as e:
+        record("O1", "FAIL", f"{e}")
 
     # ---- committed suites (cover the real-path levels of T1–T4, T6, T11)
     for suite in ("tools/test_stage2_entry_guard.py",
