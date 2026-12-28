@@ -104,6 +104,24 @@ static constexpr int TILE = 16;              // matmul tile
 static constexpr int RM_BLOCK = 256;         // rmsnorm block (power of two)
 static constexpr int DW_ROWS_PER_BLOCK = 8;  // rmsnorm dw stage-1 rows/block
 
+// Fix4 (pod-fix4-device, design §2/§4): register-blocked fp32 matmul constants.
+// Opt-in via --matmul-rb 1 (default 0 = incumbent TILE=16 kernels, bit-identical).
+// BM×BN=64×64 output tile per block, 16×16=256 threads, each thread owns an
+// RM×RN=4×4 register tile (16 accumulators). TK=16 reduction tiles — identical
+// to incumbent TILE, so the per-element product sequence is *identical*, not
+// merely equivalent: reduction index ascends globally, within-tile ascends
+// 0..15, guarded 0.0f loads, UNBOUNDED full-width inner loop (replicating the
+// incumbent's +0.0f out-of-range pollution products exactly), guarded stores,
+// bwd_b keeps sum-from-0.0f + guarded += (subtotal pattern for grad accumulation).
+static constexpr int RB_BM = 64;  // output tile rows per block
+static constexpr int RB_BN = 64;  // output tile cols per block
+static constexpr int RB_RM = 4;   // register tile rows per thread (RB_BM/16)
+static constexpr int RB_RN = 4;   // register tile cols per thread (RB_BN/16)
+static constexpr int RB_TK = 16;  // reduction tile (== TILE, same order)
+static constexpr int RB_THREADS_X = RB_BN / RB_RN;  // 16
+static constexpr int RB_THREADS_Y = RB_BM / RB_RM;  // 16
+static_assert(RB_THREADS_X * RB_THREADS_Y == 256, "rb block must be 256 threads");
+
 // Architecture constants and the per-layer window rule live in
 // src/param_init.h (single source of truth shared with the host-only layout
 // and the CPU controls).
@@ -205,6 +223,85 @@ __global__ void matmul_kernel(const float* A, const float* B, float* C,
         __syncthreads();
     }
     if (row < m && col < n) C[row * n + col] = sum;
+}
+
+// Fix4 register-blocked forward: C[m,n] = A[m,k] @ B[k,n].
+// BM×BN=64×64 output tile, 16×16 threads, RM×RN=4×4 registers/thread, TK=16.
+// Per-element product sequence is IDENTICAL to matmul_kernel: reduction index
+// (t*TK+kk) ascends globally, within-tile kk ascends 0..15 UNBOUNDED (full 16
+// iterations even on partial tiles, replicating +0.0f pollution products),
+// guarded 0.0f loads with the same (row<m && col<k) / (row<k && col<n)
+// semantics, same `sum += a * b` expression shape, guarded assign store.
+__global__ void matmul_kernel_rb(const float* A, const float* B, float* C,
+                                  int m, int k, int n) {
+    __shared__ float As[RB_BM][RB_TK];  // [64][16] A-sub-tile: [output_row][reduction]
+    __shared__ float Bs[RB_TK][RB_BN];  // [16][64] B-sub-tile: [reduction][output_col]
+    const int by = blockIdx.y * RB_BM;   // output row base (m index)
+    const int bx = blockIdx.x * RB_BN;   // output col base (n index)
+    const int ty = threadIdx.y;           // 0..15
+    const int tx = threadIdx.x;           // 0..15
+    const int tid = ty * RB_THREADS_X + tx;  // 0..255
+
+    float acc[RB_RM][RB_RN];
+#pragma unroll
+    for (int r = 0; r < RB_RM; r++)
+#pragma unroll
+        for (int c = 0; c < RB_RN; c++)
+            acc[r][c] = 0.0f;
+
+    const int num_t = (k + RB_TK - 1) / RB_TK;
+    for (int t = 0; t < num_t; t++) {
+        // Cooperative guarded load: 256 threads load 64*16 + 16*64 = 2048 elems.
+        // As[r][kk] = guard(A[(by+r)*k + t*TK+kk]) — guard: (by+r<m && t*TK+kk<k)
+        for (int idx = tid; idx < RB_BM * RB_TK; idx += 256) {
+            const int r = idx / RB_TK;
+            const int kk = idx % RB_TK;
+            const int grow = by + r;
+            const int gcol = t * RB_TK + kk;
+            As[r][kk] = (grow < m && gcol < k) ? A[grow * k + gcol] : 0.0f;
+        }
+        // Bs[kk][c] = guard(B[(t*TK+kk)*n + bx+c]) — guard: (t*TK+kk<k && bx+c<n)
+        for (int idx = tid; idx < RB_TK * RB_BN; idx += 256) {
+            const int kk = idx / RB_BN;
+            const int c = idx % RB_BN;
+            const int grow = t * RB_TK + kk;
+            const int gcol = bx + c;
+            Bs[kk][c] = (grow < k && gcol < n) ? B[grow * n + gcol] : 0.0f;
+        }
+        __syncthreads();
+
+        // Inner reduction: unbounded full TK width, kk ascending 0..15.
+        // Same per-element product sequence as incumbent: for output (grow,gcol)
+        // computed by this thread at register (r,c): grow=by+ty*RM+r, gcol=bx+tx*RN+c,
+        // acc[r][c] += guard(A[grow*k + t*TK+kk]) * guard(B[(t*TK+kk)*n + gcol]).
+#pragma unroll
+        for (int kk = 0; kk < RB_TK; kk++) {
+            float a[RB_RM], b[RB_RN];
+#pragma unroll
+            for (int r = 0; r < RB_RM; r++)
+                a[r] = As[ty * RB_RM + r][kk];
+#pragma unroll
+            for (int c = 0; c < RB_RN; c++)
+                b[c] = Bs[kk][tx * RB_RN + c];
+#pragma unroll
+            for (int r = 0; r < RB_RM; r++)
+#pragma unroll
+                for (int c = 0; c < RB_RN; c++)
+                    acc[r][c] += a[r] * b[c];
+        }
+        __syncthreads();
+    }
+
+    // Guarded assign store (same condition as incumbent: grow<m && gcol<n).
+#pragma unroll
+    for (int r = 0; r < RB_RM; r++)
+#pragma unroll
+        for (int c = 0; c < RB_RN; c++) {
+            const int grow = by + ty * RB_RM + r;
+            const int gcol = bx + tx * RB_RN + c;
+            if (grow < m && gcol < n)
+                C[grow * n + gcol] = acc[r][c];
+        }
 }
 
 // RoPE: in-place rotary embedding on q and k (flat [B*T*d], d = H*dh).
@@ -1361,6 +1458,80 @@ __global__ void matmul_backward_a_kernel(const float* dC, const float* B, float*
     if (row < m && col < k) dA[row * k + col] = sum;
 }
 
+// Fix4 register-blocked backward A: dA[m,k] = dC[m,n] @ B[k,n]^T (reduction over n).
+// Same order contract as matmul_backward_a_kernel: for output dA[grow,gcol]
+// (grow over m, gcol over k), the product sequence is
+//   for t (n-tiles asc): for kk in 0..15 (unbounded):
+//     acc += guard(dC[grow*n + t*TK+kk]) * guard(B[gcol*n + t*TK+kk])
+// with guards (grow<m && t*TK+kk<n) and (gcol<k && t*TK+kk<n) — identical to
+// the incumbent's (row<m && dc_col<n) / (b_row<k && b_col<n). Guarded assign store.
+__global__ void matmul_backward_a_kernel_rb(const float* dC, const float* B, float* dA,
+                                             int m, int k, int n) {
+    __shared__ float dCs[RB_BM][RB_TK];  // [64][16]: [output_row(m)][reduction(n)]
+    __shared__ float Bs[RB_BN][RB_TK];   // [64][16]: [output_col(k)][reduction(n)]
+    const int by = blockIdx.y * RB_BM;   // output row base (m index)
+    const int bx = blockIdx.x * RB_BN;   // output col base (k index)
+    const int ty = threadIdx.y;
+    const int tx = threadIdx.x;
+    const int tid = ty * RB_THREADS_X + tx;
+
+    float acc[RB_RM][RB_RN];
+#pragma unroll
+    for (int r = 0; r < RB_RM; r++)
+#pragma unroll
+        for (int c = 0; c < RB_RN; c++)
+            acc[r][c] = 0.0f;
+
+    const int num_t = (n + RB_TK - 1) / RB_TK;
+    for (int t = 0; t < num_t; t++) {
+        // dCs[r][kk] = guard(dC[(by+r)*n + t*TK+kk]) — guard: (by+r<m && t*TK+kk<n)
+        for (int idx = tid; idx < RB_BM * RB_TK; idx += 256) {
+            const int r = idx / RB_TK;
+            const int kk = idx % RB_TK;
+            const int grow = by + r;
+            const int gcol = t * RB_TK + kk;
+            dCs[r][kk] = (grow < m && gcol < n) ? dC[grow * n + gcol] : 0.0f;
+        }
+        // Bs[c][kk] = guard(B[(bx+c)*n + t*TK+kk]) — guard: (bx+c<k && t*TK+kk<n)
+        for (int idx = tid; idx < RB_BN * RB_TK; idx += 256) {
+            const int c = idx / RB_TK;
+            const int kk = idx % RB_TK;
+            const int grow = bx + c;
+            const int gcol = t * RB_TK + kk;
+            Bs[c][kk] = (grow < k && gcol < n) ? B[grow * n + gcol] : 0.0f;
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int kk = 0; kk < RB_TK; kk++) {
+            float a[RB_RM], b[RB_RN];
+#pragma unroll
+            for (int r = 0; r < RB_RM; r++)
+                a[r] = dCs[ty * RB_RM + r][kk];
+#pragma unroll
+            for (int c = 0; c < RB_RN; c++)
+                b[c] = Bs[tx * RB_RN + c][kk];
+#pragma unroll
+            for (int r = 0; r < RB_RM; r++)
+#pragma unroll
+                for (int c = 0; c < RB_RN; c++)
+                    acc[r][c] += a[r] * b[c];
+        }
+        __syncthreads();
+    }
+
+    // Guarded assign store (grow<m && gcol<k).
+#pragma unroll
+    for (int r = 0; r < RB_RM; r++)
+#pragma unroll
+        for (int c = 0; c < RB_RN; c++) {
+            const int grow = by + ty * RB_RM + r;
+            const int gcol = bx + tx * RB_RN + c;
+            if (grow < m && gcol < k)
+                dA[grow * k + gcol] = acc[r][c];
+        }
+}
+
 // Matmul backward B (accumulating): dB[k,n] += A[m,k]^T @ dC[m,n].
 // Tiled, fixed order; single writer per element so += is deterministic and
 // supports gradient accumulation across train_batch calls between zero_grad.
@@ -1384,6 +1555,82 @@ __global__ void matmul_backward_b_accum_kernel(const float* A, const float* dC,
         __syncthreads();
     }
     if (row < k && col < n) dB[row * n + col] += sum;
+}
+
+// Fix4 register-blocked backward B (accumulating): dB[k,n] += A[m,k]^T @ dC[m,n].
+// Reduction over m. Same order contract as matmul_backward_b_accum_kernel: for
+// output dB[grow,gcol] (grow over k, gcol over n), the product sequence is
+//   for t (m-tiles asc): for kk in 0..15 (unbounded):
+//     acc += guard(A[(t*TK+kk)*k + grow]) * guard(dC[(t*TK+kk)*n + gcol])
+// with guards (t*TK+kk<m && grow<k) and (t*TK+kk<m && gcol<n) — identical to
+// the incumbent's (a_row<m && a_col<k) / (dc_row<m && col<n).
+// Store: sum from 0.0f, guarded += (subtotal pattern required for gradient
+// accumulation across train_batch calls between zero_grad).
+__global__ void matmul_backward_b_accum_kernel_rb(const float* A, const float* dC,
+                                                   float* dB, int m, int k, int n) {
+    __shared__ float As[RB_TK][RB_BM];   // [16][64]: [reduction(m)][output_row(k)]
+    __shared__ float dCs[RB_TK][RB_BN];  // [16][64]: [reduction(m)][output_col(n)]
+    const int by = blockIdx.y * RB_BM;   // output row base (k index)
+    const int bx = blockIdx.x * RB_BN;   // output col base (n index)
+    const int ty = threadIdx.y;
+    const int tx = threadIdx.x;
+    const int tid = ty * RB_THREADS_X + tx;
+
+    float acc[RB_RM][RB_RN];
+#pragma unroll
+    for (int r = 0; r < RB_RM; r++)
+#pragma unroll
+        for (int c = 0; c < RB_RN; c++)
+            acc[r][c] = 0.0f;
+
+    const int num_t = (m + RB_TK - 1) / RB_TK;
+    for (int t = 0; t < num_t; t++) {
+        // As[kk][r] = guard(A[(t*TK+kk)*k + by+r]) — guard: (t*TK+kk<m && by+r<k)
+        for (int idx = tid; idx < RB_TK * RB_BM; idx += 256) {
+            const int kk = idx / RB_BM;
+            const int r = idx % RB_BM;
+            const int grow = t * RB_TK + kk;
+            const int gcol = by + r;
+            As[kk][r] = (grow < m && gcol < k) ? A[grow * k + gcol] : 0.0f;
+        }
+        // dCs[kk][c] = guard(dC[(t*TK+kk)*n + bx+c]) — guard: (t*TK+kk<m && bx+c<n)
+        for (int idx = tid; idx < RB_TK * RB_BN; idx += 256) {
+            const int kk = idx / RB_BN;
+            const int c = idx % RB_BN;
+            const int grow = t * RB_TK + kk;
+            const int gcol = bx + c;
+            dCs[kk][c] = (grow < m && gcol < n) ? dC[grow * n + gcol] : 0.0f;
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int kk = 0; kk < RB_TK; kk++) {
+            float a[RB_RM], b[RB_RN];
+#pragma unroll
+            for (int r = 0; r < RB_RM; r++)
+                a[r] = As[kk][ty * RB_RM + r];
+#pragma unroll
+            for (int c = 0; c < RB_RN; c++)
+                b[c] = dCs[kk][tx * RB_RN + c];
+#pragma unroll
+            for (int r = 0; r < RB_RM; r++)
+#pragma unroll
+                for (int c = 0; c < RB_RN; c++)
+                    acc[r][c] += a[r] * b[c];
+        }
+        __syncthreads();
+    }
+
+    // Guarded += store (grow<k && gcol<n); sum started from 0.0f (subtotal pattern).
+#pragma unroll
+    for (int r = 0; r < RB_RM; r++)
+#pragma unroll
+        for (int c = 0; c < RB_RN; c++) {
+            const int grow = by + ty * RB_RM + r;
+            const int gcol = bx + tx * RB_RN + c;
+            if (grow < k && gcol < n)
+                dB[grow * n + gcol] += acc[r][c];
+        }
 }
 
 // ---------------------------------------------------------------------------
@@ -1480,10 +1727,11 @@ __global__ void matmul_bf16_kernel(const float* A, const float* B, float* C,
 #endif  // M5_BF16_WMMA_AVAILABLE
 
 // Selection wrappers preserve the exact original FP32 kernel/grid/block when
-// use_bf16=false. Newton-Schulz calls bypass these wrappers and stay FP32.
+// use_bf16=false and use_rb=false. Newton-Schulz calls bypass these wrappers
+// and stay FP32 (dispatching on use_matmul_rb_ directly in muon_step_matrix).
 inline void launch_matmul_forward(const float* A, const float* B, float* C,
                                   int m, int k, int n, dim3 grid, dim3 block,
-                                  bool use_bf16) {
+                                  bool use_bf16, bool use_rb = false) {
     if (use_bf16) {
 #if M5_BF16_WMMA_AVAILABLE
         dim3 bf16_grid((n + TILE - 1) / TILE,
@@ -1495,6 +1743,10 @@ inline void launch_matmul_forward(const float* A, const float* B, float* C,
         std::fprintf(stderr, "BF16 WMMA is unavailable in this build\n");
         std::exit(1);
 #endif
+    } else if (use_rb) {
+        dim3 rb_grid((n + RB_BN - 1) / RB_BN, (m + RB_BM - 1) / RB_BM);
+        dim3 rb_block(RB_THREADS_X, RB_THREADS_Y);
+        matmul_kernel_rb<<<rb_grid, rb_block>>>(A, B, C, m, k, n);
     } else {
         matmul_kernel<<<grid, block>>>(A, B, C, m, k, n);
     }
@@ -1502,7 +1754,7 @@ inline void launch_matmul_forward(const float* A, const float* B, float* C,
 
 inline void launch_matmul_backward_a(const float* dC, const float* B, float* dA,
                                      int m, int k, int n, dim3 grid, dim3 block,
-                                     bool use_bf16) {
+                                     bool use_bf16, bool use_rb = false) {
     if (use_bf16) {
 #if M5_BF16_WMMA_AVAILABLE
         dim3 bf16_grid((k + TILE - 1) / TILE,
@@ -1514,6 +1766,10 @@ inline void launch_matmul_backward_a(const float* dC, const float* B, float* dA,
         std::fprintf(stderr, "BF16 WMMA is unavailable in this build\n");
         std::exit(1);
 #endif
+    } else if (use_rb) {
+        dim3 rb_grid((k + RB_BN - 1) / RB_BN, (m + RB_BM - 1) / RB_BM);
+        dim3 rb_block(RB_THREADS_X, RB_THREADS_Y);
+        matmul_backward_a_kernel_rb<<<rb_grid, rb_block>>>(dC, B, dA, m, k, n);
     } else {
         matmul_backward_a_kernel<<<grid, block>>>(dC, B, dA, m, k, n);
     }
@@ -1521,7 +1777,7 @@ inline void launch_matmul_backward_a(const float* dC, const float* B, float* dA,
 
 inline void launch_matmul_backward_b(const float* A, const float* dC, float* dB,
                                      int m, int k, int n, dim3 grid, dim3 block,
-                                     bool use_bf16) {
+                                     bool use_bf16, bool use_rb = false) {
     if (use_bf16) {
 #if M5_BF16_WMMA_AVAILABLE
         dim3 bf16_grid((n + TILE - 1) / TILE,
@@ -1533,6 +1789,10 @@ inline void launch_matmul_backward_b(const float* A, const float* dC, float* dB,
         std::fprintf(stderr, "BF16 WMMA is unavailable in this build\n");
         std::exit(1);
 #endif
+    } else if (use_rb) {
+        dim3 rb_grid((n + RB_BN - 1) / RB_BN, (k + RB_BM - 1) / RB_BM);
+        dim3 rb_block(RB_THREADS_X, RB_THREADS_Y);
+        matmul_backward_b_accum_kernel_rb<<<rb_grid, rb_block>>>(A, dC, dB, m, k, n);
     } else {
         matmul_backward_b_accum_kernel<<<grid, block>>>(A, dC, dB, m, k, n);
     }
@@ -1786,6 +2046,79 @@ __global__ void ns_gram_kernel(const float* W, float* A, int r, int c) {
         __syncthreads();
     }
     if (i < r && j < r) A[i * r + j] = sum;
+}
+
+// Fix4 register-blocked gram: A[r,r] = W[r,c] @ W[r,c]^T (reduction over c).
+// Same order contract as ns_gram_kernel: for output A[gi,gj], the product
+// sequence is
+//   for t (c-tiles asc): for kk in 0..15 (unbounded):
+//     acc += guard(W[gi*c + t*TK+kk]) * guard(W[gj*c + t*TK+kk])
+// with guards (gi<r && t*TK+kk<c) and (gj<r && t*TK+kk<c) — identical to the
+// incumbent's (i<r && kk<c) / (j<r && kk2<c). Guarded assign store.
+__global__ void ns_gram_kernel_rb(const float* W, float* A, int r, int c) {
+    __shared__ float SA[RB_BM][RB_TK];  // [64][16]: [output_row(i)][reduction(c)]
+    __shared__ float SB[RB_BN][RB_TK];  // [64][16]: [output_col(j)][reduction(c)]
+    const int by = blockIdx.y * RB_BM;  // output row base (i index)
+    const int bx = blockIdx.x * RB_BN;  // output col base (j index)
+    const int ty = threadIdx.y;
+    const int tx = threadIdx.x;
+    const int tid = ty * RB_THREADS_X + tx;
+
+    float acc[RB_RM][RB_RN];
+#pragma unroll
+    for (int rr = 0; rr < RB_RM; rr++)
+#pragma unroll
+        for (int cc = 0; cc < RB_RN; cc++)
+            acc[rr][cc] = 0.0f;
+
+    const int num_t = (c + RB_TK - 1) / RB_TK;
+    for (int t = 0; t < num_t; t++) {
+        // SA[rr][kk] = guard(W[(by+rr)*c + t*TK+kk]) — guard: (by+rr<r && t*TK+kk<c)
+        for (int idx = tid; idx < RB_BM * RB_TK; idx += 256) {
+            const int rr = idx / RB_TK;
+            const int kk = idx % RB_TK;
+            const int gi = by + rr;
+            const int gk = t * RB_TK + kk;
+            SA[rr][kk] = (gi < r && gk < c) ? W[gi * c + gk] : 0.0f;
+        }
+        // SB[cc][kk] = guard(W[(bx+cc)*c + t*TK+kk]) — guard: (bx+cc<r && t*TK+kk<c)
+        for (int idx = tid; idx < RB_BN * RB_TK; idx += 256) {
+            const int cc = idx / RB_TK;
+            const int kk = idx % RB_TK;
+            const int gj = bx + cc;
+            const int gk = t * RB_TK + kk;
+            SB[cc][kk] = (gj < r && gk < c) ? W[gj * c + gk] : 0.0f;
+        }
+        __syncthreads();
+
+#pragma unroll
+        for (int kk = 0; kk < RB_TK; kk++) {
+            float a[RB_RM], b[RB_RN];
+#pragma unroll
+            for (int rr = 0; rr < RB_RM; rr++)
+                a[rr] = SA[ty * RB_RM + rr][kk];
+#pragma unroll
+            for (int cc = 0; cc < RB_RN; cc++)
+                b[cc] = SB[tx * RB_RN + cc][kk];
+#pragma unroll
+            for (int rr = 0; rr < RB_RM; rr++)
+#pragma unroll
+                for (int cc = 0; cc < RB_RN; cc++)
+                    acc[rr][cc] += a[rr] * b[cc];
+        }
+        __syncthreads();
+    }
+
+    // Guarded assign store (gi<r && gj<r).
+#pragma unroll
+    for (int rr = 0; rr < RB_RM; rr++)
+#pragma unroll
+        for (int cc = 0; cc < RB_RN; cc++) {
+            const int gi = by + ty * RB_RM + rr;
+            const int gj = bx + tx * RB_RN + cc;
+            if (gi < r && gj < r)
+                A[gi * r + gj] = acc[rr][cc];
+        }
 }
 
 // Bm[i] = b * A[i] + c * A2[i]
@@ -2102,6 +2435,7 @@ public:
     // 0 preserves the incumbent canonical scan bit-identically.
     int a1_pool_ = 0;
     bool use_bf16_ = false;  // runtime GEMM selector; never checkpoint-bound
+    bool use_matmul_rb_ = false;  // Fix4 register-blocked fp32 matmul selector; never checkpoint-bound
     uint64_t* d_numeric_value_mask_ = nullptr;
     int32_t* d_option_keyword_ids_ = nullptr;
     int32_t* d_colon_ids_ = nullptr;
@@ -2255,6 +2589,9 @@ public:
             fail("compute_dtype must be FP32 or BF16");
         a1_pool_ = cfg.a1_pool;
         use_bf16_ = cfg.compute_dtype == ComputeDtype::BF16;
+        if (cfg.matmul_rb != 0 && cfg.matmul_rb != 1)
+            fail("matmul_rb must be 0 or 1");
+        use_matmul_rb_ = cfg.matmul_rb == 1;
         if (use_bf16_) {
 #if M5_BF16_WMMA_AVAILABLE
             cudaDeviceProp prop{};
@@ -2717,11 +3054,11 @@ public:
             int window = layer_window(l);
             if (window == -1) {
             launch_matmul_forward(d_ln1_, d_params_ + off_q_[l],
-                                                          d_q_, bt, d, d, grid_matmul, block_matmul, use_bf16_);
+                                                          d_q_, bt, d, d, grid_matmul, block_matmul, use_bf16_, use_matmul_rb_);
             launch_matmul_forward(d_ln1_, d_params_ + off_k_[l],
-                                                          d_k_, bt, d, d, grid_matmul, block_matmul, use_bf16_);
+                                                          d_k_, bt, d, d, grid_matmul, block_matmul, use_bf16_, use_matmul_rb_);
             launch_matmul_forward(d_ln1_, d_params_ + off_v_[l],
-                                                          d_v_act_, bt, d, d, grid_matmul, block_matmul, use_bf16_);
+                                                          d_v_act_, bt, d, d, grid_matmul, block_matmul, use_bf16_, use_matmul_rb_);
             // RoPE on q/k (in place)
             int rope_total = bt * d / 2;
             rope_kernel<<<(rope_total + 255) / 256, block256>>>(d_q_, d_k_, B, T, H,
@@ -2763,14 +3100,14 @@ public:
                 //   Dpre = z @ U_D, b = z @ U_B, c = z @ U_C   [bt, d] (U_* [r, d])
                 dim3 grid_z((SSM_R + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
                 launch_matmul_forward(d_ln1_, d_params_ + off_ssm_wdown_,
-                                                        d_ssm_z_, bt, d, SSM_R, grid_z, block_matmul, use_bf16_);
+                                                        d_ssm_z_, bt, d, SSM_R, grid_z, block_matmul, use_bf16_, use_matmul_rb_);
                 dim3 grid_coeff((d + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
                 launch_matmul_forward(d_ssm_z_, d_params_ + off_ssm_Ud_,
-                                                            d_ssm_dpre_, bt, SSM_R, d, grid_coeff, block_matmul, use_bf16_);
+                                                            d_ssm_dpre_, bt, SSM_R, d, grid_coeff, block_matmul, use_bf16_, use_matmul_rb_);
                 launch_matmul_forward(d_ssm_z_, d_params_ + off_ssm_Ub_,
-                                                            d_ssm_b_, bt, SSM_R, d, grid_coeff, block_matmul, use_bf16_);
+                                                            d_ssm_b_, bt, SSM_R, d, grid_coeff, block_matmul, use_bf16_, use_matmul_rb_);
                 launch_matmul_forward(d_ssm_z_, d_params_ + off_ssm_Uc_,
-                                                            d_ssm_c_, bt, SSM_R, d, grid_coeff, block_matmul, use_bf16_);
+                                                            d_ssm_c_, bt, SSM_R, d, grid_coeff, block_matmul, use_bf16_, use_matmul_rb_);
                 ssm_scan_kernel<<<ssm_scan_launch_grid(B, d),
                                   kSsmScanBlockThreads>>>(
                                             d_ln1_, d_ssm_dpre_, d_ssm_b_, d_ssm_c_,
@@ -2788,7 +3125,7 @@ public:
             // Output projection + residual
             launch_matmul_forward(d_attn_out_,
                                                           d_params_ + off_out_[l],
-                                                          d_proj_, bt, d, d, grid_matmul, block_matmul, use_bf16_);
+                                                          d_proj_, bt, d, d, grid_matmul, block_matmul, use_bf16_, use_matmul_rb_);
             int n_elements = bt * d;
             add_kernel<<<(n_elements + 255) / 256, 256>>>(d_x_, d_proj_, d_xmid_,
                                                           n_elements);
@@ -2809,10 +3146,10 @@ public:
             dim3 grid_matmul_ff((ff + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
             launch_matmul_forward(d_ln2_,
                                                              d_params_ + off_gate_[l],
-                                                             d_gate_pre_, bt, d, ff, grid_matmul_ff, block_matmul, use_bf16_);
+                                                             d_gate_pre_, bt, d, ff, grid_matmul_ff, block_matmul, use_bf16_, use_matmul_rb_);
             launch_matmul_forward(d_ln2_,
                                                              d_params_ + off_up_[l],
-                                                             d_up_out_, bt, d, ff, grid_matmul_ff, block_matmul, use_bf16_);
+                                                             d_up_out_, bt, d, ff, grid_matmul_ff, block_matmul, use_bf16_, use_matmul_rb_);
             if (train_mode) {
                 CUDA_CHECK(cudaMemcpyAsync(d_saved_gate_pre_[l], d_gate_pre_,
                                            (size_t)bt * ff * sizeof(float),
@@ -2828,7 +3165,7 @@ public:
                                                     n_ff);
             launch_matmul_forward(d_mlp_h_,
                                                           d_params_ + off_down_[l],
-                                                          d_mlp_out_, bt, ff, d, grid_matmul, block_matmul, use_bf16_);
+                                                          d_mlp_out_, bt, ff, d, grid_matmul, block_matmul, use_bf16_, use_matmul_rb_);
             add_kernel<<<(n_elements + 255) / 256, 256>>>(d_xmid_, d_mlp_out_, d_x_,
                                                           n_elements);
         }
@@ -3149,10 +3486,10 @@ public:
                                                     d_mlp_h_, n_ff);
             // d_mlp_h = d_g_x_ @ Wdown^T   (mba: m=bt, k=ff, n=d)
             dim3 grid_mba_ff((ff + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
-            launch_matmul_backward_a(d_g_x_, d_params_ + off_down_[l], d_g_mlp_h_, bt, ff, d, grid_mba_ff, block_matmul, use_bf16_);
+            launch_matmul_backward_a(d_g_x_, d_params_ + off_down_[l], d_g_mlp_h_, bt, ff, d, grid_mba_ff, block_matmul, use_bf16_, use_matmul_rb_);
             // d_Wdown += mlp_h^T @ d_g_x_   (mbb: m=bt, k=ff, n=d)
             dim3 grid_mbb_down((d + TILE - 1) / TILE, (ff + TILE - 1) / TILE);
-            launch_matmul_backward_b(d_mlp_h_, d_g_x_, d_grads_ + off_down_[l], bt, ff, d, grid_mbb_down, block_matmul, use_bf16_);
+            launch_matmul_backward_b(d_mlp_h_, d_g_x_, d_grads_ + off_down_[l], bt, ff, d, grid_mbb_down, block_matmul, use_bf16_, use_matmul_rb_);
             // d_gate_act = d_mlp_h * up_out ; d_up_out = d_mlp_h * gate_act
             mul_kernel<<<(n_ff + 255) / 256, 256>>>(d_g_mlp_h_, d_saved_up_out_[l],
                                                     d_g_gate_act_, n_ff);
@@ -3164,14 +3501,14 @@ public:
                                                                d_g_gate_pre_, n_ff);
             // d_ln2 = d_gate_pre @ Wgate^T + d_up_out @ Wup^T  (mba: m=bt,k=d,n=ff)
             dim3 grid_mba_d((d + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
-            launch_matmul_backward_a(d_g_gate_pre_, d_params_ + off_gate_[l], d_g_ln2_, bt, d, ff, grid_mba_d, block_matmul, use_bf16_);
-            launch_matmul_backward_a(d_g_up_out_, d_params_ + off_up_[l], d_g_ln2_b_, bt, d, ff, grid_mba_d, block_matmul, use_bf16_);
+            launch_matmul_backward_a(d_g_gate_pre_, d_params_ + off_gate_[l], d_g_ln2_, bt, d, ff, grid_mba_d, block_matmul, use_bf16_, use_matmul_rb_);
+            launch_matmul_backward_a(d_g_up_out_, d_params_ + off_up_[l], d_g_ln2_b_, bt, d, ff, grid_mba_d, block_matmul, use_bf16_, use_matmul_rb_);
             add_kernel<<<(n_elements + 255) / 256, 256>>>(d_g_ln2_, d_g_ln2_b_,
                                                           d_g_ln2_, n_elements);
             // d_Wgate/d_Wup += ln2^T @ d_gate_pre / d_up_out  (mbb: m=bt,k=d,n=ff)
             dim3 grid_mbb_ff((ff + TILE - 1) / TILE, (d + TILE - 1) / TILE);
-            launch_matmul_backward_b(d_saved_ln2_[l], d_g_gate_pre_, d_grads_ + off_gate_[l], bt, d, ff, grid_mbb_ff, block_matmul, use_bf16_);
-            launch_matmul_backward_b(d_saved_ln2_[l], d_g_up_out_, d_grads_ + off_up_[l], bt, d, ff, grid_mbb_ff, block_matmul, use_bf16_);
+            launch_matmul_backward_b(d_saved_ln2_[l], d_g_gate_pre_, d_grads_ + off_gate_[l], bt, d, ff, grid_mbb_ff, block_matmul, use_bf16_, use_matmul_rb_);
+            launch_matmul_backward_b(d_saved_ln2_[l], d_g_up_out_, d_grads_ + off_up_[l], bt, d, ff, grid_mbb_ff, block_matmul, use_bf16_, use_matmul_rb_);
             // RMSNorm 2 backward
             rmsnorm_backward_dx_kernel<<<grid_rmsnorm, block256, smem_rmsnorm_bwd>>>(
                 d_saved_xmid_[l], d_params_ + off_ln2_[l], d_g_ln2_,
@@ -3186,9 +3523,9 @@ public:
 
             // --- Attention backward ---
             // d_attn_out = d_xmid @ Wout^T ; d_Wout += attn_out^T @ d_xmid
-            launch_matmul_backward_a(d_g_xmid_, d_params_ + off_out_[l], d_g_attn_out_, bt, d, d, grid_mba_d, block_matmul, use_bf16_);
+            launch_matmul_backward_a(d_g_xmid_, d_params_ + off_out_[l], d_g_attn_out_, bt, d, d, grid_mba_d, block_matmul, use_bf16_, use_matmul_rb_);
             dim3 grid_mbb_dd((d + TILE - 1) / TILE, (d + TILE - 1) / TILE);
-            launch_matmul_backward_b(d_saved_attn_out_[l], d_g_xmid_, d_grads_ + off_out_[l], bt, d, d, grid_mbb_dd, block_matmul, use_bf16_);
+            launch_matmul_backward_b(d_saved_attn_out_[l], d_g_xmid_, d_grads_ + off_out_[l], bt, d, d, grid_mbb_dd, block_matmul, use_bf16_, use_matmul_rb_);
             // Recompute this layer's probs (same kernels/inputs/shared mask as
             // forward -> bit-identical), then attention backward
             int window = layer_window(l);
@@ -3221,17 +3558,17 @@ public:
             rope_kernel<<<(rope_total + 255) / 256, block256>>>(d_g_q_, d_g_k_, B, T,
                                                                 H, dh, -1.0f);
             // d_ln1 = d_q @ Wq^T + d_k @ Wk^T + d_v @ Wv^T
-            launch_matmul_backward_a(d_g_q_, d_params_ + off_q_[l], d_g_ln1_, bt, d, d, grid_mba_d, block_matmul, use_bf16_);
-            launch_matmul_backward_a(d_g_k_, d_params_ + off_k_[l], d_g_ln1_b_, bt, d, d, grid_mba_d, block_matmul, use_bf16_);
+            launch_matmul_backward_a(d_g_q_, d_params_ + off_q_[l], d_g_ln1_, bt, d, d, grid_mba_d, block_matmul, use_bf16_, use_matmul_rb_);
+            launch_matmul_backward_a(d_g_k_, d_params_ + off_k_[l], d_g_ln1_b_, bt, d, d, grid_mba_d, block_matmul, use_bf16_, use_matmul_rb_);
             add_kernel<<<(n_elements + 255) / 256, 256>>>(d_g_ln1_, d_g_ln1_b_,
                                                           d_g_ln1_, n_elements);
-            launch_matmul_backward_a(d_g_v_, d_params_ + off_v_[l], d_g_ln1_b_, bt, d, d, grid_mba_d, block_matmul, use_bf16_);
+            launch_matmul_backward_a(d_g_v_, d_params_ + off_v_[l], d_g_ln1_b_, bt, d, d, grid_mba_d, block_matmul, use_bf16_, use_matmul_rb_);
             add_kernel<<<(n_elements + 255) / 256, 256>>>(d_g_ln1_, d_g_ln1_b_,
                                                           d_g_ln1_, n_elements);
             // d_Wq/d_Wk/d_Wv += ln1^T @ d_q/d_k/d_v
-            launch_matmul_backward_b(d_saved_ln1_[l], d_g_q_, d_grads_ + off_q_[l], bt, d, d, grid_mbb_dd, block_matmul, use_bf16_);
-            launch_matmul_backward_b(d_saved_ln1_[l], d_g_k_, d_grads_ + off_k_[l], bt, d, d, grid_mbb_dd, block_matmul, use_bf16_);
-            launch_matmul_backward_b(d_saved_ln1_[l], d_g_v_, d_grads_ + off_v_[l], bt, d, d, grid_mbb_dd, block_matmul, use_bf16_);
+            launch_matmul_backward_b(d_saved_ln1_[l], d_g_q_, d_grads_ + off_q_[l], bt, d, d, grid_mbb_dd, block_matmul, use_bf16_, use_matmul_rb_);
+            launch_matmul_backward_b(d_saved_ln1_[l], d_g_k_, d_grads_ + off_k_[l], bt, d, d, grid_mbb_dd, block_matmul, use_bf16_, use_matmul_rb_);
+            launch_matmul_backward_b(d_saved_ln1_[l], d_g_v_, d_grads_ + off_v_[l], bt, d, d, grid_mbb_dd, block_matmul, use_bf16_, use_matmul_rb_);
             } else {
                 // Gem 4 frontier: SSM backward. Recompute coefficients from
                 // saved ln1 (same matmuls as forward -> bit-identical), then
@@ -3241,14 +3578,14 @@ public:
                 dim3 grid_z((SSM_R + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
                 launch_matmul_forward(d_saved_ln1_[l],
                                                         d_params_ + off_ssm_wdown_,
-                                                        d_ssm_z_, bt, d, SSM_R, grid_z, block_matmul, use_bf16_);
+                                                        d_ssm_z_, bt, d, SSM_R, grid_z, block_matmul, use_bf16_, use_matmul_rb_);
                 dim3 grid_coeff((d + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
                 launch_matmul_forward(d_ssm_z_, d_params_ + off_ssm_Ud_,
-                                                            d_ssm_dpre_, bt, SSM_R, d, grid_coeff, block_matmul, use_bf16_);
+                                                            d_ssm_dpre_, bt, SSM_R, d, grid_coeff, block_matmul, use_bf16_, use_matmul_rb_);
                 launch_matmul_forward(d_ssm_z_, d_params_ + off_ssm_Ub_,
-                                                            d_ssm_b_, bt, SSM_R, d, grid_coeff, block_matmul, use_bf16_);
+                                                            d_ssm_b_, bt, SSM_R, d, grid_coeff, block_matmul, use_bf16_, use_matmul_rb_);
                 launch_matmul_forward(d_ssm_z_, d_params_ + off_ssm_Uc_,
-                                                            d_ssm_c_, bt, SSM_R, d, grid_coeff, block_matmul, use_bf16_);
+                                                            d_ssm_c_, bt, SSM_R, d, grid_coeff, block_matmul, use_bf16_, use_matmul_rb_);
                 ssm_scan_backward_kernel<<<ssm_scan_launch_grid(B, d),
                                            kSsmScanBlockThreads>>>(
                     d_saved_ln1_[l], d_ssm_dpre_, d_ssm_b_, d_ssm_c_,
@@ -3265,26 +3602,26 @@ public:
                                                       d_grads_ + off_ssm_D_[l], B, d);
                 // d_z = d_Dpre @ U_D^T + d_b @ U_B^T + d_c @ U_C^T   [bt, r]
                 dim3 grid_mba_r((SSM_R + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
-                launch_matmul_backward_a(d_ssm_ddpre_, d_params_ + off_ssm_Ud_, d_ssm_dz_, bt, SSM_R, d, grid_mba_r, block_matmul, use_bf16_);
-                launch_matmul_backward_a(d_ssm_db_, d_params_ + off_ssm_Ub_, d_ssm_dzb_, bt, SSM_R, d, grid_mba_r, block_matmul, use_bf16_);
+                launch_matmul_backward_a(d_ssm_ddpre_, d_params_ + off_ssm_Ud_, d_ssm_dz_, bt, SSM_R, d, grid_mba_r, block_matmul, use_bf16_, use_matmul_rb_);
+                launch_matmul_backward_a(d_ssm_db_, d_params_ + off_ssm_Ub_, d_ssm_dzb_, bt, SSM_R, d, grid_mba_r, block_matmul, use_bf16_, use_matmul_rb_);
                 add_kernel<<<(bt * SSM_R + 255) / 256, 256>>>(d_ssm_dz_, d_ssm_dzb_,
                                                               d_ssm_dz_, bt * SSM_R);
-                launch_matmul_backward_a(d_ssm_dc_, d_params_ + off_ssm_Uc_, d_ssm_dzb_, bt, SSM_R, d, grid_mba_r, block_matmul, use_bf16_);
+                launch_matmul_backward_a(d_ssm_dc_, d_params_ + off_ssm_Uc_, d_ssm_dzb_, bt, SSM_R, d, grid_mba_r, block_matmul, use_bf16_, use_matmul_rb_);
                 add_kernel<<<(bt * SSM_R + 255) / 256, 256>>>(d_ssm_dz_, d_ssm_dzb_,
                                                               d_ssm_dz_, bt * SSM_R);
                 // d_U_D/U_B/U_C += z^T @ d_Dpre/d_b/d_c (shared maps: +=
                 // accumulates over the scan layers in fixed descending order)
                 dim3 grid_mbb_rd((d + TILE - 1) / TILE, (SSM_R + TILE - 1) / TILE);
-                launch_matmul_backward_b(d_ssm_z_, d_ssm_ddpre_, d_grads_ + off_ssm_Ud_, bt, SSM_R, d, grid_mbb_rd, block_matmul, use_bf16_);
-                launch_matmul_backward_b(d_ssm_z_, d_ssm_db_, d_grads_ + off_ssm_Ub_, bt, SSM_R, d, grid_mbb_rd, block_matmul, use_bf16_);
-                launch_matmul_backward_b(d_ssm_z_, d_ssm_dc_, d_grads_ + off_ssm_Uc_, bt, SSM_R, d, grid_mbb_rd, block_matmul, use_bf16_);
+                launch_matmul_backward_b(d_ssm_z_, d_ssm_ddpre_, d_grads_ + off_ssm_Ud_, bt, SSM_R, d, grid_mbb_rd, block_matmul, use_bf16_, use_matmul_rb_);
+                launch_matmul_backward_b(d_ssm_z_, d_ssm_db_, d_grads_ + off_ssm_Ub_, bt, SSM_R, d, grid_mbb_rd, block_matmul, use_bf16_, use_matmul_rb_);
+                launch_matmul_backward_b(d_ssm_z_, d_ssm_dc_, d_grads_ + off_ssm_Uc_, bt, SSM_R, d, grid_mbb_rd, block_matmul, use_bf16_, use_matmul_rb_);
                 // d_x += d_z @ W_down^T (added into the scan-assigned d_g_ln1_)
-                launch_matmul_backward_a(d_ssm_dz_, d_params_ + off_ssm_wdown_, d_g_ln1_b_, bt, d, SSM_R, grid_mba_d, block_matmul, use_bf16_);
+                launch_matmul_backward_a(d_ssm_dz_, d_params_ + off_ssm_wdown_, d_g_ln1_b_, bt, d, SSM_R, grid_mba_d, block_matmul, use_bf16_, use_matmul_rb_);
                 add_kernel<<<(n_elements + 255) / 256, 256>>>(d_g_ln1_, d_g_ln1_b_,
                                                               d_g_ln1_, n_elements);
                 // d_W_down += x^T @ d_z
                 dim3 grid_mbb_dr((SSM_R + TILE - 1) / TILE, (d + TILE - 1) / TILE);
-                launch_matmul_backward_b(d_saved_ln1_[l], d_ssm_dz_, d_grads_ + off_ssm_wdown_, bt, d, SSM_R, grid_mbb_dr, block_matmul, use_bf16_);
+                launch_matmul_backward_b(d_saved_ln1_[l], d_ssm_dz_, d_grads_ + off_ssm_wdown_, bt, d, SSM_R, grid_mbb_dr, block_matmul, use_bf16_, use_matmul_rb_);
             }
             // RMSNorm 1 backward
             rmsnorm_backward_dx_kernel<<<grid_rmsnorm, block256, smem_rmsnorm_bwd>>>(
@@ -3484,6 +3821,10 @@ public:
         dim3 block(TILE, TILE);
         dim3 grid_rr((r + TILE - 1) / TILE, (r + TILE - 1) / TILE);
         dim3 grid_rc((c + TILE - 1) / TILE, (r + TILE - 1) / TILE);
+        // Fix4: register-blocked dispatch for the NS-5 matmul-pattern kernels.
+        dim3 rb_block(RB_THREADS_X, RB_THREADS_Y);
+        dim3 rb_grid_rr((r + RB_BN - 1) / RB_BN, (r + RB_BM - 1) / RB_BM);
+        dim3 rb_grid_rc((c + RB_BN - 1) / RB_BN, (r + RB_BM - 1) / RB_BM);
 
         muon_momentum_kernel<<<(n + 255) / 256, 256>>>(B, G, n, momentum);
         ns_sumsq_kernel<<<1, 256>>>(B, d_ns_norm_, n);
@@ -3492,11 +3833,20 @@ public:
         float* Wcur = d_ns_w1_;
         float* Wnext = d_ns_w2_;
         for (int it = 0; it < NS_STEPS; it++) {
-            ns_gram_kernel<<<grid_rr, block>>>(Wcur, d_ns_a_, r, c);
-            matmul_kernel<<<grid_rr, block>>>(d_ns_a_, d_ns_a_, d_ns_a2_, r, r, r);
+            if (use_matmul_rb_) {
+                ns_gram_kernel_rb<<<rb_grid_rr, rb_block>>>(Wcur, d_ns_a_, r, c);
+                matmul_kernel_rb<<<rb_grid_rr, rb_block>>>(d_ns_a_, d_ns_a_, d_ns_a2_, r, r, r);
+            } else {
+                ns_gram_kernel<<<grid_rr, block>>>(Wcur, d_ns_a_, r, c);
+                matmul_kernel<<<grid_rr, block>>>(d_ns_a_, d_ns_a_, d_ns_a2_, r, r, r);
+            }
             ns_combine_kernel<<<(r * r + 255) / 256, 256>>>(d_ns_a_, d_ns_a2_, d_ns_b_,
                                                              r * r, NS_B, NS_C);
-            matmul_kernel<<<grid_rc, block>>>(d_ns_b_, Wcur, d_ns_t_, r, r, c);
+            if (use_matmul_rb_) {
+                matmul_kernel_rb<<<rb_grid_rc, rb_block>>>(d_ns_b_, Wcur, d_ns_t_, r, r, c);
+            } else {
+                matmul_kernel<<<grid_rc, block>>>(d_ns_b_, Wcur, d_ns_t_, r, r, c);
+            }
             ns_update_kernel<<<(r * c + 255) / 256, 256>>>(Wcur, d_ns_t_, Wnext,
                                                             r * c, NS_A);
             float* tmp = Wcur; Wcur = Wnext; Wnext = tmp;

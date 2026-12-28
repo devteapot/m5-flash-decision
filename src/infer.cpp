@@ -63,6 +63,11 @@ struct InferArgs {
     int n_layers = 4;
     int d_ff = 512;
     ComputeDtype compute_dtype = ComputeDtype::FP32;
+    // Fix4 (pod-fix4-device, design §4): opt-in register-blocked fp32 matmul
+    // kernels. 0 = incumbent TILE=16 (default; bit-identical). 1 = RB kernels.
+    // Runtime-only: ModelConfig::matmul_rb; absent from checkpoint identity.
+    // Must match the training run when loading its checkpoints.
+    int matmul_rb = 0;
     uint64_t seed = 42;     // init seed; parameters are overwritten by load()
     // O-arm (od-readout): opt-in A1 post-SEP option-line pooling readout mode.
     // Runtime flag only (not checkpoint-bound); must match the training run.
@@ -137,6 +142,7 @@ void parse_args(int argc, char** argv, InferArgs& args) {
         else if (a == "--n-layers") args.n_layers = std::stoi(next());
         else if (a == "--d-ff") args.d_ff = std::stoi(next());
         else if (a == "--compute-dtype") args.compute_dtype = parse_compute_dtype(next());
+        else if (a == "--matmul-rb") args.matmul_rb = std::stoi(next());
         else if (a == "--seed") args.seed = std::stoull(next());
         else if (a == "--a1-pool") args.a1_pool = true;
         else if (a == "--temperature") args.temperature = next_double_exact();
@@ -147,7 +153,7 @@ void parse_args(int argc, char** argv, InferArgs& args) {
                 "             [--num-examples N] [--seq-len T] [--strict-seq-len] [--eval-only] [--seed S]\n"
                 "             [--role-row-fallback] [--a1-pool]\n"
                 "             [--d-model D] [--n-heads H] [--n-layers L] [--d-ff F]\n"
-                "             [--compute-dtype fp32|bf16]\n"
+                "             [--compute-dtype fp32|bf16] [--matmul-rb 0|1]\n"
                 "             [--temperature T] [--probs-full]\n"
                 "defaults: --data data --checkpoint checkpoint.bin --split val\n"
                 "          --num-examples 16 (0 = whole split) --seq-len 0 (meta)\n"
@@ -331,6 +337,7 @@ int main(int argc, char** argv) {
     cfg.d_ff = args.d_ff;
     cfg.brier_aux = 0.0f;
     cfg.compute_dtype = args.compute_dtype;
+    cfg.matmul_rb = args.matmul_rb;
     cfg.role_row_fallback = args.role_row_fallback ? 1 : 0;
     cfg.role_row_split = args.split;
     cfg.a1_pool = args.a1_pool ? 1 : 0;
@@ -343,6 +350,11 @@ int main(int argc, char** argv) {
     std::printf("role_image_sha256: %s\n", cfg.option_roles.role_image_sha256.c_str());
     std::printf("vocab_sha256: %s\n", cfg.vocab_sha256.c_str());
     std::printf("compute_dtype: %s\n", compute_dtype_name(cfg.compute_dtype));
+    if (args.matmul_rb != 0) {
+        // Opt-in path only: default-off output stays byte-identical.
+        std::printf("matmul_rb: %d (opt-in register-blocked fp32 matmuls)\n",
+                    args.matmul_rb);
+    }
     std::printf("model: d_model=%d n_heads=%d n_layers=%d d_ff=%d k_max=%d "
                 "params=%d device=%s a1_pool=%d\n",
                 cfg.d_model, cfg.n_heads, cfg.n_layers, cfg.d_ff, cfg.k_max,

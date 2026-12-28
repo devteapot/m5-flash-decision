@@ -73,6 +73,11 @@ struct TrainArgs {
     int d_ff = 512;
     float brier_aux = 0.0f;  // auxiliary Brier loss weight; 0 = off (spec default)
     ComputeDtype compute_dtype = ComputeDtype::FP32;  // runtime only; not checkpoint-bound
+    // Fix4 (pod-fix4-device, design §4): opt-in register-blocked fp32 matmul
+    // kernels. 0 = incumbent TILE=16 (default; bit-identical). 1 = RB kernels
+    // (BM=BN=64, RM=RN=4, TK=16) preserving exact per-element product order.
+    // Runtime-only: ModelConfig::matmul_rb; absent from checkpoint identity.
+    int matmul_rb = 0;
     // Opt-in initial device capacity (lead-capacity-go-v1): --init-batch N sets
     // ModelConfig::init_batch so a B=1 run reserves at B=1 while ensure_capacity
     // still grows safely if a larger actual batch arrives. Default 32 preserves
@@ -162,6 +167,7 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         else if (a == "--d-ff") args.d_ff = std::stoi(next());
         else if (a == "--brier-aux") args.brier_aux = std::stof(next());
         else if (a == "--compute-dtype") args.compute_dtype = parse_compute_dtype(next());
+        else if (a == "--matmul-rb") args.matmul_rb = std::stoi(next());
         else if (a == "--init-batch") args.init_batch = std::stoi(next());
         else if (a == "--max-steps") args.max_steps = std::stoi(next());
         else if (a == "--seed") args.seed = std::stoull(next());
@@ -191,6 +197,8 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
     if (args.brier_aux < 0.0f) throw std::runtime_error("--brier-aux must be >= 0");
     if (args.max_steps < 0) throw std::runtime_error("--max-steps must be >= 0");
     if (args.init_batch < 1) throw std::runtime_error("--init-batch must be >= 1");
+    if (args.matmul_rb != 0 && args.matmul_rb != 1)
+        throw std::runtime_error("--matmul-rb must be exactly 0 or 1");
     if (args.lm_mode != 0 && args.lm_mode != 1)
         throw std::runtime_error("--lm-mode must be exactly 0 or 1");
     if (args.lm_allow_zero_predicted != 0 && args.lm_allow_zero_predicted != 1)
@@ -707,6 +715,7 @@ int run_lm_training(const TrainArgs& args) {
     cfg.d_ff = args.d_ff;
     cfg.muon_lr = args.muon_lr;
     cfg.compute_dtype = args.compute_dtype;
+    cfg.matmul_rb = args.matmul_rb;
     cfg.init_batch = args.init_batch;
     cfg.lm_allow_zero_predicted = args.lm_allow_zero_predicted;
 
@@ -726,6 +735,11 @@ int run_lm_training(const TrainArgs& args) {
     std::printf("role_image_sha256: %s\n", cfg.option_roles.role_image_sha256.c_str());
     std::printf("vocab_sha256: %s\n", cfg.vocab_sha256.c_str());
     std::printf("compute_dtype: %s\n", compute_dtype_name(cfg.compute_dtype));
+    if (args.matmul_rb != 0) {
+        // Opt-in path only: default-off output stays byte-identical.
+        std::printf("matmul_rb: %d (opt-in register-blocked fp32 matmuls)\n",
+                    args.matmul_rb);
+    }
     std::printf("model: d_model=%d n_heads=%d n_layers=%d d_ff=%d k_max=%d "
                 "params=%d (%.2fM) device=%s lm_mode=%d\n",
                 cfg.d_model, cfg.n_heads, cfg.n_layers, cfg.d_ff, cfg.k_max,
@@ -1186,6 +1200,7 @@ int main(int argc, char** argv) {
     cfg.brier_aux = args.brier_aux;
     cfg.muon_lr = args.muon_lr;
     cfg.compute_dtype = args.compute_dtype;
+    cfg.matmul_rb = args.matmul_rb;
     cfg.a1_pool = args.a1_pool ? 1 : 0;
     cfg.init_batch = args.init_batch;
 
@@ -1199,6 +1214,11 @@ int main(int argc, char** argv) {
     std::printf("role_image_sha256: %s\n", cfg.option_roles.role_image_sha256.c_str());
     std::printf("vocab_sha256: %s\n", cfg.vocab_sha256.c_str());
     std::printf("compute_dtype: %s\n", compute_dtype_name(cfg.compute_dtype));
+    if (args.matmul_rb != 0) {
+        // Opt-in path only: default-off output stays byte-identical.
+        std::printf("matmul_rb: %d (opt-in register-blocked fp32 matmuls)\n",
+                    args.matmul_rb);
+    }
     std::printf("model: d_model=%d n_heads=%d n_layers=%d d_ff=%d k_max=%d "
                 "params=%d (%.2fM) device=%s brier_aux=%.4f a1_pool=%d\n",
                 cfg.d_model, cfg.n_heads, cfg.n_layers, cfg.d_ff, cfg.k_max,
