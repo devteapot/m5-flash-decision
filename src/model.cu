@@ -58,6 +58,7 @@
 #include "param_init.h"
 #include "lm_head.h"   // Option A LM head host-proven primitives (device path)
 #include "lm_data.h"   // Option A LM fail-closed host helpers (build_lm_positions)
+#include "lm_emit.h"   // R6 gold-logprob emission host helpers (pod-lmpath-kernel)
 #include "causal_mask.h"  // Workstream A: one shared host/device attention mask
 
 #ifndef MODEL_INTERFACE_JEV_V2
@@ -2977,8 +2978,13 @@ public:
     // forward/backward work. Default-off: build_lm_positions already failed
     // closed on an empty list, so P==0 is unreachable without the opt-in
     // (defense-in-depth gate below fails closed if it ever happened).
+    // out_positions (optional, R6 emission only): when non-null, receives the
+    // validated ascending (b,t) flat position list verbatim from
+    // lm_data::build_lm_positions (empty for an opt-in zero-predicted batch).
+    // Default nullptr leaves every existing caller unchanged.
     int lm_entry_prologue(const uint16_t* tokens, const int32_t* lens,
-                          int B, int T, bool train_mode) {
+                          int B, int T, bool train_mode,
+                          std::vector<int32_t>* out_positions = nullptr) {
         std::string gate_err;
         if (!lm_entry_allowed(lm_mode_, &gate_err)) {
             std::fprintf(stderr, "model error: %s\n", gate_err.c_str());
@@ -2993,6 +2999,7 @@ public:
         }
         std::vector<int32_t> positions;
         validate_lm_inputs(tokens, lens, B, T, positions);
+        if (out_positions) *out_positions = positions;
         const int P = (int)positions.size();
         if (P == 0) {
             if (config.lm_allow_zero_predicted == 0) {
@@ -3069,6 +3076,83 @@ public:
         }
         forward_lm_head_chunks(P);
         return lm_entry_epilogue(P);
+    }
+
+    // R6 minimal per-position gold-logprob emission (pod-lmpath-kernel, lead
+    // GO private/lead-lmpath-eval-v1/KERNEL-SEAT-GO-20261228.md SHA e592029c…;
+    // PREREGISTRATION R6; reviewer PACKET-REVIEW-VERDICT.md O2). DEFAULT-OFF:
+    // hard-exits unless config.lm_emit_gold_logprobs=1. Reuses the UNCHANGED
+    // existing device path end-to-end — lm_entry_prologue (mode gate + host
+    // validation + per-arm label gates via build_lm_positions/config.unk_id +
+    // trunk forward) and forward_lm_head_chunks (lm_forward_chunk_kernel
+    // already writes d_lm_ce_[0..P) in ascending predicted-position order,
+    // chunk-sequential stream-ordered launches, no atomics) — then copies the
+    // per-position fp32 CE values to the host and negates them (lp = -CE,
+    // exact fp32 sign flip; no new math, no new kernels, no checkpoint- or
+    // data-format change). Fail-closed on: the opt-in gate, the O2 explicit
+    // no-UNK-gold assertion (lm_emit::assert_no_unk_gold_in_valid_region,
+    // per-arm unk_id; inert for the incumbent arm's unk_token=-1), the
+    // ascending-position contract, the device error flag, and non-finite
+    // emitted values.
+    LmGoldLogprobResult eval_lm_gold_logprobs(
+            const uint16_t* tokens, const int32_t* lens,
+            int batch, int seq_len) override {
+        if (config.lm_emit_gold_logprobs == 0) {
+            std::fprintf(stderr,
+                         "model error: eval_lm_gold_logprobs requires the "
+                         "lm_emit_gold_logprobs opt-in (default-off; fail closed)\n");
+            std::exit(1);
+        }
+        const int B = batch, T = seq_len;
+        // O2 explicit no-UNK-gold assertion BEFORE any device work
+        // (self-validating; inert for unk_id<0 incumbent arm).
+        try {
+            lm_emit::assert_no_unk_gold_in_valid_region(tokens, lens, B, T,
+                                                        config.unk_id);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "model error: %s\n", e.what());
+            std::exit(1);
+        }
+        LmGoldLogprobResult r;
+        const int P = lm_entry_prologue(tokens, lens, B, T, /*train_mode=*/false,
+                                        &r.positions);
+        if (P == 0) {
+            // Opt-in zero-predicted batch (lm_allow_zero_predicted=1): every
+            // row validated, the position list is legitimately empty, and the
+            // emission is empty. Default-off unreachable (prologue fails
+            // closed on an empty list without the opt-in).
+            return r;
+        }
+        try {
+            lm_emit::validate_ascending_positions(r.positions.data(),
+                                                  r.positions.size());
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "model error: %s\n", e.what());
+            std::exit(1);
+        }
+        forward_lm_head_chunks(P);
+        std::vector<float> ce((size_t)P);
+        int32_t h_err = 0;
+        CUDA_CHECK(cudaMemcpyAsync(ce.data(), d_lm_ce_,
+                                   (size_t)P * sizeof(float),
+                                   cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpyAsync(&h_err, d_lm_err_, sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        if (h_err != 0) {
+            std::fprintf(stderr,
+                         "model error: device-side LM label validity check failed "
+                         "during gold-logprob emission (host pre-validation passed; "
+                         "fail closed)\n");
+            std::exit(1);
+        }
+        try {
+            lm_emit::ce_to_gold_lp(ce.data(), (size_t)P, r.gold_lp);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "model error: %s\n", e.what());
+            std::exit(1);
+        }
+        return r;
     }
 
     // -------------------------------------------------------------------------

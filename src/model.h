@@ -227,6 +227,21 @@ struct ModelConfig {
     // from_config binds only vocab_size/num_params/role+vocab sha256.
     int lm_allow_zero_predicted = 0;
 
+    // R6 minimal per-position gold-logprob emission opt-in (pod-lmpath-kernel,
+    // lead GO private/lead-lmpath-eval-v1/KERNEL-SEAT-GO-20261228.md SHA
+    // e592029c…, PREREGISTRATION R6). 0 = default-off: the emission entry
+    // point (eval_lm_gold_logprobs) hard-exits fail-closed if called, and no
+    // existing path reads this flag, so every incumbent behavior is
+    // byte-identical. 1 = the entry may emit the per-position fp32 gold
+    // log-probs (lp = -CE) plus the ascending build_lm_positions (b,t) list
+    // from the UNCHANGED existing eval_lm_nll/forward_lm_head_chunks device
+    // path (no new kernels, no atomics, no new math, no checkpoint- or
+    // data-format change). Runtime-only: deliberately absent from checkpoint
+    // identity and layout (same pattern as lm_allow_zero_predicted);
+    // checkpoint_context_from_config binds only vocab_size/num_params/
+    // role+vocab sha256, so checkpoint bytes are unchanged.
+    int lm_emit_gold_logprobs = 0;
+
     int d_head() const { return d_model / n_heads; }
 
     // Parameter count comes from param_init::compute_layout in model init:
@@ -287,6 +302,22 @@ struct BatchResult {
 struct LmBatchResult {
     double loss_sum = 0.0;  // sum of per-position full-vocab cross-entropy
     int64_t predicted = 0;  // predicted-position count M (labels t+1, t < len-1)
+};
+
+// R6 per-position gold-logprob emission result (pod-lmpath-kernel, lead GO
+// KERNEL-SEAT-GO-20261228.md SHA e592029c…; PREREGISTRATION R1/R6). Emitted
+// from the UNCHANGED existing eval_lm_nll/forward_lm_head_chunks device path:
+//   - gold_lp[i]  = -d_lm_ce_[i] (fp32; exact negation, fixed ascending
+//     predicted-position order; non-finite values fail closed),
+//   - positions[i] = the flat b*T+t predicted-position list, verbatim
+//     lm_data::build_lm_positions ascending (b,t) order (strictly ascending;
+//     decode with lm_emit::decode_position).
+// Host aggregation (float64, fixed order, MEAN reducer official + SUM
+// sensitivity) happens OUTSIDE the model per the pre-registration; this
+// struct is only the deterministic device->host emission.
+struct LmGoldLogprobResult {
+    std::vector<float> gold_lp;      // [P] fp32 gold log-probs, ascending order
+    std::vector<int32_t> positions;  // [P] flat b*T+t, ascending (b,t) order
 };
 
 // Option A mode gates (R2; pod-nl1-lm-device). Decision entry points
@@ -379,6 +410,25 @@ public:
         throw std::runtime_error(
             "eval_lm_nll: LM entry point not implemented by this model "
             "(decision-only implementation)");
+    }
+
+    // R6 minimal per-position gold-logprob emission (pod-lmpath-kernel, lead
+    // GO KERNEL-SEAT-GO-20261228.md SHA e592029c…; PREREGISTRATION R6). Same
+    // fail-closed contract as the LM entries above: the base-class default
+    // throws so decision-only Model implementations remain SOURCE COMPATIBLE
+    // and can never silently emit; CudaModel overrides it and additionally
+    // hard-exits unless config.lm_emit_gold_logprobs=1 (default-off). Emits
+    // lp = -CE per predicted position (fp32, fixed ascending order) plus the
+    // ascending build_lm_positions (b,t) list from the unchanged existing
+    // device path; fail-closed on device error flags and non-finite values;
+    // per-arm label gates via config.unk_id (arm pack meta unk_token).
+    virtual LmGoldLogprobResult eval_lm_gold_logprobs(
+            const uint16_t* tokens, const int32_t* lens,
+            int batch, int seq_len) {
+        (void)tokens; (void)lens; (void)batch; (void)seq_len;
+        throw std::runtime_error(
+            "eval_lm_gold_logprobs: R6 emission entry point not implemented "
+            "by this model (decision-only implementation)");
     }
 };
 
