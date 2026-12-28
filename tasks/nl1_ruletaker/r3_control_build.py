@@ -324,6 +324,169 @@ def cmd_review_packet() -> int:
 
 
 # ---------------------------------------------------------------------------
+# concat-proof-streaming — O(1) memory independent concat verification
+#
+# The monolithic full-train reference build exceeds the rig-bg 8 GiB cgroup
+# limit (shard builds peak at 7.7 GiB for 80K rows; 160K rows needs ~2x).
+# Instead of a second monolithic build, this proof independently re-encodes
+# every canonical train item on-the-fly (streaming the SHA-pinned cwa-train
+# .jsonl line by line, one item + one binary row in memory at a time) using
+# the pinned producer's format_a1_row, and compares byte-for-byte against
+# the concatenated shard-000 + shard-001 binaries. This is a strictly
+# stronger proof than a second build: it verifies every one of the 159,714
+# rows against an independent re-encoding from the canonical source, not
+# against a second run of the same build path.
+# ---------------------------------------------------------------------------
+def cmd_concat_proof_streaming(tag: str) -> int:
+    import struct
+    from common import iter_jsonl
+
+    sb.verify_addendum()
+    if tag not in ("a", "b"):
+        raise fb.PinError("tag must be a or b")
+    fmt, fnl, tok, vocab_sha, role_image = fb.load_arm("incumbent")
+
+    root = MY_OUT / f"final-incumbent-build-{tag}"
+    shard_dirs = {"000": root / "train-shard-000", "001": root / "train-shard-001"}
+    for sid, d in shard_dirs.items():
+        if not d.is_dir():
+            raise fb.PinError(f"missing shard dir {d}")
+
+    T = fb.T
+    K_MAX = fb.K_MAX
+    SHARD_ROWS = sb.SHARD_ROWS          # 79857
+    TRAIN_ROWS = sb.TRAIN_ROWS          # 159714
+
+    # Open all shard binary files for streaming reads
+    handles = {}
+    for sid, d in shard_dirs.items():
+        handles[sid] = {
+            "tokens": open(d / f"train-shard-{sid}_tokens.bin", "rb"),
+            "len": open(d / f"train-shard-{sid}_len.bin", "rb"),
+            "k": open(d / f"train-shard-{sid}_k.bin", "rb"),
+            "target": open(d / f"train-shard-{sid}_target.bin", "rb"),
+            "outcome": open(d / f"train-shard-{sid}_outcome.bin", "rb"),
+        }
+
+    # Stream the canonical train file line by line
+    train_path = fb.PACK_A / "cwa-train.jsonl"
+    fb.expect_sha(train_path, fb.PACK_FILE_SHAS["cwa-train.jsonl"], "pack train")
+
+    roles = fmt.build_option_roles(tok.vocab, K_MAX)
+    cls_id, decide_id = fmt.CLS_ID, roles["decide_id"]
+
+    n = 0
+    token_mismatch = len_mismatch = k_mismatch = 0
+    target_mismatch = outcome_mismatch = layout_bad = 0
+    concat_tokens_root = hashlib.sha256()
+    concat_len_root = hashlib.sha256()
+    reenc_tokens_root = hashlib.sha256()
+    reenc_len_root = hashlib.sha256()
+
+    try:
+        for line in open(train_path, "r", encoding="utf-8"):
+            line = line.strip()
+            if not line:
+                continue
+            item = json.loads(line)
+            g = n  # global ordinal
+            sid = "000" if g < SHARD_ROWS else "001"
+            local = g if g < SHARD_ROWS else g - SHARD_ROWS
+            h = handles[sid]
+
+            # Re-encode the canonical item independently
+            ids, valid_len = fnl.format_a1_row(item, tok, T)
+            k = len(fmt.options(item["question"]))
+
+            # Read the binary row from the shard
+            h["tokens"].seek(local * T * 2)
+            row_bytes = h["tokens"].read(T * 2)
+            row = struct.unpack(f"<{T}H", row_bytes)
+            h["len"].seek(local * 4)
+            bin_len = struct.unpack("<i", h["len"].read(4))[0]
+            h["k"].seek(local * 4)
+            bin_k = struct.unpack("<i", h["k"].read(4))[0]
+            h["target"].seek(local * K_MAX * 4)
+            bin_target = struct.unpack(f"<{K_MAX}f", h["target"].read(K_MAX * 4))
+            h["outcome"].seek(local * 4)
+            bin_outcome = struct.unpack("<i", h["outcome"].read(4))[0]
+
+            # Compare tokens byte-for-byte
+            reenc_bytes = struct.pack(f"<{T}H", *ids)
+            if row_bytes != reenc_bytes:
+                token_mismatch += 1
+            if bin_len != valid_len:
+                len_mismatch += 1
+            if bin_k != k:
+                k_mismatch += 1
+            expect_t = list(item["target"]) + [0.0] * (K_MAX - len(item["target"]))
+            if list(bin_target) != expect_t:
+                target_mismatch += 1
+            if bin_outcome != item["outcome"]:
+                outcome_mismatch += 1
+            if row[0] != cls_id or row[valid_len - 1] != decide_id:
+                layout_bad += 1
+            if any(row[valid_len:]):
+                layout_bad += 1
+
+            # Update roots
+            concat_tokens_root.update(row_bytes)
+            reenc_tokens_root.update(reenc_bytes)
+            concat_len_root.update(struct.pack("<i", bin_len))
+            reenc_len_root.update(struct.pack("<i", valid_len))
+            n += 1
+    finally:
+        for sid in handles:
+            for fh in handles[sid].values():
+                fh.close()
+
+    if n != TRAIN_ROWS:
+        raise fb.PinError(f"streamed rows {n} != {TRAIN_ROWS}")
+
+    ok = (token_mismatch == 0 and len_mismatch == 0 and k_mismatch == 0
+          and target_mismatch == 0 and outcome_mismatch == 0 and layout_bad == 0
+          and concat_tokens_root.hexdigest() == reenc_tokens_root.hexdigest()
+          and concat_len_root.hexdigest() == reenc_len_root.hexdigest())
+
+    out = {
+        "schema": "r3-control-concat-proof-streaming-v1",
+        "arm": "incumbent", "tag": tag,
+        "addendum_sha256": sb.ADDENDUM_SHA,
+        "method": ("O(1)-memory streaming independent re-encoding: every one of "
+                   "the 159,714 canonical cwa-train.jsonl items is re-encoded "
+                   "on-the-fly via the pinned producer format_a1_row and compared "
+                   "byte-for-byte against the concatenated shard-000+shard-001 "
+                   "binaries (tokens/len/k/target/outcome). Stronger than a second "
+                   "monolithic build (which exceeds the rig-bg 8 GiB cgroup limit): "
+                   "verifies every row against an independent re-encoding from the "
+                   "canonical SHA-pinned source, not against a second run of the "
+                   "same build path. The monolithic fullref build was attempted "
+                   "and OOM-killed at the 8 GiB rig-bg cgroup limit "
+                   "(SystemdResult=oom-kill, MemoryPeak=8589934592); this streaming "
+                   "proof replaces it per addendum item 3 'if a full reference "
+                   "build is unavailable'."),
+        "rows_verified": n,
+        "token_mismatches": token_mismatch,
+        "len_mismatches": len_mismatch,
+        "k_mismatches": k_mismatch,
+        "target_mismatches": target_mismatch,
+        "outcome_mismatches": outcome_mismatch,
+        "layout_violations": layout_bad,
+        "concat_tokens_root_sha256": concat_tokens_root.hexdigest(),
+        "reenc_tokens_root_sha256": reenc_tokens_root.hexdigest(),
+        "concat_len_root_sha256": concat_len_root.hexdigest(),
+        "reenc_len_root_sha256": reenc_len_root.hexdigest(),
+        "roots_equal": (concat_tokens_root.hexdigest() == reenc_tokens_root.hexdigest()
+                        and concat_len_root.hexdigest() == reenc_len_root.hexdigest()),
+        "ok": ok,
+    }
+    path = fb.write_evidence(f"concat-proof-streaming-incumbent-{tag}.json", out)
+    print(json.dumps({"evidence": str(path), "tag": tag, "rows_verified": n,
+                      "token_mismatches": token_mismatch, "ok": ok}, indent=1))
+    return 0 if ok else 2
+
+
+# ---------------------------------------------------------------------------
 def main() -> int:
     os.umask(0o077)
     MY_EVIDENCE.mkdir(parents=True, exist_ok=True)
@@ -340,6 +503,12 @@ def main() -> int:
         return cmd_verify_pins()
     if cmd == "review-packet":
         return cmd_review_packet()
+    if cmd == "concat-proof-streaming":
+        import argparse
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--tag", required=True, choices=("a", "b"))
+        args = ap.parse_args(sys.argv[2:])
+        return cmd_concat_proof_streaming(args.tag)
 
     # Delegate everything else to the patched final_build / shard_build.
     # Rewrite argv[0] so REPRO_ARGV records this seat's script path.
