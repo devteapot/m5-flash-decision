@@ -487,6 +487,73 @@ def cmd_concat_proof_streaming(tag: str) -> int:
 
 
 # ---------------------------------------------------------------------------
+def cmd_concat_proof_at(tag: str, fullref_dir: Path) -> int:
+    """Original addendum item-3 concat proof against an explicit fullref path.
+
+    Replicates shard_build.cmd_concat_proof but accepts the fullref directory
+    as a parameter (the v2-16G rerun lives at a non-default path per lead
+    direction). Proves shard-000 + shard-001 binaries are byte-identical to
+    the monolithic full-train reference build.
+    """
+    import struct
+    sb.verify_addendum()
+    if tag not in ("a", "b"):
+        raise fb.PinError("tag must be a or b")
+    root = MY_OUT / f"final-incumbent-build-{tag}"
+    shard_dirs = [root / "train-shard-000", root / "train-shard-001"]
+    for d in shard_dirs + [fullref_dir]:
+        if not d.is_dir():
+            raise fb.PinError(f"missing dir for concat proof: {d}")
+    bins = {}
+    all_equal = True
+    for bin_name in sb.BIN_NAMES:
+        shard_files = [d / f"train-shard-{sid}_{bin_name}.bin"
+                       for sid, d in zip(("000", "001"), shard_dirs)]
+        full_file = fullref_dir / f"train_{bin_name}.bin"
+        for p in shard_files + [full_file]:
+            if not p.exists():
+                raise fb.PinError(f"missing bin file {p}")
+        concat_sha, concat_bytes = sb._sha256_stream(shard_files)
+        full_sha, full_bytes = sb._sha256_stream([full_file])
+        size_ok = concat_bytes == full_bytes
+        equal = concat_sha == full_sha and size_ok
+        bins[bin_name] = {"concat_sha256": concat_sha, "fullref_sha256": full_sha,
+                          "concat_bytes": concat_bytes, "fullref_bytes": full_bytes,
+                          "size_match": size_ok, "byte_identical": equal}
+        all_equal = all_equal and equal
+    order = sb.order_map_roots()
+    ranges_ok = True
+    for sid, d in zip(("000", "001"), shard_dirs):
+        m = json.loads((d / "manifest.json").read_text())
+        start, end = sb.SHARD_DEFS[sid]
+        rr = m.get("row_range", {})
+        if not (m.get("shard_id") == sid and rr.get("start_ordinal") == start
+                and rr.get("end_ordinal_exclusive") == end
+                and rr.get("rows") == end - start):
+            ranges_ok = False
+    counts_ok = order["shard_row_counts"] == {"000": sb.SHARD_ROWS, "001": sb.SHARD_ROWS}
+    ok = all_equal and ranges_ok and counts_ok
+    out = {"schema": "r3-control-concat-proof-v2-16G-v1", "arm": "incumbent",
+           "tag": tag, "addendum_sha256": sb.ADDENDUM_SHA,
+           "fullref_dir": str(fullref_dir),
+           "fullref_note": ("Monolithic full-train reference rebuilt at "
+                            "final-incumbent-fullref-train-v2-16G per lead "
+                            "direction after the original 8 GiB rig-bg run "
+                            "OOM-killed (FAILED partial preserved at "
+                            "final-incumbent-fullref-train.FAILED-oom8G-20261228-1607Z). "
+                            "v2 run: M5_BG_MEM_MAX=16G, exit=0, "
+                            "MemoryPeak=16398041088 (~15.3 GiB), 0 OOM kills."),
+           "bins": bins, "all_bins_byte_identical": all_equal,
+           "order_map": order, "shard_manifest_ranges_ok": ranges_ok,
+           "shard_row_counts_ok": counts_ok, "ok": ok}
+    path = fb.write_evidence(f"concat-proof-v2-16G-incumbent-{tag}.json", out)
+    print(json.dumps({"evidence": str(path), "tag": tag, "ok": ok,
+                      "bins_equal": all_equal,
+                      "ranges_ok": ranges_ok, "counts_ok": counts_ok}, indent=1))
+    return 0 if ok else 2
+
+
+# ---------------------------------------------------------------------------
 def main() -> int:
     os.umask(0o077)
     MY_EVIDENCE.mkdir(parents=True, exist_ok=True)
@@ -526,6 +593,15 @@ def main() -> int:
                               manifest["files"]["train_tokens.bin"]["bytes"]},
                          indent=1))
         return 0
+    if cmd == "concat-proof-at":
+        # Original addendum concat proof (shard concat vs monolithic fullref)
+        # against an explicit fullref path (v2-16G rerun).
+        import argparse
+        ap = argparse.ArgumentParser()
+        ap.add_argument("--tag", required=True, choices=("a", "b"))
+        ap.add_argument("--fullref", required=True)
+        args = ap.parse_args(sys.argv[2:])
+        return cmd_concat_proof_at(args.tag, Path(args.fullref))
 
     # Delegate everything else to the patched final_build / shard_build.
     # Rewrite argv[0] so REPRO_ARGV records this seat's script path.
