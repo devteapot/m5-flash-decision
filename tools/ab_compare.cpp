@@ -1,10 +1,12 @@
 // pod-throughput A/B packet: compare-gate tool (host-only).
 // Usage: ab_compare <run.log> <blocks_per_arm> <warmup> <measured> <rng_seed>
 // All four config values are REQUIRED (explicit gate configuration; the
-// packet doc records the exact invocation). Parses the same-binary ABAB log,
-// applies the reviewer-§8 gate (bit-identity on params/grads/loss per block
-// pair + timing threshold), prints AB_GATE lines and AB_VERDICT PASS|ISSUES.
-// Exit 0 = PASS, 1 = ISSUES, 2 = usage/parse error.
+// packet doc records the exact invocation). blocks_per_arm must be >= 3
+// (reviewer §8; M2 fail-closed). Parses the same-binary ABAB log, applies the
+// reviewer-§8 gate (bit-identity on params/grads/loss per block pair + timing
+// threshold) with M1 structural fail-closed checks (duplicates, arm parity,
+// AB_DONE, step counts, measured flags), prints AB_GATE lines and
+// AB_VERDICT PASS|ISSUES. Exit 0 = PASS, 1 = ISSUES, 2 = usage/parse error.
 
 #include <cstdio>
 #include <fstream>
@@ -25,8 +27,10 @@ int main(int argc, char** argv) {
     cfg.warmup = std::atoi(argv[3]);
     cfg.measured = std::atoi(argv[4]);
     cfg.rng_seed = std::strtoull(argv[5], nullptr, 10);
-    if (cfg.blocks_per_arm < 1 || cfg.warmup < 0 || cfg.measured < 1) {
-        std::fprintf(stderr, "ab_compare: bad config values\n");
+    if (cfg.blocks_per_arm < 3 || cfg.warmup < 0 || cfg.measured < 1) {
+        std::fprintf(stderr,
+                     "ab_compare: blocks_per_arm must be >= 3 (reviewer §8), "
+                     "warmup >= 0, measured >= 1\n");
         return 2;
     }
     std::ifstream in(argv[1]);

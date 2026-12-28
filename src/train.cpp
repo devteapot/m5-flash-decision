@@ -242,8 +242,8 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
     if (args.ab_mode == 1) {
         if (args.lm_mode != 1)
             throw std::runtime_error("--ab-mode 1 requires --lm-mode 1");
-        if (args.ab_blocks < 1)
-            throw std::runtime_error("--ab-blocks must be >= 1 (reviewer §8 uses >= 3)");
+        if (args.ab_blocks < 3)
+            throw std::runtime_error("--ab-blocks must be >= 3 (reviewer §8 prereg; M2)");
         if (args.ab_warmup < 0)
             throw std::runtime_error("--ab-warmup must be >= 0");
         if (args.ab_measured < 1)

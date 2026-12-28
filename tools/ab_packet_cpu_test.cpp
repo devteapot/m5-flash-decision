@@ -90,7 +90,7 @@ static void test_plan() {
 
 // Build a synthetic ABAB log for gate tests. bit_ok controls whether the B
 // arm matches A bit-for-bit; b_fast controls the timing ratio.
-static std::string make_log(bool bit_ok, double a_ms, double b_ms, int blocks = 2,
+static std::string make_log(bool bit_ok, double a_ms, double b_ms, int blocks = 3,
                             int warmup = 2, int measured = 3) {
     std::string log;
     char buf[256];
@@ -125,6 +125,8 @@ static std::string make_log(bool bit_ok, double a_ms, double b_ms, int blocks = 
                       arm == 0 ? a_ms : b_ms, measured);
         log += buf;
     }
+    std::snprintf(buf, sizeof(buf), "AB_DONE blocks=%d arms=2\n", 2 * blocks);
+    log += buf;
     return log;
 }
 
@@ -143,7 +145,7 @@ static ab_compare::Verdict eval_string(const std::string& log, ab_plan::Config c
 
 static void test_compare() {
     ab_plan::Config cfg;
-    cfg.blocks_per_arm = 2;
+    cfg.blocks_per_arm = 3;
     cfg.warmup = 2;
     cfg.measured = 3;
     cfg.rng_seed = 101;
@@ -201,6 +203,96 @@ static void test_compare() {
         CHECK(!ab_compare::parse("AB_STEP x y z\n", parsed, err), "bad line rejected");
     }
     std::printf("PASS ab_compare gate\n");
+}
+
+// M1/M2 hardening scenarios (lead 2026-12-28 16:00:52Z): the gate must fail
+// closed on incomplete/duplicate/mis-parited/mis-counted logs and on
+// blocks_per_arm < 3 — never a silent PASS.
+static void test_gate_hardening() {
+    ab_plan::Config cfg;
+    cfg.blocks_per_arm = 3;
+    cfg.warmup = 2;
+    cfg.measured = 3;
+    cfg.rng_seed = 101;
+    const std::string good = make_log(true, 10.0, 5.0);
+
+    // baseline: the unmutated log still PASSes under the hardened gate
+    {
+        const auto v = eval_string(good, cfg);
+        CHECK(v.bit_ok && v.speed_ok && v.failures.empty(), "hardened gate PASS baseline");
+    }
+    // M2: blocks_per_arm < 3 fails even on a perfect log
+    {
+        ab_plan::Config c2 = cfg;
+        c2.blocks_per_arm = 2;
+        const auto v = eval_string(make_log(true, 10.0, 5.0, 2), c2);
+        CHECK(!v.bit_ok, "M2 blocks<3 rejected");
+        bool found = false;
+        for (const auto& f : v.failures)
+            if (f.find("blocks_per_arm < 3") != std::string::npos) found = true;
+        CHECK(found, "M2 failure message present");
+    }
+    // M1: missing AB_DONE -> ISSUES
+    {
+        std::string log = good;
+        const size_t pos = log.find("AB_DONE ");
+        CHECK(pos != std::string::npos, "AB_DONE present in baseline");
+        const size_t eol = log.find('\n', pos);
+        log.erase(pos, eol - pos + 1);
+        CHECK(!eval_string(log, cfg).bit_ok, "M1 missing AB_DONE rejected");
+    }
+    // M1: AB_DONE blocks mismatch -> ISSUES
+    {
+        std::string log = good;
+        const size_t pos = log.find("AB_DONE blocks=6");
+        CHECK(pos != std::string::npos, "AB_DONE blocks=6 present");
+        log.replace(pos, std::string("AB_DONE blocks=6").size(), "AB_DONE blocks=5");
+        CHECK(!eval_string(log, cfg).bit_ok, "M1 AB_DONE blocks mismatch rejected");
+    }
+    // M1: duplicate AB_STEP -> ISSUES
+    {
+        std::string log = good;
+        const size_t pos = log.find("AB_STEP 0 0 0 ");
+        CHECK(pos != std::string::npos, "step line present");
+        const size_t eol = log.find('\n', pos);
+        log.insert(eol + 1, log.substr(pos, eol - pos + 1));
+        CHECK(!eval_string(log, cfg).bit_ok, "M1 duplicate AB_STEP rejected");
+    }
+    // M1: arm parity violation -> ISSUES
+    {
+        std::string log = good;
+        const size_t pos = log.find("AB_BLOCK 1 1 ");
+        CHECK(pos != std::string::npos, "AB_BLOCK 1 1 present");
+        log.replace(pos, std::string("AB_BLOCK 1 1 ").size(), "AB_BLOCK 1 0 ");
+        CHECK(!eval_string(log, cfg).bit_ok, "M1 arm parity rejected");
+    }
+    // M1: missing AB_BLOCK_END -> ISSUES
+    {
+        std::string log = good;
+        const size_t pos = log.find("AB_BLOCK_END 0 0 ");
+        CHECK(pos != std::string::npos, "AB_BLOCK_END present");
+        const size_t eol = log.find('\n', pos);
+        log.erase(pos, eol - pos + 1);
+        CHECK(!eval_string(log, cfg).bit_ok, "M1 missing AB_BLOCK_END rejected");
+    }
+    // M1: step count mismatch (delete one step) -> ISSUES
+    {
+        std::string log = good;
+        const size_t pos = log.find("AB_STEP 0 0 1 ");
+        CHECK(pos != std::string::npos, "step 1 present");
+        const size_t eol = log.find('\n', pos);
+        log.erase(pos, eol - pos + 1);
+        CHECK(!eval_string(log, cfg).bit_ok, "M1 step count mismatch rejected");
+    }
+    // M1: measured-flag lie (warmup step claims measured) -> ISSUES
+    {
+        std::string log = good;
+        const size_t pos = log.find("AB_STEP 0 0 0 0 ");
+        CHECK(pos != std::string::npos, "warmup step line present");
+        log.replace(pos, std::string("AB_STEP 0 0 0 0 ").size(), "AB_STEP 0 0 0 1 ");
+        CHECK(!eval_string(log, cfg).bit_ok, "M1 measured-flag lie rejected");
+    }
+    std::printf("PASS ab_compare M1/M2 hardening\n");
 }
 
 // ---------------------------------------------------------------------------
@@ -372,7 +464,7 @@ struct MockAbDriver {
 
 static void test_ab_loop_state_matching() {
     ab_plan::Config cfg;
-    cfg.blocks_per_arm = 2;
+    cfg.blocks_per_arm = 3;
     cfg.warmup = 2;
     cfg.measured = 3;
     cfg.rng_seed = 102;
@@ -433,6 +525,7 @@ int main() {
     test_sha256();
     test_plan();
     test_compare();
+    test_gate_hardening();
     test_ab_loop_state_matching();
     std::printf("AB_PACKET_CPU_TEST %s failures=%d\n", g_fail == 0 ? "PASS" : "FAIL", g_fail);
     return g_fail == 0 ? 0 : 1;
