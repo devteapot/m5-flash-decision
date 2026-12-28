@@ -96,11 +96,13 @@ Builds: g++ plain, clang++ plain (when available), ASan+UBSan (`-fsanitize=addre
 
 ## 9. Gaps / lead decisions needed
 
-1. **Stage-2 decision data packs** (P0 + RuleTaker CWA K=2 tracks) were not final at prep time; exact pack paths + same-arm binding verification pending. Stage-2 mixture/row-order/steps/recipe need the separate non-OD lead addendum per the 2026-12-27 release.
+**Update 2026-12-28 (lead board 15:23:49Z/15:25:10Z/15:25:44Z):** the Stage-2 data track is now ruled — **RuleTaker CWA K=2 only** (P0 blocked R1–R5, FOLIO blocked); CPU GO issued for the final pack verification campaign (see `docs/stage2-ruletaker-recipe-options.md` and evidence `private/pod-stage2-prep-evidence/ruletaker-final/`). Entry GO remains withheld pending reviewer-stage2 review of commit 33789f6, final packs, and the recipe ruling. Remaining lead decisions:
+
+1. **Recipe ruling** — matched-control option (A/B/C/D in `docs/stage2-ruletaker-recipe-options.md` §3), including the flagged **control-vocab mismatch** (RuleTaker incumbent control V=16,384 `7622e1e3…` ≠ verified r3 incumbent arm V=16,543 `0d1f53a3…`; the verified incumbent checkpoint cannot transfer — demonstrated fail-closed).
 2. **Stage-2 seed / max_steps / lr / time budget** — explicit lead values required (builder takes them as mandatory arguments).
 3. **Entry-path confirmation:** R3 strip→decision context is the ruled path; LM-mode continuation (if ever desired) needs a new ruling.
 4. **Lead job `6c606d1d`** (seed-202 replacement) result pending; if it verifies, lead may rule additional verified sources in (new allowlist entries + manifest rows).
-5. Stripped init checkpoints produced during prep live in `private/pod-stage2-prep-evidence/stripped/` with manifests; they are derived artifacts, not verified Stage-1 sources, and enter Stage-2 only through a lead GO.
+5. Stripped init checkpoints produced during prep live in `private/pod-stage2-prep-evidence/stripped/` with manifests; they are derived artifacts, not verified Stage-1 sources, and enter Stage-2 only through a lead GO. Measured init state: trained trunk + decayed-init decision readout (uniform 0.763376× init = `(1−lr·wd)^9000`, no task gradient — see `docs/stage2-ruletaker-recipe-options.md` §2).
 
 ## 10. Next action (one)
 
