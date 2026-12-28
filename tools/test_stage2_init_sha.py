@@ -18,8 +18,10 @@ Scenarios:
   B  --init-from <good> --init-from-sha256 <wrong>    -> exit != 0, stderr
      "init-from sha256 mismatch", NO train_batch/step event, no verified marker
   C  uppercase hex pin                                -> accepted (tolower)
-  D  --init-from without --init-from-sha256           -> exit 0 but
-     INIT_FROM_SHA256_UNVERIFIED=1 marker (default-off audit trail)
+  D  --init-from without --init-from-sha256           -> exit != 0, stderr
+     "init-from requires --init-from-sha256 (pin-required loading, R3)";
+     NO load/step event (R3: no unverified load path; lead global hold
+     eee83c8b…9fbfc permits this iteration)
   E  --init-from-sha256 without --init-from           -> exit != 0 (dangling
      pin fails closed, never silently ignored)
   F  --init-from <missing> --init-from-sha256 <pin>   -> exit != 0 (read error)
@@ -99,11 +101,19 @@ class InitShaPinTest(unittest.TestCase):
         self.assertEqual(p.returncode, 0, p.stderr[-500:])
         self.assertIn("init_from_sha256_verified: 1", p.stdout)
 
-    def test_d_missing_flag_marks_unverified_but_runs(self):
+    def test_d_missing_flag_fails_closed_pin_required(self):
+        """R3: --init-from without --init-from-sha256 fails closed — there is
+        no unverified load path (the old INIT_FROM_SHA256_UNVERIFIED audit
+        marker + load behavior was removed)."""
         p = self.run_train("--init-from", str(self.fx["good"]))
-        self.assertEqual(p.returncode, 0, p.stderr[-500:])
-        self.assertIn("INIT_FROM_SHA256_UNVERIFIED=1", p.stdout)
+        self.assertNotEqual(p.returncode, 0)
+        self.assertIn("init-from requires --init-from-sha256", p.stderr)
+        self.assertIn("pin-required", p.stderr)
+        self.assertNotIn("INIT_FROM_SHA256_UNVERIFIED", p.stdout)
         self.assertNotIn("init_from_sha256_verified: 1", p.stdout)
+        events = nfl.parse_events(p.stdout)
+        self.assertFalse([e for e in events if e[0] in ("load", "train_batch", "step")],
+                         f"no load/step may run without the pin: {events}")
 
     def test_e_dangling_pin_fails_closed(self):
         p = self.run_train("--init-from-sha256", self.good_sha)

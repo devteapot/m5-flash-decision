@@ -417,9 +417,15 @@ class Driver:
         self.verify_data()
         uuid_before = self.gpu_uuid()
         output = self.output_dir / f"repeat-{repeat}-{precision}.bin"
+        init_path = self.data_dir / "init_checkpoint.bin"
+        # R3 (pin-required loading, lead global hold eee83c8b…9fbfc): train.cpp
+        # now fails closed on --init-from without --init-from-sha256, so the
+        # driver pins the init file's content hash alongside the path.
+        init_sha = hashlib.sha256(init_path.read_bytes()).hexdigest()
         command = [str(pin["train_bin"]), "--data", str(self.data_dir),
                    "--time-budget", f"{self.caps['per_process_seconds']:g}",
-                   *TRAIN_ARGUMENTS, "--init-from", str(self.data_dir / "init_checkpoint.bin")]
+                   *TRAIN_ARGUMENTS, "--init-from", str(init_path),
+                   "--init-from-sha256", init_sha]
         if pin["compute_dtype_mode"] == "explicit":
             command.extend(["--compute-dtype", precision])
         command.extend(["--output", str(output)])

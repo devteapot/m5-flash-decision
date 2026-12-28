@@ -10,10 +10,15 @@ scenarios:
   2. --init-from <matching identity>   -> exit 0, production decode runs
   3. --init-from <wrong identity>      -> exit 1 (fail closed)
   4. --init-from <missing file>        -> exit 1 (fail closed)
+
+R3 (2026-12-28, lead global hold eee83c8b…9fbfc): --init-from now REQUIRES
+--init-from-sha256 (pin-required loading); scenarios 2-4 carry the fixture
+pin so their original fail-closed properties are unchanged.
 """
 from __future__ import annotations
 
 import json
+import hashlib
 import shutil
 import struct
 import subprocess
@@ -144,7 +149,10 @@ class TestInitFromWiring(unittest.TestCase):
     def test_init_from_matching_identity_loads(self):
         with tempfile.TemporaryDirectory() as tmp:
             data, good, _wrong, num_params = build_fixture(Path(tmp))
-            run = self._run_train(data, "--init-from", str(good))
+            # R3 (pin-required loading): --init-from now requires the pin
+            run = self._run_train(data, "--init-from", str(good),
+                                  "--init-from-sha256",
+                                  hashlib.sha256(good.read_bytes()).hexdigest())
             self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
             self.assertIn(f"init_from: {good}", run.stdout)
             self.assertIn("init_from_identity:", run.stdout)
@@ -157,7 +165,11 @@ class TestInitFromWiring(unittest.TestCase):
     def test_init_from_wrong_identity_fails_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
             data, _good, wrong, _np = build_fixture(Path(tmp))
-            run = self._run_train(data, "--init-from", str(wrong))
+            # pin verifies (wrong file's own sha) so the IDENTITY check is
+            # what fails closed — preserving this scenario's proof intent
+            run = self._run_train(data, "--init-from", str(wrong),
+                                  "--init-from-sha256",
+                                  hashlib.sha256(wrong.read_bytes()).hexdigest())
             self.assertEqual(run.returncode, 1)
             self.assertIn("init-from load error", run.stderr)
             self.assertNotIn("FAKE_TRAIN_BATCH", run.stdout)
@@ -165,8 +177,10 @@ class TestInitFromWiring(unittest.TestCase):
     def test_init_from_missing_file_fails_closed(self):
         with tempfile.TemporaryDirectory() as tmp:
             data, _good, _wrong, _np = build_fixture(Path(tmp))
+            # any 64-hex pin: the read error fires before comparison (R3)
             run = self._run_train(data, "--init-from",
-                                  str(data.parent / "does_not_exist.bin"))
+                                  str(data.parent / "does_not_exist.bin"),
+                                  "--init-from-sha256", "0" * 64)
             self.assertEqual(run.returncode, 1)
             self.assertNotIn("FAKE_TRAIN_BATCH", run.stdout)
 

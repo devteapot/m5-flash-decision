@@ -104,10 +104,12 @@ struct TrainArgs {
     // SHA256 pin for the init file. When --init-from is present the submit
     // path wrappers always pass this flag; the binary verifies the file
     // bytes against it inside load_init_from BEFORE any training step and
-    // fails closed on mismatch. Optional for direct (non-submit) invocations
-    // so existing host tests keep their default-off behavior; when absent
-    // with --init-from present, an INIT_FROM_SHA256_UNVERIFIED=1 marker is
-    // printed for log audits.
+    // fails closed on mismatch.
+    // R3 fix (reviewer-stage2 residual; lead global hold eee83c8b…9fbfc
+    // permits this iteration): PIN-REQUIRED loading — --init-from without
+    // --init-from-sha256 now FAILS CLOSED instead of loading with only an
+    // audit marker. Direct (non-submit) invocations must pass the pin too;
+    // there is no unverified load path.
     std::string init_from_sha256;
     // Option A auxiliary LM head (pod-nl1-lm-device, lead Stage-1 ruling
     // 2026-12-27). 0 = incumbent decision path (default; byte-identical).
@@ -639,7 +641,11 @@ bool load_init_from(Model* model, const TrainArgs& args, const ModelConfig& cfg)
         }
         std::printf("init_from_sha256_verified: 1\n");
     } else {
-        std::printf("INIT_FROM_SHA256_UNVERIFIED=1\n");
+        // R3: pin-required loading — no unverified init-from load path.
+        std::fprintf(stderr,
+                     "init-from requires --init-from-sha256 (pin-required "
+                     "loading, R3); refusing to train\n");
+        return false;
     }
     try {
         model->load(args.init_from);

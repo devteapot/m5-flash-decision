@@ -664,11 +664,17 @@ class TestLineageDerivationBoundG4(unittest.TestCase):
         src = (REPO / "src" / "train.cpp").read_text()
         self.assertIn('"--init-from-sha256"', src)
         self.assertIn("init_from_sha256_verified: 1", src)
-        self.assertIn("INIT_FROM_SHA256_UNVERIFIED=1", src)
+        # R3: pin-required loading — no unverified load path remains
+        self.assertIn("init-from requires --init-from-sha256", src)
+        self.assertIn("pin-required", src)
+        self.assertNotIn("INIT_FROM_SHA256_UNVERIFIED", src)
         self.assertIn("init-from sha256 mismatch", src)
         # verify happens inside load_init_from before model->load
         body = src.split("bool load_init_from", 1)[1]
         self.assertLess(body.index("init_from_sha256_actual"),
+                        body.index("model->load(args.init_from)"))
+        # R3: the missing-pin rejection also precedes model->load
+        self.assertLess(body.index("pin-required"),
                         body.index("model->load(args.init_from)"))
 
 

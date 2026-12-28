@@ -356,6 +356,18 @@ def main() -> int:
     except Exception as e:
         record("O1", "FAIL", f"{e}")
 
+    # ---- R3: pin-required loading (reviewer residual; lead hold permits it)
+    try:
+        src = (REPO / "src" / "train.cpp").read_text()
+        ok_src = ("init-from requires --init-from-sha256" in src
+                  and "INIT_FROM_SHA256_UNVERIFIED" not in src)
+        record("R3", "PASS" if ok_src else "FAIL",
+               "train.cpp pin-required anchor present, UNVERIFIED marker removed; "
+               "binary behavior proven by test_stage2_init_sha.py test_d and "
+               "test_nl1_fresh_load.py test_R3_pin_required_loading (in SUITES)")
+    except Exception as e:
+        record("R3", "FAIL", f"{e}")
+
     # ---- committed suites (cover the real-path levels of T1–T4, T6, T11)
     for suite in ("tools/test_stage2_entry_guard.py",
                   "tools/test_stage2_init_sha.py",

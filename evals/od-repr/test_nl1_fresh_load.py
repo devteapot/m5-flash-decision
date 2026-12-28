@@ -30,6 +30,13 @@ the ordered event stream:
                                           after the last step; NO load event
                                           ever occurs strictly between two
                                           step events
+  R3 --init-from WITHOUT --init-from-sha256 -> exit 1 before any load/step
+                                          (pin-required loading; lead global
+                                          hold eee83c8b…9fbfc, 2026-12-28).
+                                          Scenarios B/C/D/G carry the fixture
+                                          pin so their original properties
+                                          (ordering, identity/read fail-closed)
+                                          are unchanged.
 
 Plus source-anchored assertions on the production lines (the CPU proof of
 the adam_step_ semantics that cannot be instantiated without CUDA):
@@ -233,6 +240,14 @@ class TestFreshLoadOrdering(unittest.TestCase):
         cls.gen_binary = root / "gen_harness"
         compile_gen_harness(cls.gen_binary)
         cls.fixture = build_fixture(root, cls.gen_binary)
+        # R3 (pin-required loading, lead global hold eee83c8b…9fbfc): every
+        # --init-from invocation must carry --init-from-sha256; precompute the
+        # fixture pins so scenarios B/C/D/G keep proving their original
+        # properties (load ordering / identity fail-closed / read fail-closed).
+        cls.fixture["good_sha"] = hashlib.sha256(
+            cls.fixture["good"].read_bytes()).hexdigest()
+        cls.fixture["wrong_sha"] = hashlib.sha256(
+            cls.fixture["wrong"].read_bytes()).hexdigest()
         cls.binaries = {}
         for tag, sanitize in (("plain", False), ("asan_ubsan", True)):
             binary = root / f"fresh_load_{tag}"
@@ -260,7 +275,8 @@ class TestFreshLoadOrdering(unittest.TestCase):
     def test_B_init_from_fresh_load_step0(self):
         for tag in self.binaries:
             with self.subTest(build=tag):
-                run = self._run(tag, "--init-from", str(self.fixture["good"]))
+                run = self._run(tag, "--init-from", str(self.fixture["good"]),
+                                "--init-from-sha256", self.fixture["good_sha"])
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
                 events = parse_events(run.stdout)
                 loads = [(i, s) for i, (n, s) in enumerate(events) if n == "load"]
@@ -280,7 +296,10 @@ class TestFreshLoadOrdering(unittest.TestCase):
     def test_C_wrong_identity_fails_closed_before_any_step(self):
         for tag in self.binaries:
             with self.subTest(build=tag):
-                run = self._run(tag, "--init-from", str(self.fixture["wrong"]))
+                # pin verifies (wrong file's own sha) so the IDENTITY check is
+                # what fails closed — preserving this scenario's proof intent
+                run = self._run(tag, "--init-from", str(self.fixture["wrong"]),
+                                "--init-from-sha256", self.fixture["wrong_sha"])
                 self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
                 events = parse_events(run.stdout)
                 names = [n for n, _ in events]
@@ -291,7 +310,9 @@ class TestFreshLoadOrdering(unittest.TestCase):
     def test_D_missing_file_fails_closed_before_any_step(self):
         for tag in self.binaries:
             with self.subTest(build=tag):
-                run = self._run(tag, "--init-from", str(self.fixture["missing"]))
+                # any 64-hex pin: the read error fires before comparison
+                run = self._run(tag, "--init-from", str(self.fixture["missing"]),
+                                "--init-from-sha256", "0" * 64)
                 self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
                 names = [n for n, _ in parse_events(run.stdout)]
                 self.assertNotIn("train_batch", names)
@@ -339,6 +360,7 @@ class TestFreshLoadOrdering(unittest.TestCase):
             with self.subTest(build=tag):
                 best = Path(self._tmp.name) / f"best_g_{tag}.bin"
                 run = self._run(tag, "--init-from", str(self.fixture["good"]),
+                                "--init-from-sha256", self.fixture["good_sha"],
                                 "--best-output", str(best))
                 self.assertEqual(run.returncode, 0, run.stdout + run.stderr)
                 events = parse_events(run.stdout)
@@ -349,6 +371,24 @@ class TestFreshLoadOrdering(unittest.TestCase):
                 self.assertGreater(s1, 0, f"{tag}: post-loop restore after steps")
                 self.assertLess(i0, i1)
                 assert_load_ordering(self, events, tag)
+
+
+    def test_R3_pin_required_loading(self):
+        """R3 (reviewer residual; lead global hold eee83c8b…9fbfc permits this
+        iteration): --init-from WITHOUT --init-from-sha256 now fails closed —
+        there is no unverified load path (the old INIT_FROM_SHA256_UNVERIFIED
+        audit-marker-then-load behavior was removed from load_init_from)."""
+        for tag in self.binaries:
+            with self.subTest(build=tag):
+                run = self._run(tag, "--init-from", str(self.fixture["good"]))
+                self.assertEqual(run.returncode, 1, run.stdout + run.stderr)
+                self.assertIn("init-from requires --init-from-sha256",
+                              run.stderr)
+                names = [n for n, _ in parse_events(run.stdout)]
+                self.assertNotIn("load", names)
+                self.assertNotIn("load_ok", names)
+                self.assertNotIn("train_batch", names)
+                self.assertNotIn("step", names)
 
 
 class TestSourceAnchors(unittest.TestCase):
