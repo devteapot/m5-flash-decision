@@ -58,14 +58,20 @@ SEND_FILES = [
     "CMakeLists.txt",
     "prepare.py",
     "src/common.h",
+    "src/causal_mask.h",
     "src/option_roles.h",
     "src/model.h",
+    "src/lm_head.h",
+    "src/lm_data.h",
     "src/param_init.h",
+    "src/ab_plan.h",
+    "src/ab_loop.h",
     "src/temperature.h",
     "src/model.cu",
     "src/train.cpp",
     "src/infer.cpp",
     "tools/ssm_scan_parallel_test.cu",
+    "tools/causal_attn_device_probe.cu",
 ]
 
 DEFAULT_VOLUME = "m5-checkpoints"
@@ -95,7 +101,7 @@ RUN_TAG = __RUN_TAG__
 VOLUME_MOUNT = __VOLUME_MOUNT__
 
 
-@app.function(image=cuda_image, gpu=__GPU__, timeout=9000, cpu=8.0, memory=32768,
+@app.function(image=cuda_image, gpu=__GPU__, timeout=__REMOTE_TIMEOUT__, cpu=8.0, memory=32768,
               volumes={VOLUME_MOUNT: volume})
 def run_experiment(command: str, files_blob: bytes, want_checkpoint: bool,
                    save_to_volume: bool, run_tag: str) -> int:
@@ -240,7 +246,10 @@ def build_command(args) -> str:
                 + (f" --temperature {args.temperature}"
                    if getattr(args, "temperature", None) is not None else "")
                 + (" --probs-full" if getattr(args, "probs_full", False) else ""))
-    train = (f"./build/train --data data --time-budget {args.time_budget} "
+    train_tb = (args.train_time_budget
+                if getattr(args, "train_time_budget", None) is not None
+                else args.time_budget)
+    train = (f"./build/train --data data --time-budget {train_tb} "
              f"--batch-size {args.batch_size} --seq-len {args.seq_len} "
              f"--d-model {args.d_model} --n-heads {args.n_heads} "
              f"--n-layers {args.n_layers} --d-ff {args.d_ff} "
@@ -380,6 +389,7 @@ def render_app_source(args, command, run_tag, save_to_volume) -> str:
             .replace("__REPO_ROOT__", repr(REPO_ROOT))
             .replace("__COMMAND__", repr(command))
             .replace("__GPU__", repr(args.gpu))
+            .replace("__REMOTE_TIMEOUT__", repr(int(args.remote_timeout)))
             .replace("__WANT_CHECKPOINT__", repr(bool(args.keep)))
             .replace("__SAVE_TO_VOLUME__", repr(bool(save_to_volume)))
             .replace("__RUN_TAG__", repr(run_tag))
@@ -443,6 +453,15 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--compute-dtype", choices=("fp32", "bf16"), default=None,
                         help="Compute dtype for train or infer; default preserves the FP32 path")
     parser.add_argument("--eval-every", type=int, default=50, help="Print train metrics every N steps")
+    parser.add_argument("--remote-timeout", type=int, default=9000,
+                        help="Hard Modal function timeout in seconds (default 9000, incumbent). "
+                             "Caps the maximum billed duration: max cost = remote-timeout x "
+                             "all-in per-second rate. Cost-capped runs (e.g. pod-throughput AB "
+                             "under addendum 4708b0dd) pass a small value.")
+    parser.add_argument("--train-time-budget", type=float, default=None,
+                        help="Budget forwarded to ./build/train --time-budget (train self-abort); "
+                             "default falls back to --time-budget. Lets the train cap be smaller "
+                             "than the pool/remote caps.")
     parser.add_argument("--keep", action="store_true",
                         help="Download checkpoint.bin locally after the run (via Modal Volume)")
     parser.add_argument("--volume", default=DEFAULT_VOLUME,
@@ -476,6 +495,11 @@ def validate_args(parser, args) -> None:
         parser.error("--ssm-scan-test is mutually exclusive with other run modes")
     if ssm_scan_test and args.keep:
         parser.error("--ssm-scan-test does not produce a checkpoint; --keep is invalid")
+    if getattr(args, "remote_timeout", 9000) <= 0:
+        parser.error("--remote-timeout must be > 0")
+    if (getattr(args, "train_time_budget", None) is not None
+            and args.train_time_budget <= 0):
+        parser.error("--train-time-budget must be > 0")
     compute_dtype = getattr(args, "compute_dtype", None)
     legacy_dtype = any(token == "--compute-dtype" or
                        token.startswith("--compute-dtype=")

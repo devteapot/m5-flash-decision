@@ -28,8 +28,12 @@
 
 #include "common.h"
 #include "model.h"
+#include "lm_data.h"  // Option A LM meta/data entry (pod-nl1-lm-device)
+#include "ab_plan.h"  // pod-throughput A/B packet: reviewer-§8 ABAB plan
+#include "ab_loop.h"  // pod-throughput A/B packet: shared reviewer-§8 ABAB block loop
 #include <cstdio>
 #include <cstring>
+#include <chrono>
 #include <string>
 #include <vector>
 #include <algorithm>
@@ -98,6 +102,56 @@ struct TrainArgs {
     // arm1_warmstart (src/warm_start.h). Optimizer state (AdamW m/v) stays
     // zeroed from init: a fresh optimizer over warm-started parameters.
     std::string init_from;
+    // Option A auxiliary LM head (pod-nl1-lm-device, lead Stage-1 ruling
+    // 2026-12-27). 0 = incumbent decision path (default; byte-identical).
+    // 1 = LM path: requires BOTH this flag and meta lm_mode_required=1
+    // (double gate), loads data ONLY through lm_data::load_lm_meta +
+    // LmDataset ({split}_tokens.bin + {split}_len.bin), trains/evaluates
+    // through the separate train_lm_batch/eval_lm_nll entry points, and
+    // reports corpus token-weighted val_lm_nll + host-derived perplexity.
+    // Decision-only flags are rejected in LM mode (fail closed).
+    int lm_mode = 0;
+    // Opt-in valid zero-predicted LM row handling (pod-nl1-fullcorpus-fix,
+    // lead assignment private/lead-nl1-fullcorpus-fix-v1/ASSIGNMENT.md).
+    // 0 = incumbent fail-closed behavior (default; byte-identical output and
+    // semantics: an all-len<2 LM batch is rejected). 1 = valid len=1 rows are
+    // accepted as zero-predicted rows: eval visits and validates EVERY val
+    // row, a zero-position row contributes zero to both the loss numerator
+    // and the predicted-position denominator (corpus token-weighted metric
+    // preserved), zero-predicted row counts are reported, and eval fails if
+    // the TOTAL predicted count is zero; a zero-position train draw consumes
+    // its scheduled RNG draw and counts the scheduled step but skips
+    // forward/backward/optimizer, with prominent markers and disclosed no-op
+    // counts. LM-mode-only flag: rejected when --lm-mode 0. Runtime-only
+    // (ModelConfig::lm_allow_zero_predicted; absent from checkpoint identity
+    // and layout).
+    int lm_allow_zero_predicted = 0;
+    // pod-throughput v1 (2026-12-28) opt-in iteration-speed flags; all default
+    // 0 = incumbent byte-identical, runtime-only (absent from checkpoint
+    // identity/layout). Require a matched-control GPU A/B before any merge.
+    //   --lm-head-tiled 1     Fix 1: tiled-matmul LM head (lm_mode=1 only)
+    //   --attn-softmax-par 1  Fix 2: 256-thread bit-identical row softmax
+    //   --embed-bwd-csr 1     Fix 3: host-CSR embed backward (lm_mode=1 only)
+    int lm_head_tiled = 0;
+    int attn_softmax_par = 0;
+    int embed_bwd_csr = 0;
+    // pod-throughput A/B packet (2026-12-28, reviewer-§8 pre-registered
+    // same-binary interleaved ABAB method; see
+    // docs/research/pod-throughput-ab-packet-20261228.md). Default 0 changes
+    // nothing (the normal training loop below is byte-identical). When 1:
+    // run_lm_training executes the ABAB block plan instead of the normal
+    // loop and skips the final eval/checkpoint; both arms run in THIS
+    // binary via the runtime v1 flags (arm A = all 0, arm B = all 1).
+    // LM-mode only. NO GPU submit is authorized by this flag alone.
+    int ab_mode = 0;
+    int ab_blocks = 3;    // blocks per arm (reviewer §8: >= 3)
+    int ab_warmup = 20;   // per arm-block, discarded from timing
+    int ab_measured = 50; // per arm-block, timed steps
+    // Opt-in integrated sanity probe: evaluate one fixed train row and the
+    // complete probe-pack val split before and after training, with exact
+    // counters/markers for the canonical runner. Default 0 changes nothing.
+    // Requires LM mode, fresh initialization, max-steps > 0, and full val.
+    int lm_sanity_probe = 0;
 };
 
 void parse_args(int argc, char** argv, TrainArgs& args) {
@@ -146,6 +200,17 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         }
         else if (a == "--a1-pool") args.a1_pool = true;
         else if (a == "--init-from") args.init_from = next();
+        else if (a == "--lm-mode") args.lm_mode = std::stoi(next());
+        else if (a == "--lm-allow-zero-predicted")
+            args.lm_allow_zero_predicted = std::stoi(next());
+        else if (a == "--lm-head-tiled") args.lm_head_tiled = std::stoi(next());
+        else if (a == "--attn-softmax-par") args.attn_softmax_par = std::stoi(next());
+        else if (a == "--embed-bwd-csr") args.embed_bwd_csr = std::stoi(next());
+        else if (a == "--ab-mode") args.ab_mode = std::stoi(next());
+        else if (a == "--ab-blocks") args.ab_blocks = std::stoi(next());
+        else if (a == "--ab-warmup") args.ab_warmup = std::stoi(next());
+        else if (a == "--ab-measured") args.ab_measured = std::stoi(next());
+        else if (a == "--lm-sanity-probe") args.lm_sanity_probe = std::stoi(next());
         else throw std::runtime_error("unknown arg: " + a);
     }
     if (!args.time_budget_set)
@@ -157,6 +222,44 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
     if (args.brier_aux < 0.0f) throw std::runtime_error("--brier-aux must be >= 0");
     if (args.max_steps < 0) throw std::runtime_error("--max-steps must be >= 0");
     if (args.init_batch < 1) throw std::runtime_error("--init-batch must be >= 1");
+    if (args.lm_mode != 0 && args.lm_mode != 1)
+        throw std::runtime_error("--lm-mode must be exactly 0 or 1");
+    if (args.lm_allow_zero_predicted != 0 && args.lm_allow_zero_predicted != 1)
+        throw std::runtime_error(
+            "--lm-allow-zero-predicted must be exactly 0 or 1");
+    if (args.lm_head_tiled != 0 && args.lm_head_tiled != 1)
+        throw std::runtime_error("--lm-head-tiled must be exactly 0 or 1");
+    if (args.attn_softmax_par != 0 && args.attn_softmax_par != 1)
+        throw std::runtime_error("--attn-softmax-par must be exactly 0 or 1");
+    if (args.embed_bwd_csr != 0 && args.embed_bwd_csr != 1)
+        throw std::runtime_error("--embed-bwd-csr must be exactly 0 or 1");
+    if (args.lm_head_tiled && args.lm_mode != 1)
+        throw std::runtime_error("--lm-head-tiled 1 requires --lm-mode 1");
+    if (args.embed_bwd_csr && args.lm_mode != 1)
+        throw std::runtime_error("--embed-bwd-csr 1 requires --lm-mode 1");
+    if (args.ab_mode != 0 && args.ab_mode != 1)
+        throw std::runtime_error("--ab-mode must be exactly 0 or 1");
+    if (args.ab_mode == 1) {
+        if (args.lm_mode != 1)
+            throw std::runtime_error("--ab-mode 1 requires --lm-mode 1");
+        if (args.ab_blocks < 3)
+            throw std::runtime_error("--ab-blocks must be >= 3 (reviewer §8 prereg; M2)");
+        if (args.ab_warmup < 0)
+            throw std::runtime_error("--ab-warmup must be >= 0");
+        if (args.ab_measured < 1)
+            throw std::runtime_error("--ab-measured must be >= 1");
+        if (args.lm_sanity_probe)
+            throw std::runtime_error("--ab-mode 1 is incompatible with --lm-sanity-probe");
+        if (args.max_steps > 0)
+            throw std::runtime_error("--ab-mode 1 is incompatible with --max-steps "
+                                     "(the ABAB block plan defines the step count)");
+        if (args.lr_warmup > 0 || args.lr_final >= 0.0f || args.muon_lr_final >= 0.0f)
+            throw std::runtime_error("--ab-mode 1 requires a constant LR (no "
+                                     "--lr-warmup/--lr-final/--muon-lr-final; block-local "
+                                     "step indexing would make schedule semantics ambiguous)");
+    }
+    if (args.lm_sanity_probe != 0 && args.lm_sanity_probe != 1)
+        throw std::runtime_error("--lm-sanity-probe must be exactly 0 or 1");
     if (!std::isfinite(args.lr) || args.lr <= 0.0f)
         throw std::runtime_error("--lr must be finite and > 0");
     if (!std::isfinite(args.muon_lr) || args.muon_lr <= 0.0f)
@@ -456,6 +559,700 @@ double benchmark_latency_ms(Model* model, const Dataset& val, int T, int k_max,
     return timer.elapsed() * 1000.0 / kLatencyIters;
 }
 
+// ---------------------------------------------------------------------------
+// Option A LM driver path (pod-nl1-lm-device, lead Stage-1 ruling 2026-12-27;
+// --lm-mode 1). Separate from the incumbent decision path above, which is
+// unchanged when lm_mode=0. Data loads ONLY through lm_data::load_lm_meta +
+// LmDataset ({split}_tokens.bin uint16 LE + {split}_len.bin int32 LE;
+// cross-rejects decision files); no ks, targets, outcomes, or [DECIDE] are
+// fabricated and no decision-only [DECIDE] preflight runs on LM rows. Train/
+// eval go through the separate train_lm_batch/eval_lm_nll model entries; the
+// corpus val_lm_nll is token-weighted (total loss sum / total predicted
+// count over ALL batches, never a mean of per-batch means) and the
+// perplexity is derived on the host.
+// ---------------------------------------------------------------------------
+
+// Fill one LM batch slot from example idx: truncate to T, PAD-right fill.
+void load_lm_example(const lm_data::LmDataset& d, int idx, int T,
+                     uint16_t pad_id, uint16_t* batch_tokens,
+                     int32_t* batch_lens, int slot) {
+    const int len = std::min(d.seq_len(idx), T);
+    uint16_t* dst = batch_tokens + (size_t)slot * T;
+    std::memcpy(dst, d.seq_tokens(idx), (size_t)len * sizeof(uint16_t));
+    for (int t = len; t < T; t++) dst[t] = pad_id;
+    batch_lens[slot] = len;
+}
+
+struct LmProbeEval {
+    double nll = 0.0;
+    long long predicted = 0;
+    long long rows = 0;
+    long long zero_rows = 0;
+};
+
+// Opt-in sanity-probe evaluation over an explicit deterministic row list.
+// This is eval-only (no RNG draw, optimizer, or parameter update), uses the
+// same production eval_lm_nll entry as final validation, and preserves the
+// corpus token-weighted aggregation and zero-predicted counter checks.
+bool eval_lm_probe_rows(Model* model, const lm_data::LmDataset& data,
+                        const std::vector<int>& indices, int B, int T,
+                        uint16_t pad_id, bool allow_zero_predicted,
+                        std::vector<uint16_t>& batch_tokens,
+                        std::vector<int32_t>& batch_lens,
+                        LmProbeEval& out) {
+    const int N = static_cast<int>(indices.size());
+    if (N <= 0 || B <= 0) {
+        std::fprintf(stderr, "LM probe error: empty row list or invalid batch\n");
+        return false;
+    }
+    double loss_sum = 0.0;
+    long long predicted = 0, rows = 0, zero_rows = 0;
+    const int num_batches = (N + B - 1) / B;
+    for (int bi = 0; bi < num_batches; bi++) {
+        const int bsz = std::min(B, N - bi * B);
+        int zero_pos_rows = 0;
+        long long expected_predicted = 0;
+        for (int b = 0; b < bsz; b++) {
+            const int idx = indices[bi * B + b];
+            load_lm_example(data, idx, T, pad_id, batch_tokens.data(),
+                            batch_lens.data(), b);
+            if (batch_lens[b] < 2) zero_pos_rows++;
+            else expected_predicted += batch_lens[b] - 1;
+        }
+        const LmBatchResult r = model->eval_lm_nll(
+            batch_tokens.data(), batch_lens.data(), bsz, T);
+        if (allow_zero_predicted &&
+            (long long)r.predicted != expected_predicted) {
+            std::fprintf(stderr, "LM probe error: predicted-count mismatch "
+                         "(model=%lld driver=%lld)\n",
+                         (long long)r.predicted, expected_predicted);
+            return false;
+        }
+        loss_sum += r.loss_sum;
+        predicted += (long long)r.predicted;
+        rows += bsz;
+        zero_rows += zero_pos_rows;
+    }
+    if (predicted <= 0) {
+        std::fprintf(stderr, "LM probe error: zero predicted positions\n");
+        return false;
+    }
+    out.nll = loss_sum / (double)predicted;
+    out.predicted = predicted;
+    out.rows = rows;
+    out.zero_rows = zero_rows;
+    if (!std::isfinite(out.nll)) {
+        std::fprintf(stderr, "LM probe error: nonfinite NLL\n");
+        return false;
+    }
+    return true;
+}
+
+// Shared opt-in init-from load (decision and LM paths): the exact production
+// identity-checked load path (CudaModel::load -> decode_checkpoint against
+// THIS model's role+vocab identity and layout-derived num_params), executed
+// fresh-process at optimizer step 0 before any training step. Cross-mode
+// checkpoints fail closed on the num_params binding. Returns false on load
+// error (the caller exits); no output when --init-from is absent (default-off
+// byte-identical). Single textual model->load site shared by both paths.
+bool load_init_from(Model* model, const TrainArgs& args, const ModelConfig& cfg) {
+    if (args.init_from.empty()) return true;
+    try {
+        model->load(args.init_from);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "init-from load error: %s\n", e.what());
+        return false;
+    }
+    std::printf("init_from: %s\n", args.init_from.c_str());
+    std::printf("init_from_identity: %s\n",
+                option_roles_detail::checkpoint_identity_sha256(
+                    checkpoint_context_from_config(cfg, model->num_params))
+                    .c_str());
+    return true;
+}
+
+// ---------------------------------------------------------------------------
+// pod-throughput A/B packet: production Driver adapter for the shared
+// reviewer-§8 ABAB block loop (src/ab_loop.h). Wires the loop to the live
+// model / data / RNG / timer / batch buffers and emits the AB_* log lines in
+// the exact format src/ab_compare.h parses. The loop code itself is shared
+// with the host test suite (tools/ab_packet_cpu_test.cpp), which runs it
+// against a mock driver to prove the matched-control state discipline.
+// ---------------------------------------------------------------------------
+struct AbLoopDriver {
+    Model* model;
+    const TrainArgs& args;
+    const lm_data::LmDataset& train_data;
+    Rng& rng;
+    Timer& train_timer;
+    int B;
+    int T;
+    uint16_t pad_id;
+    std::vector<uint16_t>& batch_tokens;
+    std::vector<int32_t>& batch_lens;
+    uint64_t rng_seed_value;
+
+    void set_arm(int arm) {
+        model->config.lm_head_tiled = arm;
+        model->config.attn_softmax_par = arm;
+        model->config.embed_bwd_csr = arm;
+    }
+    void snapshot_state() { model->ab_snapshot_state(); }
+    void restore_state() { model->ab_restore_state(); }
+    void reset_rng() { rng = Rng(rng_seed_value); }
+    void load_batch() {
+        for (int b = 0; b < B; b++) {
+            const int idx = rng.next_int(train_data.num_examples);
+            load_lm_example(train_data, idx, T, pad_id, batch_tokens.data(),
+                            batch_lens.data(), b);
+        }
+    }
+    long long expected_predicted() const {
+        long long e = 0;
+        for (int b = 0; b < B; b++)
+            if (batch_lens[b] >= 2) e += batch_lens[b] - 1;
+        return e;
+    }
+    void zero_grad() {
+        model->config.muon_lr = args.muon_lr;
+        model->zero_grad();
+    }
+    ab_loop::StepOutcome train_batch() {
+        const LmBatchResult r =
+            model->train_lm_batch(batch_tokens.data(), batch_lens.data(), B, T);
+        return ab_loop::StepOutcome{r.loss_sum, (long long)r.predicted};
+    }
+    bool allow_zero_predicted() const {
+        return args.lm_allow_zero_predicted == 1;
+    }
+    void optimizer_step() { model->step(args.lr); }
+    double now_ms() const {
+        return std::chrono::duration<double, std::milli>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+    double elapsed_sec() const { return train_timer.elapsed(); }
+    void dump_grads(int blk, int arm) {
+        std::printf("AB_DUMP %d %d grads %s\n", blk, arm,
+                    model->ab_state_sha256("grads").c_str());
+        std::fflush(stdout);
+    }
+    void dump_params(int blk, int arm) {
+        std::printf("AB_DUMP %d %d params %s\n", blk, arm,
+                    model->ab_state_sha256("params").c_str());
+    }
+    void log_block(int blk, int arm, const ab_plan::Config& cfg) {
+        std::printf("AB_BLOCK %d %d rng_seed=%llu warmup=%d measured=%d\n", blk,
+                    arm, (unsigned long long)cfg.rng_seed, cfg.warmup,
+                    cfg.measured);
+        std::fflush(stdout);
+    }
+    void log_step(int blk, int arm, int s, bool measured,
+                  const ab_loop::StepOutcome& r, double ms) {
+        std::printf("AB_STEP %d %d %d %d loss_sum=%.17g predicted=%lld ms=%.3f\n",
+                    blk, arm, s, measured ? 1 : 0, r.loss_sum, r.predicted, ms);
+    }
+    void log_block_end(int blk, int arm, double median_ms, int n) {
+        std::printf("AB_BLOCK_END %d %d median_ms=%.3f n=%d\n", blk, arm,
+                    median_ms, n);
+        std::fflush(stdout);
+    }
+    void log_abort(int blk, const char* reason) {
+        std::printf("AB_ABORT block=%d reason=%s\n", blk, reason);
+        std::fflush(stdout);
+    }
+    void log_pred_mismatch(long long model_predicted, long long driver_expected) {
+        std::fprintf(stderr,
+                     "ab error: LM predicted-count mismatch "
+                     "(model=%lld driver=%lld) (fail closed)\n",
+                     model_predicted, driver_expected);
+    }
+    void log_done(int total_blocks) {
+        std::printf("AB_DONE blocks=%d arms=2 note=\"final eval and checkpoint "
+                    "save skipped (reviewer §8 scope)\"\n",
+                    total_blocks);
+        std::fflush(stdout);
+    }
+};
+
+int run_lm_training(const TrainArgs& args) {
+    if (args.lm_sanity_probe && args.eval_batches != 0) {
+        std::fprintf(stderr, "arg error: --lm-sanity-probe requires the full "
+                     "probe-pack val split (--eval-batches 0)\n");
+        return 1;
+    }
+    if (args.lm_sanity_probe && !args.init_from.empty()) {
+        std::fprintf(stderr, "arg error: --lm-sanity-probe requires fresh "
+                     "random initialization (no --init-from)\n");
+        return 1;
+    }
+    if (args.lm_sanity_probe && args.max_steps <= 0) {
+        std::fprintf(stderr, "arg error: --lm-sanity-probe requires "
+                     "--max-steps > 0\n");
+        return 1;
+    }
+    // Decision-only flags are rejected in LM mode (fail closed; the LM path
+    // is atomic with its own flag set).
+    if (args.fit_temperature) {
+        std::fprintf(stderr, "arg error: --fit-temperature is decision-only; "
+                     "not supported with --lm-mode 1\n");
+        return 1;
+    }
+    if (!args.best_output_path.empty()) {
+        std::fprintf(stderr, "arg error: --best-output is decision-only; "
+                     "not supported with --lm-mode 1\n");
+        return 1;
+    }
+    if (args.val_every_steps > 0) {
+        std::fprintf(stderr, "arg error: --val-every is decision-only; "
+                     "not supported with --lm-mode 1\n");
+        return 1;
+    }
+    if (args.brier_aux > 0.0f) {
+        std::fprintf(stderr, "arg error: --brier-aux is decision-only; "
+                     "not supported with --lm-mode 1\n");
+        return 1;
+    }
+    if (args.a1_pool) {
+        std::fprintf(stderr, "arg error: --a1-pool is decision-only; "
+                     "not supported with --lm-mode 1\n");
+        return 1;
+    }
+    if (args.strict_seq_len) {
+        std::fprintf(stderr, "arg error: --strict-seq-len runs decision-only "
+                     "[DECIDE] preflight checks; not supported on LM rows "
+                     "with --lm-mode 1\n");
+        return 1;
+    }
+
+    Timer total_timer;
+
+    // LM meta: fail-closed double gate — load_lm_meta requires
+    // lm_mode_required=1 (the argv --lm-mode 1 gate was checked in main).
+    lm_data::LmMetaInfo lm_meta;
+    try {
+        lm_meta = lm_data::load_lm_meta(args.data_dir);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "LM meta load error: %s\n", e.what());
+        return 1;
+    }
+    std::printf("lm_meta: vocab_size=%d max_seq_len=%d k_max=%d pad=%d unk=%d "
+                "sep=%d decide=%d lm_mode_required=%d\n",
+                lm_meta.vocab_size, lm_meta.max_seq_len, lm_meta.k_max,
+                lm_meta.pad_id, lm_meta.unk_id, lm_meta.sep_id,
+                lm_meta.decide_id, lm_meta.lm_mode_required);
+
+    // LM data: tokens+len ONLY (LmDataset cross-rejects decision files).
+    lm_data::LmDataset train_data, val_data;
+    try {
+        train_data.load(args.data_dir, "train", lm_meta);
+        val_data.load(args.data_dir, "val", lm_meta);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "LM data load error: %s\n", e.what());
+        return 1;
+    }
+    std::printf("loaded (LM): %d train examples, %d val examples, max_seq_len=%d\n",
+                train_data.num_examples, val_data.num_examples,
+                train_data.max_seq_len);
+
+    // Sequence length for batches (same convention as the decision path).
+    const int T = args.seq_len > 0 ? std::min(args.seq_len, lm_meta.max_seq_len)
+                                   : lm_meta.max_seq_len;
+    if (args.seq_len > 0 && args.seq_len < lm_meta.max_seq_len)
+        std::printf("warning: --seq-len %d < max_seq_len %d; LM rows are "
+                    "truncated (next-token labels stay within each row)\n",
+                    args.seq_len, lm_meta.max_seq_len);
+
+    // Model config from the LM meta (lm_mode=1: the layout appends the
+    // off_lm_head tail; checkpoint identity binds the layout-derived
+    // num_params, so cross-mode loads keep failing closed).
+    ModelConfig cfg = lm_data::model_config_from_lm_meta(lm_meta);
+    cfg.d_model = args.d_model;
+    cfg.n_heads = args.n_heads;
+    cfg.n_layers = args.n_layers;
+    cfg.d_ff = args.d_ff;
+    cfg.muon_lr = args.muon_lr;
+    cfg.compute_dtype = args.compute_dtype;
+    cfg.init_batch = args.init_batch;
+    cfg.lm_allow_zero_predicted = args.lm_allow_zero_predicted;
+    cfg.lm_head_tiled = args.lm_head_tiled;
+    cfg.attn_softmax_par = args.attn_softmax_par;
+    cfg.embed_bwd_csr = args.embed_bwd_csr;
+
+    // pod-throughput A/B packet: in --ab-mode 1 both arms run in this one
+    // binary, so init with ALL v1 flags 1 (allocates the tiled LM scratch and
+    // CSR buffers up front; param layout is flag-independent) and with
+    // init_batch >= batch_size so ensure_capacity never reallocates mid-run
+    // (a realloc under arm-A flags would undersize arm-B scratch). The per
+    // arm-block loop below then sets the effective runtime flags per arm.
+    if (args.ab_mode == 1) {
+        cfg.lm_head_tiled = 1;
+        cfg.attn_softmax_par = 1;
+        cfg.embed_bwd_csr = 1;
+        cfg.init_batch = std::max(cfg.init_batch, args.batch_size);
+        std::printf("ab_mode: 1 (reviewer-§8 same-binary ABAB; init allocates "
+                    "both arms' scratch; effective flags set per arm-block)\n");
+    }
+
+    Model* model = create_model();
+    model->init(cfg, args.seed);
+    if (args.init_batch != 32) {
+        std::printf("init_batch: %d (opt-in; ensure_capacity grows on demand)\n",
+                    args.init_batch);
+    }
+    if (args.lm_allow_zero_predicted == 1) {
+        std::printf("lm_allow_zero_predicted: 1 (opt-in; valid len=1 rows are "
+                    "zero-predicted rows: eval visits and validates every val "
+                    "row, a zero-position row contributes 0 to both the loss "
+                    "numerator and the predicted denominator, and a "
+                    "zero-position train draw is a counted no-op)\n");
+    }
+    if (args.lm_head_tiled || args.attn_softmax_par || args.embed_bwd_csr) {
+        std::printf("pod-throughput v1 opt-in speed flags: lm_head_tiled=%d "
+                    "attn_softmax_par=%d embed_bwd_csr=%d (runtime-only; "
+                    "matched-control GPU A/B required before any merge)\n",
+                    args.lm_head_tiled, args.attn_softmax_par,
+                    args.embed_bwd_csr);
+    }
+    std::printf("role_image_sha256: %s\n", cfg.option_roles.role_image_sha256.c_str());
+    std::printf("vocab_sha256: %s\n", cfg.vocab_sha256.c_str());
+    std::printf("compute_dtype: %s\n", compute_dtype_name(cfg.compute_dtype));
+    std::printf("model: d_model=%d n_heads=%d n_layers=%d d_ff=%d k_max=%d "
+                "params=%d (%.2fM) device=%s lm_mode=%d\n",
+                cfg.d_model, cfg.n_heads, cfg.n_layers, cfg.d_ff, cfg.k_max,
+                model->num_params, model->num_params / 1e6,
+                model->device_name().c_str(), cfg.lm_mode);
+
+    // Opt-in init-from: the exact production identity-checked load path.
+    // Cross-mode loads fail closed via the layout-derived num_params binding.
+    if (!load_init_from(model, args, cfg)) {
+        delete model;
+        return 1;
+    }
+
+    // --- LM training loop (mirrors the incumbent time-budget/max-steps/LR
+    // schedule structure; W_lm rides the final AdamW segment via step()) ---
+    const int B = args.batch_size;
+    const uint16_t pad_id = (uint16_t)lm_meta.pad_id;
+    std::vector<uint16_t> batch_tokens((size_t)B * T);
+    std::vector<int32_t> batch_lens(B);
+
+    LmProbeEval initial_train_probe, initial_val_probe;
+    int probe_train_idx = -1;
+    std::vector<int> probe_train_rows, probe_val_rows;
+    if (args.lm_sanity_probe) {
+        for (int i = 0; i < train_data.num_examples; i++) {
+            if (train_data.seq_len(i) >= 2) { probe_train_idx = i; break; }
+        }
+        if (probe_train_idx < 0) {
+            std::fprintf(stderr, "LM probe error: no train row with len >= 2\n");
+            delete model;
+            return 1;
+        }
+        probe_train_rows.push_back(probe_train_idx);
+        probe_val_rows.reserve(val_data.num_examples);
+        for (int i = 0; i < val_data.num_examples; i++) probe_val_rows.push_back(i);
+        if (!eval_lm_probe_rows(model, train_data, probe_train_rows, B, T,
+                                pad_id, args.lm_allow_zero_predicted == 1,
+                                batch_tokens, batch_lens, initial_train_probe) ||
+            !eval_lm_probe_rows(model, val_data, probe_val_rows, B, T,
+                                pad_id, args.lm_allow_zero_predicted == 1,
+                                batch_tokens, batch_lens, initial_val_probe)) {
+            delete model;
+            return 1;
+        }
+        std::printf("LM_PROBE_TRAIN_SOURCE_ROW=%d\n", probe_train_idx);
+        std::printf("LM_PROBE_INITIAL_TRAIN_NLL=%.9f\n", initial_train_probe.nll);
+        std::printf("LM_PROBE_INITIAL_TRAIN_ROWS=%lld\n",
+                    (long long)initial_train_probe.rows);
+        std::printf("LM_PROBE_INITIAL_TRAIN_PREDICTED=%lld\n",
+                    (long long)initial_train_probe.predicted);
+        std::printf("LM_PROBE_INITIAL_VAL_NLL=%.9f\n", initial_val_probe.nll);
+        std::printf("LM_PROBE_INITIAL_VAL_ROWS=%lld\n",
+                    (long long)initial_val_probe.rows);
+        std::printf("LM_PROBE_INITIAL_VAL_PREDICTED=%lld\n",
+                    (long long)initial_val_probe.predicted);
+        std::printf("LM_PROBE_INITIAL_VAL_ZERO_ROWS=%lld\n",
+                    (long long)initial_val_probe.zero_rows);
+        std::fflush(stdout);
+    }
+
+    Rng rng(args.seed + 1);
+    Timer train_timer;
+    int step_idx = 0;
+    long long total_predicted = 0;
+    double total_loss_sum = 0.0;
+    // Opt-in zero-predicted accounting (disclosed no-op counts; all zero and
+    // unprinted when --lm-allow-zero-predicted is off).
+    long long zero_position_draws = 0;
+    long long zero_position_rows_train = 0;
+    const bool lr_schedule = args.lr_warmup > 0 || args.lr_final >= 0.0f ||
+                             args.muon_lr_final >= 0.0f;
+
+    std::printf("training (LM) for %.0f seconds...\n", args.time_budget_sec);
+    if (lr_schedule) {
+        std::printf("lr_schedule: lr=%.9g lr_final=%.9g muon_lr=%.9g "
+                    "muon_lr_final=%.9g warmup=%d max_steps=%d\n",
+                    args.lr, args.lr_final, args.muon_lr, args.muon_lr_final,
+                    args.lr_warmup, args.max_steps);
+    }
+
+    // ------------------------------------------------------------------
+    // pod-throughput A/B packet: reviewer-§8 same-binary interleaved ABAB
+    // (pre-registered method; run only after lead GO — this flag alone
+    // authorizes nothing). ONE process, ONE build; arm A = all v1 flags 0
+    // (incumbent path in this same binary), arm B = all flags 1. The block
+    // loop lives in src/ab_loop.h, shared with the host test suite so the
+    // host proof exercises the exact production loop code. Matched-control
+    // pair discipline: each arm-A block snapshots the full trainer state
+    // (params + Muon momentum/AdamW m + AdamW v + adam_step) via
+    // ab_snapshot_state() and the paired arm-B block restores it via
+    // ab_restore_state(), so both blocks of a pair start from bit-identical
+    // trainer state and draw the identical row sequence (per-block RNG reset
+    // to Rng(args.seed + 1), the lead-job stream for --seed 101). Without
+    // the state match the §8 bit gate compares mismatched states and can
+    // never PASS (defect proven against 1bd6782 in
+    // tools/ab_packet_cpu_test.cpp). Per arm-block: ab_warmup steps
+    // discarded from timing, then ab_measured timed steps. Bit counters per
+    // arm-block: SHA256 of all params at block end, SHA256 of d_grads_ after
+    // the first measured step's backward, and per-step loss_sum/predicted.
+    // The gate (tools/ab_compare.cpp) requires A-vs-B bit-identity on all of
+    // them plus B_median <= A_median * 0.75. Skips the normal loop, final
+    // eval, and checkpoint save (reviewer §8 scope).
+    // ------------------------------------------------------------------
+    if (args.ab_mode == 1) {
+        const ab_plan::Config abcfg{args.ab_blocks, args.ab_warmup, args.ab_measured,
+                                    (uint64_t)(args.seed + 1)};
+        std::printf("ab_plan: blocks_per_arm=%d warmup=%d measured=%d rng_seed=%llu "
+                    "total_steps=%d\n",
+                    args.ab_blocks, args.ab_warmup, args.ab_measured,
+                    (unsigned long long)abcfg.rng_seed,
+                    ab_plan::total_blocks(abcfg) * ab_plan::steps_per_block(abcfg));
+        AbLoopDriver driver{model, args, train_data, rng, train_timer, B, T, pad_id,
+                            batch_tokens, batch_lens, (uint64_t)(args.seed + 1)};
+        const int rc = ab_loop::run(driver, abcfg, args.time_budget_sec);
+        delete model;
+        return rc;
+    }
+
+    while (train_timer.elapsed() < args.time_budget_sec &&
+           (args.max_steps <= 0 || step_idx < args.max_steps)) {
+        for (int b = 0; b < B; b++) {
+            const int idx = rng.next_int(train_data.num_examples);
+            load_lm_example(train_data, idx, T, pad_id, batch_tokens.data(),
+                            batch_lens.data(), b);
+        }
+        // Driver-side per-draw accounting (no output effect when the opt-in
+        // is off): zero-position row count and the expected predicted-position
+        // count (sum of max(0, len-1) per row) for the consistency check.
+        int zero_pos_rows = 0;
+        long long expected_predicted = 0;
+        for (int b = 0; b < B; b++) {
+            if (batch_lens[b] < 2) zero_pos_rows++;
+            else expected_predicted += batch_lens[b] - 1;
+        }
+
+        float step_lr = args.lr;
+        float step_muon_lr = args.muon_lr;
+        if (lr_schedule) {
+            step_lr = scheduled_lr(args.lr, args.lr_final, step_idx,
+                                   args.max_steps, args.lr_warmup);
+            step_muon_lr = scheduled_lr(args.muon_lr, args.muon_lr_final, step_idx,
+                                        args.max_steps, args.lr_warmup);
+        }
+        model->config.muon_lr = step_muon_lr;
+        model->zero_grad();
+        const LmBatchResult r = model->train_lm_batch(
+            batch_tokens.data(), batch_lens.data(), B, T);
+        if (args.lm_allow_zero_predicted == 1 &&
+            (long long)r.predicted != expected_predicted) {
+            std::fprintf(stderr, "train error: LM predicted-count mismatch "
+                         "(model=%lld driver=%lld) under the zero-predicted "
+                         "opt-in (fail closed)\n",
+                         (long long)r.predicted, expected_predicted);
+            delete model;
+            return 1;
+        }
+        if (r.predicted == 0) {
+            // Zero-position draw. Only reachable with the explicit opt-in
+            // (default-off the model fails closed inside train_lm_batch);
+            // fail closed here too if a model ever returns 0 without it.
+            if (args.lm_allow_zero_predicted != 1) {
+                std::fprintf(stderr, "train error: model returned zero "
+                             "predicted positions without the "
+                             "--lm-allow-zero-predicted opt-in (fail closed)\n");
+                delete model;
+                return 1;
+            }
+            // Preferred deterministic semantics (lead assignment): the
+            // scheduled RNG draw was consumed above, the scheduled step is
+            // counted, and forward/backward/optimizer are SKIPPED (the model
+            // no-oped after full validation; the optimizer step is skipped
+            // here). No resample, drop, remap, reorder, or silent masking:
+            // prominent marker + disclosed counters.
+            zero_position_draws++;
+            zero_position_rows_train += zero_pos_rows;
+            step_idx++;
+            std::printf("step %d (%.1fs): ZERO-POSITION draw no-op #%lld "
+                        "(rows=%d; RNG draw consumed, step counted, "
+                        "forward/backward/optimizer skipped)\n",
+                        step_idx, train_timer.elapsed(), zero_position_draws,
+                        zero_pos_rows);
+            std::fflush(stdout);
+            continue;
+        }
+        model->step(step_lr);
+
+        total_predicted += (long long)r.predicted;
+        total_loss_sum += r.loss_sum;
+        step_idx++;
+
+        if (args.eval_every_steps > 0 && step_idx % args.eval_every_steps == 0) {
+            if (lr_schedule) {
+                std::printf("lr_step %d: lr=%.9g muon_lr=%.9g\n",
+                            step_idx, step_lr, step_muon_lr);
+            }
+            const double denom = r.predicted > 0 ? (double)r.predicted : 1.0;
+            std::printf("step %d (%.1fs): train_lm_nll=%.6f train_predicted=%lld\n",
+                        step_idx, train_timer.elapsed(),
+                        r.loss_sum / denom, (long long)r.predicted);
+            std::fflush(stdout);
+        }
+    }
+
+    const double training_seconds = train_timer.elapsed();
+
+    // --- Final LM evaluation: deterministic fixed order over the val split;
+    // corpus token-weighted val_lm_nll = total loss sum / total predicted
+    // count (never a mean of per-batch means); perplexity derived on host. ---
+    const int N = val_data.num_examples;
+    int num_batches = (N + B - 1) / B;
+    if (args.eval_batches > 0) num_batches = std::min(num_batches, args.eval_batches);
+    std::printf("evaluating (LM) on %d val examples...\n",
+                std::min(N, num_batches * B));
+    double eval_loss_sum = 0.0;
+    long long eval_predicted = 0;
+    // Opt-in zero-predicted accounting (unprinted when the opt-in is off).
+    long long eval_zero_predicted_rows = 0;
+    long long eval_rows_visited = 0;
+    for (int bi = 0; bi < num_batches; bi++) {
+        const int bsz = std::min(B, N - bi * B);
+        int zero_pos_rows = 0;
+        long long expected_predicted = 0;
+        for (int b = 0; b < bsz; b++) {
+            load_lm_example(val_data, bi * B + b, T, pad_id,
+                            batch_tokens.data(), batch_lens.data(), b);
+            if (batch_lens[b] < 2) zero_pos_rows++;
+            else expected_predicted += batch_lens[b] - 1;
+        }
+        const LmBatchResult r = model->eval_lm_nll(
+            batch_tokens.data(), batch_lens.data(), bsz, T);
+        if (args.lm_allow_zero_predicted == 1 &&
+            (long long)r.predicted != expected_predicted) {
+            std::fprintf(stderr, "eval error: LM predicted-count mismatch "
+                         "(model=%lld driver=%lld) under the zero-predicted "
+                         "opt-in (fail closed)\n",
+                         (long long)r.predicted, expected_predicted);
+            delete model;
+            return 1;
+        }
+        eval_loss_sum += r.loss_sum;      // fixed batch order
+        eval_predicted += (long long)r.predicted;
+        eval_zero_predicted_rows += zero_pos_rows;
+        eval_rows_visited += bsz;
+    }
+    if (eval_predicted <= 0) {
+        std::fprintf(stderr, "eval error: zero predicted positions across the "
+                     "val split (fail closed)\n");
+        delete model;
+        return 1;
+    }
+    const double val_lm_nll = eval_loss_sum / (double)eval_predicted;
+    const double val_lm_ppl = std::exp(val_lm_nll);
+    if (args.lm_allow_zero_predicted == 1) {
+        std::printf("eval_zero_predicted: visited %lld val rows in %d batches; "
+                    "zero-predicted rows=%lld (each contributed 0 to both the "
+                    "loss numerator and the predicted denominator); total "
+                    "predicted=%lld\n",
+                    eval_rows_visited, num_batches, eval_zero_predicted_rows,
+                    eval_predicted);
+    }
+
+    if (args.lm_sanity_probe) {
+        LmProbeEval final_train_probe;
+        if (!eval_lm_probe_rows(model, train_data, probe_train_rows, B, T,
+                                pad_id, args.lm_allow_zero_predicted == 1,
+                                batch_tokens, batch_lens, final_train_probe)) {
+            delete model;
+            return 1;
+        }
+        if (!std::isfinite(val_lm_nll) ||
+            initial_train_probe.rows != final_train_probe.rows ||
+            initial_train_probe.predicted != final_train_probe.predicted ||
+            initial_val_probe.rows != eval_rows_visited ||
+            initial_val_probe.predicted != eval_predicted ||
+            initial_val_probe.zero_rows != eval_zero_predicted_rows) {
+            std::fprintf(stderr, "LM probe error: nonfinite final NLL or "
+                         "initial/final counter mismatch (fail closed)\n");
+            delete model;
+            return 1;
+        }
+        std::printf("LM_PROBE_FINAL_TRAIN_NLL=%.9f\n", final_train_probe.nll);
+        std::printf("LM_PROBE_FINAL_TRAIN_ROWS=%lld\n",
+                    (long long)final_train_probe.rows);
+        std::printf("LM_PROBE_FINAL_TRAIN_PREDICTED=%lld\n",
+                    (long long)final_train_probe.predicted);
+        std::printf("LM_PROBE_FINAL_VAL_NLL=%.9f\n", val_lm_nll);
+        std::printf("LM_PROBE_FINAL_VAL_ROWS=%lld\n",
+                    (long long)eval_rows_visited);
+        std::printf("LM_PROBE_FINAL_VAL_PREDICTED=%lld\n",
+                    (long long)eval_predicted);
+        std::printf("LM_PROBE_FINAL_VAL_ZERO_ROWS=%lld\n",
+                    (long long)eval_zero_predicted_rows);
+        std::printf("LM_SANITY_PROBE_MARKERS_OK=1\n");
+        std::fflush(stdout);
+    }
+
+    // --- Save checkpoint (identity binds the layout-derived num_params,
+    // which includes the off_lm_head tail in LM mode) ---
+    try {
+        model->save(args.output_path);
+        std::printf("saved checkpoint to %s\n", args.output_path.c_str());
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "save error: %s\n", e.what());
+    }
+
+    const double total_seconds = total_timer.elapsed();
+    const float peak_mb = model->peak_memory_mb();
+
+    // --- Autoresearch-format results (grep-able lines) ---
+    std::printf("---\n");
+    std::printf("val_lm_nll:       %.6f\n", val_lm_nll);
+    std::printf("val_lm_ppl:       %.6f\n", val_lm_ppl);
+    std::printf("val_predicted:    %lld\n", eval_predicted);
+    if (args.lm_allow_zero_predicted == 1) {
+        std::printf("val_zero_predicted_rows: %lld\n", eval_zero_predicted_rows);
+        std::printf("train_zero_position_draws: %lld\n", zero_position_draws);
+        std::printf("train_zero_position_rows: %lld\n", zero_position_rows_train);
+    }
+    std::printf("training_seconds: %.1f\n", training_seconds);
+    std::printf("total_seconds:    %.1f\n", total_seconds);
+    std::printf("peak_vram_mb:     %.1f\n", peak_mb);
+    std::printf("num_steps:        %d\n", step_idx);
+    std::printf("num_params_M:     %.2f\n", model->num_params / 1e6);
+    std::printf("train_predicted:  %lld\n", total_predicted);
+    std::printf("train_lm_nll:     %.6f\n",
+                total_predicted > 0 ? total_loss_sum / (double)total_predicted : 0.0);
+    std::printf("seed:             %llu\n", (unsigned long long)args.seed);
+    std::printf("lm_mode:          %d\n", cfg.lm_mode);
+    std::printf("device:           %s\n", model->device_name().c_str());
+    std::printf("d_model:          %d\n", cfg.d_model);
+    std::printf("n_layers:         %d\n", cfg.n_layers);
+
+    delete model;
+    return 0;
+}
+
 }  // namespace
 
 int main(int argc, char** argv) {
@@ -483,6 +1280,55 @@ int main(int argc, char** argv) {
                 meta.vocab_size, meta.max_seq_len, meta.k_max, meta.pad_id,
                 meta.decide_id, meta.cls_id, meta.sep_id, meta.unk_id,
                 meta.num_train, meta.num_val);
+
+    // Lead ruling 2026-12-27: A1-formatted data declares the A1
+    // position-indexed readout mandatory (meta.a1_pool_required=1, emitted by
+    // evals/od-adapter/format_nl1.py); reject runs without --a1-pool at
+    // preflight. Meta-gated: absent/0 field = legacy behavior unchanged.
+    if (meta.a1_pool_required == 1 && !args.a1_pool) {
+        std::fprintf(stderr, "data error: meta.json declares "
+                     "a1_pool_required=1 but --a1-pool was not passed; "
+                     "A1-formatted data requires the A1 position-indexed "
+                     "readout\n");
+        return 1;
+    }
+
+    // Option A LM pack gate (pod-nl1-lm-device, lead Stage-1 ruling
+    // 2026-12-27 R2): LM entry requires BOTH the argv --lm-mode 1 flag and
+    // meta lm_mode_required=1; the decision entry rejects an LM pack even
+    // when the flag is absent. Meta-gated: absent/0 field = legacy decision
+    // behavior unchanged (no output difference on decision packs).
+    int pack_lm_required = 0;
+    try {
+        pack_lm_required = lm_data::lm_mode_required_of(args.data_dir);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "meta load error: %s\n", e.what());
+        return 1;
+    }
+    if (args.lm_mode == 1 && pack_lm_required != 1) {
+        std::fprintf(stderr, "data error: --lm-mode 1 requires meta.json to "
+                     "declare lm_mode_required=1 (LM pack); got %d\n",
+                     pack_lm_required);
+        return 1;
+    }
+    if (args.lm_mode == 0 && pack_lm_required == 1) {
+        std::fprintf(stderr, "data error: meta.json declares "
+                     "lm_mode_required=1 (LM pack) but --lm-mode was not "
+                     "passed; the decision entry rejects LM packs\n");
+        return 1;
+    }
+    if (args.lm_mode == 0 && args.lm_allow_zero_predicted != 0) {
+        std::fprintf(stderr, "arg error: --lm-allow-zero-predicted is an "
+                     "LM-path-only opt-in; it requires --lm-mode 1 (the "
+                     "decision path is unchanged)\n");
+        return 1;
+    }
+    if (args.lm_mode == 0 && args.lm_sanity_probe != 0) {
+        std::fprintf(stderr, "arg error: --lm-sanity-probe is an LM-path-only "
+                     "opt-in; it requires --lm-mode 1\n");
+        return 1;
+    }
+    if (args.lm_mode == 1) return run_lm_training(args);
 
     // --- Load data (Jev-style format, spec section 1) ---
     Dataset train_data, val_data, cal_data;
@@ -571,6 +1417,7 @@ int main(int argc, char** argv) {
     cfg.compute_dtype = args.compute_dtype;
     cfg.a1_pool = args.a1_pool ? 1 : 0;
     cfg.init_batch = args.init_batch;
+    cfg.attn_softmax_par = args.attn_softmax_par;  // pod-throughput v1 Fix 2 (mode-agnostic)
 
     Model* model = create_model();
     model->init(cfg, args.seed);
@@ -589,19 +1436,9 @@ int main(int argc, char** argv) {
                 model->device_name().c_str(), args.brier_aux, cfg.a1_pool);
 
     // --- Opt-in warm start (pod-oov arm 1; default off = bit-identical) ---
-    if (!args.init_from.empty()) {
-        try {
-            model->load(args.init_from);
-        } catch (const std::exception& e) {
-            std::fprintf(stderr, "init-from load error: %s\n", e.what());
-            delete model;
-            return 1;
-        }
-        std::printf("init_from: %s\n", args.init_from.c_str());
-        std::printf("init_from_identity: %s\n",
-                    option_roles_detail::checkpoint_identity_sha256(
-                        checkpoint_context_from_config(cfg, model->num_params))
-                        .c_str());
+    if (!load_init_from(model, args, cfg)) {
+        delete model;
+        return 1;
     }
 
     // --- Training loop ---

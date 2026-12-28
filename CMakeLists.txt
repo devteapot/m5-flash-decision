@@ -50,3 +50,21 @@ set_target_properties(ssm_scan_parallel_test PROPERTIES
     CUDA_SEPARABLE_COMPILATION ON)
 target_compile_options(ssm_scan_parallel_test PRIVATE
     $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)
+
+# Test-only LM causal-attention future-invariance device probe (Workstream A,
+# seat pod-nl1-causal-fix). Launches the production attention kernels from
+# src/model.cu via extern cross-TU declarations and proves per-position
+# future-perturbation invariance with the LM-only causal mask (causal=1) for
+# full and sliding windows, forward and backward. Built only by the explicit
+# target; normal train/infer builds exclude it. Run on GPU at integration
+# (lead PROBE GO); also buildable in host-sim mode with
+# -DCAUSAL_PROBE_HOST_SIM (no CUDA, not device execution).
+add_executable(causal_attn_device_probe EXCLUDE_FROM_ALL
+    tools/causal_attn_device_probe.cu)
+target_link_libraries(causal_attn_device_probe PRIVATE model_impl)
+target_include_directories(causal_attn_device_probe PRIVATE
+    ${CMAKE_CURRENT_SOURCE_DIR})
+set_target_properties(causal_attn_device_probe PROPERTIES
+    CUDA_SEPARABLE_COMPILATION ON)
+target_compile_options(causal_attn_device_probe PRIVATE
+    $<$<COMPILE_LANGUAGE:CUDA>:-O3 --use_fast_math>)

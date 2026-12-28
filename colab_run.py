@@ -55,14 +55,20 @@ FILE_PATHS = [
     "CMakeLists.txt",
     "prepare.py",
     "src/common.h",
+    "src/causal_mask.h",
     "src/option_roles.h",
     "src/model.h",
+    "src/lm_head.h",
+    "src/lm_data.h",
     "src/param_init.h",
+    "src/ab_plan.h",
+    "src/ab_loop.h",
     "src/temperature.h",
     "src/model.cu",
     "src/train.cpp",
     "src/infer.cpp",
     "tools/ssm_scan_parallel_test.cu",
+    "tools/causal_attn_device_probe.cu",
 ]
 
 
@@ -347,6 +353,49 @@ def build_parser() -> argparse.ArgumentParser:
                         help="colab CLI auth provider (default: adc)")
     parser.add_argument("--exec-timeout", type=float, default=3600.0,
                         help="Local timeout (s) for the remote exec call")
+    parser.add_argument("--lm-device-probe", action="store_true",
+                        help="Opt-in test-only LM device probe mode (delegate: "
+                             "tools/lm_device_probe_run.py). Compiles and runs "
+                             "the LM device probe package on the Colab VM and "
+                             "downloads the result artifact to --probe-out. "
+                             "Default runs are unchanged and never ship or "
+                             "download probe artifacts")
+    parser.add_argument("--probe-out", default=None, metavar="LOCAL_DIR",
+                        help="Probe mode only: local directory (0700) for the "
+                             "downloaded probe result artifact (0600), "
+                             "verified against the remote size/sha256 markers "
+                             "before the session stops")
+    parser.add_argument("--lm-full-corpus-stage", default=None,
+                        metavar="PACK_BUILD_DIR",
+                        help="Opt-in deterministic full-shard staging mode "
+                             "(delegate: tools/nl1_fullcorpus_stage_run.py). "
+                             "Verifies an approved sharded LM pack build dir "
+                             "fail-closed, uploads EACH shard as its own "
+                             "deterministic tarball within the 768MiB "
+                             "per-upload cap, remotely assembles the complete "
+                             "train/val data in exact deterministic order "
+                             "(train shard-000 then shard-001..., row order "
+                             "within each shard unchanged; val is shard-000) "
+                             "by byte-exact concatenation, and runs the "
+                             "canonical build+train against the assembled "
+                             "data/. Default runs are unchanged and never "
+                             "stage shards")
+    parser.add_argument("--stage-manifest-only", default=None,
+                        metavar="OUT_JSON",
+                        help="With --lm-full-corpus-stage: only verify the "
+                             "pack and write the deterministic staging "
+                             "manifest (0600) to OUT_JSON, printing its "
+                             "SHA256 and all staging SHAs; no session, no "
+                             "upload, no GPU")
+    parser.add_argument("--causal-attn-probe", action="store_true",
+                        help="Opt-in causal-attention device probe. Standalone "
+                             "mode is synthetic and ships no data/checkpoint. "
+                             "With --lm-full-corpus-stage it builds and runs "
+                             "the reviewed causal_attn_device_probe target "
+                             "before real-data training; that combined mode "
+                             "requires --lm-sanity-probe 1 in --train-args and "
+                             "fails closed on device/NLL/identity/counter/"
+                             "envelope marker failures. Default runs unchanged")
     return parser
 
 
@@ -396,6 +445,11 @@ def build_run_command(args) -> str:
     dtype_arg = f"--compute-dtype {compute_dtype}" if compute_dtype else ""
     build_cmd = (f"cmake -B build -S . -DCMAKE_BUILD_TYPE=Release{arch_arg} && "
                  "cmake --build build -j$(nproc)")
+    integrated_causal_probe = (getattr(args, "causal_attn_probe", False) and
+                               getattr(args, "lm_full_corpus_stage", None))
+    if integrated_causal_probe:
+        build_cmd += (" && cmake --build build --target causal_attn_device_probe "
+                      "-j$(nproc) && ./build/causal_attn_device_probe")
     if args.build_only:
         return build_cmd
     if args.infer:
@@ -433,6 +487,30 @@ def build_run_command(args) -> str:
 def main():
     parser = build_parser()
     args = parser.parse_args()
+    if getattr(args, "lm_full_corpus_stage", None):
+        # Opt-in deterministic full-shard staging (tools/nl1_fullcorpus_stage_run.py
+        # delegate). When --causal-attn-probe is also present, this delegate
+        # owns the combined real-data NLL + device-invariance path; standalone
+        # synthetic probe mode still dispatches below and rejects combinations.
+        sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+        import nl1_fullcorpus_stage_run
+        sys.exit(nl1_fullcorpus_stage_run.main(args))
+    if getattr(args, "causal_attn_probe", False):
+        # Standalone opt-in test-only synthetic causal-attention device probe
+        # (tools/causal_attn_probe_run.py delegate). The delegate rejects
+        # combinations with other mode flags; default paths are unchanged.
+        sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+        import causal_attn_probe_run
+        sys.exit(causal_attn_probe_run.main(args))
+    if getattr(args, "stage_manifest_only", None):
+        parser.error("--stage-manifest-only requires --lm-full-corpus-stage")
+    if getattr(args, "lm_device_probe", False):
+        # Opt-in test-only LM device probe (tools/lm_device_probe_run.py
+        # delegate). Default runs never reach this branch; every default code
+        # path below is unchanged.
+        sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+        import lm_device_probe_run
+        sys.exit(lm_device_probe_run.main(args))
     validate_args(parser, args)
 
     auth = args.auth
