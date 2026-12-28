@@ -24,11 +24,13 @@ Policy (fail closed), in enforcement order:
       5. an allowlist entry whose "path" equals the --init-from path
          (absolute, exact string) — path AND sha are both pinned — and the
          file's content SHA256 equals the entry's sha256 AND the flag;
-      6. the allowlist's "entry_go" is true. Under the 2026-12-28 entry-GO
-         denial the shipped allowlist has entry_go=false, so every
-         --init-from submit is rejected; pinned files get the distinct
-         reason "pin verified but entry GO withheld" (no false positives).
-         Only a lead-GO commit may set entry_go=true.
+      6. the allowlist's "entry_go" is true (defaults to false when the field
+         is absent). Per lead direction 2026-12-28 the shipped allowlist keeps
+         ZERO entries (empty allowlist / deny-all stays), so every --init-from
+         submit is rejected at the pin-match step ("not in allowlist"); the
+         entry_go machinery exists so a future lead-GO commit can add pinned
+         entries and flip the gate. Denylisted files (point 4) are rejected
+         earlier, independent of any GO.
     Any failure rejects the submit before anything is queued/uploaded.
 
 Remote side (authenticated delivery + remote verification before any step):

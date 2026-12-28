@@ -100,36 +100,36 @@ class TestGuardUnit(unittest.TestCase):
                 guard.load_allowlist(str(root))  # bad sha format
 
     def test_shipped_allowlist_denies_everything(self):
-        """Shipped state under the entry-GO denial (T1/T2/T3): entry_go=false
-        so every --init-from submit is rejected; verified pins are RECOGNIZED
-        with the distinct 'entry GO withheld' reason (no false positives,
-        T3), while quarantined/forensic files hit the always-on code-bound
-        denylist (T1/T2). Pins are repo-tracked (T5/T9)."""
+        """Shipped state (T1/T2/T3): per lead direction the allowlist keeps
+        ZERO entries (empty allowlist / deny-all stays) — every --init-from
+        submit is rejected at the pin-match step; quarantined/forensic files
+        hit the always-on code-bound denylist first (T1/T2). Pins remain
+        repo-tracked in code (lineage/guard/option_roles) for T5/T9."""
         doc = guard.load_allowlist(str(REPO))
-        self.assertFalse(doc["entry_go"])
-        self.assertEqual(len(doc["entries"]), 4)
-        self.assertIn(lin.QUARANTINED_SHA256, doc["denied_sha256"])
+        self.assertEqual(doc["entries"], [])
+        self.assertFalse(doc.get("entry_go", False))
         self.assertIn(lin.QUARANTINED_SHA256, guard.DENIED_SHA256)
-        # T1: quarantined init -> denylisted rejection
+        # T1: quarantined init -> code-bound denylist rejection
         q_sha = guard.sha256_file(str(QUAR))
         with self.assertRaises(guard.InitGuardError) as cm:
             guard.check_init_submit(
                 str(REPO), f"--init-from {QUAR} --init-from-sha256 {q_sha}")
         self.assertIn("denylisted", str(cm.exception))
-        # T3 shipped semantics: verified source pin recognized, GO withheld
+        # T3 shipped semantics: verified pins rejected (empty allowlist =
+        # deny-all); the mechanism-level positive control below proves no
+        # false positives in pin matching.
         v_sha = guard.sha256_file(str(VERIFIED_NL1))
         with self.assertRaises(guard.InitGuardError) as cm:
             guard.check_init_submit(
                 str(REPO),
                 f"--init-from {VERIFIED_NL1} --init-from-sha256 {v_sha}")
-        self.assertIn("entry GO withheld", str(cm.exception))
-        # T3 shipped semantics: verified stripped pin recognized, GO withheld
+        self.assertIn("not in allowlist", str(cm.exception))
         strip = lin.STRIPPED_INIT["nl1"]["path"]
         s_sha = guard.sha256_file(str(strip))
         with self.assertRaises(guard.InitGuardError) as cm:
             guard.check_init_submit(
                 str(REPO), f"--init-from {strip} --init-from-sha256 {s_sha}")
-        self.assertIn("entry GO withheld", str(cm.exception))
+        self.assertIn("not in allowlist", str(cm.exception))
 
     def test_t3_mechanism_verified_pins_pass_under_go(self):
         """T3 positive control at mechanism level: with entry_go=true (a
@@ -303,8 +303,8 @@ class TestPoolSubmitRealPath(unittest.TestCase):
 
     def test_shipped_state_real_worktree_rejected(self):
         """T1/T3 through the REAL pool.submit with the REAL submitting
-        worktree (shipped allowlist, entry_go=false): quarantined ->
-        denylisted; verified source -> pin verified but GO withheld.
+        worktree (shipped allowlist, ZERO entries per lead direction):
+        quarantined -> denylisted; verified source -> not in allowlist.
         Nothing is queued in either case."""
         q_sha = guard.sha256_file(str(QUAR))
         args = self._args(
@@ -320,7 +320,7 @@ class TestPoolSubmitRealPath(unittest.TestCase):
         args.worktree = str(REPO)
         with self.assertRaises(SystemExit) as cm:
             pool.submit(args)
-        self.assertIn("entry GO withheld", str(cm.exception.code))
+        self.assertIn("not in allowlist", str(cm.exception.code))
         self.assertEqual(list((self.root / "poolstate" / "queue").glob("*.json")),
                          [])
 

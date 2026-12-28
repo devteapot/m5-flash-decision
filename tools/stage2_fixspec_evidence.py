@@ -114,11 +114,14 @@ def main() -> int:
             str(REPO), f"--init-from {copy} --init-from-sha256 {c_sha}"),
             "not in allowlist")
 
-    # ---- T3: verified pins recognized under denial; pass at mechanism level
+    # ---- T3: verified pins rejected under the shipped EMPTY allowlist
+    # (lead direction: empty allowlist / deny-all stays); mechanism-level
+    # positive control (temp allowlist with entries + entry_go=true) proves
+    # no false positives in pin matching.
     v_sha = shasum(VERIFIED_NL1)
     expect_reject("T3", lambda: guard.check_init_submit(
         str(REPO), f"--init-from {VERIFIED_NL1} --init-from-sha256 {v_sha}"),
-        "entry GO withheld")
+        "not in allowlist")
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         (root / guard.ALLOWLIST_REL).write_text(json.dumps({
