@@ -450,7 +450,7 @@ def build_parser() -> argparse.ArgumentParser:
                              "rejected with --eval-only (official eval output format "
                              "must stay unchanged)")
     parser.add_argument("--train-args", default="")
-    parser.add_argument("--compute-dtype", choices=("fp32", "bf16"), default=None,
+    parser.add_argument("--compute-dtype", choices=("fp32", "bf16", "fp16"), default=None,
                         help="Compute dtype for train or infer; default preserves the FP32 path")
     parser.add_argument("--eval-every", type=int, default=50, help="Print train metrics every N steps")
     parser.add_argument("--remote-timeout", type=int, default=9000,

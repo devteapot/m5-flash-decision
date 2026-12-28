@@ -220,7 +220,7 @@ def verify_checkpoint(local_path, expect_size, expect_sha256):
 # Runner executed on the VM via `colab exec`. Small and self-contained: it
 # extracts the uploaded tarball, checks the toolchain, and runs the build/train.
 RUNNER_TEMPLATE = '''
-import hashlib, os, shutil, subprocess, sys, tarfile
+import hashlib, os, shutil, subprocess, sys, tarfile, threading, time
 
 WORKDIR = {workdir!r}
 TARBALL = {tarball!r}
@@ -255,15 +255,41 @@ if shutil.which("nvidia-smi"):
 else:
     print("nvidia-smi not found; no GPU visible", flush=True)
 
+# 3b. pod-t4-fp16: nvidia-smi-measured VRAM markers. VRAM_BEFORE brackets the
+#     build+run, a background sampler emits VRAM_SAMPLE lines every 5s during
+#     it, and VRAM_AFTER closes the window. Used to gate any higher-batch
+#     probe on measured (not estimated) VRAM. String concatenation only: this
+#     template is str.format()-ed, so no single braces may appear here.
+def vram_sample(tag):
+    if shutil.which("nvidia-smi"):
+        r = subprocess.run(["nvidia-smi", "--query-gpu=memory.used,memory.total",
+                            "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, errors="replace")
+        print("VRAM_" + tag + " " + r.stdout.strip().replace(chr(10), " "),
+              flush=True)
+
+vram_sample("BEFORE")
+_stop_sampler = threading.Event()
+
+def _vram_sampler():
+    while not _stop_sampler.is_set():
+        vram_sample("SAMPLE")
+        _stop_sampler.wait(5.0)
+
 # 4. Build (+ train). Stream through Python prints: raw subprocess fd writes
 #    are NOT forwarded by the IPython kernel over the exec websocket.
 print("running:", RUN_CMD, flush=True)
+_sampler_thread = threading.Thread(target=_vram_sampler, daemon=True)
+_sampler_thread.start()
 proc = subprocess.Popen(["bash", "-c", RUN_CMD],
                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                         text=True, errors="replace")
 for line in proc.stdout:
     print(line, end="", flush=True)
 rc = proc.wait()
+_stop_sampler.set()
+_sampler_thread.join(timeout=10)
+vram_sample("AFTER")
 print(f"=== REMOTE EXIT: {{rc}} ===", flush=True)
 # Optional checkpoint retention (local --checkpoint-out): report the remote
 # checkpoint's size+sha256 so the local side can verify the download BEFORE
@@ -337,7 +363,7 @@ def build_parser() -> argparse.ArgumentParser:
                              "(O-arm runtime flag; not checkpoint-bound; must "
                              "match train/eval)")
     parser.add_argument("--train-args", default="")
-    parser.add_argument("--compute-dtype", choices=("fp32", "bf16"), default=None,
+    parser.add_argument("--compute-dtype", choices=("fp32", "bf16", "fp16"), default=None,
                         help="Compute dtype for train or infer; default preserves the FP32 path")
     parser.add_argument("--session", default="m5-train", help="Colab session name")
     parser.add_argument("--keep-session", action="store_true",

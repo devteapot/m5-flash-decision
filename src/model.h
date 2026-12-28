@@ -19,18 +19,34 @@ inline constexpr int kOptionPoolMaxK = 16;
 enum class ComputeDtype : int {
     FP32 = 0,
     BF16 = 1,
+    FP16 = 2,
 };
 
 inline ComputeDtype parse_compute_dtype(const std::string& value) {
     if (value == "fp32") return ComputeDtype::FP32;
     if (value == "bf16") return ComputeDtype::BF16;
-    throw std::invalid_argument("--compute-dtype must be exactly fp32 or bf16");
+    if (value == "fp16") return ComputeDtype::FP16;
+    throw std::invalid_argument(
+        "--compute-dtype must be exactly fp32, bf16, or fp16");
 }
 
 inline const char* compute_dtype_name(ComputeDtype dtype) {
     if (dtype == ComputeDtype::FP32) return "fp32";
     if (dtype == ComputeDtype::BF16) return "bf16";
+    if (dtype == ComputeDtype::FP16) return "fp16";
     throw std::invalid_argument("invalid ComputeDtype");
+}
+
+// Single source of truth for the device-capability rule of each runtime
+// compute dtype. FP16 WMMA inputs with an FP32 accumulator are native on
+// sm_75+ (Turing introduced FP32-accumulate tensor cores; sm_70 Volta lacks
+// them), which is exactly the Colab T4. BF16 WMMA needs sm_80+.
+inline bool compute_dtype_sm_supported(ComputeDtype dtype, int major, int minor) {
+    if (dtype == ComputeDtype::FP32) return true;
+    if (dtype == ComputeDtype::BF16) return major >= 8;
+    if (dtype == ComputeDtype::FP16)
+        return major > 7 || (major == 7 && minor >= 5);
+    return false;
 }
 
 #if defined(__CUDACC__)
@@ -72,18 +88,125 @@ M5_BF16_HOST_DEVICE inline float bf16_bits_to_float(uint16_t value) {
 #endif
 }
 
+// Float32 -> FP16 round-to-nearest-even (the same conversion the sm_75 WMMA
+// loaders apply), including subnormals, overflow-to-Inf at the 65520 RNE
+// midpoint, and NaN quieting with sign/payload preservation. Shared between
+// the CUDA kernel and the host conversion-boundary tests (same pattern as
+// bf16_rne_bits above; the M5_BF16_HOST_DEVICE macro is the shared
+// host/device annotation for both 16-bit formats). The returned bits can be
+// bit-cast to __half on device.
+M5_BF16_HOST_DEVICE inline uint16_t fp16_rne_bits(float value) {
+#if defined(__CUDA_ARCH__)
+    const uint32_t bits = __float_as_uint(value);
+#else
+    uint32_t bits = 0;
+    static_assert(sizeof(bits) == sizeof(value), "float must be 32-bit");
+    std::memcpy(&bits, &value, sizeof(bits));
+#endif
+    const uint16_t sign = static_cast<uint16_t>((bits >> 16) & 0x8000U);
+    const uint32_t exp = (bits >> 23) & 0xFFU;
+    const uint32_t mant = bits & 0x007FFFFFU;
+    if (exp == 0xFFU) {
+        if (mant == 0) return static_cast<uint16_t>(sign | 0x7C00U);  // Inf
+        // NaN: preserve sign, force the quiet bit, keep a nonzero payload.
+        uint32_t payload = mant >> 13;
+        if (payload == 0) payload = 1;
+        return static_cast<uint16_t>(sign | 0x7C00U | 0x0200U | payload);
+    }
+    // Re-biased FP16 exponent: half_exp = exp - 127 + 15 = exp - 112.
+    const int32_t half_exp = static_cast<int32_t>(exp) - 112;
+    if (half_exp >= 0x1F) {
+        // |value| >= 2^16 > 65520 (the RNE overflow midpoint) -> Inf.
+        return static_cast<uint16_t>(sign | 0x7C00U);
+    }
+    if (half_exp <= 0) {
+        // FP16 subnormal or zero. |value| < 2^-25 rounds to +-0.
+        if (half_exp < -10) return sign;
+        // value = (2^23 | mant) * 2^(exp-150); the FP16 subnormal unit is
+        // 2^-24, so the subnormal integer is RNE((2^23|mant) * 2^(half_exp-14)).
+        const uint32_t full = 0x800000U | mant;
+        const int shift = 14 - half_exp;  // in [14, 24]
+        const uint32_t truncated = full >> shift;
+        const uint32_t remainder = full & ((1U << shift) - 1U);
+        const uint32_t halfway = 1U << (shift - 1);
+        uint32_t rounded = truncated;
+        if (remainder > halfway || (remainder == halfway && (truncated & 1U)))
+            rounded = truncated + 1;
+        if (rounded >= 0x400U) {
+            // Rounds up to the smallest normal (2^-14).
+            return static_cast<uint16_t>(sign | 0x0400U);
+        }
+        return static_cast<uint16_t>(sign | rounded);
+    }
+    // Normal FP16: round the mantissa 23 -> 10 bits with RNE; a carry may
+    // increment the exponent and can overflow to Inf at the top.
+    const uint32_t truncated = mant >> 13;
+    const uint32_t remainder = mant & 0x1FFFU;
+    uint32_t rounded_mant = truncated;
+    int32_t out_exp = half_exp;
+    if (remainder > 0x1000U || (remainder == 0x1000U && (truncated & 1U))) {
+        rounded_mant = truncated + 1;
+        if (rounded_mant == 0x400U) {
+            rounded_mant = 0;
+            out_exp += 1;
+            if (out_exp >= 0x1F) return static_cast<uint16_t>(sign | 0x7C00U);
+        }
+    }
+    return static_cast<uint16_t>(sign | (static_cast<uint32_t>(out_exp) << 10) |
+                                 rounded_mant);
+}
+
+// Exact FP16 -> Float32 widening (every FP16 value is exactly representable).
+M5_BF16_HOST_DEVICE inline float fp16_bits_to_float(uint16_t value) {
+    const uint32_t sign = static_cast<uint32_t>(value & 0x8000U) << 16;
+    const uint32_t exp = (value >> 10) & 0x1FU;
+    const uint32_t mant = value & 0x03FFU;
+    uint32_t bits = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            bits = sign;  // +-0
+        } else {
+            // Subnormal: value = mant * 2^-24; normalize into FP32.
+            uint32_t m = mant;
+            int s = 0;
+            while ((m & 0x800000U) == 0) {
+                m <<= 1;
+                ++s;
+            }
+            bits = sign | (static_cast<uint32_t>(126 - s) << 23) |
+                   (m & 0x007FFFFFU);
+        }
+    } else if (exp == 0x1FU) {
+        bits = sign | 0x7F800000U | (mant << 13);  // Inf or NaN (payload kept)
+    } else {
+        bits = sign | ((exp + 112U) << 23) | (mant << 13);
+    }
+#if defined(__CUDA_ARCH__)
+    return __uint_as_float(bits);
+#else
+    float result = 0.0f;
+    std::memcpy(&result, &bits, sizeof(bits));
+    return result;
+#endif
+}
+
 // The three tiled GEMM operations have different transpose/bounds rules.
-// Return the BF16 bits for one logical GEMM input element, or +0 for padding.
-// output_row/output_col are coordinates in the operation's FP32 output;
-// reduction is the global reduction coordinate. load_a selects the first
-// logical matrix (A or A^T), otherwise the second (B or B^T).
+// Return the 16-bit bits for one logical GEMM input element, or +0 for
+// padding. output_row/output_col are coordinates in the operation's FP32
+// output; reduction is the global reduction coordinate. load_a selects the
+// first logical matrix (A or A^T), otherwise the second (B or B^T).
 enum class Bf16GemmKind : int {
     FORWARD = 0,     // C[m,n] = A[m,k] @ B[k,n]
     BACKWARD_A = 1,  // dA[m,k] = dC[m,n] @ B[k,n]^T
     BACKWARD_B = 2,  // dB[k,n] = A[m,k]^T @ dC[m,n]
 };
 
-M5_BF16_HOST_DEVICE inline uint16_t bf16_gemm_load_bits(
+// Single shared logical-GEMM input mapping for the reduced-precision WMMA
+// loaders (BF16 and FP16). Cvt converts one FP32 source element to the target
+// 16-bit format; Poison is returned for an invalid internal opcode
+// (fail-closed: poison rather than silently return zero).
+template <uint16_t (*Cvt)(float), uint16_t Poison>
+M5_BF16_HOST_DEVICE inline uint16_t gemm_load_bits_impl(
         Bf16GemmKind kind, const float* A, const float* B,
         int m, int k, int n, int output_row, int output_col,
         int reduction, bool load_a) {
@@ -116,10 +239,28 @@ M5_BF16_HOST_DEVICE inline uint16_t bf16_gemm_load_bits(
             rows = m; cols = n; leading_dim = n;
         }
     } else {
-        return 0x7fc0U;  // invalid internal opcode: poison rather than hide it
+        return Poison;  // invalid internal opcode: poison rather than hide it
     }
     if (row < 0 || col < 0 || row >= rows || col >= cols) return 0;
-    return bf16_rne_bits(src[static_cast<int64_t>(row) * leading_dim + col]);
+    return Cvt(src[static_cast<int64_t>(row) * leading_dim + col]);
+}
+
+M5_BF16_HOST_DEVICE inline uint16_t bf16_gemm_load_bits(
+        Bf16GemmKind kind, const float* A, const float* B,
+        int m, int k, int n, int output_row, int output_col,
+        int reduction, bool load_a) {
+    return gemm_load_bits_impl<bf16_rne_bits, 0x7fc0U>(
+        kind, A, B, m, k, n, output_row, output_col, reduction, load_a);
+}
+
+// FP16 variant of the same mapping (sm_75 WMMA loader); poison is the FP16
+// quiet-NaN pattern 0x7e00.
+M5_BF16_HOST_DEVICE inline uint16_t fp16_gemm_load_bits(
+        Bf16GemmKind kind, const float* A, const float* B,
+        int m, int k, int n, int output_row, int output_col,
+        int reduction, bool load_a) {
+    return gemm_load_bits_impl<fp16_rne_bits, 0x7e00U>(
+        kind, A, B, m, k, n, output_row, output_col, reduction, load_a);
 }
 
 #undef M5_BF16_HOST_DEVICE
@@ -372,6 +513,15 @@ public:
     virtual void load(const std::string& path) = 0;
     virtual std::string device_name() const = 0;
     virtual float peak_memory_mb() const = 0;
+
+    // Device-capability query for a runtime compute dtype, used by train.cpp
+    // to pre-validate opt-in dtype arms (e.g. --ab-mode 2) before any GPU
+    // work. Fail-closed default: only FP32 is universally supported;
+    // CudaModel overrides with the queried device properties and the shared
+    // compute_dtype_sm_supported rule.
+    virtual bool compute_dtype_supported(ComputeDtype dtype) const {
+        return dtype == ComputeDtype::FP32;
+    }
 
     // Option A LM entry points (pod-nl1-lm-device, lead Stage-1 ruling
     // 2026-12-27 R2): a SEPARATE fail-closed path, distinct from the decision

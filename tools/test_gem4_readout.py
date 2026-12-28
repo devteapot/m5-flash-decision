@@ -91,7 +91,19 @@ __device__ float logf(float) noexcept;
 __device__ float log1pf(float) noexcept;
 __device__ float fabsf(float) noexcept;
 __device__ float fmaxf(float, float) noexcept;
+__device__ int isnan(float) noexcept;
 }  // extern "C"
+// Device-property query declarations (needed since the LM-path merge added
+// isnan uses and pod-t4-fp16 made the init-time capability query
+// unconditional; both were missing from this stub).
+struct cudaDeviceProp { int major = 0; int minor = 0; };
+extern "C" {
+cudaError_t cudaGetDeviceProperties(cudaDeviceProp*, int);
+__device__ void __syncwarp();
+__device__ void trap();
+__device__ uint32_t __float_as_uint(float) noexcept;
+__device__ float __uint_as_float(uint32_t) noexcept;
+}
 '''
 
 CLANG_CUDA_PREFIX = r'''#define __host__ __attribute__((host))
