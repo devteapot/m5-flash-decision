@@ -159,7 +159,8 @@ const Shape kShapes[] = {
     {"lm_head_bwd_b_d256_v16543", Bf16GemmKind::BACKWARD_B, 64, 256, 16543},
 };
 
-// Output/reduction dims per kind (mirrors shape_for in model_cpu_test.cpp).
+// Output/reduction dims per kind (mirrors the shape_for helper of the
+// retired gridworld CPU host test).
 void shape_dims(Bf16GemmKind kind, int m, int k, int n,
                 int* out_rows, int* out_cols, int* reduction,
                 int* a_size, int* b_size) {
