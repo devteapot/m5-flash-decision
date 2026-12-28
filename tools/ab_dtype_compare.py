@@ -63,7 +63,9 @@ BLOCK_RE = re.compile(r"^AB_BLOCK (\d+) (\d+) rng_seed=(\d+) warmup=(\d+) "
                       r"measured=(\d+)$")
 BLOCK_END_RE = re.compile(r"^AB_BLOCK_END (\d+) (\d+) median_ms=([\d.]+) n=(\d+)$")
 DONE_RE = re.compile(r"^AB_DONE blocks=(\d+) arms=(\d+)")
-VRAM_RE = re.compile(r"^VRAM_(BEFORE|SAMPLE|AFTER) (\d+) (\d+)$")
+# nvidia-smi --format=csv,noheader,nounits emits "<used>, <total>" (comma +
+# space); the runner joins multi-line output with spaces.
+VRAM_RE = re.compile(r"^VRAM_(BEFORE|SAMPLE|AFTER) (\d+),\s*(\d+)")
 PEAK_RE = re.compile(r"^peak_vram_mb:\s*([\d.]+)", re.M)
 EXIT_RE = re.compile(r"REMOTE EXIT: (\d+)|REMOTE_EXIT_CODE=(\d+)")
 
