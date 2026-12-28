@@ -1729,6 +1729,10 @@ __global__ void matmul_bf16_kernel(const float* A, const float* B, float* C,
 // Selection wrappers preserve the exact original FP32 kernel/grid/block when
 // use_bf16=false and use_rb=false. Newton-Schulz calls bypass these wrappers
 // and stay FP32 (dispatching on use_matmul_rb_ directly in muon_step_matrix).
+// Precedence: bf16 > rb > incumbent fp32. When use_bf16=true the bf16 WMMA
+// path is used regardless of use_rb (trunk GEMMs go bf16). Muon NS-5 remains
+// fp32 always and dispatches solely on use_matmul_rb_ — so
+// --compute-dtype bf16 --matmul-rb 1 yields bf16 trunk GEMMs + RB fp32 NS-5.
 inline void launch_matmul_forward(const float* A, const float* B, float* C,
                                   int m, int k, int n, dim3 grid, dim3 block,
                                   bool use_bf16, bool use_rb = false) {

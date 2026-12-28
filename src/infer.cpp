@@ -180,6 +180,8 @@ void parse_args(int argc, char** argv, InferArgs& args) {
     }
     if (args.num_examples < 0) throw std::runtime_error("--num-examples must be >= 0");
     if (args.seq_len < 0) throw std::runtime_error("--seq-len must be >= 0");
+    if (args.matmul_rb != 0 && args.matmul_rb != 1)
+        throw std::runtime_error("--matmul-rb must be exactly 0 or 1");
     if (!std::isfinite(args.temperature) || args.temperature <= 0.0)
         throw std::runtime_error("--temperature must be finite and > 0");
     if (args.d_model < 1 || args.n_heads < 1 || args.n_layers < 1 || args.d_ff < 1)

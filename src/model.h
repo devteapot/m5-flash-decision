@@ -166,7 +166,9 @@ struct ModelConfig {
     // 1 = register-blocked kernels preserving the exact per-element product
     // order, guards, unbounded partial tiles, and bwd_b sum-from-0.0f += accumulation.
     // Runtime-only: NOT checkpoint-bound (same pattern as compute_dtype).
-    // Applies only to the fp32 path; the bf16 WMMA path is untouched.
+    // Applies only to the fp32 path. Precedence: compute_dtype=bf16 takes
+    // priority for trunk GEMM wrappers; Muon NS-5 stays fp32 and dispatches
+    // solely on this flag. So bf16+matmul_rb=1 => bf16 trunk + RB fp32 NS-5.
     int matmul_rb = 0;
     int a1_pool = 0;        // O-arm runtime readout mode: 1 = A1 post-SEP option-line
                             // pooling (position-indexed, all span tokens); 0 = incumbent
