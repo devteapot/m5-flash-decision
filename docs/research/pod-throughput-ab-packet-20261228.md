@@ -3,14 +3,23 @@
 - Seat: pod-throughput. Date: 2026-12-28.
 - Base commit: `f3ee549e186adf2334b651bc7a949be30e1fb35c` (v1 line head;
   `768dbc1` review PASS + `f3ee549` comment-only review PASS both carried over).
+- Packet commit: `1bd6782cd3199e7200d2487875f2a92e35fea19c`; matched-control
+  fix commit: `a6511d5fd51985b01cc28895d4f78c6ff7a6a595` (defect proven
+  against `1bd6782`, fixed — see §8); this doc is updated on top of the fix.
 - WT: `/home/carlid/dev/m5-rig/wt/pod-throughput-ab` (detached HEAD at the base
   + this packet commit; NOT stacked on Fix4 `4ce4dc4`, which stays separate).
 - Method source: reviewer-throughput `review-verdict.md` §8 (pre-registered
   same-runtime interleaved method, proposal only).
 - **Authorization state: CPU-only preparation ONLY. NO pool submit before
   (a) lead job 6c606d1d collection completes AND (b) a separate explicit lead
-  GO. Modal is excluded (provider colab only). The v1 GPU A/B hold is
-  unchanged.** This document + code prepare the packet; nothing here submits.
+  GO with the exact argv. Modal is permitted ONLY per addendum
+  `AB-PACKET-HOLD-ADDENDUM-20261228.md` SHA256
+  `4708b0dddb13aed82a2802e79db71765c0b3328de55728b79175f5b29f057cfc`
+  (<$0.25/run estimated, <$2.00 aggregate new spend within freshly captured
+  credits, fresh budget/rate capture before every submit, stop at either cap)
+  after the packet plus an exact-argv lead GO; otherwise provider colab only.
+  The v1 GPU A/B hold is unchanged.** This document + code prepare the
+  packet; nothing here submits.
 
 ## 1. Method (reviewer §8, as implemented)
 
@@ -34,6 +43,19 @@ Require A-vs-B bit-identical on all of them (0 finite diffs; NaN-payload-only
 diffs counted separately against the predeclared tolerance). Timing success =
 B_median ≤ A_median × 0.75 (conservative vs the 1.3–2.2× projection). Any
 finite diff → ISSUES, do not merge.
+
+Matched-control trainer-state discipline (fix commit `a6511d5`; defect proven
+against `1bd6782` — see §8): each arm-A block snapshots the FULL trainer state
+that influences train/step outputs — `d_params_`, `d_m_` (Muon momentum /
+AdamW first moment), `d_v_` (AdamW second moment), `adam_step_` — via
+`ab_snapshot_state()`, and the paired arm-B block restores it via
+`ab_restore_state()` before its RNG reset, so both blocks of a pair start from
+bit-identical trainer state and draw the identical row sequence. Without this
+the gate compared blocks that start from different states and could never
+PASS. `d_grads_` needs no snapshot (`zero_grad()` before every backward);
+forward/backward scratch is overwritten within each step. The block loop
+lives in `src/ab_loop.h`, shared header-only between train.cpp and the host
+suite, so the host proof runs the exact production loop code.
 
 ## 2. Synthetic pack (fixed, seed-fixed, OD-disjoint)
 
@@ -87,6 +109,15 @@ into the repo tarball and the remote command hardcodes `--data data`).
 - `src/model.cu`: `CudaModel::ab_state_sha256` override — synchronous D2H copy
   of `d_params_`/`d_grads_` (num_params float32 LE bytes) + the repo's own
   `option_roles_detail::sha256_hex`.
+- `src/model.h` / `src/model.cu` (fix `a6511d5`): new `ab_snapshot_state()` /
+  `ab_restore_state()` virtuals (default-throw like `ab_state_sha256`);
+  CudaModel D2H/H2D-copies `d_params_`/`d_m_`/`d_v_` plus `adam_step_`,
+  fail-closed on a missing or mismatched snapshot.
+- `src/ab_loop.h` (fix `a6511d5`): the shared ABAB block loop, templated on a
+  Driver — production adapter `AbLoopDriver` in train.cpp, mock
+  `MockAbDriver` in the host suite. Arm-A snapshot / arm-B restore + the
+  per-block RNG reset live here once, so the device run and the host proof
+  execute the same loop code.
 - `src/train.cpp`: new args `--ab-mode 0|1` (default 0 = byte-identical normal
   path), `--ab-blocks` (3), `--ab-warmup` (20), `--ab-measured` (50);
   fail-closed validation (LM-mode only; incompatible with --max-steps,
@@ -120,6 +151,18 @@ into the repo tarball and the remote command hardcodes `--data data`).
   ab_pack_gen.cpp / ab_compare.cpp / ab_packet_cpu_test.cpp; clang CUDA sm_75
   `-fsyntax-only` clean on model.cu (producer seat has no real nvcc;
   reviewer-throughput owns real-nvcc verification).
+- Matched-control proofs (fix `a6511d5`; mock driver runs the shared
+  `ab_loop::run` with arm A/B numerics bit-identical by construction):
+  DEFECT proof — snapshot/restore as no-ops (the `1bd6782` behavior) → gate
+  ISSUES with 14 artifact failures spanning params+grads+loss despite
+  identical arms; FIX proof — working snapshot/restore → gate PASS
+  (bit identity + speed; mock clock A_median=10.000 ms, B_median=5.000 ms);
+  CATCH proof — matched state + one 1-ulp arm-B `loss_sum` diff → ISSUES
+  (exactly 1 failure). `AB_PACKET_CPU_TEST PASS failures=0`.
+- Regressions after the fix: lm_device / lm_entry / lm_loss cpu tests rc=0
+  (checks=534 / 461, unchanged); g++ `-fsyntax-only` clean on train.cpp,
+  infer.cpp, ab_compare.cpp and the lm tools; clang sm75 `-fsyntax-only`
+  clean on model.cu.
 
 ## 5. Submit argv (DO NOT RUN before 6c606d1d collection + explicit lead GO)
 
@@ -136,7 +179,8 @@ completion push back to this seat. `--seq-len 4096` is mandatory (colab_run.py
 defaults to 256 and would truncate). `--max-steps` is omitted (ab-mode defines
 the step count; train rejects the combination). `--time-budget 5400` is a
 safety cap only (ab-mode aborts loudly with `AB_ABORT` rc=3 if exceeded
-mid-block); pool exec_timeout becomes 5400+1800=7200s. Modal excluded.
+mid-block); pool exec_timeout becomes 5400+1800=7200s. Modal variant below
+(§5b, additive, addendum-gated).
 
 Gate command after the run (against the pool log):
 
@@ -144,6 +188,33 @@ Gate command after the run (against the pool log):
 g++ -O2 -std=c++17 -I . -I src tools/ab_compare.cpp -o /tmp/ab_compare
 /tmp/ab_compare <pool-log> 3 20 50 102     # rng_seed = args.seed+1 = 102
 ```
+
+### 5b. Additive Modal argv (ONLY if the lead GO invokes addendum 4708b0dd…57cfc)
+
+```bash
+python3 /home/carlid/dev/m5-flash-decision/pool/pool.py submit \
+  --worktree /home/carlid/dev/m5-rig/wt/pod-throughput-ab \
+  --desc "pod-throughput: reviewer-§8 same-binary ABAB (Modal, addendum 4708b0dd)" \
+  --provider modal --gpu T4 --time-budget 1800 \
+  --extra "--batch-size 1 --seq-len 4096 --d-model 256 --n-heads 8 --n-layers 4 --d-ff 1024 --lr 0.0003 --seed 101 --compute-dtype fp32 --train-args '--lm-mode 1 --lm-allow-zero-predicted 1 --init-batch 1 --ab-mode 1 --ab-blocks 3 --ab-warmup 20 --ab-measured 50'"
+```
+
+Verified against the WT's own runner copies (branch-specific — the repo-root
+copies are stale): WT `modal_run.py` accepts `--compute-dtype` at runner level
+and forwards it into the remote train command; it additionally always forwards
+`--eval-every 50` (its default) and appends `--output checkpoint.bin` — both
+harmless in ab-mode (validation rejects only --max-steps / --lm-sanity-probe /
+LR schedules; the ab loop returns before the normal loop, final eval, and
+checkpoint save). WT `colab_run.py` forwards no `--eval-every`. `--time-budget
+1800` (vs colab 5400) is Modal cost control: the expected function duration
+(§6b) fits with ≥2× margin, and the train binary self-aborts (`AB_ABORT` rc=3)
+at its own `--time-budget`, bounding remote billed duration at build + 1800 s
+even if the pool's local deadline kills the runner first (a pool kill does not
+necessarily cancel the remote function). Modal function spec (WT
+modal_run.py): `gpu=T4, cpu=8.0, memory=32768` (32 GiB), `timeout=9000` — all
+billed per second for the whole function duration, including the in-function
+cmake build. Cost math in §6b; fresh rate/credit capture before submit is
+required by the addendum (checklist §8).
 
 ## 6. CU / time estimate (assumptions stated; not a measurement)
 
@@ -157,6 +228,41 @@ g++ -O2 -std=c++17 -I . -I src tools/ab_compare.cpp -o /tmp/ab_compare
 - Colab compute units: T4 burns roughly ~1 CU/hour on Colab Pro (tier-dependent,
   commonly ~1–2 CU/hr) ⇒ this run ≈ **0.2–0.4 CU** including overhead slack.
   Modal excluded; the $2 Modal ruling is eval-only and untouched.
+
+### 6b. Modal cost estimate (fresh rate capture 2026-12-28; addendum-gated)
+
+Fresh rates (Functions tier, captured 2026-12-28 via web search of
+modal.com/pricing plus correlating sources; RE-CAPTURE fresh immediately
+before any submit per the addendum): GPU T4 **$0.000150/s**; CPU
+**$0.0000131/core/s**; memory **$0.00000222/GiB/s**.
+
+Function spec billed for the whole duration (WT modal_run.py): 1×T4 + 8 CPU +
+32 GiB → all-in rate R = 0.000150 + 8×0.0000131 + 32×0.00000222 =
+**$0.00032584/s** (≈ $1.17/h).
+
+Expected billed duration D = build + train + overhead:
+- train ≈ 438–532 s (arm A: 210 steps × 1.435 s/step MEASURED incumbent at
+  this shape; arm B: 210 × 0.65–1.1 s/step PROJECTED, model-only);
+- build ≈ 60–300 s inside the function (assumption, stated; rig build-only
+  jobs elapsed 23–28 s on smaller targets — pool/done evidence; the full
+  model.cu build is assumed larger);
+- overhead ≈ 30 s (startup, 2.9 MB upload, teardown).
+→ D ≈ 530–860 s → expected cost = D × R ≈ **$0.17–0.28 per run**.
+
+Cap check vs the addendum (<$0.25/run estimated): fits iff D ≤ 767 s — the
+upper part of the range EXCEEDS $0.25, so as-spec'd the Modal variant is
+MARGINAL, not clearly under cap. Options if the GO wants margin (lead
+decision): (i) reduce the WT modal_run.py function request to cpu=4.0 /
+memory=16384 (R' = $0.00023792/s; build slows ~1.5×; that runner edit would
+need review in this WT); (ii) `--ab-measured 50→30` (prereg §8 says "e.g.
+50-step blocks"; keeps ≥3 blocks/arm and warmup 20; train ≈ 313–380 s →
+D ≈ 420–710 s → $0.14–0.23); (iii) GO colab only (no $ cost; CU-based, §6).
+Worst case (train self-abort at `--time-budget 1800`): D_wc ≈ 300+1800+30 ≈
+2130 s → ≈ $0.69 — within the <$2.00 aggregate cap for ≤2 runs; the
+addendum's "stop at either cap" + fresh credit capture are the hard guards.
+Modal billed must be re-verified $0.00 before the GO and reconciled after
+(seat-card invariant vs addendum — lead reconciled the card at SHA
+cdf53032…79f5).
 
 ## 7. Known deviations from the lead-job configuration (documented, accepted)
 
@@ -173,3 +279,31 @@ g++ -O2 -std=c++17 -I . -I src tools/ab_compare.cpp -o /tmp/ab_compare
    order-equivalence, not absolute device bit-identity under production
    `--use_fast_math`; this A/B's bit counters are exactly the instrument that
    settles it on-device.
+4. The additive Modal variant (§5b) uses `--time-budget 1800` vs colab's 5400
+   (Modal $ billing control; the expected duration fits both with margin).
+   All other argv is identical, so colab and Modal runs stay comparable.
+
+## 8. Pre-GO checklist status + defect record (2026-12-28)
+
+Lead pre-GO items (board 15:47:05Z) — status:
+1. `chmod data/* 0600` + rehash — DONE. All six pack files are now 0600
+   (dir 0700); the post-chmod rehash matches the recorded SHAs byte-for-byte:
+   meta.json `eedf64c5…bfec7b`, vocab.json `21b38623…e8213e`,
+   train_tokens.bin `fa62b089…28e300`, train_len.bin `2c70e6f2…b168beb84`,
+   val_tokens.bin `e70b4427…59f26d`, val_len.bin `bab8e30b…c3cf`.
+2. Additive Modal argv + fresh rate/cost citing 4708b0dd — DONE (§5b, §6b;
+   cap verdict MARGINAL at the top of the expected range, options listed).
+3. Packet commit to reviewer-throughput — `1bd6782` dispatched by lead
+   (15:47:05Z); fix commit `a6511d5` dispatched by the producer; review
+   should target `a6511d5` (range `1bd6782..a6511d5`).
+
+Defect found during pre-GO verification (ISSUES against `1bd6782`, fixed at
+`a6511d5`): the `--ab-mode` loop reset only the data RNG per arm-block;
+trainer state (params, Muon momentum / AdamW m, AdamW v, adam_step_) persisted
+across blocks, so paired blocks started from mismatched states and the §8 bit
+gate could never PASS. Host-proven through the shared `ab_loop::run` with a
+mock driver whose arms are bit-identical: no state match → 14 artifact gate
+failures; with snapshot/restore → PASS; with a 1-ulp injected arm-B diff →
+still caught (ISSUES). Fix: `ab_snapshot_state()` / `ab_restore_state()` per
+pair + shared `src/ab_loop.h`. NO submit has been made; the GPU A/B hold is
+unchanged (6c606d1d collection + exact-argv lead GO).
