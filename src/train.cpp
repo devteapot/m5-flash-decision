@@ -133,6 +133,16 @@ struct TrainArgs {
     // counters/markers for the canonical runner. Default 0 changes nothing.
     // Requires LM mode, fresh initialization, max-steps > 0, and full val.
     int lm_sanity_probe = 0;
+    // ---- Fix4 AB instrumentation (pod-fix4-device, opt-in --ab-matmul-rb) ----
+    // Same-runtime interleaved A/B harness for device bit-identity verification
+    // of the register-blocked matmul kernels. DEFAULT OFF — normal training
+    // path is byte-identical when --ab-matmul-rb is absent.
+    // Methodology: private/pod-fix4-device-evidence/fix4-device/AB-METHODOLOGY-PACKET.md
+    int ab_matmul_rb = 0;       // 1 = enable AB mode (requires fp32, from-scratch)
+    int ab_blocks = 4;          // measured blocks per arm (min 3)
+    int ab_warmup = 1;          // warmup blocks per arm (discarded from stats)
+    std::string ab_order = "ABAB";  // interleave order: ABAB or ABBA
+    std::string ab_output;      // output log path (required when ab_matmul_rb=1)
 };
 
 void parse_args(int argc, char** argv, TrainArgs& args) {
@@ -168,6 +178,11 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         else if (a == "--brier-aux") args.brier_aux = std::stof(next());
         else if (a == "--compute-dtype") args.compute_dtype = parse_compute_dtype(next());
         else if (a == "--matmul-rb") args.matmul_rb = std::stoi(next());
+        else if (a == "--ab-matmul-rb") args.ab_matmul_rb = std::stoi(next());
+        else if (a == "--ab-blocks") args.ab_blocks = std::stoi(next());
+        else if (a == "--ab-warmup") args.ab_warmup = std::stoi(next());
+        else if (a == "--ab-order") args.ab_order = next();
+        else if (a == "--ab-output") args.ab_output = next();
         else if (a == "--init-batch") args.init_batch = std::stoi(next());
         else if (a == "--max-steps") args.max_steps = std::stoi(next());
         else if (a == "--seed") args.seed = std::stoull(next());
@@ -199,6 +214,26 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
     if (args.init_batch < 1) throw std::runtime_error("--init-batch must be >= 1");
     if (args.matmul_rb != 0 && args.matmul_rb != 1)
         throw std::runtime_error("--matmul-rb must be exactly 0 or 1");
+    if (args.ab_matmul_rb != 0 && args.ab_matmul_rb != 1)
+        throw std::runtime_error("--ab-matmul-rb must be exactly 0 or 1");
+    if (args.ab_matmul_rb == 1) {
+        if (args.matmul_rb != 0)
+            throw std::runtime_error("--ab-matmul-rb 1 is incompatible with --matmul-rb (AB mode controls the flag internally)");
+        if (args.ab_blocks < 3)
+            throw std::runtime_error("--ab-blocks must be >= 3");
+        if (args.ab_warmup < 0)
+            throw std::runtime_error("--ab-warmup must be >= 0");
+        if (args.ab_order != "ABAB" && args.ab_order != "ABBA")
+            throw std::runtime_error("--ab-order must be ABAB or ABBA");
+        if (args.ab_output.empty())
+            throw std::runtime_error("--ab-output is required when --ab-matmul-rb 1");
+        if (!args.init_from.empty())
+            throw std::runtime_error("--ab-matmul-rb 1 requires from-scratch init (no --init-from; global hold)");
+        if (args.compute_dtype != ComputeDtype::FP32)
+            throw std::runtime_error("--ab-matmul-rb 1 requires --compute-dtype fp32");
+        if (args.lm_mode != 0)
+            throw std::runtime_error("--ab-matmul-rb 1 requires decision path (--lm-mode 0)");
+    }
     if (args.lm_mode != 0 && args.lm_mode != 1)
         throw std::runtime_error("--lm-mode must be exactly 0 or 1");
     if (args.lm_allow_zero_predicted != 0 && args.lm_allow_zero_predicted != 1)
@@ -1040,6 +1075,291 @@ int run_lm_training(const TrainArgs& args) {
 
 }  // namespace
 
+// ---- Fix4 AB instrumentation harness (opt-in --ab-matmul-rb 1) ----
+// Same-runtime interleaved A/B for device bit-identity of register-blocked
+// matmul kernels. Methodology: private/pod-fix4-device-evidence/fix4-device/
+// AB-METHODOLOGY-PACKET.md. DEFAULT OFF — normal training unchanged.
+// Requires: fp32, from-scratch (no --init-from), decision path, real dataset.
+static int run_ab_matmul_rb(const TrainArgs& args) {
+    std::printf("AB-MODE matmul-rb: blocks=%d warmup=%d order=%s\n",
+                args.ab_blocks, args.ab_warmup, args.ab_order.c_str());
+    std::fflush(stdout);
+
+    // Load meta + data (same path as normal training).
+    MetaInfo meta;
+    try {
+        meta = load_meta(args.data_dir);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "data error: %s\n", e.what());
+        return 1;
+    }
+    Dataset train_data;
+    try {
+        train_data.load(args.data_dir, "train", meta.k_max);
+        validate_dataset_meta_seq_len(train_data, meta);
+    } catch (const std::exception& e) {
+        std::fprintf(stderr, "data error: %s\n", e.what());
+        return 1;
+    }
+
+    int T = args.seq_len > 0 ? std::min(args.seq_len, meta.max_seq_len)
+                             : meta.max_seq_len;
+    const int B = args.batch_size;
+    if ((int)train_data.num_examples < B * (args.ab_warmup + args.ab_blocks) * 2) {
+        std::fprintf(stderr,
+            "data error: need >= %d train rows for AB (%d warmup + %d blocks) x 2 arms "
+            "at batch=%d; have %lld\n",
+            B * (args.ab_warmup + args.ab_blocks) * 2,
+            args.ab_warmup, args.ab_blocks, B,
+            (long long)train_data.num_examples);
+        return 1;
+    }
+
+    // Build model config (fp32, from-scratch, matmul_rb=0 initially).
+    ModelConfig cfg;
+    cfg.d_model = args.d_model;
+    cfg.n_heads = args.n_heads;
+    cfg.n_layers = args.n_layers;
+    cfg.d_ff = args.d_ff;
+    cfg.max_seq_len = meta.max_seq_len;
+    cfg.k_max = meta.k_max;
+    cfg.pad_id = meta.pad_id;
+    cfg.decide_id = meta.decide_id;
+    cfg.sep_id = meta.sep_id;
+    cfg.muon_lr = args.muon_lr;
+    cfg.compute_dtype = ComputeDtype::FP32;
+    cfg.matmul_rb = 0;  // AB mode controls this per-block via ab_set_matmul_rb
+    cfg.init_batch = B;
+    cfg.option_roles = meta.option_roles;
+    cfg.vocab_sha256 = meta.vocab_sha256;
+
+    Model* model = create_model();
+    model->init(cfg, args.seed);
+    std::printf("AB model init: params=%d device=%s\n",
+                model->num_params, model->device_name().c_str());
+    std::fflush(stdout);
+
+    // Snapshot initial state (identical for both arms).
+    Model::AbState initial_state;
+    if (!model->ab_snapshot(initial_state)) {
+        std::fprintf(stderr, "AB FATAL: initial snapshot failed\n");
+        delete model;
+        return 1;
+    }
+    std::printf("AB initial params_sha256: %s\n",
+                model->ab_buffer_sha256("params").c_str());
+    std::fflush(stdout);
+
+    // Open output log.
+    FILE* log = std::fopen(args.ab_output.c_str(), "w");
+    if (!log) {
+        std::fprintf(stderr, "AB FATAL: cannot open %s\n", args.ab_output.c_str());
+        delete model;
+        return 1;
+    }
+    std::fprintf(log, "# Fix4 AB matmul-rb log\n");
+    std::fprintf(log, "# blocks=%d warmup=%d order=%s seed=%llu\n",
+                 args.ab_blocks, args.ab_warmup, args.ab_order.c_str(),
+                 (unsigned long long)args.seed);
+    std::fprintf(log, "# initial_params_sha256=%s\n",
+                 model->ab_buffer_sha256("params").c_str());
+    std::fflush(log);
+
+    // Data RNG: fixed seed, restored before each block for identical streams.
+    const uint64_t data_seed = args.seed + 1;
+    Rng data_rng(data_seed);
+    const uint64_t initial_rng_state = data_rng.state;
+
+    const int total_blocks_per_arm = args.ab_warmup + args.ab_blocks;
+    const int total_blocks = total_blocks_per_arm * 2;
+
+    // Per-arm results storage.
+    struct BlockResult {
+        int arm;              // 0=control, 1=treatment
+        int block_idx;
+        bool is_warmup;
+        double wall_ms;
+        std::string params_sha;
+        std::string grads_sha;
+        uint32_t loss_bits;
+        float loss_value;
+        // Comparison vs paired control (treatment blocks only):
+        long long finite_diffs = -1, nan_vs_finite = -1,
+                  nan_payload_diffs = -1, signed_zero_diffs = -1;
+    };
+    std::vector<BlockResult> results;
+    std::vector<Model::AbState> control_snapshots(args.ab_blocks + args.ab_warmup);
+
+    int data_row_cursor = 0;
+    bool fail = false;
+
+    for (int blk = 0; blk < total_blocks && !fail; blk++) {
+        // Determine arm from order.
+        int arm;
+        if (args.ab_order == "ABAB") {
+            arm = blk % 2;  // 0=control, 1=treatment
+        } else {  // ABBA
+            arm = (blk / 2) % 2;
+        }
+        const int arm_block_idx = blk / 2;  // block index within this arm
+        const bool is_warmup = arm_block_idx < args.ab_warmup;
+
+        // Restore full state + RNG before every block.
+        if (!model->ab_restore(initial_state)) {
+            std::fprintf(stderr, "AB FATAL: restore failed at block %d\n", blk);
+            fail = true; break;
+        }
+        data_rng.state = initial_rng_state;
+        // Advance data cursor deterministically: same rows for both arms.
+        data_row_cursor = arm_block_idx * B;
+        model->ab_set_matmul_rb(arm == 1);
+
+        // Load the batch (same rows for both arms at same arm_block_idx).
+        std::vector<uint16_t> batch_tokens((size_t)B * T);
+        std::vector<int32_t> batch_lens(B), batch_ks(B);
+        std::vector<float> batch_targets((size_t)B * meta.k_max);
+        for (int b = 0; b < B; b++) {
+            const int row = data_row_cursor + b;
+            const int len = std::min(train_data.seq_len(row), T);
+            batch_lens[b] = len;
+            batch_ks[b] = train_data.seq_k(row);
+            std::memcpy(&batch_tokens[(size_t)b * T], train_data.seq_tokens(row),
+                        (size_t)len * sizeof(uint16_t));
+            for (int t = len; t < T; t++) batch_tokens[(size_t)b * T + t] = (uint16_t)meta.pad_id;
+            const float* tgt = train_data.seq_target(row);
+            std::memcpy(&batch_targets[(size_t)b * meta.k_max], tgt,
+                        (size_t)meta.k_max * sizeof(float));
+        }
+
+        // Timed region: forward + backward + optimizer.
+        model->zero_grad();
+        Timer timer;
+        BatchResult r = model->train_batch(batch_tokens.data(), batch_lens.data(),
+                                            batch_ks.data(), batch_targets.data(),
+                                            B, T);
+        model->step(args.lr);
+        const double wall_ms = timer.elapsed() * 1000.0;
+
+        BlockResult res;
+        res.arm = arm;
+        res.block_idx = arm_block_idx;
+        res.is_warmup = is_warmup;
+        res.wall_ms = wall_ms;
+        res.params_sha = model->ab_buffer_sha256("params");
+        res.grads_sha = model->ab_buffer_sha256("grads");
+        std::memcpy(&res.loss_bits, &r.nll, 4);
+        res.loss_value = r.nll;
+
+        // Snapshot control state for later comparison.
+        if (arm == 0) {
+            if (!model->ab_snapshot(control_snapshots[arm_block_idx])) {
+                std::fprintf(stderr, "AB FATAL: control snapshot failed at block %d\n", blk);
+                fail = true; break;
+            }
+        } else {
+            // Treatment: compare against paired control snapshot.
+            const Model::AbState& ctrl = control_snapshots[arm_block_idx];
+            if (!ctrl.valid) {
+                std::fprintf(stderr, "AB FATAL: no control snapshot for block %d\n", arm_block_idx);
+                fail = true; break;
+            }
+            auto cmp_params = model->ab_compare_with_snapshot(ctrl, "params");
+            auto cmp_grads = model->ab_compare_with_snapshot(ctrl, "grads");
+            if (cmp_params[0] < 0 || cmp_grads[0] < 0) {
+                std::fprintf(stderr, "AB FATAL: comparison failed at block %d\n", blk);
+                fail = true; break;
+            }
+            res.finite_diffs = cmp_params[0] + cmp_grads[0];
+            res.nan_vs_finite = cmp_params[1] + cmp_grads[1];
+            res.nan_payload_diffs = cmp_params[2] + cmp_grads[2];
+            res.signed_zero_diffs = cmp_params[3] + cmp_grads[3];
+        }
+
+        results.push_back(res);
+        std::fprintf(log,
+            "BLOCK arm=%s idx=%d warmup=%d wall_ms=%.3f params_sha=%s grads_sha=%s "
+            "loss_bits=%08x loss=%.9g finite_diffs=%lld nan_vs_finite=%lld "
+            "nan_payload=%lld signed_zero=%lld\n",
+            arm == 0 ? "CONTROL" : "TREATMENT", arm_block_idx, is_warmup ? 1 : 0,
+            wall_ms, res.params_sha.c_str(), res.grads_sha.c_str(),
+            res.loss_bits, (double)res.loss_value,
+            res.finite_diffs, res.nan_vs_finite, res.nan_payload_diffs,
+            res.signed_zero_diffs);
+        std::fflush(log);
+        std::printf("AB block %d/%d arm=%s idx=%d %s wall=%.1fms\n",
+                    blk + 1, total_blocks, arm == 0 ? "CTRL" : "TREAT",
+                    arm_block_idx, is_warmup ? "(warmup)" : "",
+                    wall_ms);
+        std::fflush(stdout);
+    }
+
+    std::fclose(log);
+
+    if (fail) {
+        std::fprintf(stderr, "AB VERDICT: FAIL-CLOSED (see stderr)\n");
+        delete model;
+        return 1;
+    }
+
+    // ---- Gate evaluation ----
+    bool bit_identity_pass = true;
+    long long total_finite = 0, total_nan_vs_finite = 0,
+              total_nan_payload = 0, total_signed_zero = 0;
+    double max_nll_delta = 0.0;
+    std::vector<double> ctrl_times, treat_times;
+
+    for (const BlockResult& r : results) {
+        if (r.is_warmup) continue;
+        if (r.arm == 0) { ctrl_times.push_back(r.wall_ms); continue; }
+        // Treatment: check gates.
+        total_finite += r.finite_diffs;
+        total_nan_vs_finite += r.nan_vs_finite;
+        total_nan_payload += r.nan_payload_diffs;
+        total_signed_zero += r.signed_zero_diffs;
+        treat_times.push_back(r.wall_ms);
+        if (r.finite_diffs != 0 || r.nan_vs_finite != 0 || r.signed_zero_diffs != 0)
+            bit_identity_pass = false;
+        // Find paired control for NLL delta.
+        for (const BlockResult& c : results) {
+            if (c.arm == 0 && c.block_idx == r.block_idx && !c.is_warmup) {
+                const double delta = std::fabs((double)r.loss_value - (double)c.loss_value);
+                if (delta > max_nll_delta) max_nll_delta = delta;
+                if (r.params_sha != c.params_sha) bit_identity_pass = false;
+                if (r.grads_sha != c.grads_sha) bit_identity_pass = false;
+                if (r.loss_bits != c.loss_bits) bit_identity_pass = false;
+                break;
+            }
+        }
+    }
+    if (max_nll_delta != 0.0) bit_identity_pass = false;
+
+    // Timing statistics (measured blocks only).
+    auto median = [](std::vector<double> v) {
+        std::sort(v.begin(), v.end());
+        return v[v.size() / 2];
+    };
+    const double ctrl_med = median(ctrl_times);
+    const double treat_med = median(treat_times);
+
+    std::printf("AB SUMMARY measured_blocks_per_arm=%d\n", args.ab_blocks);
+    std::printf("AB finite_bit_diffs=%lld nan_vs_finite=%lld nan_payload_diffs=%lld signed_zero_diffs=%lld\n",
+                total_finite, total_nan_vs_finite, total_nan_payload, total_signed_zero);
+    std::printf("AB max_abs_nll_delta=%.9g\n", max_nll_delta);
+    std::printf("AB ctrl_median_ms=%.3f treat_median_ms=%.3f speedup=%.3fx\n",
+                ctrl_med, treat_med, ctrl_med / treat_med);
+    if (total_nan_payload > 0) {
+        std::printf("AB NOTE: NaN-payload diffs present (%lld) — pre-declared separate\n",
+                    total_nan_payload);
+        std::printf("AB NOTE: tolerance class; NOT counted as bit-identity failure\n");
+    }
+    std::printf("AB VERDICT: %s\n",
+                bit_identity_pass ? "BIT-IDENTICAL-PASS" : "BIT-IDENTICAL-FAIL");
+    std::fflush(stdout);
+
+    delete model;
+    return bit_identity_pass ? 0 : 2;
+}
+
 int main(int argc, char** argv) {
     TrainArgs args;
     try {
@@ -1047,6 +1367,12 @@ int main(int argc, char** argv) {
     } catch (const std::exception& e) {
         std::fprintf(stderr, "arg error: %s\n", e.what());
         return 1;
+    }
+
+    // Fix4 AB instrumentation: dispatch to the interleaved A/B harness.
+    // Opt-in only; default path is byte-identical.
+    if (args.ab_matmul_rb == 1) {
+        return run_ab_matmul_rb(args);
     }
 
     Timer total_timer;

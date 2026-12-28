@@ -2350,6 +2350,10 @@ public:
     float* d_ns_a2_ = nullptr;
     float* d_ns_b_ = nullptr;
     float* d_ns_norm_ = nullptr;
+    // AB instrumentation: NS scratch buffer sizes (set at init for snapshot/restore).
+    size_t ns_alloc_w_ = 0;    // d_ns_w1_/w2_/t_ extent
+    size_t ns_alloc_a_ = 0;    // d_ns_a_/a2_/b_ extent
+    size_t ns_alloc_norm_ = 0; // d_ns_norm_ extent
 
     // Parameter offsets (computed in init; layout documented there)
     int off_tok_emb_ = 0;
@@ -2456,6 +2460,109 @@ public:
         size_t free_bytes = 0, total_bytes = 0;
         cudaMemGetInfo(&free_bytes, &total_bytes);
         return (total_bytes - free_bytes) / (1024.0f * 1024.0f);
+    }
+
+    // ---- Fix4 AB instrumentation (opt-in --ab-matmul-rb; NOT in normal path) ----
+
+    bool ab_snapshot(AbState& out) override {
+        auto copy_to_host = [](const float* dev, std::vector<float>& host, size_t n) {
+            host.resize(n);
+            return cudaMemcpy(host.data(), dev, n * sizeof(float),
+                              cudaMemcpyDeviceToHost) == cudaSuccess;
+        };
+        const size_t np = (size_t)num_params;
+        bool ok = true;
+        ok &= copy_to_host(d_params_, out.params, np);
+        ok &= copy_to_host(d_grads_, out.grads, np);
+        ok &= copy_to_host(d_m_, out.m, np);
+        ok &= copy_to_host(d_v_, out.v, np);
+        ok &= copy_to_host(d_ns_w1_, out.ns_w1, ns_alloc_w_);
+        ok &= copy_to_host(d_ns_w2_, out.ns_w2, ns_alloc_w_);
+        ok &= copy_to_host(d_ns_t_, out.ns_t, ns_alloc_w_);
+        ok &= copy_to_host(d_ns_a_, out.ns_a, ns_alloc_a_);
+        ok &= copy_to_host(d_ns_a2_, out.ns_a2, ns_alloc_a_);
+        ok &= copy_to_host(d_ns_b_, out.ns_b, ns_alloc_a_);
+        ok &= copy_to_host(d_ns_norm_, out.ns_norm, ns_alloc_norm_);
+        out.adam_step = adam_step_;
+        out.valid = ok;
+        return ok;
+    }
+
+    bool ab_restore(const AbState& in) override {
+        if (!in.valid) return false;
+        auto copy_to_dev = [](float* dev, const std::vector<float>& host, size_t n) {
+            if (host.size() < n) return false;
+            return cudaMemcpy(dev, host.data(), n * sizeof(float),
+                              cudaMemcpyHostToDevice) == cudaSuccess;
+        };
+        const size_t np = (size_t)num_params;
+        bool ok = true;
+        ok &= copy_to_dev(d_params_, in.params, np);
+        ok &= copy_to_dev(d_grads_, in.grads, np);
+        ok &= copy_to_dev(d_m_, in.m, np);
+        ok &= copy_to_dev(d_v_, in.v, np);
+        ok &= copy_to_dev(d_ns_w1_, in.ns_w1, ns_alloc_w_);
+        ok &= copy_to_dev(d_ns_w2_, in.ns_w2, ns_alloc_w_);
+        ok &= copy_to_dev(d_ns_t_, in.ns_t, ns_alloc_w_);
+        ok &= copy_to_dev(d_ns_a_, in.ns_a, ns_alloc_a_);
+        ok &= copy_to_dev(d_ns_a2_, in.ns_a2, ns_alloc_a_);
+        ok &= copy_to_dev(d_ns_b_, in.ns_b, ns_alloc_a_);
+        ok &= copy_to_dev(d_ns_norm_, in.ns_norm, ns_alloc_norm_);
+        adam_step_ = in.adam_step;
+        return ok;
+    }
+
+    void ab_set_matmul_rb(bool enabled) override {
+        use_matmul_rb_ = enabled;
+    }
+
+    std::string ab_buffer_sha256(const char* which) override {
+        const float* dev = nullptr;
+        size_t n = 0;
+        if (std::strcmp(which, "params") == 0) { dev = d_params_; n = (size_t)num_params; }
+        else if (std::strcmp(which, "grads") == 0) { dev = d_grads_; n = (size_t)num_params; }
+        else return "ERROR:unknown-buffer";
+        std::vector<float> host(n);
+        if (cudaMemcpy(host.data(), dev, n * sizeof(float),
+                       cudaMemcpyDeviceToHost) != cudaSuccess)
+            return "ERROR:cudaMemcpy";
+        return option_roles_detail::sha256_hex(
+            (const uint8_t*)host.data(), n * sizeof(float));
+    }
+
+    std::vector<long long> ab_compare_with_snapshot(const AbState& ref,
+                                                     const char* which) override {
+        // Returns [finite_diffs, nan_vs_finite, nan_payload_diffs, signed_zero_diffs]
+        std::vector<long long> result(4, 0);
+        const float* dev = nullptr;
+        const std::vector<float>* ref_host = nullptr;
+        size_t n = 0;
+        if (std::strcmp(which, "params") == 0) {
+            dev = d_params_; ref_host = &ref.params; n = (size_t)num_params;
+        } else if (std::strcmp(which, "grads") == 0) {
+            dev = d_grads_; ref_host = &ref.grads; n = (size_t)num_params;
+        } else {
+            result[0] = -1;  // error sentinel
+            return result;
+        }
+        if (ref_host->size() < n) { result[0] = -1; return result; }
+        std::vector<float> cur(n);
+        if (cudaMemcpy(cur.data(), dev, n * sizeof(float),
+                       cudaMemcpyDeviceToHost) != cudaSuccess) {
+            result[0] = -1; return result;
+        }
+        for (size_t i = 0; i < n; i++) {
+            const float a = (*ref_host)[i], b = cur[i];
+            uint32_t ua, ub;
+            std::memcpy(&ua, &a, 4); std::memcpy(&ub, &b, 4);
+            if (ua == ub) continue;
+            const bool a_nan = std::isnan(a), b_nan = std::isnan(b);
+            if (a_nan && b_nan) { result[2]++; continue; }  // NaN payload diff
+            if (a_nan != b_nan) { result[1]++; continue; }   // NaN-vs-finite
+            if (a == b && a == 0.0f) { result[3]++; continue; }  // signed zero
+            result[0]++;  // finite bit diff
+        }
+        return result;
     }
 
     ~CudaModel() override { free_all(); }
@@ -2856,6 +2963,10 @@ public:
         allocate_buffer(d_ns_a2_, max_r * max_r);
         allocate_buffer(d_ns_b_, max_r * max_r);
         allocate_buffer(d_ns_norm_, 1);
+        // AB instrumentation: record NS scratch extents for snapshot/restore.
+        ns_alloc_w_ = (size_t)max_rc;
+        ns_alloc_a_ = (size_t)max_r * max_r;
+        ns_alloc_norm_ = 1;
 
         // Option A LM path buffers (lm_mode=1 only; the default-off decision
         // path allocates nothing new). Bounded chunk scratch [kLmChunkPos, V]

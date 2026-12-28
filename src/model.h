@@ -391,6 +391,48 @@ public:
             "eval_lm_nll: LM entry point not implemented by this model "
             "(decision-only implementation)");
     }
+
+    // ---- Fix4 AB instrumentation (pod-fix4-device, opt-in --ab-matmul-rb) ----
+    // Same-runtime interleaved A/B harness for device bit-identity verification
+    // of the register-blocked matmul kernels. Base-class defaults fail closed;
+    // only CudaModel overrides these. NOT part of the normal train/infer path.
+
+    // Full mutable-state snapshot for A/B restore. All device buffers copied
+    // to host. Sized at init; empty for non-CUDA models.
+    struct AbState {
+        std::vector<float> params, grads, m, v;
+        std::vector<float> ns_w1, ns_w2, ns_t, ns_a, ns_a2, ns_b, ns_norm;
+        int adam_step = 0;
+        bool valid = false;
+    };
+
+    // Snapshot all mutable device state to host. Returns false on failure.
+    virtual bool ab_snapshot(AbState& out) {
+        (void)out;
+        throw std::runtime_error("ab_snapshot: not implemented by this model");
+    }
+    // Restore all mutable device state from a prior snapshot.
+    virtual bool ab_restore(const AbState& in) {
+        (void)in;
+        throw std::runtime_error("ab_restore: not implemented by this model");
+    }
+    // Toggle the register-blocked matmul path at runtime (AB arm switch).
+    virtual void ab_set_matmul_rb(bool enabled) {
+        (void)enabled;
+        throw std::runtime_error("ab_set_matmul_rb: not implemented by this model");
+    }
+    // SHA-256 of a device buffer, returned as hex string. which: "params"|"grads".
+    virtual std::string ab_buffer_sha256(const char* which) {
+        (void)which;
+        throw std::runtime_error("ab_buffer_sha256: not implemented by this model");
+    }
+    // Element-wise raw-bit comparison of two device buffers.
+    // Returns: [finite_diffs, nan_vs_finite, nan_payload_diffs, signed_zero_diffs]
+    virtual std::vector<long long> ab_compare_with_snapshot(const AbState& ref,
+                                                             const char* which) {
+        (void)ref; (void)which;
+        throw std::runtime_error("ab_compare_with_snapshot: not implemented");
+    }
 };
 
 Model* create_model();
