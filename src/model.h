@@ -232,7 +232,7 @@ struct ModelConfig {
     // 12cbf791 / b0a89a3b). ALL default 0 = incumbent byte-identical; each is
     // runtime-only (absent from checkpoint identity/layout, same pattern as
     // init_batch) and requires a matched-control GPU A/B plus the host-sim
-    // bit-identity proofs in private/pod-throughput-v1/ before any rig/main
+    // bit-identity proofs in private/pod-throughput-evidence/ before any rig/main
     // merge. Device execution has NOT run on the authoring seat (no GPU, no
     // real nvcc; clang CUDA sm_75 syntax-checked).
     //   lm_head_tiled=1 (lm_mode=1 only): Fix 1 — chunked tiled-matmul LM head

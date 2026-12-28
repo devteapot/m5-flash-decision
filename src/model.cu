@@ -2005,7 +2005,7 @@ __global__ void lm_dw_chunk_kernel(const float* lnfinal,
 // reuse W across a whole chunk of positions.
 //
 // Bit-identity contract vs the incumbent kernels, proven by host simulation
-// (tools/pod_throughput_cpu_test.cpp; evidence private/pod-throughput-v1/):
+// (tools/pod_throughput_cpu_test.cpp; evidence private/pod-throughput-evidence/):
 //  - logits: matmul_kernel keeps the per-element i-ascending accumulation of
 //    lm_head::logit_one (reduction tiles ascend, within-tile index ascends;
 //    k=d_model is a multiple of TILE so no partial reduction tile exists) with
