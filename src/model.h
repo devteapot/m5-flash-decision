@@ -414,6 +414,26 @@ public:
             "ab_state_sha256: not implemented by this model "
             "(decision-only implementation)");
     }
+
+    // pod-throughput A/B packet (reviewer-§8 matched-control pair gate):
+    // snapshot/restore the FULL trainer state that influences train/step
+    // outputs (params, Muon momentum / AdamW first moment, AdamW second
+    // moment, AdamW step counter). train.cpp --ab-mode 1 snapshots at each
+    // arm-A block start and restores at the paired arm-B block start so both
+    // blocks of a pair begin from bit-identical trainer state; without this
+    // the §8 bit gate compares mismatched states and can never PASS (host-
+    // proven in tools/ab_packet_cpu_test.cpp). Default throws; CudaModel
+    // overrides. Called only by --ab-mode 1.
+    virtual void ab_snapshot_state() {
+        throw std::runtime_error(
+            "ab_snapshot_state: not implemented by this model "
+            "(decision-only implementation)");
+    }
+    virtual void ab_restore_state() {
+        throw std::runtime_error(
+            "ab_restore_state: not implemented by this model "
+            "(decision-only implementation)");
+    }
 };
 
 Model* create_model();

@@ -30,6 +30,7 @@
 #include "model.h"
 #include "lm_data.h"  // Option A LM meta/data entry (pod-nl1-lm-device)
 #include "ab_plan.h"  // pod-throughput A/B packet: reviewer-§8 ABAB plan
+#include "ab_loop.h"  // pod-throughput A/B packet: shared reviewer-§8 ABAB block loop
 #include <cstdio>
 #include <cstring>
 #include <chrono>
@@ -670,6 +671,110 @@ bool load_init_from(Model* model, const TrainArgs& args, const ModelConfig& cfg)
     return true;
 }
 
+// ---------------------------------------------------------------------------
+// pod-throughput A/B packet: production Driver adapter for the shared
+// reviewer-§8 ABAB block loop (src/ab_loop.h). Wires the loop to the live
+// model / data / RNG / timer / batch buffers and emits the AB_* log lines in
+// the exact format src/ab_compare.h parses. The loop code itself is shared
+// with the host test suite (tools/ab_packet_cpu_test.cpp), which runs it
+// against a mock driver to prove the matched-control state discipline.
+// ---------------------------------------------------------------------------
+struct AbLoopDriver {
+    Model* model;
+    const TrainArgs& args;
+    const lm_data::LmDataset& train_data;
+    Rng& rng;
+    Timer& train_timer;
+    int B;
+    int T;
+    uint16_t pad_id;
+    std::vector<uint16_t>& batch_tokens;
+    std::vector<int32_t>& batch_lens;
+    uint64_t rng_seed_value;
+
+    void set_arm(int arm) {
+        model->config.lm_head_tiled = arm;
+        model->config.attn_softmax_par = arm;
+        model->config.embed_bwd_csr = arm;
+    }
+    void snapshot_state() { model->ab_snapshot_state(); }
+    void restore_state() { model->ab_restore_state(); }
+    void reset_rng() { rng = Rng(rng_seed_value); }
+    void load_batch() {
+        for (int b = 0; b < B; b++) {
+            const int idx = rng.next_int(train_data.num_examples);
+            load_lm_example(train_data, idx, T, pad_id, batch_tokens.data(),
+                            batch_lens.data(), b);
+        }
+    }
+    long long expected_predicted() const {
+        long long e = 0;
+        for (int b = 0; b < B; b++)
+            if (batch_lens[b] >= 2) e += batch_lens[b] - 1;
+        return e;
+    }
+    void zero_grad() {
+        model->config.muon_lr = args.muon_lr;
+        model->zero_grad();
+    }
+    ab_loop::StepOutcome train_batch() {
+        const LmBatchResult r =
+            model->train_lm_batch(batch_tokens.data(), batch_lens.data(), B, T);
+        return ab_loop::StepOutcome{r.loss_sum, (long long)r.predicted};
+    }
+    bool allow_zero_predicted() const {
+        return args.lm_allow_zero_predicted == 1;
+    }
+    void optimizer_step() { model->step(args.lr); }
+    double now_ms() const {
+        return std::chrono::duration<double, std::milli>(
+                   std::chrono::steady_clock::now().time_since_epoch())
+            .count();
+    }
+    double elapsed_sec() const { return train_timer.elapsed(); }
+    void dump_grads(int blk, int arm) {
+        std::printf("AB_DUMP %d %d grads %s\n", blk, arm,
+                    model->ab_state_sha256("grads").c_str());
+        std::fflush(stdout);
+    }
+    void dump_params(int blk, int arm) {
+        std::printf("AB_DUMP %d %d params %s\n", blk, arm,
+                    model->ab_state_sha256("params").c_str());
+    }
+    void log_block(int blk, int arm, const ab_plan::Config& cfg) {
+        std::printf("AB_BLOCK %d %d rng_seed=%llu warmup=%d measured=%d\n", blk,
+                    arm, (unsigned long long)cfg.rng_seed, cfg.warmup,
+                    cfg.measured);
+        std::fflush(stdout);
+    }
+    void log_step(int blk, int arm, int s, bool measured,
+                  const ab_loop::StepOutcome& r, double ms) {
+        std::printf("AB_STEP %d %d %d %d loss_sum=%.17g predicted=%lld ms=%.3f\n",
+                    blk, arm, s, measured ? 1 : 0, r.loss_sum, r.predicted, ms);
+    }
+    void log_block_end(int blk, int arm, double median_ms, int n) {
+        std::printf("AB_BLOCK_END %d %d median_ms=%.3f n=%d\n", blk, arm,
+                    median_ms, n);
+        std::fflush(stdout);
+    }
+    void log_abort(int blk, const char* reason) {
+        std::printf("AB_ABORT block=%d reason=%s\n", blk, reason);
+        std::fflush(stdout);
+    }
+    void log_pred_mismatch(long long model_predicted, long long driver_expected) {
+        std::fprintf(stderr,
+                     "ab error: LM predicted-count mismatch "
+                     "(model=%lld driver=%lld) (fail closed)\n",
+                     model_predicted, driver_expected);
+    }
+    void log_done(int total_blocks) {
+        std::printf("AB_DONE blocks=%d arms=2 note=\"final eval and checkpoint "
+                    "save skipped (reviewer §8 scope)\"\n",
+                    total_blocks);
+        std::fflush(stdout);
+    }
+};
+
 int run_lm_training(const TrainArgs& args) {
     if (args.lm_sanity_probe && args.eval_batches != 0) {
         std::fprintf(stderr, "arg error: --lm-sanity-probe requires the full "
@@ -896,10 +1001,18 @@ int run_lm_training(const TrainArgs& args) {
     // pod-throughput A/B packet: reviewer-§8 same-binary interleaved ABAB
     // (pre-registered method; run only after lead GO — this flag alone
     // authorizes nothing). ONE process, ONE build; arm A = all v1 flags 0
-    // (incumbent path in this same binary), arm B = all flags 1. Blocks
-    // alternate A/B/A/B...; each arm-block re-seeds the data RNG to
-    // Rng(args.seed + 1) — the lead-job stream for --seed 101 — so both arms
-    // draw the identical row sequence. Per arm-block: ab_warmup steps
+    // (incumbent path in this same binary), arm B = all flags 1. The block
+    // loop lives in src/ab_loop.h, shared with the host test suite so the
+    // host proof exercises the exact production loop code. Matched-control
+    // pair discipline: each arm-A block snapshots the full trainer state
+    // (params + Muon momentum/AdamW m + AdamW v + adam_step) via
+    // ab_snapshot_state() and the paired arm-B block restores it via
+    // ab_restore_state(), so both blocks of a pair start from bit-identical
+    // trainer state and draw the identical row sequence (per-block RNG reset
+    // to Rng(args.seed + 1), the lead-job stream for --seed 101). Without
+    // the state match the §8 bit gate compares mismatched states and can
+    // never PASS (defect proven against 1bd6782 in
+    // tools/ab_packet_cpu_test.cpp). Per arm-block: ab_warmup steps
     // discarded from timing, then ab_measured timed steps. Bit counters per
     // arm-block: SHA256 of all params at block end, SHA256 of d_grads_ after
     // the first measured step's backward, and per-step loss_sum/predicted.
@@ -915,83 +1028,11 @@ int run_lm_training(const TrainArgs& args) {
                     args.ab_blocks, args.ab_warmup, args.ab_measured,
                     (unsigned long long)abcfg.rng_seed,
                     ab_plan::total_blocks(abcfg) * ab_plan::steps_per_block(abcfg));
-        for (int blk = 0; blk < ab_plan::total_blocks(abcfg); blk++) {
-            if (train_timer.elapsed() >= args.time_budget_sec) {
-                std::printf("AB_ABORT block=%d reason=time_budget_exceeded\n", blk);
-                std::fflush(stdout);
-                delete model;
-                return 3;
-            }
-            const int arm = ab_plan::block_arm(blk);
-            model->config.lm_head_tiled = arm;
-            model->config.attn_softmax_par = arm;
-            model->config.embed_bwd_csr = arm;
-            rng = Rng(args.seed + 1);  // same stream reset per arm-block
-            std::printf("AB_BLOCK %d %d rng_seed=%llu warmup=%d measured=%d\n", blk,
-                        arm, (unsigned long long)abcfg.rng_seed, args.ab_warmup,
-                        args.ab_measured);
-            std::fflush(stdout);
-            std::vector<double> measured_ms;
-            for (int s = 0; s < ab_plan::steps_per_block(abcfg); s++) {
-                const bool measured = s >= args.ab_warmup;
-                const auto t0 = std::chrono::steady_clock::now();
-                for (int b = 0; b < B; b++) {
-                    const int idx = rng.next_int(train_data.num_examples);
-                    load_lm_example(train_data, idx, T, pad_id, batch_tokens.data(),
-                                    batch_lens.data(), b);
-                }
-                long long expected_predicted = 0;
-                for (int b = 0; b < B; b++)
-                    if (batch_lens[b] >= 2) expected_predicted += batch_lens[b] - 1;
-                model->config.muon_lr = args.muon_lr;
-                model->zero_grad();
-                const LmBatchResult r = model->train_lm_batch(
-                    batch_tokens.data(), batch_lens.data(), B, T);
-                if (args.lm_allow_zero_predicted == 1 &&
-                    (long long)r.predicted != expected_predicted) {
-                    std::fprintf(stderr,
-                                 "ab error: LM predicted-count mismatch "
-                                 "(model=%lld driver=%lld) (fail closed)\n",
-                                 (long long)r.predicted, expected_predicted);
-                    delete model;
-                    return 1;
-                }
-                if (r.predicted > 0) {
-                    model->step(args.lr);
-                }
-                // else: zero-position draw no-op (opt-in): RNG consumed, step
-                // counted, forward/backward/optimizer skipped — as the normal
-                // loop; both arms see the same draws (same RNG reset).
-                const auto t1 = std::chrono::steady_clock::now();
-                const double ms =
-                    std::chrono::duration<double, std::milli>(t1 - t0).count();
-                if (r.predicted > 0 && measured && s == args.ab_warmup) {
-                    // d_grads_ after ONE backward (first measured step). Dumped
-                    // AFTER t1 so the D2H copy + host SHA256 stay outside the
-                    // step-timing window; step() only reads d_grads_ (Muon
-                    // momentum / AdamW never write it), so the bytes are the
-                    // post-backward gradients.
-                    std::printf("AB_DUMP %d %d grads %s\n", blk, arm,
-                                model->ab_state_sha256("grads").c_str());
-                    std::fflush(stdout);
-                }
-                std::printf("AB_STEP %d %d %d %d loss_sum=%.17g predicted=%lld ms=%.3f\n",
-                            blk, arm, s, measured ? 1 : 0, r.loss_sum,
-                            (long long)r.predicted, ms);
-                if (measured) measured_ms.push_back(ms);
-            }
-            std::printf("AB_DUMP %d %d params %s\n", blk, arm,
-                        model->ab_state_sha256("params").c_str());
-            std::printf("AB_BLOCK_END %d %d median_ms=%.3f n=%d\n", blk, arm,
-                        ab_plan::median(measured_ms), (int)measured_ms.size());
-            std::fflush(stdout);
-        }
-        std::printf("AB_DONE blocks=%d arms=2 note=\"final eval and checkpoint "
-                    "save skipped (reviewer §8 scope)\"\n",
-                    ab_plan::total_blocks(abcfg));
-        std::fflush(stdout);
+        AbLoopDriver driver{model, args, train_data, rng, train_timer, B, T, pad_id,
+                            batch_tokens, batch_lens, (uint64_t)(args.seed + 1)};
+        const int rc = ab_loop::run(driver, abcfg, args.time_budget_sec);
         delete model;
-        return 0;
+        return rc;
     }
 
     while (train_timer.elapsed() < args.time_budget_sec &&

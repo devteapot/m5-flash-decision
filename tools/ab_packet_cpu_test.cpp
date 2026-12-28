@@ -4,6 +4,7 @@
 // Build: g++ -O2 -std=c++17 -I . -I src tools/ab_packet_cpu_test.cpp -o /tmp/ab_packet_test
 // Run:   /tmp/ab_packet_test   (exit 0 = PASS)
 
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <string>
@@ -12,6 +13,7 @@
 #include "src/common.h"
 #include "src/option_roles.h"
 #include "ab_compare.h"
+#include "ab_loop.h"
 #include "ab_plan.h"
 
 static int g_fail = 0;
@@ -201,10 +203,237 @@ static void test_compare() {
     std::printf("PASS ab_compare gate\n");
 }
 
+// ---------------------------------------------------------------------------
+// ab_loop shared-loop proof (mock driver). Runs the EXACT production block
+// loop (src/ab_loop.h) with arm A and arm B numerics bit-identical by
+// construction, and proves the matched-control trainer-state discipline:
+//  (a) DEFECT PROOF (commit 1bd6782 behavior): snapshot/restore as no-ops —
+//      only the data RNG resets per block, trainer state persists across
+//      blocks — the §8 gate returns ISSUES on params/grads/loss despite
+//      bit-identical arms (the gate compared mismatched trainer states, so
+//      it could never PASS and real kernel diffs would be indistinguishable
+//      from the artifact drift).
+//  (b) FIX PROOF: working snapshot/restore — same loop, identical arms —
+//      gate PASS (bit identity + speed threshold).
+//  (c) CATCH PROOF: working snapshot/restore + a single 1-ulp loss_sum diff
+//      injected on one arm-B step — gate ISSUES (real diffs still caught).
+// The mock mirrors the CudaModel state that step() mutates (params, m, v,
+// adam_step); grads are zeroed before every backward so they need no
+// snapshot, exactly as in production.
+// ---------------------------------------------------------------------------
+struct MockAbDriver {
+    std::vector<float> params, m, v, grads;
+    int adam_step = 0;
+    std::vector<float> snap_params, snap_m, snap_v;
+    int snap_adam_step = -1;
+    bool snap_valid = false;
+    bool match_state = true;  // false = 1bd6782 behavior (no state matching)
+    bool inject_ulp = false;  // true = 1-ulp loss_sum diff on one arm-B step
+    int ulp_global_step = 7;  // block 1 (arm B), step 2 with the cfg below
+    int arm = 0;
+    int global_step = 0;
+    int num_examples = 8;
+    std::vector<int> row_lens = {5, 3, 8, 2, 6, 4, 7, 2};
+    Rng rng{12345};
+    uint64_t seed_value = 102;
+    int B = 1;
+    int T = 8;
+    std::vector<uint16_t> batch_tokens;
+    std::vector<int32_t> batch_lens;
+    double fake_now_ms = 0.0;  // arm-A step 10 ms, arm-B step 5 ms (B 2x faster)
+    std::string log;
+
+    void init_state() {
+        const size_t n = 64;
+        params.resize(n);
+        m.assign(n, 0.0f);
+        v.assign(n, 0.0f);
+        grads.assign(n, 0.0f);
+        for (size_t i = 0; i < n; i++)
+            params[i] = 0.001f * (float)((i * 2654435761u) % 977u) - 0.4f;
+        batch_tokens.assign((size_t)B * T, 0);
+        batch_lens.assign(B, 0);
+    }
+    static std::string sha_buf(const std::vector<float>& v) {
+        return option_roles_detail::sha256_hex(
+            reinterpret_cast<const uint8_t*>(v.data()), v.size() * sizeof(float));
+    }
+    void set_arm(int a) { arm = a; }
+    void snapshot_state() {
+        if (!match_state) return;  // 1bd6782 behavior: no trainer-state match
+        snap_params = params;
+        snap_m = m;
+        snap_v = v;
+        snap_adam_step = adam_step;
+        snap_valid = true;
+    }
+    void restore_state() {
+        if (!match_state) return;
+        if (!snap_valid) {
+            std::printf("FAIL mock restore without snapshot\n");
+            g_fail++;
+            return;
+        }
+        params = snap_params;
+        m = snap_m;
+        v = snap_v;
+        adam_step = snap_adam_step;
+    }
+    void reset_rng() { rng = Rng(seed_value); }
+    void load_batch() {
+        const int idx = rng.next_int(num_examples);
+        const int len = row_lens[(size_t)idx];
+        batch_lens[0] = len;
+        for (int t = 0; t < T; t++)
+            batch_tokens[(size_t)t] =
+                t < len ? (uint16_t)(idx * 31 + t * 7 + 3) : (uint16_t)0;
+    }
+    long long expected_predicted() const {
+        return batch_lens[0] >= 2 ? batch_lens[0] - 1 : 0;
+    }
+    void zero_grad() { std::fill(grads.begin(), grads.end(), 0.0f); }
+    ab_loop::StepOutcome train_batch() {
+        // deterministic, param-sensitive forward+backward mock; arm-independent
+        double loss = 0.0;
+        for (size_t i = 0; i < params.size(); i++) {
+            const double w = (double)(batch_tokens[i % batch_tokens.size()] + 1);
+            loss += (double)params[i] * w;
+            grads[i] = params[i] * (float)w;
+        }
+        loss /= (double)params.size();
+        if (inject_ulp && arm == 1 && global_step == ulp_global_step)
+            loss = std::nextafter(loss, 2.0);
+        global_step++;
+        fake_now_ms += arm == 0 ? 10.0 : 5.0;
+        return ab_loop::StepOutcome{loss, expected_predicted()};
+    }
+    bool allow_zero_predicted() const { return true; }
+    void optimizer_step() {
+        // mirrors production step(): adam_step++ then m/v/param updates
+        adam_step++;
+        const float lr = 0.001f;
+        for (size_t i = 0; i < params.size(); i++) {
+            m[i] = 0.95f * m[i] + grads[i];
+            v[i] = 0.99f * v[i] + grads[i] * grads[i];
+            params[i] -= lr * m[i] / (1e-8f + std::sqrt(v[i]));
+        }
+    }
+    double now_ms() const { return fake_now_ms; }
+    double elapsed_sec() const { return fake_now_ms / 1000.0; }
+    void dump_grads(int blk, int a) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "AB_DUMP %d %d grads %s\n", blk, a,
+                      sha_buf(grads).c_str());
+        log += buf;
+    }
+    void dump_params(int blk, int a) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "AB_DUMP %d %d params %s\n", blk, a,
+                      sha_buf(params).c_str());
+        log += buf;
+    }
+    void log_block(int blk, int a, const ab_plan::Config& cfg) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf),
+                      "AB_BLOCK %d %d rng_seed=%llu warmup=%d measured=%d\n", blk, a,
+                      (unsigned long long)cfg.rng_seed, cfg.warmup, cfg.measured);
+        log += buf;
+    }
+    void log_step(int blk, int a, int s, bool measured,
+                  const ab_loop::StepOutcome& r, double ms) {
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "AB_STEP %d %d %d %d loss_sum=%.17g predicted=%lld ms=%.3f\n",
+                      blk, a, s, measured ? 1 : 0, r.loss_sum, r.predicted, ms);
+        log += buf;
+    }
+    void log_block_end(int blk, int a, double median_ms, int n) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "AB_BLOCK_END %d %d median_ms=%.3f n=%d\n",
+                      blk, a, median_ms, n);
+        log += buf;
+    }
+    void log_abort(int blk, const char* reason) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "AB_ABORT block=%d reason=%s\n", blk, reason);
+        log += buf;
+    }
+    void log_pred_mismatch(long long model_predicted, long long driver_expected) {
+        std::printf("FAIL unexpected predicted-count mismatch model=%lld driver=%lld\n",
+                    model_predicted, driver_expected);
+        g_fail++;
+    }
+    void log_done(int total_blocks) {
+        char buf[160];
+        std::snprintf(buf, sizeof(buf), "AB_DONE blocks=%d arms=2\n", total_blocks);
+        log += buf;
+    }
+};
+
+static void test_ab_loop_state_matching() {
+    ab_plan::Config cfg;
+    cfg.blocks_per_arm = 2;
+    cfg.warmup = 2;
+    cfg.measured = 3;
+    cfg.rng_seed = 102;
+
+    // (a) DEFECT PROOF — 1bd6782 behavior: no trainer-state snapshot/restore.
+    {
+        MockAbDriver d;
+        d.match_state = false;
+        d.init_state();
+        const int rc = ab_loop::run(d, cfg, 1e9);
+        CHECK(rc == 0, "defect-proof rc");
+        const ab_compare::Verdict v = eval_string(d.log, cfg);
+        CHECK(!v.bit_ok,
+              "DEFECT PROOF: unmatched trainer state -> gate ISSUES despite bit-identical arms");
+        bool saw_params = false, saw_grads = false, saw_loss = false;
+        for (const auto& f : v.failures) {
+            if (f.find("params_sha256 differ") != std::string::npos) saw_params = true;
+            if (f.find("grads_sha256 differ") != std::string::npos) saw_grads = true;
+            if (f.find("loss/predicted differ") != std::string::npos) saw_loss = true;
+        }
+        CHECK(saw_params && saw_grads && saw_loss,
+              "DEFECT PROOF: artifact diffs span params+grads+loss");
+        std::printf("PASS ab_loop DEFECT proof (1bd6782 no-state-match -> ISSUES with "
+                    "identical arms; failures=%zu)\n",
+                    v.failures.size());
+    }
+    // (b) FIX PROOF — matched trainer state, identical arms -> gate PASS.
+    {
+        MockAbDriver d;
+        d.match_state = true;
+        d.init_state();
+        const int rc = ab_loop::run(d, cfg, 1e9);
+        CHECK(rc == 0, "fix-proof rc");
+        const ab_compare::Verdict v = eval_string(d.log, cfg);
+        CHECK(v.bit_ok && v.speed_ok && v.failures.empty(),
+              "FIX PROOF: matched trainer state -> gate PASS with identical arms");
+        std::printf("PASS ab_loop FIX proof (matched state -> PASS; A_median=%.3f "
+                    "B_median=%.3f)\n",
+                    v.a_median, v.b_median);
+    }
+    // (c) CATCH PROOF — matched state + one 1-ulp arm-B loss diff -> ISSUES.
+    {
+        MockAbDriver d;
+        d.match_state = true;
+        d.inject_ulp = true;
+        d.init_state();
+        const int rc = ab_loop::run(d, cfg, 1e9);
+        CHECK(rc == 0, "catch-proof rc");
+        const ab_compare::Verdict v = eval_string(d.log, cfg);
+        CHECK(!v.bit_ok && v.speed_ok,
+              "CATCH PROOF: single 1-ulp arm-B loss diff -> ISSUES (speed still PASS)");
+        std::printf("PASS ab_loop CATCH proof (1-ulp diff still caught; failures=%zu)\n",
+                    v.failures.size());
+    }
+}
+
 int main() {
     test_sha256();
     test_plan();
     test_compare();
+    test_ab_loop_state_matching();
     std::printf("AB_PACKET_CPU_TEST %s failures=%d\n", g_fail == 0 ? "PASS" : "FAIL", g_fail);
     return g_fail == 0 ? 0 : 1;
 }

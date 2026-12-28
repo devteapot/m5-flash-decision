@@ -2974,6 +2974,49 @@ public:
             (size_t)num_params * sizeof(float));
     }
 
+    // --- A/B matched-control trainer-state snapshot (reviewer-§8 pair gate) ---
+    // Snapshot/restore the FULL state that influences train/step outputs:
+    // d_params_, d_m_ (Muon momentum / AdamW first moment), d_v_ (AdamW second
+    // moment), adam_step_ (bias-correction counter, incremented by step()).
+    // d_grads_ needs no snapshot (zero_grad() runs before every backward);
+    // forward/backward scratch and saved activations are overwritten within
+    // each step. Without matching this state across paired blocks the §8 bit
+    // gate compares blocks that start from different trainer states and can
+    // never PASS (host-proven in tools/ab_packet_cpu_test.cpp).
+    std::vector<float> ab_snap_params_, ab_snap_m_, ab_snap_v_;
+    int ab_snap_adam_step_ = -1;
+    bool ab_snap_valid_ = false;
+
+    void ab_snapshot_state() override {
+        const size_t n = (size_t)num_params;
+        const size_t bytes = n * sizeof(float);
+        ab_snap_params_.resize(n);
+        ab_snap_m_.resize(n);
+        ab_snap_v_.resize(n);
+        CUDA_CHECK(cudaMemcpy(ab_snap_params_.data(), d_params_, bytes,
+                              cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(ab_snap_m_.data(), d_m_, bytes,
+                              cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(ab_snap_v_.data(), d_v_, bytes,
+                              cudaMemcpyDeviceToHost));
+        ab_snap_adam_step_ = adam_step_;
+        ab_snap_valid_ = true;
+    }
+
+    void ab_restore_state() override {
+        if (!ab_snap_valid_ || ab_snap_params_.size() != (size_t)num_params)
+            throw std::runtime_error(
+                "ab_restore_state: no matching snapshot (fail closed)");
+        const size_t bytes = (size_t)num_params * sizeof(float);
+        CUDA_CHECK(cudaMemcpy(d_params_, ab_snap_params_.data(), bytes,
+                              cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_m_, ab_snap_m_.data(), bytes,
+                              cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_v_, ab_snap_v_.data(), bytes,
+                              cudaMemcpyHostToDevice));
+        adam_step_ = ab_snap_adam_step_;
+    }
+
     // Host-side input validation (cheap: O(B*T) for the token scan).
     void validate_inputs(const uint16_t* tokens, const int32_t* lens,
                          const int32_t* ks, int B, int T) {
