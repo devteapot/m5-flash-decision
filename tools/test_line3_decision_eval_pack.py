@@ -19,6 +19,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from unittest import mock
 
 TOOLS_DIR = Path(__file__).resolve().parent
 WORKTREE = TOOLS_DIR.parent
@@ -290,6 +291,28 @@ class DecisionPackTest(unittest.TestCase):
         self.assertFalse((self.tmp / "real-pack").exists())
         self.assertFalse((self.tmp / "real-report.json").exists())
         self.assertFalse((self.tmp / "real-argv.json").exists())
+
+    def test_08_real_mode_source_only_passes_probe_pair_gate(self) -> None:
+        out_dir = self.tmp / "real-source-only-pack"
+        report = self.tmp / "real-source-only-report.json"
+        argv_plan = self.tmp / "real-source-only-argv.json"
+        missing_items = self.tmp / "deliberately-missing-items.jsonl"
+        args = D.build_arg_parser().parse_args([
+            "--eval-T", "1752", "--items", str(missing_items),
+            "--items-sha256", "0" * 64,
+            "--out-dir", str(out_dir), "--report", str(report),
+            "--argv-plan", str(argv_plan),
+            "--loader-probe-src", "tools/line3_decision_eval_loader.cpp",
+            "--infer-host-src", "tools/line3_decision_infer_host.cpp",
+            "--lm-reference-pack", "unused", "--lm-reference-report", "unused"])
+        clean_git = {"head": "0" * 40, "tree": "1" * 40, "dirty": ""}
+        with mock.patch.object(D, "_git_state", return_value=clean_git):
+            with self.assertRaises(C.Line3EvalError) as caught:
+                D.run(args)
+        self.assertIn("canonical items", str(caught.exception))
+        self.assertFalse(out_dir.exists())
+        self.assertFalse(report.exists())
+        self.assertFalse(argv_plan.exists())
 
 
 class NativeLoaderTest(unittest.TestCase):

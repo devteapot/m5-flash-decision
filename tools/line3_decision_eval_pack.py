@@ -878,7 +878,7 @@ def run(args) -> int:
             raise DecisionPackError("synthetic_requires_items_vocab_arm_meta")
         if not (args.word_level or args.tokenizer):
             raise DecisionPackError("synthetic_requires_word_level_or_tokenizer")
-    if bool(args.infer_host_bin) != bool(args.infer_host_src):
+    if not real and bool(args.infer_host_bin) != bool(args.infer_host_src):
         raise DecisionPackError("infer_host_bin_and_src_required_together")
     _preflight_outputs(args)
     C.require_sha(C.SCORE_PY_PATH, C.SCORE_PY_SHA256, "score.py (pre-run)")
