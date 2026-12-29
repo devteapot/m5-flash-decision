@@ -9,6 +9,7 @@ role / tokenizer, never real OD content. NO GPU/Modal/submit.
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -301,7 +302,7 @@ class DecisionPackTest(unittest.TestCase):
         missing_items = self.tmp / "deliberately-missing-items.jsonl"
         args = D.build_arg_parser().parse_args([
             "--eval-T", "1752", "--items", str(missing_items),
-            "--items-sha256", "0" * 64,
+            "--items-sha256", "f2882f267eb2149c0cf40cec00bc1fb002fd2b9118953c9e5490514b678ab690",
             "--out-dir", str(out_dir), "--report", str(report),
             "--argv-plan", str(argv_plan),
             "--loader-probe-src", "tools/line3_decision_eval_loader.cpp",
@@ -394,7 +395,9 @@ class DecisionPackTest(unittest.TestCase):
             "CANONICAL_A1_POOL_0_FOR_TRAIN_AND_EVAL\n"
             "a1_pool_required=0\n"
             "collect_eval_only.py --expected-a1-pool 0\n"
-            "DO-NOT-USE for this Stage-2 run\nNO GPU\n", encoding="utf-8")
+            "DO-NOT-USE for this Stage-2 run\n"
+            "CPU-only ruling; no GPU submit\n"
+            "No official eval GPU job is authorized\n", encoding="utf-8")
         os.chmod(ruling, 0o600)
         digest = hashlib.sha256(ruling.read_bytes()).hexdigest()
         with mock.patch.object(D, "A1_POOL0_RULING_SHA256", digest):
@@ -463,6 +466,62 @@ class DecisionPackTest(unittest.TestCase):
             with self.assertRaises(D.DecisionPackError) as caught:
                 D.cross_check_t1009z(reference, report_path, argv_path, additive, "odreal")
             self.assertIn("t1009z_byte_mismatch", str(caught.exception))
+
+    def test_13_real_ruling_and_items_sha_are_pinned(self) -> None:
+        ruling = Path(
+            "/home/carlid/dev/m5-rig/private/lead-line3-stage2-run-20261229"
+            "/EVAL-READOUT-MAPPING-RULING.md")
+        verified = D.verify_a1_pool0_ruling(ruling, D.A1_POOL0_RULING_SHA256)
+        self.assertTrue(verified["mapping_confirmed"])
+        out_dir = self.tmp / "nonpinned-items-pack"
+        report = self.tmp / "nonpinned-items-report.json"
+        argv_plan = self.tmp / "nonpinned-items-argv.json"
+        args = D.build_arg_parser().parse_args([
+            "--eval-T", "1752", "--items", str(self.tmp / "missing-items.jsonl"),
+            "--items-sha256", "0" * 64,
+            "--out-dir", str(out_dir), "--report", str(report),
+            "--argv-plan", str(argv_plan),
+            "--loader-probe-src", "tools/line3_decision_eval_loader.cpp",
+            "--infer-host-src", "tools/line3_decision_infer_host.cpp",
+            "--lm-reference-pack", "unused", "--lm-reference-report", "unused"])
+        clean_git = {"head": "0" * 40, "tree": "1" * 40, "dirty": ""}
+        with mock.patch.object(D, "_git_state", return_value=clean_git):
+            with self.assertRaises(D.DecisionPackError) as caught:
+                D.run(args)
+        self.assertIn("canonical_items_sha256_not_pinned", str(caught.exception))
+        self.assertFalse(out_dir.exists())
+        self.assertFalse(report.exists())
+        self.assertFalse(argv_plan.exists())
+
+    def test_14_failed_post_write_outputs_are_cleaned(self) -> None:
+        fake_host = self.tmp / "fake-host"
+        fake_host.write_text("#!/bin/sh\nexit 0\n", encoding="utf-8")
+        os.chmod(fake_host, 0o700)
+        result = self.build("failed-post-write", extra=[
+            "--infer-host-bin", str(fake_host),
+            "--infer-host-src", str(INFER_HOST_SRC)])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("host_infer_params_marker_missing", result.stderr)
+        self.assertFalse((self.tmp / "failed-post-write").exists())
+        self.assertFalse((self.tmp / "failed-post-write_report.json").exists())
+
+        pack = self.tmp / "mock-failed-pack"
+        report = self.tmp / "mock-failed-report.json"
+        argv_plan = self.tmp / "mock-failed-argv.json"
+        def fail_after_writes(args) -> int:
+            pack.mkdir(mode=0o700)
+            (pack / "meta.json").write_bytes(b"{}\n")
+            report.write_text("PASS\n", encoding="utf-8")
+            argv_plan.write_text("PASS\n", encoding="utf-8")
+            raise D.DecisionPackError("injected_post_report_failure")
+        with mock.patch.object(D, "run", side_effect=fail_after_writes), \
+                mock.patch.object(sys, "stderr", new=io.StringIO()):
+            rc = D.main(["--synthetic", "--out-dir", str(pack),
+                         "--report", str(report), "--argv-plan", str(argv_plan)])
+        self.assertEqual(rc, 2)
+        self.assertFalse(pack.exists())
+        self.assertFalse(report.exists())
+        self.assertFalse(argv_plan.exists())
 
 
 class NativeLoaderTest(unittest.TestCase):
@@ -747,6 +806,38 @@ class NativeLoaderTest(unittest.TestCase):
                 CANONICAL_EMITTER, self.items, bad_records, meta, tok, fmt,
                 self.eval_t, 0, 8, legacy, "odreal")
         self.assertIn("canonical_emitter_layout_mismatch", str(caught.exception))
+
+    def test_08_marker_prefix_tamper_rejected(self) -> None:
+        good_native = D.run_native_loader(
+            self.binary, LOADER_SRC, self.pack, "odreal", self.eval_t,
+            self.rows, 8)
+        bad_marker = good_native["marker"].replace(
+            f"rows={self.rows} ", f"rows={self.rows}3 ", 1)
+        self.assertNotEqual(bad_marker, good_native["marker"])
+        fake = self.tmp / "fake-marker"
+        fake.write_text(f"#!/usr/bin/env python3\nprint({bad_marker!r})\n",
+                        encoding="utf-8")
+        os.chmod(fake, 0o700)
+        with self.assertRaises(D.DecisionPackError) as caught:
+            D.run_native_loader(fake, LOADER_SRC, self.pack, "odreal",
+                                self.eval_t, self.rows, 8)
+        self.assertIn("native_loader_marker_mismatch", str(caught.exception))
+
+        _, good_log = D.run_host_infer(
+            self.host_binary, INFER_HOST_SRC, self.pack, "odreal",
+            self.eval_t, self.rows, expected_decision_params=D.DECISION_NUM_PARAMS)
+        bad_log = good_log.replace(
+            f"infer_examples:  {self.rows}", f"infer_examples:  {self.rows}3", 1)
+        self.assertNotEqual(bad_log, good_log)
+        fake.write_text(
+            f"#!/usr/bin/env python3\nprint({bad_log!r}, end='')\n",
+            encoding="utf-8")
+        os.chmod(fake, 0o700)
+        with self.assertRaises(D.DecisionPackError) as caught:
+            D.run_host_infer(fake, INFER_HOST_SRC, self.pack, "odreal",
+                             self.eval_t, self.rows,
+                             expected_decision_params=D.DECISION_NUM_PARAMS)
+        self.assertIn("host_infer_marker_mismatch", str(caught.exception))
 
 
 if __name__ == "__main__":

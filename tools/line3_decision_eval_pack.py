@@ -81,7 +81,7 @@ import line3_od_census as od_census
 SCHEMA_REPORT = "pod-eval-line3-stage2-decision-eval-pack-v1"
 SCHEMA_ARGV = "pod-eval-line3-stage2-decision-eval-argv-v1"
 PARSE_INFER_SHA256 = "9eef6fafef808c3ca282ae52d77ebad4332273a829b482f764738ae143ffe3c0"
-COLLECT_EVAL_ONLY_SHA256 = "ec263d7bebbf5d7bb3d9bc8579293ac811f4ef9117fd364bcbcf4b3c5013b6d4"
+COLLECT_EVAL_ONLY_SHA256 = "ca709762fc0155446969a4c990c9efe5b565c13ba10c5ee097d20f18b21814b7"
 LM_REFERENCE_REPORT_SHA256 = "31cb18b40261a236cf9bf23d6e29067edd38ebd7ffdc9061e9c5c4c9e6cc4818"
 SOURCE_PIN_SHAS = {
     "colab_run.py": "e335391cee416fc3394513a1e7f3f08c8d33aaab0d044ee26df79327a4abbbdd",
@@ -411,7 +411,9 @@ def verify_a1_pool0_ruling(path: Path, expected_sha: str) -> dict:
     text = path.read_text(encoding="utf-8")
     required = ("CANONICAL_A1_POOL_0_FOR_TRAIN_AND_EVAL",
                 "a1_pool_required=0", "--expected-a1-pool 0",
-                "DO-NOT-USE for this Stage-2 run", "NO GPU")
+                "DO-NOT-USE for this Stage-2 run",
+                "CPU-only ruling; no GPU submit",
+                "No official eval GPU job is authorized")
     if any(marker not in text for marker in required):
         raise DecisionPackError("a1_pool0_ruling_marker_mismatch")
     return {"path": str(path), "sha256": expected_sha,
@@ -566,7 +568,7 @@ def replay_canonical_emitter(emitter_path: Path, items: list[dict],
 
 def run_native_loader(binary: Path, source: Path, pack_dir: Path, split: str,
                       eval_t: int, rows: int, k_max: int,
-                      a1_pool: int = 1) -> dict:
+                      a1_pool: int = 1, census: dict | None = None) -> dict:
     binary = binary.resolve()
     source = source.resolve()
     pack_dir = pack_dir.resolve()
@@ -574,6 +576,9 @@ def run_native_loader(binary: Path, source: Path, pack_dir: Path, split: str,
         raise DecisionPackError("native_loader_missing")
     if a1_pool not in (0, 1) or isinstance(a1_pool, bool):
         raise DecisionPackError("a1_pool_out_of_range")
+    if census is not None and (census.get("rows") != rows
+                               or census.get("max_valid_len") != eval_t):
+        raise DecisionPackError("native_loader_census_shape_mismatch")
     argv = [str(binary), str(pack_dir), split, C.LINE3_ROLE_IMAGE_SHA256,
             C.LINE3_VOCAB_SHA256, str(eval_t), str(k_max), str(rows),
             str(DECISION_NUM_PARAMS), str(a1_pool)]
@@ -592,12 +597,23 @@ def run_native_loader(binary: Path, source: Path, pack_dir: Path, split: str,
         marker)
     if not match:
         raise DecisionPackError("native_loader_marker_mismatch")
-    required = [f"rows={rows}", f"T={eval_t}", f"k_max={k_max}",
-                f"decision_params={DECISION_NUM_PARAMS}",
-                f"lm_params={LM_NUM_PARAMS}", "lm_mode_required=0",
-                f"a1_pool_required={a1_pool}", f"role={C.LINE3_ROLE_IMAGE_SHA256}",
-                f"vocab={C.LINE3_VOCAB_SHA256}"]
-    if any(value not in marker for value in required):
+    expected_groups = {
+        1: str(rows), 2: str(eval_t), 3: str(k_max),
+        11: "0", 12: "0", 13: "0", 14: "0",
+        15: str(DECISION_NUM_PARAMS), 16: str(LM_NUM_PARAMS), 17: "0",
+        18: str(a1_pool), 19: C.LINE3_ROLE_IMAGE_SHA256,
+        20: C.LINE3_VOCAB_SHA256}
+    if census is not None:
+        k_values = [int(value) for value in census["k_census"]]
+        expected_groups.update({
+            4: str(census["length_stats"]["min"]),
+            5: str(census["length_stats"]["max"]),
+            6: str(min(k_values)), 7: str(max(k_values)),
+            8: str(census["valid_tokens"]),
+            9: str(census["option_probability_values_sum_k"]),
+            10: str(census["max_token_id_valid_regions"])})
+    if any(match.group(index) != value
+           for index, value in expected_groups.items()):
         raise DecisionPackError("native_loader_marker_mismatch")
     return {"argv": argv, "returncode": result.returncode, "marker": marker,
             "a1_pool": a1_pool,
@@ -646,27 +662,37 @@ def run_host_infer(binary: Path, source: Path, pack_dir: Path, split: str,
     if result.returncode != 0:
         raise DecisionPackError("host_infer_rejected",
                                 detail=f"rc={result.returncode}")
-    params_match = re.search(r"\bparams=(\d+)\b", log_text)
-    if not params_match:
+    log_lines = log_text.split("\n")
+    model_lines = [line for line in log_lines if line.startswith("model: ")]
+    if len(model_lines) != 1:
         raise DecisionPackError("host_infer_params_marker_missing")
-    params = int(params_match.group(1))
+    model_match = re.fullmatch(
+        r"model: d_model=(\d+) n_heads=(\d+) n_layers=(\d+) d_ff=(\d+) "
+        r"k_max=(\d+) params=(\d+) device=(\S+) a1_pool=(\d+)",
+        model_lines[0])
+    if not model_match:
+        raise DecisionPackError("host_infer_params_marker_missing")
+    params = int(model_match.group(6))
+    expected_model = ("512", "16", "4", "2048", str(meta["k_max"]),
+                      str(params), "cpu-stub", str(a1_pool))
+    if tuple(model_match.groups()) != expected_model:
+        raise DecisionPackError("host_infer_marker_mismatch")
     if expected_decision_params is not None and params != expected_decision_params:
         raise DecisionPackError("host_infer_decision_params_mismatch")
-    required = [
+    required_lines = {
         f"meta: vocab_size={meta['vocab_size']} max_seq_len={eval_t} "
         f"k_max={meta['k_max']} pad={meta['pad_id']} decide={meta['decide_id']}",
         f"loaded split '{split}': {rows} examples, max_seq_len={eval_t} "
         f"k_max={meta['k_max']}",
         "eval_only_mode: predictions_only",
         f"role_image_sha256: {role_sha}", f"vocab_sha256: {vocab_sha}",
-        "compute_dtype: fp32", f"params={params}", f"device=cpu-stub a1_pool={a1_pool}",
-        "loaded checkpoint: cpu-stub-checkpoint.bin",
-        f"running eval_probs on {rows} examples",
+        "compute_dtype: fp32", "loaded checkpoint: cpu-stub-checkpoint.bin",
+        "init_batch: 1",
+        f"running eval_probs on {rows} examples (batch-1, fixed order)...",
         f"infer_examples:  {rows}",
         "infer_metrics: predictions_only (no target/outcome files)",
-        "device:          cpu-stub",
-    ]
-    if any(marker not in log_text for marker in required):
+        "device:          cpu-stub"}
+    if any(marker not in log_lines for marker in required_lines):
         raise DecisionPackError("host_infer_marker_mismatch")
     if "infer_nll:" in log_text or "infer_acc:" in log_text \
             or " target=" in log_text or " outcome=" in log_text:
@@ -708,12 +734,14 @@ def _compile_probe(source: Path, binary: Path) -> dict:
 
 def run_compiled_native_loader(source: Path, pack_dir: Path, split: str,
                                eval_t: int, rows: int, k_max: int,
-                               a1_pool: int = 1) -> dict:
+                               a1_pool: int = 1,
+                               census: dict | None = None) -> dict:
     with tempfile.TemporaryDirectory(prefix="l3-compiled-loader-") as tmp:
         binary = Path(tmp) / "line3_decision_eval_loader"
         compiled = _compile_probe(source, binary)
         info = run_native_loader(binary, source, pack_dir, split,
-                                 eval_t, rows, k_max, a1_pool=a1_pool)
+                                 eval_t, rows, k_max, a1_pool=a1_pool,
+                                 census=census)
     info["fresh_compile"] = compiled
     info["binary_is_fresh_from_source"] = True
     return info
@@ -1025,7 +1053,7 @@ def build_argv_plan(worktree: Path, git_state: dict, pack_dir: Path,
             "meta": f"vocab_size={C.LINE3_VOCAB_SIZE} max_seq_len={eval_t} k_max={C.K_MAX} pad=0 decide=4",
             "loaded_split": f"loaded split '{split}': {census['rows']} examples, max_seq_len={eval_t} k_max={C.K_MAX}",
             "eval_only": "eval_only_mode: predictions_only",
-            "running": f"running eval_probs on {census['rows']} examples",
+            "running": f"running eval_probs on {census['rows']} examples (batch-1, fixed order)...",
             "infer_examples": f"infer_examples:  {census['rows']}",
             "infer_metrics": "infer_metrics: predictions_only (no target/outcome files)",
             "loaded_checkpoint": "loaded checkpoint: checkpoint.bin",
@@ -1154,7 +1182,9 @@ def run(args) -> int:
         tokenizer_path = Path(args.tokenizer) if args.tokenizer else C.LINE3_TOKENIZER_PATH
         if not args.items_sha256:
             raise DecisionPackError("real_mode_requires_items_sha256")
-        C.require_sha(items_path, args.items_sha256, "canonical items")
+        if args.items_sha256 != od_census.CANONICAL_ITEMS_SHA256:
+            raise DecisionPackError("canonical_items_sha256_not_pinned")
+        C.require_sha(items_path, od_census.CANONICAL_ITEMS_SHA256, "canonical items")
         C.require_sha(source_path, C.OD_SOURCE_SHA256, "OD source")
         C.require_sha(vocab_path, C.LINE3_VOCAB_SHA256, "Line-3 vocab")
         C.require_sha(arm_meta_path, C.LINE3_ARM_META_SHA256, "Line-3 arm meta")
@@ -1248,7 +1278,7 @@ def run(args) -> int:
     if real:
         loader = run_compiled_native_loader(
             Path(args.loader_probe_src), out_dir, args.split,
-            eval_t, len(items), k_max, a1_pool=a1_pool)
+            eval_t, len(items), k_max, a1_pool=a1_pool, census=census)
         loader["binary_is_fresh_from_pinned_source"] = True
         host_infer, host_log = run_compiled_host_infer(
             Path(args.infer_host_src), out_dir, args.split, eval_t, len(items),
@@ -1352,17 +1382,52 @@ def run(args) -> int:
     return 0
 
 
+def _output_paths(args) -> dict[str, Path | None]:
+    return {"pack": Path(args.out_dir), "report": Path(args.report),
+            "argv": Path(args.argv_plan) if args.argv_plan else None}
+
+
+def _output_existence(args) -> dict[str, bool]:
+    return {label: path is not None and os.path.lexists(path)
+            for label, path in _output_paths(args).items()}
+
+
+def _cleanup_failed_outputs(args, preexisting: dict[str, bool]) -> None:
+    """Remove only outputs absent before this invocation; never recursive delete."""
+    split = args.split
+    pack_names = ("meta.json", "vocab.json", f"{split}_tokens.bin",
+                  f"{split}_len.bin", f"{split}_k.bin")
+    for label, path in _output_paths(args).items():
+        if path is None or preexisting.get(label, False) or not os.path.lexists(path):
+            continue
+        try:
+            if label == "pack" and path.is_dir() and not path.is_symlink():
+                for name in pack_names:
+                    candidate = path / name
+                    if candidate.is_file() or candidate.is_symlink():
+                        candidate.unlink()
+                path.rmdir()  # fails closed if any unexpected entry remains
+            elif path.is_file() or path.is_symlink():
+                path.unlink()
+        except OSError:
+            pass
+
+
 def main(argv=None) -> int:
     args = build_arg_parser().parse_args(argv)
+    preexisting = _output_existence(args)
     try:
         return run(args)
     except DecisionPackError as exc:
+        _cleanup_failed_outputs(args, preexisting)
         print(str(exc), file=sys.stderr)
         return 2
     except C.Line3EvalError as exc:
+        _cleanup_failed_outputs(args, preexisting)
         print(f"DECISION_PACK_ABORT category=pin_or_io detail={exc}", file=sys.stderr)
         return 2
     except Exception as exc:
+        _cleanup_failed_outputs(args, preexisting)
         print(f"DECISION_PACK_ABORT category=internal_error detail={type(exc).__name__}",
               file=sys.stderr)
         return 2

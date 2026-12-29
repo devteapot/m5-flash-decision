@@ -28,6 +28,9 @@ SCORER_SHA256 = "478d14ae7a779c72e0dcd6c3225a3462e24faa8d7e8092afb0d6422ff84e437
 EXAMPLE_RE = re.compile(
     r"example (\d+): K=(\d+) len=(\d+) pred=(\d+) probs=(.*)")
 PROB_RE = re.compile(r"(\d+):([0-9]+(?:\.[0-9]+)?)")
+MODEL_RE = re.compile(
+    r"model: d_model=\d+ n_heads=\d+ n_layers=\d+ d_ff=\d+ "
+    r"k_max=\d+ params=\d+ device=\S+ a1_pool=(\d+)")
 
 
 def sha(path: Path) -> str:
@@ -56,7 +59,7 @@ def strict_eval_examples(log_text: str, items: list[dict], max_seq_len: int) -> 
     """Fail closed on any missing, duplicate, malformed, or inconsistent row."""
     parsed: dict[int, list[float]] = {}
     example_lines = 0
-    for line in log_text.splitlines():
+    for line in log_text.split("\n"):
         stripped = line.strip()
         if not stripped.startswith("example "):
             continue
@@ -108,6 +111,21 @@ def _tokens(extra: str) -> list[str]:
 
 def _option(tokens: list[str], flag: str) -> str | None:
     return tokens[tokens.index(flag) + 1] if flag in tokens else None
+
+
+def validate_a1_pool_runtime(meta: dict, log_text: str, expected: int) -> None:
+    """Require meta, exactly one model line, and runtime readout to agree."""
+    if expected not in (0, 1) or isinstance(expected, bool):
+        raise ValueError("invalid expected a1-pool mode")
+    if meta.get("a1_pool_required", 0) != expected:
+        raise ValueError("meta a1-pool mismatch")
+    model_lines = [line for line in log_text.split("\n")
+                   if line.startswith("model: ")]
+    if len(model_lines) != 1:
+        raise ValueError("expected exactly one model runtime marker")
+    match = MODEL_RE.fullmatch(model_lines[0])
+    if not match or int(match.group(1)) != expected:
+        raise ValueError("log a1-pool runtime marker mismatch")
 
 
 def main() -> int:
@@ -229,23 +247,25 @@ def main() -> int:
     role_sha = meta["option_roles"]["role_image_sha256"]
     log_path = Path(done["log"])
     log_text = log_path.read_text()
+    validate_a1_pool_runtime(meta, log_text, args.expected_a1_pool)
+    log_lines = set(log_text.split("\n"))
     required = [
         "eval_only_mode: predictions_only",
         "infer_metrics: predictions_only (no target/outcome files)",
         f"vocab_sha256: {vocab_sha}",
         f"role_image_sha256: {role_sha}",
         "loaded checkpoint: checkpoint.bin",
-        f"running eval_probs on {len(items)} examples",
+        f"running eval_probs on {len(items)} examples (batch-1, fixed order)...",
         f"infer_examples:  {len(items)}",
     ]
     for marker in required:
-        if marker not in log_text:
+        if marker not in log_lines:
             raise ValueError(f"log marker missing: {marker!r}")
     if "infer_nll:" in log_text or "infer_acc:" in log_text:
         raise ValueError("label metrics found in eval-only log")
     if "REMOTE_EXIT_CODE=0" not in log_text and "REMOTE EXIT: 0" not in log_text:
         raise ValueError("remote success marker absent")
-    infer_commands = [line for line in log_text.splitlines()
+    infer_commands = [line for line in log_text.split("\n")
                       if "./build/infer " in line and "./build/train " not in line]
     if not infer_commands or "--eval-only" not in infer_commands[-1]:
         raise ValueError("remote command is not eval-only inference")

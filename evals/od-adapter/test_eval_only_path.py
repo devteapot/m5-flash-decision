@@ -125,6 +125,25 @@ class EvalOnlyParseTest(unittest.TestCase):
             with self.subTest(text=text), self.assertRaises(ValueError):
                 collect.strict_eval_examples(text, items, 64)
 
+    def test_a1_pool_runtime_gate(self):
+        line0 = ("model: d_model=512 n_heads=16 n_layers=4 d_ff=2048 "
+                 "k_max=8 params=23018496 device=cpu-stub a1_pool=0")
+        line1 = line0.replace("a1_pool=0", "a1_pool=1")
+        collect.validate_a1_pool_runtime({"a1_pool_required": 0}, line0, 0)
+        collect.validate_a1_pool_runtime({}, line0, 0)  # legacy absent field
+        collect.validate_a1_pool_runtime({"a1_pool_required": 1}, line1, 1)
+        bad = [
+            ({"a1_pool_required": 1}, line0, 0),
+            ({"a1_pool_required": 0}, line1, 0),
+            ({"a1_pool_required": 0}, "", 0),
+            ({"a1_pool_required": 0}, line0 + "\n" + line0, 0),
+            ({"a1_pool_required": 0}, line0, 1),
+            ({"a1_pool_required": 0}, line0.replace("model: ", "model:  "), 0),
+        ]
+        for meta, text, expected in bad:
+            with self.subTest(expected=expected), self.assertRaises(ValueError):
+                collect.validate_a1_pool_runtime(meta, text, expected)
+
 
 class RunnerEvalOnlyTest(unittest.TestCase):
     def test_modal_and_colab_forward_flag_only_for_infer(self):
