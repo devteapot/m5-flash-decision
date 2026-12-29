@@ -949,13 +949,15 @@ struct AbLoopDriver {
         std::printf("AB_BLOCK %d %d rng_seed=%llu warmup=%d measured=%d\n", blk,
                     arm, (unsigned long long)cfg.rng_seed, cfg.warmup,
                     cfg.measured);
-        // Lead review 5a5de09c: emit per-arm LR + VRAM markers (AB mode 3
-        // only) so the comparator can enforce G3 (exact LR accounting) and
-        // G5 (trusted peak-VRAM ratio) instead of silently ignoring them.
+        // Lead review 5a5de09c: emit per-arm LR marker (AB mode 3 only)
+        // so the comparator can enforce G3 (exact LR accounting).
+        // VRAM is emitted at block END (log_block_end), not here at block
+        // start — sampling after all steps gives a meaningful peak rather
+        // than a pre-step current-memory snapshot (lead review c2f5eeaf
+        // finding 3: block-start current-memory sample is not a trusted
+        // high-water peak).
         if (args.ab_mode == 3) {
             std::printf("AB3_LR arm=%d value=%.9g\n", arm, (double)args.lr);
-            std::printf("AB3_VRAM arm=%d peak_mb=%.3f\n", arm,
-                        (double)model->peak_memory_mb());
         }
         std::fflush(stdout);
     }
@@ -989,6 +991,16 @@ struct AbLoopDriver {
     void log_block_end(int blk, int arm, double median_ms, int n) {
         std::printf("AB_BLOCK_END %d %d median_ms=%.3f n=%d\n", blk, arm,
                     median_ms, n);
+        // Lead review c2f5eeaf finding 3: emit VRAM at block END (after all
+        // steps), not at block start. This samples the peak after the
+        // block's allocations rather than a pre-step current-memory
+        // snapshot. On CUDA, model->peak_memory_mb() must be a checked
+        // high-water query (device-side fix required in model.cu — see
+        // packet §6 device gates); the host FakeModel returns 0.0.
+        if (args.ab_mode == 3) {
+            std::printf("AB3_VRAM arm=%d peak_mb=%.3f\n", arm,
+                        (double)model->peak_memory_mb());
+        }
         std::fflush(stdout);
     }
     void log_abort(int blk, const char* reason) {
