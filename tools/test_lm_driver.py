@@ -624,6 +624,255 @@ class TestLmDriver(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("LM-path-only", r.stderr)
 
+    # ------------------------------------------------------------------
+    # Gradient-accumulation production-loop tests (--grad-accum N>1)
+    # ------------------------------------------------------------------
+
+    def test_20_grad_accum_window_unequal_predicted_scale(self):
+        """N=3 window: microbatches draw different rows -> unequal P_i.
+        scale_grads must be called exactly once per window with factor
+        == 1/P_total (NOT 1/N, NOT per-microbatch 1/P_i). step() once per
+        window. train_lm_batch_accum called N times per window."""
+        # Fixture train rows: lengths [2,3,4,5,6,7] -> predicted [1,2,3,4,5,6]
+        # 6 train examples. B=2, N=3, max_steps=2 -> 2 windows x 3 micros x 2
+        # draws = 12 total draws from Rng(43).
+        train_lens = [2, 3, 4, 5, 6, 7]
+        n_train = len(train_lens)
+        B, N, max_steps, seed = 2, 3, 2, 42
+
+        rng = _Rng(seed + 1)
+        # Simulate the exact draw schedule: per window, N microbatches x B draws
+        windows = []
+        for _w in range(max_steps):
+            micros = []
+            for _m in range(N):
+                draws = [rng.next_int(n_train) for _ in range(B)]
+                micros.append(sum(max(0, train_lens[i] - 1) for i in draws))
+            windows.append(micros)
+
+        out = Path(self.tmp.name) / "ga20.bin"
+        r = _run(self._train_argv_z(self.lm_pack, out, B, max_steps,
+                                     "--lm-mode", "1", "--grad-accum", str(N),
+                                     "--eval-every", "1", "--seed", str(seed)))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+        # train_lm_batch_accum called N*max_steps times; train_lm_batch (the
+        # non-accum entry) never called on the N>1 path
+        self.assertEqual(r.stdout.count("FAKE_LM_EVENT train_lm_batch_accum"),
+                         N * max_steps)
+        self.assertEqual(r.stdout.count("FAKE_LM_EVENT train_lm_batch "), 0)
+
+        # scale_grads called exactly once per window (max_steps times)
+        scale_events = re.findall(
+            r"FAKE_EVENT scale_grads factor=([0-9.eE+-]+)", r.stdout)
+        self.assertEqual(len(scale_events), max_steps)
+
+        # step() called exactly once per window
+        self.assertEqual(r.stdout.count("FAKE_EVENT step"), max_steps)
+
+        # Each window's scale factor == 1/P_total for that window
+        for w, micros in enumerate(windows):
+            p_total = sum(micros)
+            expected_scale = 1.0 / p_total
+            got = float(scale_events[w])
+            self.assertAlmostEqual(got, expected_scale, places=6,
+                                   msg=f"window {w}: micros={micros} "
+                                       f"P_total={p_total} scale={got}")
+
+        # Per-window printed predicted counts match the simulation
+        printed = [int(p) for p in re.findall(
+            r"train_predicted=(\d+) \(grad_accum=", r.stdout)]
+        self.assertEqual(printed, [sum(m) for m in windows])
+
+        # num_steps == max_steps (step_idx advances once per WINDOW)
+        m = re.search(r"num_steps:\s+(\d+)", r.stdout)
+        self.assertEqual(int(m.group(1)), max_steps)
+
+    def test_21_grad_accum_zero_pred_microbatches_mixed(self):
+        """N=2 with some zero-predicted microbatches (len=1 rows drawn) and
+        some non-zero: window still runs the optimizer with scale 1/P_total
+        where P_total sums only the non-zero microbatches."""
+        # Custom pack: train rows with lengths [1, 1, 4, 4] -> predicted
+        # [0, 0, 3, 3]. B=1, N=2. Some windows will draw a len=1 row (P=0
+        # microbatch) alongside a len=4 row (P=3 microbatch).
+        train_rows = [[20], [21], [22, 23, 24, 25], [26, 27, 28, 29]]
+        train_lens = [len(r) for r in train_rows]
+        val_rows = [[40, 41, 42], [43, 44]]
+        pack = self._make_pack("ga21_pack", train_rows, val_rows)
+        n_train = len(train_rows)
+        B, N, max_steps, seed = 1, 2, 8, 42
+
+        rng = _Rng(seed + 1)
+        windows = []
+        for _w in range(max_steps):
+            micros = []
+            for _m in range(N):
+                idx = rng.next_int(n_train)
+                micros.append(max(0, train_lens[idx] - 1))
+            windows.append(micros)
+
+        out = Path(self.tmp.name) / "ga21.bin"
+        r = _run(self._train_argv_z(pack, out, B, max_steps,
+                                     "--lm-mode", "1", "--grad-accum", str(N),
+                                     "--lm-allow-zero-predicted", "1",
+                                     "--eval-every", "1", "--seed", str(seed)))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+        # Every microbatch called the accum entry (visited + validated)
+        self.assertEqual(r.stdout.count("FAKE_LM_EVENT train_lm_batch_accum"),
+                         N * max_steps)
+
+        # Windows where BOTH micros are zero-predicted -> optimizer skipped,
+        # ZERO-POSITION window marker. Windows with at least one non-zero
+        # micro -> scale_grads + step.
+        all_zero = [w for w, m in enumerate(windows) if sum(m) == 0]
+        non_zero = [w for w, m in enumerate(windows) if sum(m) > 0]
+
+        markers = re.findall(r"ZERO-POSITION grad-accum window no-op", r.stdout)
+        self.assertEqual(len(markers), len(all_zero))
+        self.assertEqual(r.stdout.count("FAKE_EVENT step"), len(non_zero))
+        scale_events = re.findall(
+            r"FAKE_EVENT scale_grads factor=([0-9.eE+-]+)", r.stdout)
+        self.assertEqual(len(scale_events), len(non_zero))
+        for k, w in enumerate(non_zero):
+            p_total = sum(windows[w])
+            self.assertAlmostEqual(float(scale_events[k]), 1.0 / p_total,
+                                   places=6)
+
+    def test_22_grad_accum_all_zero_window_skips_optimizer(self):
+        """All microbatches in a window return P=0 -> optimizer skipped,
+        step counted, prominent marker. Same semantics as incumbent
+        zero-position draw at window granularity."""
+        # All train rows are len=1 -> every microbatch is zero-predicted
+        train_rows = [[20], [21], [22]]
+        val_rows = [[40, 41, 42]]
+        pack = self._make_pack("ga22_pack", train_rows, val_rows)
+        B, N, max_steps = 1, 3, 4
+
+        out = Path(self.tmp.name) / "ga22.bin"
+        r = _run(self._train_argv_z(pack, out, B, max_steps,
+                                     "--lm-mode", "1", "--grad-accum", str(N),
+                                     "--lm-allow-zero-predicted", "1",
+                                     "--eval-every", "1"))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # All windows are all-zero: no scale_grads, no step, all markers
+        self.assertEqual(r.stdout.count("FAKE_EVENT scale_grads"), 0)
+        self.assertEqual(r.stdout.count("FAKE_EVENT step"), 0)
+        self.assertEqual(r.stdout.count("ZERO-POSITION grad-accum window"),
+                         max_steps)
+        m = re.search(r"num_steps:\s+(\d+)", r.stdout)
+        self.assertEqual(int(m.group(1)), max_steps)
+        m = re.search(r"train_zero_position_draws:\s+(\d+)", r.stdout)
+        self.assertEqual(int(m.group(1)), max_steps)
+
+        # Without the opt-in, the same pack fails closed on the first
+        # zero-predicted microbatch
+        r = _run(self._train_argv_z(pack, Path(self.tmp.name) / "ga22_off.bin",
+                                     B, max_steps, "--lm-mode", "1",
+                                     "--grad-accum", str(N)))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("zero predicted", r.stderr)
+
+    def test_23_grad_accum_rng_step_accounting(self):
+        """A window of N microbatches x B draws consumes exactly N*B
+        consecutive RNG draws — identical stream to N incumbent steps.
+        step_idx advances once per window; scheduled_lr uses window step."""
+        train_lens = [2, 3, 4, 5, 6, 7]
+        n_train = len(train_lens)
+        B, N, max_steps, seed = 2, 2, 5, 42
+
+        # Incumbent equivalent: max_steps*N steps x B draws from Rng(seed+1)
+        rng_inc = _Rng(seed + 1)
+        inc_draws = [rng_inc.next_int(n_train)
+                     for _ in range(max_steps * N * B)]
+        # Grad-accum: max_steps windows x N micros x B draws
+        rng_ga = _Rng(seed + 1)
+        ga_draws = [rng_ga.next_int(n_train)
+                    for _ in range(max_steps * N * B)]
+        self.assertEqual(inc_draws, ga_draws,
+                         "RNG stream: N*B window draws == N incumbent steps")
+
+        # Predicted totals: grad-accum window w sums N microbatches, which
+        # equals the sum of incumbent steps [w*N, (w+1)*N)
+        inc_step_pred = []
+        for s in range(max_steps * N):
+            batch = inc_draws[s * B:(s + 1) * B]
+            inc_step_pred.append(sum(max(0, train_lens[i] - 1) for i in batch))
+        ga_window_pred = [sum(inc_step_pred[w * N:(w + 1) * N])
+                          for w in range(max_steps)]
+
+        out = Path(self.tmp.name) / "ga23.bin"
+        r = _run(self._train_argv_z(self.lm_pack, out, B, max_steps,
+                                     "--lm-mode", "1", "--grad-accum", str(N),
+                                     "--eval-every", "1", "--seed", str(seed)))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        printed = [int(p) for p in re.findall(
+            r"train_predicted=(\d+) \(grad_accum=", r.stdout)]
+        self.assertEqual(printed, ga_window_pred)
+        # Total predicted across the run == incumbent N*max_steps equivalent
+        m = re.search(r"train_predicted:\s+(\d+)", r.stdout)
+        self.assertEqual(int(m.group(1)), sum(inc_step_pred))
+        m = re.search(r"num_steps:\s+(\d+)", r.stdout)
+        self.assertEqual(int(m.group(1)), max_steps)
+
+    def test_24_grad_accum_fail_paths(self):
+        """Fail-closed rejections for invalid --grad-accum combinations."""
+        out = Path(self.tmp.name) / "ga24.bin"
+        cases = [
+            # N < 1
+            (self._train_argv(self.lm_pack, out, "--lm-mode", "1",
+                              "--grad-accum", "0"),
+             "--grad-accum must be >= 1"),
+            (self._train_argv(self.lm_pack, out, "--lm-mode", "1",
+                              "--grad-accum", "-3"),
+             "--grad-accum must be >= 1"),
+            # N>1 with --lm-mode 0 (decision path)
+            (self._train_argv(self.dec_pack, out, "--grad-accum", "2"),
+             "requires --lm-mode 1"),
+            # N>1 with --ab-mode 1 (ab-mode requires max_steps=0, so use
+            # the _z helper with max_steps=0 to reach the grad-accum gate)
+            (self._train_argv_z(self.lm_pack, out, 2, 0,
+                                "--lm-mode", "1",
+                                "--grad-accum", "2", "--ab-mode", "1",
+                                "--ab-blocks", "3"),
+             "incompatible with --ab-mode"),
+            # N>1 with --lm-sanity-probe
+            (self._train_argv(self.lm_pack, out, "--lm-mode", "1",
+                              "--grad-accum", "2", "--lm-sanity-probe", "1"),
+             "incompatible with --lm-sanity-probe"),
+        ]
+        for argv, msg in cases:
+            with self.subTest(msg=msg):
+                r = _run(argv)
+                self.assertEqual(r.returncode, 1, r.stdout)
+                self.assertIn(msg, r.stderr)
+
+    def test_25_grad_accum_default_1_identity(self):
+        """Explicit --grad-accum 1 must produce byte-identical output to
+        omitting the flag entirely (default-1 preservation)."""
+        out_a = Path(self.tmp.name) / "ga25_a.bin"
+        out_b = Path(self.tmp.name) / "ga25_b.bin"
+        base_argv = self._train_argv(self.lm_pack, out_a, "--lm-mode", "1",
+                                      "--eval-every", "1")
+        r_a = _run(base_argv)
+        self.assertEqual(r_a.returncode, 0, r_a.stderr)
+
+        argv_b = self._train_argv(self.lm_pack, out_b, "--lm-mode", "1",
+                                   "--eval-every", "1", "--grad-accum", "1")
+        r_b = _run(argv_b)
+        self.assertEqual(r_b.returncode, 0, r_b.stderr)
+
+        # Strip the output-path line (differs between the two runs) and
+        # compare everything else byte-for-byte
+        def normalize(text, path):
+            return text.replace(str(path), "<OUT>")
+        self.assertEqual(normalize(r_a.stdout, out_a),
+                         normalize(r_b.stdout, out_b))
+        # No accum-specific markers on the default path
+        self.assertNotIn("train_lm_batch_accum", r_a.stdout)
+        self.assertNotIn("scale_grads", r_a.stdout)
+        self.assertNotIn("grad_accum=", r_a.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

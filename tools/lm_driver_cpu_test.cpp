@@ -34,6 +34,9 @@
 namespace {
 
 int g_step_calls = 0;
+int g_accum_calls = 0;
+int g_scale_calls = 0;
+float g_last_scale = 0.0f;
 
 class FakeModel final : public Model {
 public:
@@ -84,6 +87,33 @@ public:
         std::printf("FAKE_LM_EVENT train_lm_batch steps=%d batch=%d seq_len=%d\n",
                     g_step_calls, batch, seq_len);
         return lm_forward_host(tokens, lens, batch, seq_len);
+    }
+
+    // Gradient-accumulation entry point (opt-in --grad-accum N>1). Same host
+    // forward as train_lm_batch; the production CudaModel differs only in
+    // the backward inv_m (1.0 raw vs 1/P), which the host FakeModel does not
+    // simulate — the driver-level contract under test is the WINDOW
+    // accounting (RNG draws, step_idx, scale_grads factor, optimizer skip),
+    // not device gradient numerics.
+    LmBatchResult train_lm_batch_accum(const uint16_t* tokens,
+                                       const int32_t* lens,
+                                       int batch, int seq_len) override {
+        std::printf("FAKE_LM_EVENT train_lm_batch_accum steps=%d batch=%d seq_len=%d\n",
+                    g_step_calls, batch, seq_len);
+        g_accum_calls++;
+        return lm_forward_host(tokens, lens, batch, seq_len);
+    }
+
+    // scale_grads: record the factor the driver derived for the window.
+    // The host FakeModel has no device gradients to scale; the contract
+    // under test is that the driver calls scale_grads exactly once per
+    // non-skipped window with factor == 1/P_total (verified by the Python
+    // driver via the FAKE_EVENT scale_grads line).
+    void scale_grads(float factor) override {
+        std::printf("FAKE_EVENT scale_grads factor=%.9g steps=%d\n",
+                    (double)factor, g_step_calls);
+        g_scale_calls++;
+        g_last_scale = factor;
     }
 
     LmBatchResult eval_lm_nll(const uint16_t* tokens, const int32_t* lens,

@@ -1234,6 +1234,19 @@ int run_lm_training(const TrainArgs& args) {
         }
 
         const float scale = window.finalize();
+        // Window-level predicted-count consistency check (matches the
+        // incumbent per-draw check, at window granularity): the sum of
+        // per-microbatch model-reported predicted counts must equal the
+        // driver-computed expectation under the zero-predicted opt-in.
+        if (args.lm_allow_zero_predicted == 1 &&
+            window.predicted != window_expected_predicted) {
+            std::fprintf(stderr, "train error: LM predicted-count mismatch "
+                         "(model=%lld driver=%lld) at grad-accum window level "
+                         "under the zero-predicted opt-in (fail closed)\n",
+                         window.predicted, window_expected_predicted);
+            delete model;
+            return 1;
+        }
         if (window.optimizer_skipped) {
             // All microbatches in the window returned zero predicted positions
             // (only reachable with --lm-allow-zero-predicted 1). Same semantics
