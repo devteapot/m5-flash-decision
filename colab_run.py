@@ -19,9 +19,9 @@ Auth:
 
 File transfer:
     The repo files (CMakeLists.txt, prepare.py, src/, data/) are packed into one
-    tar.gz locally, sent with `colab upload`, and extracted on the VM. (The old
-    approach embedded every file — including 11MB of binary data — as a Python
-    repr inside the exec payload, which was fragile and huge; the tarball is ~600KB.)
+    tar.gz locally and extracted on the VM. Small payloads use `colab upload`;
+    payloads over 32 MiB use single-pass contents-API chunks followed by a
+    remote SHA-256 check, avoiding the stock whole-file base64 JSON request.
 
 Notes:
     - The build is CUDA-only: --gpu cpu is rejected, and CMake fails clearly
@@ -40,6 +40,7 @@ import argparse
 import hashlib
 import os
 import shlex
+import shutil
 import subprocess
 import sys
 import tarfile
@@ -140,8 +141,87 @@ def ensure_session(auth, session, gpu):
     return True
 
 
+LARGE_UPLOAD_THRESHOLD = 32 * 1024 * 1024
+
+
+def _sha256_file(path):
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for block in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(block)
+    return digest.hexdigest()
+
+
+def _colab_python():
+    """Return the interpreter used by the installed `colab` entry point."""
+    executable = shutil.which("colab")
+    if not executable:
+        raise RuntimeError("colab executable not found")
+    with open(executable, encoding="utf-8") as handle:
+        shebang = handle.readline().strip()
+    if not shebang.startswith("#!"):
+        raise RuntimeError("colab entry point has no shebang")
+    parts = shlex.split(shebang[2:])
+    if not parts:
+        raise RuntimeError("colab entry point has an empty shebang")
+    if os.path.basename(parts[0]) == "env":
+        for part in parts[1:]:
+            if part.startswith("-") or "=" in part:
+                continue
+            return part
+        raise RuntimeError("colab env shebang has no interpreter")
+    return parts[0]
+
+
+def _upload_large_tarball(auth, session, local_path):
+    """Upload in contents-API chunks and verify the assembled remote SHA."""
+    helper = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "tools", "colab_chunk_upload.py"
+    )
+    command = [
+        _colab_python(), helper,
+        "--auth", auth,
+        "--session", session,
+        "--local-path", local_path,
+        "--remote-path", REMOTE_TARBALL,
+    ]
+    try:
+        uploaded = subprocess.run(command, capture_output=True, text=True, timeout=1200)
+    except subprocess.TimeoutExpired:
+        sys.exit("error: chunked repo tarball upload timed out")
+    if uploaded.returncode != 0:
+        print(uploaded.stdout.strip())
+        print(uploaded.stderr.strip(), file=sys.stderr)
+        sys.exit("error: chunked repo tarball upload failed")
+    print(uploaded.stdout.strip())
+
+    expected = _sha256_file(local_path)
+    verify_helper = os.path.join(
+        os.path.dirname(os.path.abspath(__file__)), "tools", "colab_remote_sha256.py"
+    )
+    try:
+        verified = run_colab(
+            auth, [
+                "exec", "-s", session,
+                "--env", f"REMOTE_PATH={REMOTE_TARBALL}",
+                "-f", verify_helper,
+            ],
+            timeout=120,
+        )
+    except subprocess.TimeoutExpired:
+        sys.exit("error: remote tarball SHA-256 verification timed out")
+    if verified.returncode != 0 or expected not in verified.stdout:
+        print(verified.stdout.strip())
+        print(verified.stderr.strip(), file=sys.stderr)
+        sys.exit("error: uploaded repo tarball SHA-256 mismatch")
+    print(f"upload verified sha256={expected}")
+
+
 def upload_tarball(auth, session, local_path):
-    """Upload the tarball to the VM; retry once on failure."""
+    """Upload small files as before; chunk and verify large tarballs."""
+    if os.path.getsize(local_path) > LARGE_UPLOAD_THRESHOLD:
+        _upload_large_tarball(auth, session, local_path)
+        return
     for attempt in (1, 2):
         up = run_colab(
             auth, ["upload", "-s", session, local_path, REMOTE_TARBALL],
