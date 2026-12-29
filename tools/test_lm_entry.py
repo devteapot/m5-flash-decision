@@ -8,6 +8,7 @@ compiler or device is used.
 Run from the repo root: python3 tools/test_lm_entry.py
 """
 
+import hashlib
 import os
 import shutil
 import subprocess
@@ -54,6 +55,10 @@ class TestLmEntry(unittest.TestCase):
                 run = subprocess.run([str(executable)], capture_output=True,
                                      text=True, timeout=300, env=env)
                 print(f"[{tag}] {run.stdout.strip().splitlines()[-1]}", flush=True)
+                source_sha = hashlib.sha256(SRC.read_bytes()).hexdigest()
+                binary_sha = hashlib.sha256(executable.read_bytes()).hexdigest()
+                print(f"[{tag}] source_sha256={source_sha} binary_sha256={binary_sha}",
+                      flush=True)
                 self.assertEqual(run.returncode, 0,
                                  tag + ": " + run.stdout + run.stderr)
                 self.assertIn("LM_ENTRY_CPU_TEST_OK", run.stdout)
