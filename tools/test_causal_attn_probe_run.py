@@ -182,7 +182,15 @@ class DefaultRunnerUnchangedTest(unittest.TestCase):
         return module.build_parser().parse_args(argv)
 
     def test_file_paths_and_template_identical(self):
-        self.assertEqual(self.base.FILE_PATHS, self.new.FILE_PATHS)
+        # FILE_PATHS gained exactly the pod-eval-colab lm-gold-eval ship-list
+        # bug fix (src/lm_emit.h + src/lm_gold_eval.cpp, mirroring the
+        # modal_run.py SEND_FILES fix at 9700b8d: model.cu has included
+        # lm_emit.h since 2619cac, so remote builds at >=2619cac would
+        # otherwise fail); nothing else may differ.
+        self.assertEqual(set(self.new.FILE_PATHS) - set(self.base.FILE_PATHS),
+                         {"src/lm_emit.h", "src/lm_gold_eval.cpp"})
+        self.assertEqual(set(self.base.FILE_PATHS) - set(self.new.FILE_PATHS),
+                         set())
         self.assertEqual(self.base.RUNNER_TEMPLATE, self.new.RUNNER_TEMPLATE)
         self.assertEqual(self.base.REMOTE_WORKDIR, self.new.REMOTE_WORKDIR)
         self.assertEqual(self.base.REMOTE_TARBALL, self.new.REMOTE_TARBALL)
@@ -221,7 +229,11 @@ class DefaultRunnerUnchangedTest(unittest.TestCase):
                 names_base = sorted(tf.getnames())
             with tarfile.open(t_new) as tf:
                 names_new = sorted(tf.getnames())
-            self.assertEqual(names_base, names_new)
+            # only the intended lm-gold-eval ship-list fix files may differ
+            # (see test_file_paths_and_template_identical)
+            self.assertEqual(set(names_new) - set(names_base),
+                             {"src/lm_emit.h", "src/lm_gold_eval.cpp"})
+            self.assertEqual(set(names_base) - set(names_new), set())
 
     def test_validate_args_behavior_identical(self):
         cases = [

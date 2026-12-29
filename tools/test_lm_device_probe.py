@@ -256,7 +256,20 @@ class DefaultRunnerUnchangedTest(unittest.TestCase):
         return module.build_parser().parse_args(argv)
 
     def test_file_paths_and_template_identical(self):
-        self.assertEqual(self.base.FILE_PATHS, self.new.FILE_PATHS)
+        # FILE_PATHS gained exactly four files since BASE 142a908, all
+        # intended: src/causal_mask.h + tools/causal_attn_device_probe.cu
+        # (WS-A causal probe path, ddd784b/a1be8ea era — this pin was not
+        # updated then, so the suite was already red at 9700b8d) and
+        # src/lm_emit.h + src/lm_gold_eval.cpp (pod-eval-colab lm-gold-eval
+        # ship-list bug fix, mirroring the modal_run.py SEND_FILES fix at
+        # 9700b8d: model.cu has included lm_emit.h since 2619cac). Nothing
+        # else may differ.
+        self.assertEqual(set(self.new.FILE_PATHS) - set(self.base.FILE_PATHS),
+                         {"src/causal_mask.h", "src/lm_emit.h",
+                          "src/lm_gold_eval.cpp",
+                          "tools/causal_attn_device_probe.cu"})
+        self.assertEqual(set(self.base.FILE_PATHS) - set(self.new.FILE_PATHS),
+                         set())
         self.assertEqual(self.base.RUNNER_TEMPLATE, self.new.RUNNER_TEMPLATE)
         self.assertEqual(self.base.REMOTE_WORKDIR, self.new.REMOTE_WORKDIR)
         self.assertEqual(self.base.REMOTE_TARBALL, self.new.REMOTE_TARBALL)
@@ -301,7 +314,11 @@ class DefaultRunnerUnchangedTest(unittest.TestCase):
                 names_new = sorted(tf.getnames())
             with tarfile.open(t_probe) as tf:
                 names_probe = sorted(tf.getnames())
-            self.assertEqual(names_base, names_new)
+            self.assertEqual(set(names_new) - set(names_base),
+                             {"src/causal_mask.h", "src/lm_emit.h",
+                              "src/lm_gold_eval.cpp",
+                              "tools/causal_attn_device_probe.cu"})
+            self.assertEqual(set(names_base) - set(names_new), set())
             # default tarballs ship no probe-only sources and no probe artifact
             for name in names_new:
                 self.assertNotIn("lm_device_probe", name)
