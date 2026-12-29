@@ -100,3 +100,32 @@ not Line-3 quality evidence.**
   is false in every report
 - All outputs 0600 O_EXCL, dirs 0700; evidence root `private/pod-eval-line3-evidence`
 - No GO-JSON/SHA-manifest/frozen-root wrapper frameworks — plain tools + unit tests
+
+## 6. Additive correction — authoritative e2e smoke run (2026-12-29)
+
+*Filed per lead review `private/lead-line3-eval-review-v1/REVIEW-RESULT.md` item 6.
+Additive only: the §4 smoke paragraph above and `SUMMARY.json` are preserved
+unmodified (SUMMARY.json sha `a54ed59bd0ad7d69b20b4df0779e5d7b5ec3dc98df7264ddae27fe5fbe2c6bc7`).*
+
+§4's closing smoke paragraph (12 items → pack T=128 → 335 positions → 4037-byte
+emission, Capability 99.16) describes an earlier draft smoke whose artifacts were
+superseded before evidence filing; it is retained verbatim above as the original.
+The **authoritative filed run** is the one recorded in `SUMMARY.json` and
+`private/pod-eval-line3-evidence/e2e-smoke/` (all SHAs below re-verified on disk):
+
+| Field | Authoritative (filed) | Stale §4 draft text |
+|---|---|---|
+| items | 24 (8 choice / 8 noul / 8 score, seed 20261229) | 12 |
+| pack eval T | 256 | 128 |
+| predicted positions | 685 | 335 |
+| emission bytes | 8,237 (sha `a9c6a111…`) | 4,037 |
+| score.py metrics | I 98.366047 / C 96.855652 / Cal 95.345257, 24/24 predicted, report sha `404d3164…`, verdict PASS__SCORED | Capability 99.16 (I 99.72 / C 98.60), 12/12 |
+
+Authoritative artifact SHAs: items.jsonl `d23fbeaa71dda0163da5b75239b5819f5da016d27708a768f2caba6923db750b`,
+emission.bin `a9c6a111f3eabd8482d4fd48b430cde1b35d7c94c01508a2431927e9c4ce0228`,
+score report `404d3164e3803ad7591fba7ac45df81450c16010570b49ce589daa692060c1d9`;
+agg_report.json enforced expectations rows=24 / positions=685 / emission_bytes=8237
+/ eval_T=256 (argv `--expect-*`). Both runs are synthetic path smoke only — not
+Line-3 quality evidence; `evidence_class` remains `synthetic` /
+`non_official_synthetic`. Machine-readable copy:
+`private/pod-eval-line3-evidence/line3-eval-prep/CORRECTION-spec-summary-smoke.json`.
