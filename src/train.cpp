@@ -270,8 +270,8 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         throw std::runtime_error("--lm-head-tiled 1 requires --lm-mode 1");
     if (args.embed_bwd_csr && args.lm_mode != 1)
         throw std::runtime_error("--embed-bwd-csr 1 requires --lm-mode 1");
-    if (args.ab_mode != 0 && args.ab_mode != 1 && args.ab_mode != 2 && args.ab_mode != 3)
-        throw std::runtime_error("--ab-mode must be exactly 0, 1, 2, or 3");
+    if (args.ab_mode != 0 && args.ab_mode != 1 && args.ab_mode != 2 && args.ab_mode != 3 && args.ab_mode != 4)
+        throw std::runtime_error("--ab-mode must be exactly 0, 1, 2, 3, or 4");
     if (args.ab_mode == 1 || args.ab_mode == 2) {
         if (args.lm_mode != 1)
             throw std::runtime_error("--ab-mode 1/2 requires --lm-mode 1");
@@ -340,6 +340,34 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
                 "--ab-mode 3 requires --lm-allow-zero-predicted 1 (matched "
                 "zero-predicted window semantics for both arms; lead review "
                 "cee66e2 finding 1)");
+    }
+    if (args.ab_mode == 4) {
+        // Matmul-rb A/B (NS-matmul production track, lead directive):
+        // arm A = --matmul-rb 0 (incumbent TILE=16 kernels)
+        // arm B = --matmul-rb 1 (register-blocked BM=BN=64 kernels)
+        // All other flags fixed at argv values. Same-binary, same-runtime.
+        if (args.lm_mode != 1)
+            throw std::runtime_error("--ab-mode 4 requires --lm-mode 1");
+        if (args.ab_blocks < 3)
+            throw std::runtime_error("--ab-blocks must be >= 3 (reviewer §8 prereg; M2)");
+        if (args.ab_warmup < 0)
+            throw std::runtime_error("--ab-warmup must be >= 0");
+        if (args.ab_measured < 1)
+            throw std::runtime_error("--ab-measured must be >= 1");
+        if (args.lm_sanity_probe)
+            throw std::runtime_error("--ab-mode 4 is incompatible with --lm-sanity-probe");
+        if (args.max_steps > 0)
+            throw std::runtime_error("--ab-mode 4 is incompatible with --max-steps "
+                                     "(the ABAB block plan defines the step count)");
+        if (args.lr_warmup > 0 || args.lr_final >= 0.0f || args.muon_lr_final >= 0.0f)
+            throw std::runtime_error("--ab-mode 4 requires a constant LR (no "
+                                     "--lr-warmup/--lr-final/--muon-lr-final; block-local "
+                                     "step indexing would make schedule semantics ambiguous)");
+        // matmul-rb only applies to the FP32 path; require FP32 compute dtype
+        if (args.compute_dtype != ComputeDtype::FP32)
+            throw std::runtime_error(
+                "--ab-mode 4 requires --compute-dtype fp32 (RB kernels are "
+                "FP32-only; BF16/FP16 WMMA paths are untouched by matmul_rb)");
     }
     if (args.ab_mode == 2) {
         // Dtype ABAB (pod-t4-fp16): arm A = fp32, arm B = fp16, with the three
@@ -826,6 +854,16 @@ struct AbLoopDriver {
             // Speed flags and dtype stay at their argv values for both arms.
             return;
         }
+        if (args.ab_mode == 4) {
+            // Matmul-rb A/B (NS-matmul production track): arm A = incumbent
+            // TILE=16 kernels (matmul_rb=0), arm B = register-blocked
+            // BM=BN=64 kernels (matmul_rb=1). All other flags fixed at argv
+            // values. The RB kernels preserve exact per-element product
+            // order, so bit-identity is expected; the A/B measures the
+            // throughput difference.
+            model->config.matmul_rb = arm;
+            return;
+        }
         if (args.ab_mode == 2) {
             // Dtype ABAB (pod-t4-fp16): the verified v1 speed flags stay
             // pinned ON in both arms; the arm variable is the runtime GEMM
@@ -1173,8 +1211,8 @@ int run_lm_training(const TrainArgs& args) {
     // --ab-mode 2 (pod-t4-fp16 dtype ABAB) uses the same init pinning; the
     // per-arm toggle switches config.compute_dtype (arm A fp32 / arm B fp16)
     // while the v1 speed flags stay pinned ON in both arms.
-    if (args.ab_mode == 1 || args.ab_mode == 2 || args.ab_mode == 3) {
-        if (args.ab_mode != 3) {
+    if (args.ab_mode == 1 || args.ab_mode == 2 || args.ab_mode == 3 || args.ab_mode == 4) {
+        if (args.ab_mode != 3 && args.ab_mode != 4) {
             // Modes 1/2 toggle speed flags per arm; pin them ON at init so
             // scratch is allocated for the maximum configuration.
             cfg.lm_head_tiled = 1;
@@ -1192,6 +1230,10 @@ int run_lm_training(const TrainArgs& args) {
             std::printf("ab_mode: 2 (pod-t4-fp16 dtype ABAB; arm A=fp32 arm B=fp16; "
                         "v1 speed flags pinned ON in both arms; init allocates "
                         "both arms' scratch)\n");
+        } else if (args.ab_mode == 4) {
+            std::printf("ab_mode: 4 (matmul-rb A/B; arm A=matmul_rb 0 incumbent "
+                        "TILE=16, arm B=matmul_rb 1 register-blocked BM=BN=64; "
+                        "all other flags fixed at argv; FP32 only)\n");
         } else {
             std::printf("ab_mode: 3 (grad-accum matched A/B; arm 0=B%d/N1 "
                         "train_lm_batch, arm 1=%dxB%d/N%d train_lm_batch_accum+"
