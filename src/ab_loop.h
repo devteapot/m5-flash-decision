@@ -58,9 +58,16 @@
 namespace ab_loop {
 
 // Gate-relevant outcome of one training step (mirrors LmBatchResult fields).
+// driver_error: when true, the driver detected a fail-closed condition
+// (e.g. per-microbatch predicted-count mismatch in AB mode 3) and the loop
+// must abort through the shared return-code path (return 1) rather than the
+// driver calling std::exit() directly, which would bypass AB_ABORT logging
+// and cleanup. Default false preserves aggregate-initialization compatibility
+// for existing mock drivers.
 struct StepOutcome {
     double loss_sum;
     long long predicted;
+    bool driver_error = false;
 };
 
 template <typename Driver>
@@ -88,6 +95,14 @@ int run(Driver& d, const ab_plan::Config& cfg, double time_budget_sec) {
             const long long expected = d.expected_predicted();
             d.zero_grad();
             const StepOutcome r = d.train_batch();
+            if (r.driver_error) {
+                // Driver-detected fail-closed condition (e.g. AB mode 3
+                // per-microbatch predicted-count mismatch). Abort through
+                // the shared return-code path so AB_ABORT logging, cleanup,
+                // and comparator collection semantics are preserved.
+                d.log_pred_mismatch(r.predicted, expected);
+                return 1;
+            }
             if (d.allow_zero_predicted() && r.predicted != expected) {
                 d.log_pred_mismatch(r.predicted, expected);
                 return 1;

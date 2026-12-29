@@ -251,9 +251,9 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         throw std::runtime_error("--embed-bwd-csr 1 requires --lm-mode 1");
     if (args.ab_mode != 0 && args.ab_mode != 1 && args.ab_mode != 2 && args.ab_mode != 3)
         throw std::runtime_error("--ab-mode must be exactly 0, 1, 2, or 3");
-    if (args.ab_mode == 1 || args.ab_mode == 2 || args.ab_mode == 3) {
+    if (args.ab_mode == 1 || args.ab_mode == 2) {
         if (args.lm_mode != 1)
-            throw std::runtime_error("--ab-mode 1/2/3 requires --lm-mode 1");
+            throw std::runtime_error("--ab-mode 1/2 requires --lm-mode 1");
         if (args.ab_blocks < 3)
             throw std::runtime_error("--ab-blocks must be >= 3 (reviewer §8 prereg; M2)");
         if (args.ab_warmup < 0)
@@ -261,12 +261,12 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         if (args.ab_measured < 1)
             throw std::runtime_error("--ab-measured must be >= 1");
         if (args.lm_sanity_probe)
-            throw std::runtime_error("--ab-mode 1/2/3 is incompatible with --lm-sanity-probe");
+            throw std::runtime_error("--ab-mode 1/2 is incompatible with --lm-sanity-probe");
         if (args.max_steps > 0)
-            throw std::runtime_error("--ab-mode 1/2/3 is incompatible with --max-steps "
+            throw std::runtime_error("--ab-mode 1/2 is incompatible with --max-steps "
                                      "(the ABAB block plan defines the step count)");
         if (args.lr_warmup > 0 || args.lr_final >= 0.0f || args.muon_lr_final >= 0.0f)
-            throw std::runtime_error("--ab-mode 1/2/3 requires a constant LR (no "
+            throw std::runtime_error("--ab-mode 1/2 requires a constant LR (no "
                                      "--lr-warmup/--lr-final/--muon-lr-final; block-local "
                                      "step indexing would make schedule semantics ambiguous)");
     }
@@ -279,6 +279,23 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         // through train_lm_batch_accum + scale_grads. Both arms consume the
         // same B consecutive RNG draws per optimizer step. Require exact
         // divisibility so every microbatch has the same row count.
+        if (args.lm_mode != 1)
+            throw std::runtime_error("--ab-mode 3 requires --lm-mode 1");
+        if (args.ab_blocks < 3)
+            throw std::runtime_error("--ab-blocks must be >= 3 (reviewer §8 prereg; M2)");
+        if (args.ab_warmup < 0)
+            throw std::runtime_error("--ab-warmup must be >= 0");
+        if (args.ab_measured < 1)
+            throw std::runtime_error("--ab-measured must be >= 1");
+        if (args.lm_sanity_probe)
+            throw std::runtime_error("--ab-mode 3 is incompatible with --lm-sanity-probe");
+        if (args.max_steps > 0)
+            throw std::runtime_error("--ab-mode 3 is incompatible with --max-steps "
+                                     "(the ABAB block plan defines the step count)");
+        if (args.lr_warmup > 0 || args.lr_final >= 0.0f || args.muon_lr_final >= 0.0f)
+            throw std::runtime_error("--ab-mode 3 requires a constant LR (no "
+                                     "--lr-warmup/--lr-final/--muon-lr-final; block-local "
+                                     "step indexing would make schedule semantics ambiguous)");
         if (args.grad_accum < 1)
             throw std::runtime_error("--ab-mode 3 requires --grad-accum >= 1");
         if (args.batch_size % args.grad_accum != 0)
@@ -289,6 +306,19 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
             throw std::runtime_error(
                 "--ab-mode 3 requires --grad-accum >= 2 (N=1 is the "
                 "incumbent; use --ab-mode 0 for standard training)");
+        // Lead review cee66e2 finding 1: without the zero-predicted opt-in,
+        // arm 0 validates the full B-row batch (trains when any row has
+        // len>=2) while arm 1 can abort on an all-len<2 microbatch — a live
+        // matched-control asymmetry. Require the opt-in at parse time so
+        // both arms handle zero-predicted rows identically: arm 0 skips the
+        // optimizer only when ALL B rows are zero-predicted; arm 1 skips
+        // only when ALL N microbatches are zero-predicted (same condition,
+        // same rows).
+        if (args.lm_allow_zero_predicted != 1)
+            throw std::runtime_error(
+                "--ab-mode 3 requires --lm-allow-zero-predicted 1 (matched "
+                "zero-predicted window semantics for both arms; lead review "
+                "cee66e2 finding 1)");
     }
     if (args.ab_mode == 2) {
         // Dtype ABAB (pod-t4-fp16): arm A = fp32, arm B = fp16, with the three
@@ -736,6 +766,14 @@ struct AbLoopDriver {
     // window-level predicted total for arm 1's scale_grads call.
     int current_arm = 0;
     long long window_predicted_total = 0;
+    float window_scale_value = 0.0f;
+    // Lead review cee66e2 finding 2: per-microbatch expected predicted
+    // counts are precomputed in load_batch() for BOTH arms (symmetric
+    // host-side work inside the timed region), so arm 1's train_batch()
+    // performs no arm-only host loops. Only the intended algorithmic
+    // difference (train_lm_batch_accum + scale_grads) remains arm-1-only
+    // inside the measurement.
+    std::vector<long long> micro_expected_counts_{};
 
     void set_arm(int arm) {
         current_arm = arm;
@@ -777,6 +815,21 @@ struct AbLoopDriver {
             load_lm_example(train_data, idx, T, pad_id, batch_tokens.data(),
                             batch_lens.data(), b);
         }
+        // Lead review cee66e2 finding 2: precompute per-microbatch expected
+        // predicted counts for BOTH arms (symmetric host work in the timed
+        // region). Arm 1's train_batch() reads these precomputed values
+        // instead of running arm-only host loops.
+        if (args.ab_mode == 3) {
+            const int N = args.grad_accum;
+            const int micro_B = B / N;
+            micro_expected_counts_.assign(N, 0);
+            for (int micro = 0; micro < N; micro++) {
+                for (int b = 0; b < micro_B; b++) {
+                    const int32_t len = batch_lens[micro * micro_B + b];
+                    if (len >= 2) micro_expected_counts_[micro] += len - 1;
+                }
+            }
+        }
     }
     long long expected_predicted() const {
         long long e = 0;
@@ -797,9 +850,11 @@ struct AbLoopDriver {
             // P_total is stored for optimizer_step()'s scale_grads call.
             // zero_grad() was already called once by the AB loop before this
             // method, so both microbatches accumulate into the same d_grads_.
+            // Per-microbatch expected counts were precomputed in load_batch()
+            // (symmetric for both arms — lead review cee66e2 finding 2).
             const int N = args.grad_accum;
             const int micro_B = B / N;  // exact divisibility validated in parse_args
-            ab_loop::StepOutcome total{0.0, 0};
+            ab_loop::StepOutcome total{0.0, 0, false};
             window_predicted_total = 0;
             for (int micro = 0; micro < N; micro++) {
                 const LmBatchResult r = model->train_lm_batch_accum(
@@ -809,27 +864,17 @@ struct AbLoopDriver {
                 total.loss_sum += r.loss_sum;
                 total.predicted += (long long)r.predicted;
                 window_predicted_total += (long long)r.predicted;
-                // Per-microbatch predicted-count check (fail-closed)
-                if (args.lm_allow_zero_predicted == 1) {
-                    long long micro_expected = 0;
-                    for (int b = 0; b < micro_B; b++) {
-                        const int32_t len = batch_lens[micro * micro_B + b];
-                        if (len >= 2) micro_expected += len - 1;
-                    }
-                    if ((long long)r.predicted != micro_expected) {
-                        std::fprintf(stderr,
-                                     "ab3 error: microbatch %d predicted-count "
-                                     "mismatch (model=%lld driver=%lld) (fail closed)\n",
-                                     micro, (long long)r.predicted, micro_expected);
-                        std::exit(1);
-                    }
-                }
-                if (r.predicted == 0 && args.lm_allow_zero_predicted != 1) {
+                // Per-microbatch predicted-count check against the
+                // precomputed expectation (fail-closed via the shared AB
+                // abort protocol — lead review cee66e2 finding 4).
+                if ((long long)r.predicted != micro_expected_counts_[micro]) {
                     std::fprintf(stderr,
-                                 "ab3 error: microbatch %d returned zero predicted "
-                                 "without --lm-allow-zero-predicted (fail closed)\n",
-                                 micro);
-                    std::exit(1);
+                                 "ab3 error: microbatch %d predicted-count "
+                                 "mismatch (model=%lld driver=%lld) (fail closed)\n",
+                                 micro, (long long)r.predicted,
+                                 micro_expected_counts_[micro]);
+                    total.driver_error = true;
+                    return total;
                 }
             }
             return total;
@@ -837,7 +882,7 @@ struct AbLoopDriver {
         // Arm 0 (incumbent) or non-AB3: standard single-batch path.
         const LmBatchResult r =
             model->train_lm_batch(batch_tokens.data(), batch_lens.data(), B, T);
-        return ab_loop::StepOutcome{r.loss_sum, (long long)r.predicted};
+        return ab_loop::StepOutcome{r.loss_sum, (long long)r.predicted, false};
     }
     bool allow_zero_predicted() const {
         return args.lm_allow_zero_predicted == 1;
@@ -852,18 +897,22 @@ struct AbLoopDriver {
             // differing only in FP32 rounding order (predeclared tolerance).
             // Called only when the AB loop sees r.predicted > 0, so
             // window_predicted_total > 0 here (all-zero windows skip this).
+            // Lead review cee66e2 finding 2: the AB3_SCALE diagnostic is
+            // emitted from log_step() (post-t1), NOT here inside the timed
+            // region. Only scale_grads + step remain as arm-1-only work.
             if (window_predicted_total <= 0) {
+                // Cannot happen: the AB loop only calls optimizer_step()
+                // when r.predicted > 0, and r.predicted ==
+                // window_predicted_total for arm 1. Fail closed via stderr
+                // (this is a driver invariant violation, not a data error).
                 std::fprintf(stderr,
                              "ab3 error: optimizer_step called with "
                              "window_predicted_total=%lld (fail closed)\n",
                              window_predicted_total);
                 std::exit(1);
             }
-            const float scale = grad_accum::window_scale(window_predicted_total);
-            model->scale_grads(scale);
-            std::printf("AB3_SCALE arm=1 P_total=%lld scale=%.9g\n",
-                        window_predicted_total, (double)scale);
-            std::fflush(stdout);
+            window_scale_value = grad_accum::window_scale(window_predicted_total);
+            model->scale_grads(window_scale_value);
         }
         model->step(args.lr);
     }
@@ -892,6 +941,15 @@ struct AbLoopDriver {
                   const ab_loop::StepOutcome& r, double ms) {
         std::printf("AB_STEP %d %d %d %d loss_sum=%.17g predicted=%lld ms=%.3f\n",
                     blk, arm, s, measured ? 1 : 0, r.loss_sum, r.predicted, ms);
+        // Lead review cee66e2 finding 2: emit the AB3_SCALE diagnostic here
+        // (post-t1, outside the timed region) instead of from
+        // optimizer_step() (inside the timed region). Only arm 1 in AB mode
+        // 3 with a non-zero window produces this line.
+        if (args.ab_mode == 3 && arm == 1 && r.predicted > 0) {
+            std::printf("AB3_SCALE arm=1 P_total=%lld scale=%.9g\n",
+                        window_predicted_total, (double)window_scale_value);
+            std::fflush(stdout);
+        }
     }
     void log_block_end(int blk, int arm, double median_ms, int n) {
         std::printf("AB_BLOCK_END %d %d median_ms=%.3f n=%d\n", blk, arm,

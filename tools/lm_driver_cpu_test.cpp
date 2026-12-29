@@ -82,10 +82,16 @@ public:
     }
 
     // LM entries: real host computation (see header). Mode gate first.
+    // Lead review cee66e2 finding 3: emit per-call token/length SHA so the
+    // Python driver can compare EXACT row order between arms (not just
+    // predicted-count sums, which can hide different streams).
     LmBatchResult train_lm_batch(const uint16_t* tokens, const int32_t* lens,
                                  int batch, int seq_len) override {
-        std::printf("FAKE_LM_EVENT train_lm_batch steps=%d batch=%d seq_len=%d\n",
-                    g_step_calls, batch, seq_len);
+        std::printf("FAKE_LM_EVENT train_lm_batch steps=%d batch=%d seq_len=%d "
+                    "tok_sha=%s len_sha=%s\n",
+                    g_step_calls, batch, seq_len,
+                    tokens_sha_hex(tokens, batch, seq_len).c_str(),
+                    lens_sha_hex(lens, batch).c_str());
         return lm_forward_host(tokens, lens, batch, seq_len);
     }
 
@@ -98,8 +104,11 @@ public:
     LmBatchResult train_lm_batch_accum(const uint16_t* tokens,
                                        const int32_t* lens,
                                        int batch, int seq_len) override {
-        std::printf("FAKE_LM_EVENT train_lm_batch_accum steps=%d batch=%d seq_len=%d\n",
-                    g_step_calls, batch, seq_len);
+        std::printf("FAKE_LM_EVENT train_lm_batch_accum steps=%d batch=%d seq_len=%d "
+                    "tok_sha=%s len_sha=%s\n",
+                    g_step_calls, batch, seq_len,
+                    tokens_sha_hex(tokens, batch, seq_len).c_str(),
+                    lens_sha_hex(lens, batch).c_str());
         g_accum_calls++;
         return lm_forward_host(tokens, lens, batch, seq_len);
     }
@@ -157,9 +166,17 @@ public:
 
     void zero_grad() override {}
 
-    void step(float) override {
+    void step(float lr) override {
         g_step_calls++;
-        std::printf("FAKE_EVENT step steps=%d\n", g_step_calls);
+        // Lead review cee66e2 finding 3: mutate params so AB snapshot/restore
+        // is non-vacuous. Apply a deterministic, lr-dependent perturbation
+        // to every param element. The Python driver verifies that
+        // ab_restore_state() recovers the exact pre-step params_sha.
+        for (size_t i = 0; i < host_params_.size(); i++) {
+            host_params_[i] += lr * 0.001f * (float)((i % 97) + 1);
+        }
+        std::printf("FAKE_EVENT step steps=%d params_sha=%s\n", g_step_calls,
+                    params_sha_hex().c_str());
     }
 
     void save(const std::string& path) const override {
@@ -256,6 +273,19 @@ private:
         return option_roles_detail::sha256_hex(
             reinterpret_cast<const uint8_t*>(host_params_.data()),
             host_params_.size() * sizeof(float));
+    }
+
+    // Lead review cee66e2 finding 3: per-call token/length hashes for exact
+    // row-stream comparison between AB arms (not just predicted-count sums).
+    static std::string tokens_sha_hex(const uint16_t* tokens, int batch, int seq_len) {
+        return option_roles_detail::sha256_hex(
+            reinterpret_cast<const uint8_t*>(tokens),
+            (size_t)batch * seq_len * sizeof(uint16_t));
+    }
+    static std::string lens_sha_hex(const int32_t* lens, int batch) {
+        return option_roles_detail::sha256_hex(
+            reinterpret_cast<const uint8_t*>(lens),
+            (size_t)batch * sizeof(int32_t));
     }
 };
 
