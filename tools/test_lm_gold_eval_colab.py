@@ -39,6 +39,10 @@ Covers:
   8. VM runner executed hermetically with stub build tools: the lm-gold-eval
      render prints correct EMIT_REMOTE_SIZE/EMIT_REMOTE_SHA256 markers; the
      default render prints none.
+
+Eval-shape fixtures use the lead Line-2 census pins (T1683 / 2311 rows /
+820400 positions / UNK0; lead message 2026-12-29T00:48:51Z + T RULING
+a730b5af) — see CENSUS_* constants and CensusFixturePinTest.
 """
 
 from __future__ import annotations
@@ -92,6 +96,17 @@ def _base_render(base, args, run_cmd):
                        repr(bool(args.checkpoint_out)))
 
 
+# Line-2 census pins (lead message 2026-12-29T00:48:51Z "Use T1683/820400 in
+# fixtures" + T RULING a730b5af, private/lead-line2-baseline-v1/EVAL-T-RULING.md):
+# strict longest-row T=1683, 2311 rows, 820400 predicted positions, valid-region
+# UNK=0; 75 rows exceed the trained T1024 (12386 out-of-training-distribution
+# positions, mandatory LINE2_T1683_EXTRAPOLATION_DISCLOSED label). Eval-shape
+# fixtures below use these pinned values.
+CENSUS_T = 1683
+CENSUS_ROWS = 2311
+CENSUS_POSITIONS = 820400
+CENSUS_UNK = 0
+
 LGE_ARGV = ["--gpu", "T4", "--time-budget", "900", "--lm-gold-eval",
             "--split", "odreal", "--checkpoint", "checkpoint.bin",
             "--d-model", "256", "--n-heads", "8", "--n-layers", "4",
@@ -100,7 +115,7 @@ LGE_ARGV = ["--gpu", "T4", "--time-budget", "900", "--lm-gold-eval",
             "--emit-out", "emission.bin",
             "--expect-vocab-sha", "v" * 64,
             "--expect-role-sha", "r" * 64,
-            "--expect-unk", "2", "--expect-rows", "2311"]
+            "--expect-unk", str(CENSUS_UNK), "--expect-rows", str(CENSUS_ROWS)]
 
 EXPECTED_DRIVER = (
     "./build/lm_gold_eval --data data --split odreal "
@@ -108,7 +123,8 @@ EXPECTED_DRIVER = (
     "--d-model 256 --n-heads 8 --n-layers 4 --d-ff 1024 "
     "--seed 101 --batch-size 1 --compute-dtype fp32 --max-rows 32 "
     "--max-seconds 600.0 --expect-vocab-sha " + "v" * 64 +
-    " --expect-role-sha " + "r" * 64 + " --expect-unk 2 --expect-rows 2311")
+    " --expect-role-sha " + "r" * 64 +
+    f" --expect-unk {CENSUS_UNK} --expect-rows {CENSUS_ROWS}")
 
 DEFAULT_MATRIX = [
     ["--gpu", "T4", "--time-budget", "7200", "--max-steps", "38400",
@@ -128,6 +144,35 @@ DEFAULT_MATRIX = [
     ["--gpu", "T4", "--time-budget", "600", "--checkpoint-out",
      "/tmp/x.bin", "--max-steps", "10"],
 ]
+
+
+class CensusFixturePinTest(unittest.TestCase):
+    """Eval-shape fixtures carry the lead census pins (T1683/2311/820400/UNK0;
+    lead message 2026-12-29T00:48:51Z + T RULING a730b5af)."""
+
+    def test_census_constants(self):
+        self.assertEqual(CENSUS_T, 1683)
+        self.assertEqual(CENSUS_ROWS, 2311)
+        self.assertEqual(CENSUS_POSITIONS, 820400)
+        self.assertEqual(CENSUS_UNK, 0)
+
+    def test_lge_argv_carries_census_pins(self):
+        self.assertIn("--expect-rows", LGE_ARGV)
+        self.assertEqual(LGE_ARGV[LGE_ARGV.index("--expect-rows") + 1],
+                         str(CENSUS_ROWS))
+        self.assertEqual(LGE_ARGV[LGE_ARGV.index("--expect-unk") + 1],
+                         str(CENSUS_UNK))
+
+    def test_rendered_driver_carries_census_pins(self):
+        new = load_module("lgec_census", REPO / "colab_run.py")
+        args = new.build_parser().parse_args(LGE_ARGV)
+        cmd = new.build_run_command(args)
+        self.assertIn(f"--expect-rows {CENSUS_ROWS}", cmd)
+        self.assertIn(f"--expect-unk {CENSUS_UNK}", cmd)
+        # strict pack T: no --seq-len anywhere in the driver command (T comes
+        # from the pack meta.json max_seq_len = CENSUS_T = 1683)
+        driver = cmd.split(" && ")[-1]
+        self.assertNotIn("--seq-len", driver)
 
 
 class ParserTest(unittest.TestCase):
@@ -497,8 +542,8 @@ class EmissionParseTest(unittest.TestCase):
             (None, "zz"))
 
     def test_parse_emit_ok(self):
-        line = ("EMIT_OK rows=32 positions=100 bytes=456 "
-                "sha256=deadbeef out=emission.bin\n")
+        line = (f"EMIT_OK rows={CENSUS_ROWS} positions={CENSUS_POSITIONS} "
+                f"bytes=456 sha256=deadbeef out=emission.bin\n")
         self.assertEqual(self.new.parse_emit_ok(line), (456, "deadbeef"))
         self.assertEqual(self.new.parse_emit_ok("EMIT_DONE\n"), (None, None))
         self.assertEqual(
@@ -575,16 +620,20 @@ class MainFlowTest(unittest.TestCase):
                 "--split", "odreal", "--checkpoint", "checkpoint.bin",
                 "--compute-dtype", "fp32", "--batch-size", "1",
                 "--max-rows", "32", "--max-seconds", "600",
+                "--expect-unk", str(CENSUS_UNK),
+                "--expect-rows", str(CENSUS_ROWS),
                 "--session", "lgec-test"]
         if out_local is not None:
             argv += ["--emit-out-local", str(out_local)]
         return argv
 
-    def _exec_stdout(self, data, sha=None, with_remote=True, with_ok=True):
+    def _exec_stdout(self, data, sha=None, with_remote=True, with_ok=True,
+                     rows=CENSUS_ROWS, positions=CENSUS_POSITIONS):
         sha = sha or hashlib.sha256(data).hexdigest()
         lines = []
         if with_ok:
-            lines.append(f"EMIT_OK rows=32 positions=100 bytes={len(data)} "
+            lines.append(f"EMIT_OK rows={rows} positions={positions} "
+                         f"bytes={len(data)} "
                          f"sha256={sha} out=emission.bin")
         lines.append("EMIT_SECONDS=1.0")
         lines.append("EMIT_DONE")
@@ -653,7 +702,8 @@ class MainFlowTest(unittest.TestCase):
             other = b"DIFFERENT-BYTES"
             out = Path(tmp) / "emission.bin"
             # EMIT_OK reports different bytes/sha than EMIT_REMOTE_*
-            stdout = (f"EMIT_OK rows=32 positions=100 bytes={len(other)} "
+            stdout = (f"EMIT_OK rows={CENSUS_ROWS} "
+                      f"positions={CENSUS_POSITIONS} bytes={len(other)} "
                       f"sha256={hashlib.sha256(other).hexdigest()} "
                       f"out=emission.bin\n"
                       f"EMIT_REMOTE_SIZE={len(data)}\n"
@@ -758,14 +808,20 @@ class VMRunnerExecutionTest(unittest.TestCase):
         with tempfile.TemporaryDirectory(prefix="lgec-vm-ok-") as tmp:
             data = b"EMITDATA"
             sha = hashlib.sha256(data).hexdigest()
+            # Stub emission file (8 bytes) stands in for the real census-shaped
+            # emission; the runner only hashes the file. The EMIT_OK echo carries
+            # the census row/position labels; the local-side EMIT_OK cross-check
+            # is exercised in MainFlowTest. Format-level realism is covered by
+            # the C++ tools/lm_gold_eval_cpu_test.cpp suite (real emission files).
             run_cmd = (f"printf 'EMITDATA' > emission.bin && "
-                       f"echo 'EMIT_OK rows=1 positions=1 bytes=8 "
+                       f"echo 'EMIT_OK rows={CENSUS_ROWS} "
+                       f"positions={CENSUS_POSITIONS} bytes=8 "
                        f"sha256={sha} out=emission.bin'")
             rc, out, src = self._execute(tmp, LGE_ARGV, run_cmd)
             self.assertEqual(rc, 0, out)
             self.assertIn("EMIT_REMOTE_SIZE=8", out)
             self.assertIn(f"EMIT_REMOTE_SHA256={sha}", out)
-            self.assertIn("EMIT_OK rows=1", out)
+            self.assertIn(f"EMIT_OK rows={CENSUS_ROWS}", out)
             self.assertEqual(src.count("EMIT_REMOTE_SIZE="), 1)
 
     def test_lm_gold_eval_missing_emission_file_marker(self):
