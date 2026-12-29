@@ -1,13 +1,9 @@
 // Host tests for ab_mode 4 (matmul-rb A/B) integration.
 // Per lead directive: "Add matmul-rb ab_mode (0 vs 1; all else fixed;
 // default unchanged) + host tests."
-//
-// Verifies:
-// 1. ab_mode 4 validation accepts valid config, rejects invalid
-// 2. set_arm toggles model->config.matmul_rb correctly (arm 0 → 0, arm 1 → 1)
-// 3. Default behavior (ab_mode 0) is unchanged
-// 4. ab_mode 4 requires FP32 compute dtype
-// 5. ab_mode 4 requires lm_mode 1
+// Per lead ISSUES on 52be83f: dispatch must read config.matmul_rb LIVE,
+// not a cached bool set at init. See fix4_liveread_test.cpp for the
+// production source-level regression.
 //
 // Build: g++ -O2 -std=c++17 -Wall -Wextra -Werror -I . -I src tools/fix4_abmode4_test.cpp -o /tmp/abmode4_test
 // Run:   /tmp/abmode4_test  (exit 0 = PASS, 1 = FAIL)
