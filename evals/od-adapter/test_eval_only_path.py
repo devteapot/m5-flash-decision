@@ -144,6 +144,23 @@ class EvalOnlyParseTest(unittest.TestCase):
             with self.subTest(expected=expected), self.assertRaises(ValueError):
                 collect.validate_a1_pool_runtime(meta, text, expected)
 
+    def test_logged_infer_a1_pool_gate(self):
+        legacy = "./build/infer --data data --eval-only --strict-seq-len"
+        pooled = legacy + " --a1-pool"
+        collect.validate_logged_infer_commands(legacy, 0)
+        collect.validate_logged_infer_commands(pooled, 1)
+        collect.validate_logged_infer_commands(legacy + "\n" + legacy, 0)
+        bad = [
+            (pooled, 0),
+            (legacy, 1),
+            (legacy + "\n" + pooled, 0),
+            (legacy.replace("--eval-only ", ""), 0),
+            ("", 0),
+        ]
+        for text, expected in bad:
+            with self.subTest(expected=expected), self.assertRaises(ValueError):
+                collect.validate_logged_infer_commands(text, expected)
+
 
 class RunnerEvalOnlyTest(unittest.TestCase):
     def test_modal_and_colab_forward_flag_only_for_infer(self):

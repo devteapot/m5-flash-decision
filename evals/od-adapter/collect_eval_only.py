@@ -128,6 +128,22 @@ def validate_a1_pool_runtime(meta: dict, log_text: str, expected: int) -> None:
         raise ValueError("log a1-pool runtime marker mismatch")
 
 
+def validate_logged_infer_commands(log_text: str, expected: int) -> None:
+    """Require every logged infer command to agree with eval-only/runtime mode."""
+    if expected not in (0, 1) or isinstance(expected, bool):
+        raise ValueError("invalid expected a1-pool mode")
+    commands = [line for line in log_text.split("\n")
+                if "./build/infer " in line and "./build/train " not in line]
+    if not commands:
+        raise ValueError("remote command is not eval-only inference")
+    for command in commands:
+        tokens = _tokens(command)
+        if "--eval-only" not in tokens:
+            raise ValueError("remote command is not eval-only inference")
+        if ("--a1-pool" in tokens) != bool(expected):
+            raise ValueError("logged infer a1-pool flag mismatch")
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--job", required=True)
@@ -265,10 +281,7 @@ def main() -> int:
         raise ValueError("label metrics found in eval-only log")
     if "REMOTE_EXIT_CODE=0" not in log_text and "REMOTE EXIT: 0" not in log_text:
         raise ValueError("remote success marker absent")
-    infer_commands = [line for line in log_text.split("\n")
-                      if "./build/infer " in line and "./build/train " not in line]
-    if not infer_commands or "--eval-only" not in infer_commands[-1]:
-        raise ValueError("remote command is not eval-only inference")
+    validate_logged_infer_commands(log_text, args.expected_a1_pool)
     if args.expected_num_params is not None:
         params = {int(value) for value in re.findall(r"\bparams=(\d+)\b", log_text)}
         if params != {args.expected_num_params}:

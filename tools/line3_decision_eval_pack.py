@@ -81,7 +81,7 @@ import line3_od_census as od_census
 SCHEMA_REPORT = "pod-eval-line3-stage2-decision-eval-pack-v1"
 SCHEMA_ARGV = "pod-eval-line3-stage2-decision-eval-argv-v1"
 PARSE_INFER_SHA256 = "9eef6fafef808c3ca282ae52d77ebad4332273a829b482f764738ae143ffe3c0"
-COLLECT_EVAL_ONLY_SHA256 = "ca709762fc0155446969a4c990c9efe5b565c13ba10c5ee097d20f18b21814b7"
+COLLECT_EVAL_ONLY_SHA256 = "3f6f13c1dffae00420529b1b03ed17b44f51d3fe4624263d3ed546cfef748d2c"
 LM_REFERENCE_REPORT_SHA256 = "31cb18b40261a236cf9bf23d6e29067edd38ebd7ffdc9061e9c5c4c9e6cc4818"
 SOURCE_PIN_SHAS = {
     "colab_run.py": "e335391cee416fc3394513a1e7f3f08c8d33aaab0d044ee26df79327a4abbbdd",
