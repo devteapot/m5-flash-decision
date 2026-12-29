@@ -181,3 +181,33 @@ lead-pinned larger T_high** (proposals: 2048 conservative / 4096 Line-2-matched;
 capacity ceiling T≤11,585 verified; device memory not host-verified). See
 `eval_argv_plan.json` §`feasible_probe_options`. GPU_EVAL_PENDING unchanged: no
 checkpoint/GPU/Modal/submit before 927bd63f identity + separate exact GO.
+
+## 8. Additive appendix — CUDA gate addendum febf4ec6 (2026-12-29)
+
+Lead addendum `febf4ec6…` (`private/lead-line3-eval-review-v2/ADDENDUM-CUDA-GATE.md`,
+supplements review `b757592c…`): **additional mandatory gate before any pad-probe
+or official eval submit** — target-compile the R6 CUDA path (`model.cu
+eval_lm_gold_logprobs` + the `lm_gold_eval` device target) with nvcc for the
+actual Colab/device target, then pass a device emission smoke proving the
+`M5LPEMIT1` format and a known-answer logprob. This is **in addition to**
+terminal 927bd63f checkpoint identity, the filed exact probe row IDs/argv
+artifacts, and a separate exact lead GO. **No GPU compile/smoke is authorized
+now.**
+
+Gate prep filed CPU-only: `line3-eval-prep/CUDA-GATE-PREP.json` (sha `bf867492…`)
+with the exact target-compile spec (CMakeLists `018a1a57…`: `model_impl` STATIC
+from `src/model.cu` `276eda2b…`, separable compilation, `-O3 --use_fast_math`,
+CUDA 17; `lm_gold_eval` from `src/lm_gold_eval.cpp` `fcc9f8d5…`; Colab T4 build
+`cmake -B build -S . -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES=75
+&& cmake --build build -j$(nproc)` per `colab_run.py` `e335391c…`, arch map
+{T4:75, L4:89, A100:80, H100:90}), the host-computed known-answer reference kit
+(`cuda-gate-emit-sample-reference.bin` `a29d7bf9…`, 9 records / 125 B from
+`lm_gold_eval_cpu_test --emit-sample`; `cuda-gate-emit-sample-v16645-reference.bin`
+`17bb2354…`, 11 records / 149 B; R6-pinned `lm_head::reference` CE/loss values),
+device smoke pass conditions, and the GO-packet doc-correction item
+(scaling-ladder note `b6208fce…` §5/§7 wording: "e014d34 model + verbatim
+2106308f emission driver (`lm_emit.h`/`lm_gold_eval.cpp`); R6 added" — recorded
+for the packet assembler, not edited here, and per the addendum must not trigger
+another review round by itself). Full-model device logprob known-answers are not
+host-computable (no CPU fallback by design) — lead pins the known-answer
+fixture/values at the exact GO.
