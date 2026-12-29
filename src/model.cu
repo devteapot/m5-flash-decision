@@ -3837,6 +3837,51 @@ public:
         return lm_entry_epilogue(P);
     }
 
+    // Gradient-accumulation entry points (lead assignment
+    // private/lead-production-code-b42758c, Track A; see src/grad_accum.h for
+    // the full derivation). Opt-in --grad-accum N>1 only; never called on the
+    // default path.
+    //
+    // train_lm_batch_accum: identical prologue/forward/epilogue to
+    // train_lm_batch, but backward() receives inv_m = 1.0f (raw unscaled
+    // gradient sums) instead of 1.0f/P. Every d_grads_ writer already
+    // accumulates with += semantics (single writer per element, deterministic
+    // fixed order, no atomicAdd — see the contract on
+    // matmul_backward_b_accum_kernel and the header comment at the top of
+    // this file), so repeated calls between zero_grad() calls accumulate
+    // across the window. The caller applies the token-weighted scale once via
+    // scale_grads(1/P_total) before step().
+    LmBatchResult train_lm_batch_accum(const uint16_t* tokens,
+                                       const int32_t* lens,
+                                       int batch, int seq_len) override {
+        const int B = batch, T = seq_len;
+        const int P = lm_entry_prologue(tokens, lens, B, T, /*train_mode=*/true);
+        if (P == 0) {
+            // Opt-in zero-position microbatch: validated above, no
+            // forward/backward ran; report the zero contribution. The RNG
+            // draw was already consumed by the driver before this call.
+            return LmBatchResult{};
+        }
+        forward_lm_head_chunks(P);
+        // Raw gradient accumulation: inv_m = 1.0f (NOT 1/P). The window
+        // scale 1/P_total is applied once by the caller via scale_grads()
+        // after all microbatches — see src/grad_accum.h.
+        backward(B, T, /*lm_path=*/true, P, 1.0f);
+        return lm_entry_epilogue(P);
+    }
+
+    // scale_grads: multiply every d_grads_ element by factor on device using
+    // the existing scale_kernel (same kernel the Muon weight-decay path
+    // uses). Called exactly once per accumulation window after all
+    // microbatches and before step(). Synchronizes so the subsequent step()
+    // reads the scaled values (stream-ordered anyway, but the host may read
+    // ab_state_sha256("grads") between scale and step in A/B contexts).
+    void scale_grads(float factor) override {
+        scale_kernel<<<(num_params + 255) / 256, 256>>>(d_grads_, num_params,
+                                                        factor);
+        CUDA_CHECK(cudaDeviceSynchronize());
+    }
+
     // -------------------------------------------------------------------------
     // Backward pass (device). All reductions deterministic (no atomicAdd).
     // lm_path=true (Option A, lm_mode=1 only) replaces the decision-head

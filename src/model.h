@@ -553,6 +553,43 @@ public:
             "(decision-only implementation)");
     }
 
+    // Gradient-accumulation entry points (lead assignment
+    // private/lead-production-code-b42758c, Track A). Opt-in --grad-accum N
+    // (default 1 = incumbent byte-identical; these are never called on the
+    // default path).
+    //
+    // train_lm_batch_accum: identical validation, forward, and loss-reduce
+    // to train_lm_batch, but the backward pass runs with inv_m = 1.0f (raw,
+    // unscaled gradient sums) instead of inv_m = 1/P. All parameter-gradient
+    // writers in CudaModel already accumulate into d_grads_ with += semantics
+    // (single writer per element, deterministic fixed order, no atomicAdd),
+    // so repeated calls between zero_grad() calls accumulate correctly across
+    // the window. The caller derives the token-weighted scale from the SUM of
+    // per-microbatch predicted counts and applies it once via scale_grads
+    // before step() — see src/grad_accum.h for the derivation. Naive
+    // per-microbatch 1/N scaling is explicitly NOT equivalent when predicted
+    // counts differ across microbatches.
+    virtual LmBatchResult train_lm_batch_accum(const uint16_t* tokens,
+                                               const int32_t* lens,
+                                               int batch, int seq_len) {
+        (void)tokens; (void)lens; (void)batch; (void)seq_len;
+        throw std::runtime_error(
+            "train_lm_batch_accum: gradient-accumulation entry point not "
+            "implemented by this model (decision-only implementation)");
+    }
+
+    // scale_grads: multiply every element of d_grads_ by factor on device.
+    // Called exactly once per accumulation window (after all microbatches,
+    // before step()) with factor = 1/P_total. Default throws so existing
+    // decision-only Model implementations remain source-compatible and can
+    // never silently run an accumulation path.
+    virtual void scale_grads(float factor) {
+        (void)factor;
+        throw std::runtime_error(
+            "scale_grads: not implemented by this model "
+            "(decision-only implementation)");
+    }
+
     // pod-throughput A/B packet (reviewer-§8 bit-counter gate): SHA-256 of a
     // raw device state buffer. what = "params" (d_params_) or "grads"
     // (d_grads_), num_params little-endian float32 bytes each, lowercase hex.

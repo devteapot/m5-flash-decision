@@ -29,6 +29,8 @@
 #include "common.h"
 #include "model.h"
 #include "lm_data.h"  // Option A LM meta/data entry (pod-nl1-lm-device)
+#include "grad_accum.h"  // gradient-accumulation window logic (shared with host test)
+#include "lr_schedule.h"  // production cosine scheduled_lr (shared with host test)
 #include "ab_plan.h"  // pod-throughput A/B packet: reviewer-§8 ABAB plan
 #include "ab_loop.h"  // pod-throughput A/B packet: shared reviewer-§8 ABAB block loop
 #include <cstdio>
@@ -152,6 +154,15 @@ struct TrainArgs {
     // counters/markers for the canonical runner. Default 0 changes nothing.
     // Requires LM mode, fresh initialization, max-steps > 0, and full val.
     int lm_sanity_probe = 0;
+    // Gradient accumulation (lead assignment private/lead-production-code-
+    // b42758c, Track A; see src/grad_accum.h for the full derivation).
+    // Default 1 = incumbent byte-identical (zero_grad -> train_lm_batch ->
+    // step once per draw). N > 1: each optimizer step is a window of N
+    // microbatches; each microbatch runs train_lm_batch_accum (inv_m=1.0,
+    // raw gradient sums accumulate into d_grads_ via the existing +=
+    // writers), then scale_grads(1/P_total) is applied once before step().
+    // LM-mode only; rejected with --ab-mode 1/2 and --lm-sanity-probe.
+    int grad_accum = 1;
 };
 
 void parse_args(int argc, char** argv, TrainArgs& args) {
@@ -211,6 +222,7 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         else if (a == "--ab-warmup") args.ab_warmup = std::stoi(next());
         else if (a == "--ab-measured") args.ab_measured = std::stoi(next());
         else if (a == "--lm-sanity-probe") args.lm_sanity_probe = std::stoi(next());
+        else if (a == "--grad-accum") args.grad_accum = std::stoi(next());
         else throw std::runtime_error("unknown arg: " + a);
     }
     if (!args.time_budget_set)
@@ -274,6 +286,22 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
     }
     if (args.lm_sanity_probe != 0 && args.lm_sanity_probe != 1)
         throw std::runtime_error("--lm-sanity-probe must be exactly 0 or 1");
+    // Gradient accumulation validation (fail-closed; see src/grad_accum.h).
+    if (const char* err = grad_accum::validate(args.grad_accum))
+        throw std::runtime_error(err);
+    if (args.grad_accum > 1 && args.lm_mode != 1)
+        throw std::runtime_error(
+            "--grad-accum N>1 requires --lm-mode 1 (the decision path is "
+            "not covered by this assignment)");
+    if (args.grad_accum > 1 && (args.ab_mode == 1 || args.ab_mode == 2))
+        throw std::runtime_error(
+            "--grad-accum N>1 is incompatible with --ab-mode 1/2 (the ABAB "
+            "block loop has its own step structure; accumulation windows "
+            "would make matched-control pair semantics ambiguous)");
+    if (args.grad_accum > 1 && args.lm_sanity_probe)
+        throw std::runtime_error(
+            "--grad-accum N>1 is incompatible with --lm-sanity-probe "
+            "(probe semantics assume one optimizer step per draw)");
     if (!std::isfinite(args.lr) || args.lr <= 0.0f)
         throw std::runtime_error("--lr must be finite and > 0");
     if (!std::isfinite(args.muon_lr) || args.muon_lr <= 0.0f)
@@ -304,30 +332,8 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         throw std::runtime_error("--best-output requires --val-every <= --max-steps");
 }
 
-// Cosine decay with optional linear warmup. The early return is intentional:
-// with every schedule flag off, the incumbent LR float is returned bit-for-bit.
-// Step indices are zero-based; the final step reaches lr_final exactly when
-// one is supplied. With no final value, the post-warmup multiplier stays 1.
-float scheduled_lr(float initial, float final, int step, int max_steps,
-                   int warmup) {
-    if (final < 0.0f && warmup <= 0) return initial;
-    if (step == 0 && warmup == 0) return initial;
-    if (final >= 0.0f && step == max_steps - 1) return final;
-    if (step < warmup) {
-        const double factor = static_cast<double>(step + 1) / warmup;
-        return static_cast<float>(initial * factor);
-    }
-    const int decay_steps = max_steps - warmup;
-    const int decay_index = step - warmup;
-    const double progress = decay_steps <= 1 ? 1.0
-        : static_cast<double>(decay_index) / (decay_steps - 1);
-    const double final_ratio = final >= 0.0f
-        ? static_cast<double>(final) / initial : 1.0;
-    constexpr double kPi = 3.14159265358979323846;
-    const double envelope = 0.5 * (1.0 + std::cos(kPi * progress));
-    const double factor = final_ratio + (1.0 - final_ratio) * envelope;
-    return static_cast<float>(initial * factor);
-}
+// Cosine decay with optional linear warmup lives in src/lr_schedule.h (shared
+// with the host proof suite so tests exercise the exact production code).
 
 // ---------------------------------------------------------------------------
 // Host-side metrics (spec section 3). All accumulations in double.
@@ -1088,21 +1094,7 @@ int run_lm_training(const TrainArgs& args) {
 
     while (train_timer.elapsed() < args.time_budget_sec &&
            (args.max_steps <= 0 || step_idx < args.max_steps)) {
-        for (int b = 0; b < B; b++) {
-            const int idx = rng.next_int(train_data.num_examples);
-            load_lm_example(train_data, idx, T, pad_id, batch_tokens.data(),
-                            batch_lens.data(), b);
-        }
-        // Driver-side per-draw accounting (no output effect when the opt-in
-        // is off): zero-position row count and the expected predicted-position
-        // count (sum of max(0, len-1) per row) for the consistency check.
-        int zero_pos_rows = 0;
-        long long expected_predicted = 0;
-        for (int b = 0; b < B; b++) {
-            if (batch_lens[b] < 2) zero_pos_rows++;
-            else expected_predicted += batch_lens[b] - 1;
-        }
-
+        // ---- LR schedule: evaluated once per optimizer step (window). ----
         float step_lr = args.lr;
         float step_muon_lr = args.muon_lr;
         if (lr_schedule) {
@@ -1112,50 +1104,166 @@ int run_lm_training(const TrainArgs& args) {
                                         args.max_steps, args.lr_warmup);
         }
         model->config.muon_lr = step_muon_lr;
-        model->zero_grad();
-        const LmBatchResult r = model->train_lm_batch(
-            batch_tokens.data(), batch_lens.data(), B, T);
-        if (args.lm_allow_zero_predicted == 1 &&
-            (long long)r.predicted != expected_predicted) {
-            std::fprintf(stderr, "train error: LM predicted-count mismatch "
-                         "(model=%lld driver=%lld) under the zero-predicted "
-                         "opt-in (fail closed)\n",
-                         (long long)r.predicted, expected_predicted);
-            delete model;
-            return 1;
+
+        if (args.grad_accum == 1) {
+            // ===== Incumbent path: byte-identical to pre-grad-accum code. =====
+            for (int b = 0; b < B; b++) {
+                const int idx = rng.next_int(train_data.num_examples);
+                load_lm_example(train_data, idx, T, pad_id, batch_tokens.data(),
+                                batch_lens.data(), b);
+            }
+            // Driver-side per-draw accounting (no output effect when the opt-in
+            // is off): zero-position row count and the expected predicted-position
+            // count (sum of max(0, len-1) per row) for the consistency check.
+            int zero_pos_rows = 0;
+            long long expected_predicted = 0;
+            for (int b = 0; b < B; b++) {
+                if (batch_lens[b] < 2) zero_pos_rows++;
+                else expected_predicted += batch_lens[b] - 1;
+            }
+
+            model->zero_grad();
+            const LmBatchResult r = model->train_lm_batch(
+                batch_tokens.data(), batch_lens.data(), B, T);
+            if (args.lm_allow_zero_predicted == 1 &&
+                (long long)r.predicted != expected_predicted) {
+                std::fprintf(stderr, "train error: LM predicted-count mismatch "
+                             "(model=%lld driver=%lld) under the zero-predicted "
+                             "opt-in (fail closed)\n",
+                             (long long)r.predicted, expected_predicted);
+                delete model;
+                return 1;
+            }
+            if (r.predicted == 0) {
+                // Zero-position draw. Only reachable with the explicit opt-in
+                // (default-off the model fails closed inside train_lm_batch);
+                // fail closed here too if a model ever returns 0 without it.
+                if (args.lm_allow_zero_predicted != 1) {
+                    std::fprintf(stderr, "train error: model returned zero "
+                                 "predicted positions without the "
+                                 "--lm-allow-zero-predicted opt-in (fail closed)\n");
+                    delete model;
+                    return 1;
+                }
+                // Preferred deterministic semantics (lead assignment): the
+                // scheduled RNG draw was consumed above, the scheduled step is
+                // counted, and forward/backward/optimizer are SKIPPED (the model
+                // no-oped after full validation; the optimizer step is skipped
+                // here). No resample, drop, remap, reorder, or silent masking:
+                // prominent marker + disclosed counters.
+                zero_position_draws++;
+                zero_position_rows_train += zero_pos_rows;
+                step_idx++;
+                std::printf("step %d (%.1fs): ZERO-POSITION draw no-op #%lld "
+                            "(rows=%d; RNG draw consumed, step counted, "
+                            "forward/backward/optimizer skipped)\n",
+                            step_idx, train_timer.elapsed(), zero_position_draws,
+                            zero_pos_rows);
+                std::fflush(stdout);
+                continue;
+            }
+            model->step(step_lr);
+
+            total_predicted += (long long)r.predicted;
+            total_loss_sum += r.loss_sum;
+            step_idx++;
+
+            if (args.eval_every_steps > 0 && step_idx % args.eval_every_steps == 0) {
+                if (lr_schedule) {
+                    std::printf("lr_step %d: lr=%.9g muon_lr=%.9g\n",
+                                step_idx, step_lr, step_muon_lr);
+                }
+                const double denom = r.predicted > 0 ? (double)r.predicted : 1.0;
+                std::printf("step %d (%.1fs): train_lm_nll=%.6f train_predicted=%lld\n",
+                            step_idx, train_timer.elapsed(),
+                            r.loss_sum / denom, (long long)r.predicted);
+                std::fflush(stdout);
+            }
+            continue;
         }
-        if (r.predicted == 0) {
-            // Zero-position draw. Only reachable with the explicit opt-in
-            // (default-off the model fails closed inside train_lm_batch);
-            // fail closed here too if a model ever returns 0 without it.
-            if (args.lm_allow_zero_predicted != 1) {
+
+        // ===== Gradient-accumulation window (opt-in --grad-accum N>1). =====
+        // See src/grad_accum.h for the full derivation. Each microbatch runs
+        // train_lm_batch_accum (inv_m=1.0, raw gradient sums accumulate into
+        // d_grads_ via the existing += writers). After all N microbatches,
+        // scale_grads(1/P_total) is applied once before step() — this yields
+        // the token-weighted full-batch gradient (sum of raw grads)/P_total,
+        // NOT the incorrect naive sum_i(grad_i/P_i) that per-microbatch 1/P
+        // scaling would produce when P_i differ across microbatches.
+        model->zero_grad();
+        grad_accum::WindowOutcome window;
+        long long window_expected_predicted = 0;
+        int window_zero_pos_rows = 0;
+
+        for (int micro = 0; micro < args.grad_accum; micro++) {
+            // RNG draw order: B consecutive draws per microbatch, same
+            // sequential stream as the incumbent — a window of N microbatches
+            // consumes N*B draws in exactly the order N incumbent steps would.
+            for (int b = 0; b < B; b++) {
+                const int idx = rng.next_int(train_data.num_examples);
+                load_lm_example(train_data, idx, T, pad_id, batch_tokens.data(),
+                                batch_lens.data(), b);
+            }
+            long long micro_expected = 0;
+            for (int b = 0; b < B; b++) {
+                if (batch_lens[b] < 2) window_zero_pos_rows++;
+                else micro_expected += batch_lens[b] - 1;
+            }
+            window_expected_predicted += micro_expected;
+
+            const LmBatchResult r = model->train_lm_batch_accum(
+                batch_tokens.data(), batch_lens.data(), B, T);
+            if (args.lm_allow_zero_predicted == 1 &&
+                (long long)r.predicted != micro_expected) {
+                std::fprintf(stderr, "train error: LM predicted-count mismatch "
+                             "(model=%lld driver=%lld) in grad-accum microbatch "
+                             "%d under the zero-predicted opt-in (fail closed)\n",
+                             (long long)r.predicted, micro_expected, micro);
+                delete model;
+                return 1;
+            }
+            if (r.predicted == 0 && args.lm_allow_zero_predicted != 1) {
                 std::fprintf(stderr, "train error: model returned zero "
-                             "predicted positions without the "
+                             "predicted positions in grad-accum microbatch %d "
+                             "without the --lm-allow-zero-predicted opt-in "
+                             "(fail closed)\n", micro);
+                delete model;
+                return 1;
+            }
+            window.fold(r.loss_sum, (long long)r.predicted);
+        }
+
+        const float scale = window.finalize();
+        if (window.optimizer_skipped) {
+            // All microbatches in the window returned zero predicted positions
+            // (only reachable with --lm-allow-zero-predicted 1). Same semantics
+            // as the incumbent zero-position draw, at window granularity: RNG
+            // draws consumed, step counted, optimizer skipped.
+            if (args.lm_allow_zero_predicted != 1) {
+                std::fprintf(stderr, "train error: grad-accum window returned "
+                             "zero total predicted without the "
                              "--lm-allow-zero-predicted opt-in (fail closed)\n");
                 delete model;
                 return 1;
             }
-            // Preferred deterministic semantics (lead assignment): the
-            // scheduled RNG draw was consumed above, the scheduled step is
-            // counted, and forward/backward/optimizer are SKIPPED (the model
-            // no-oped after full validation; the optimizer step is skipped
-            // here). No resample, drop, remap, reorder, or silent masking:
-            // prominent marker + disclosed counters.
             zero_position_draws++;
-            zero_position_rows_train += zero_pos_rows;
+            zero_position_rows_train += window_zero_pos_rows;
             step_idx++;
-            std::printf("step %d (%.1fs): ZERO-POSITION draw no-op #%lld "
-                        "(rows=%d; RNG draw consumed, step counted, "
-                        "forward/backward/optimizer skipped)\n",
+            std::printf("step %d (%.1fs): ZERO-POSITION grad-accum window no-op "
+                        "#%lld (micros=%d rows=%d; RNG draws consumed, step "
+                        "counted, forward/backward/optimizer skipped)\n",
                         step_idx, train_timer.elapsed(), zero_position_draws,
-                        zero_pos_rows);
+                        args.grad_accum, window_zero_pos_rows);
             std::fflush(stdout);
             continue;
         }
+
+        // Apply the token-weighted window scale, then the optimizer step.
+        model->scale_grads(scale);
         model->step(step_lr);
 
-        total_predicted += (long long)r.predicted;
-        total_loss_sum += r.loss_sum;
+        total_predicted += window.predicted;
+        total_loss_sum += window.loss_sum;
         step_idx++;
 
         if (args.eval_every_steps > 0 && step_idx % args.eval_every_steps == 0) {
@@ -1163,10 +1271,13 @@ int run_lm_training(const TrainArgs& args) {
                 std::printf("lr_step %d: lr=%.9g muon_lr=%.9g\n",
                             step_idx, step_lr, step_muon_lr);
             }
-            const double denom = r.predicted > 0 ? (double)r.predicted : 1.0;
-            std::printf("step %d (%.1fs): train_lm_nll=%.6f train_predicted=%lld\n",
+            const double denom = window.predicted > 0 ? (double)window.predicted : 1.0;
+            std::printf("step %d (%.1fs): train_lm_nll=%.6f train_predicted=%lld "
+                        "(grad_accum=%d micros_run=%d zero_pred_micros=%d)\n",
                         step_idx, train_timer.elapsed(),
-                        r.loss_sum / denom, (long long)r.predicted);
+                        window.loss_sum / denom, window.predicted,
+                        args.grad_accum, window.microbatches_run,
+                        window.zero_pred_microbatches);
             std::fflush(stdout);
         }
     }
