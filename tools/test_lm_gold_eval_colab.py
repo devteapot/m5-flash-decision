@@ -96,35 +96,93 @@ def _base_render(base, args, run_cmd):
                        repr(bool(args.checkpoint_out)))
 
 
-# Line-2 census pins (lead message 2026-12-29T00:48:51Z "Use T1683/820400 in
-# fixtures" + T RULING a730b5af, private/lead-line2-baseline-v1/EVAL-T-RULING.md):
-# strict longest-row T=1683, 2311 rows, 820400 predicted positions, valid-region
-# UNK=0; 75 rows exceed the trained T1024 (12386 out-of-training-distribution
-# positions, mandatory LINE2_T1683_EXTRAPOLATION_DISCLOSED label). Eval-shape
-# fixtures below use these pinned values.
-CENSUS_T = 1683
-CENSUS_ROWS = 2311
-CENSUS_POSITIONS = 820400
-CENSUS_UNK = 0
+# Line-2 canonical pins. Sources: lead message 2026-12-29T00:48:51Z ("Use
+# T1683/820400 in fixtures"), T RULING a730b5af
+# (private/lead-line2-baseline-v1/EVAL-T-RULING.md), and the lead-pinned
+# fixture-correction source private/lead-line2-baseline-v1/LINE2-COLAB-ARGV.md.
+#
+# NON-NEGOTIABLE distinction (LINE2-COLAB-ARGV.md): the UNK token ID is 1 and
+# every --expect-unk / lm_meta unk= marker must use 1; the census "valid-region
+# UNK count = 0" is a data property, NOT a token ID, and must never be copied
+# into --expect-unk.
+CENSUS_T = 1683                      # strict longest-row pack T (meta max_seq_len)
+CENSUS_ROWS = 2311                   # full pinned eval rows
+CENSUS_POSITIONS = 820400            # full-run predicted positions
+CENSUS_VALID_REGION_UNK = 0          # census count (NOT a token id)
+LINE2_UNK_TOKEN = 1                  # pack unk_token id -> --expect-unk / unk=
+LINE2_VOCAB_SIZE = 16510             # lm_meta vocab_size
+LINE2_SEED = 42                      # eval/training seed for the exact argv
+LINE2_PROBE_ROWS = 107               # 75 over-T1024 rows (incl. longest row 825)
+                                     # + pinned rows 0-31; do not add 825 twice
+LINE2_EMISSION_BYTES = 9844817       # 17-byte header + 12 * 820400 records
+LINE2_VOCAB_SHA = ("8de92ce4084636343f00ab5cf9bc14a0c7e11207c815b1848a785a4ef851ab01")
+LINE2_ROLE_SHA = ("4e75dbd0d426091ceedcb1c06b8172588dc9ea6571b0d92525792f40966568a6")
+LINE2_CKPT_IDENTITY = ("09d16da0c85cdca7ab0209debe380af556017991a5550d9cddb7c2d9461212d4")
+LINE2_CKPT_SHA = ("cb2baa4f662df03880330e95387da759f5a22cd82c055998645fd07e079c97c8")
+LINE2_PARAMS = 12096768
 
+# Line-2 official full-pack shape (lead-pinned): seed 42, real vocab/role SHAs,
+# UNK token 1, all 2311 rows (max-rows 0 -> flag omitted in the render).
 LGE_ARGV = ["--gpu", "T4", "--time-budget", "900", "--lm-gold-eval",
             "--split", "odreal", "--checkpoint", "checkpoint.bin",
             "--d-model", "256", "--n-heads", "8", "--n-layers", "4",
-            "--d-ff", "1024", "--seed", "101", "--compute-dtype", "fp32",
-            "--batch-size", "1", "--max-rows", "32", "--max-seconds", "600",
+            "--d-ff", "1024", "--seed", str(LINE2_SEED),
+            "--compute-dtype", "fp32",
+            "--batch-size", "1", "--max-rows", "0", "--max-seconds", "600",
             "--emit-out", "emission.bin",
-            "--expect-vocab-sha", "v" * 64,
-            "--expect-role-sha", "r" * 64,
-            "--expect-unk", str(CENSUS_UNK), "--expect-rows", str(CENSUS_ROWS)]
+            "--expect-vocab-sha", LINE2_VOCAB_SHA,
+            "--expect-role-sha", LINE2_ROLE_SHA,
+            "--expect-unk", str(LINE2_UNK_TOKEN),
+            "--expect-rows", str(CENSUS_ROWS)]
 
 EXPECTED_DRIVER = (
     "./build/lm_gold_eval --data data --split odreal "
     "--checkpoint checkpoint.bin --out emission.bin "
     "--d-model 256 --n-heads 8 --n-layers 4 --d-ff 1024 "
-    "--seed 101 --batch-size 1 --compute-dtype fp32 --max-rows 32 "
-    "--max-seconds 600.0 --expect-vocab-sha " + "v" * 64 +
-    " --expect-role-sha " + "r" * 64 +
-    f" --expect-unk {CENSUS_UNK} --expect-rows {CENSUS_ROWS}")
+    f"--seed {LINE2_SEED} --batch-size 1 --compute-dtype fp32 "
+    "--max-seconds 600.0 --expect-vocab-sha " + LINE2_VOCAB_SHA +
+    " --expect-role-sha " + LINE2_ROLE_SHA +
+    f" --expect-unk {LINE2_UNK_TOKEN} --expect-rows {CENSUS_ROWS}")
+
+# PRESERVED original pod-lmpath-kernel probe shape (INTEGRATION-ARGV-COST.md
+# section 3: seed 101, 32-row prefix, placeholder arm SHAs, T4096-era packs,
+# V16543/params 12113664). Kept verbatim per lead instruction "preserve
+# originals"; the Line-2 shape above is additive, not a replacement.
+LGE_ARGV_LMPATH_ORIGINAL = [
+    "--gpu", "T4", "--time-budget", "900", "--lm-gold-eval",
+    "--split", "odreal", "--checkpoint", "checkpoint.bin",
+    "--d-model", "256", "--n-heads", "8", "--n-layers", "4",
+    "--d-ff", "1024", "--seed", "101", "--compute-dtype", "fp32",
+    "--batch-size", "1", "--max-rows", "32", "--max-seconds", "600",
+    "--emit-out", "emission.bin",
+    "--expect-vocab-sha", "v" * 64,
+    "--expect-role-sha", "r" * 64,
+    "--expect-unk", "2", "--expect-rows", "2311"]
+
+# Lead's EXACT pad-probe argv (LINE2-COLAB-ARGV.md "Exact pad-probe extra
+# values"), T1683 arm; the T4096 arm is identical except --emit-out-local and
+# the staged pack max_seq_len (pack-side, not argv-side). Runner-level flags
+# (--gpu/--time-budget/--session/--exec-timeout) are added by the caller/pool.
+LEAD_PROBE_EXTRA_T1683 = [
+    "--lm-gold-eval", "--split", "odreal", "--checkpoint", "checkpoint.bin",
+    "--d-model", "256", "--n-heads", "8", "--n-layers", "4",
+    "--d-ff", "1024", "--seed", "42", "--compute-dtype", "fp32",
+    "--batch-size", "1", "--max-rows", "0", "--max-seconds", "600",
+    "--emit-out", "emission.bin",
+    "--emit-out-local",
+    "/home/carlid/dev/m5-rig/private/lead-line2-baseline-v1/probe-T1683-emission.bin",
+    "--expect-vocab-sha", LINE2_VOCAB_SHA,
+    "--expect-role-sha", LINE2_ROLE_SHA,
+    "--expect-unk", "1", "--expect-rows", str(LINE2_PROBE_ROWS)]
+
+LEAD_PROBE_DRIVER_T1683 = (
+    "./build/lm_gold_eval --data data --split odreal "
+    "--checkpoint checkpoint.bin --out emission.bin "
+    "--d-model 256 --n-heads 8 --n-layers 4 --d-ff 1024 "
+    "--seed 42 --batch-size 1 --compute-dtype fp32 --max-seconds 600.0 "
+    "--expect-vocab-sha " + LINE2_VOCAB_SHA +
+    " --expect-role-sha " + LINE2_ROLE_SHA +
+    f" --expect-unk {LINE2_UNK_TOKEN} --expect-rows {LINE2_PROBE_ROWS}")
 
 DEFAULT_MATRIX = [
     ["--gpu", "T4", "--time-budget", "7200", "--max-steps", "38400",
@@ -147,32 +205,95 @@ DEFAULT_MATRIX = [
 
 
 class CensusFixturePinTest(unittest.TestCase):
-    """Eval-shape fixtures carry the lead census pins (T1683/2311/820400/UNK0;
-    lead message 2026-12-29T00:48:51Z + T RULING a730b5af)."""
+    """Eval-shape fixtures carry the lead-pinned Line-2 values
+    (LINE2-COLAB-ARGV.md + T RULING a730b5af + lead message 00:48:51Z)."""
 
     def test_census_constants(self):
         self.assertEqual(CENSUS_T, 1683)
         self.assertEqual(CENSUS_ROWS, 2311)
         self.assertEqual(CENSUS_POSITIONS, 820400)
-        self.assertEqual(CENSUS_UNK, 0)
+        # valid-region UNK count (census data property) ...
+        self.assertEqual(CENSUS_VALID_REGION_UNK, 0)
+        # ... is NOT the UNK token id: --expect-unk / unk= markers use 1
+        self.assertEqual(LINE2_UNK_TOKEN, 1)
+        self.assertEqual(LINE2_VOCAB_SIZE, 16510)
+        self.assertEqual(LINE2_SEED, 42)
+        self.assertEqual(LINE2_PROBE_ROWS, 107)
+        # emission image: 17-byte header (9-byte magic + u64 count) + 12-byte
+        # records; full-run expectation per LINE2-COLAB-ARGV.md
+        self.assertEqual(LINE2_EMISSION_BYTES, 17 + 12 * CENSUS_POSITIONS)
+        self.assertEqual(LINE2_EMISSION_BYTES, 9844817)
+        self.assertEqual(LINE2_PARAMS, 12096768)
 
     def test_lge_argv_carries_census_pins(self):
         self.assertIn("--expect-rows", LGE_ARGV)
         self.assertEqual(LGE_ARGV[LGE_ARGV.index("--expect-rows") + 1],
                          str(CENSUS_ROWS))
+        # UNK token id 1, never the census valid-region count 0
         self.assertEqual(LGE_ARGV[LGE_ARGV.index("--expect-unk") + 1],
-                         str(CENSUS_UNK))
+                         str(LINE2_UNK_TOKEN))
+        self.assertEqual(LGE_ARGV[LGE_ARGV.index("--seed") + 1],
+                         str(LINE2_SEED))
+        self.assertEqual(LGE_ARGV[LGE_ARGV.index("--expect-vocab-sha") + 1],
+                         LINE2_VOCAB_SHA)
+        self.assertEqual(LGE_ARGV[LGE_ARGV.index("--expect-role-sha") + 1],
+                         LINE2_ROLE_SHA)
 
     def test_rendered_driver_carries_census_pins(self):
         new = load_module("lgec_census", REPO / "colab_run.py")
         args = new.build_parser().parse_args(LGE_ARGV)
         cmd = new.build_run_command(args)
         self.assertIn(f"--expect-rows {CENSUS_ROWS}", cmd)
-        self.assertIn(f"--expect-unk {CENSUS_UNK}", cmd)
+        self.assertIn(f"--expect-unk {LINE2_UNK_TOKEN}", cmd)
+        self.assertIn(f"--seed {LINE2_SEED}", cmd)
         # strict pack T: no --seq-len anywhere in the driver command (T comes
         # from the pack meta.json max_seq_len = CENSUS_T = 1683)
         driver = cmd.split(" && ")[-1]
         self.assertNotIn("--seq-len", driver)
+
+    def test_preserved_lmpath_original_shape_still_renders(self):
+        """The original pod-lmpath-kernel probe shape (seed 101, 32-row
+        prefix, placeholder SHAs) is preserved and still renders."""
+        new = load_module("lgec_lmpath_orig", REPO / "colab_run.py")
+        args = new.build_parser().parse_args(LGE_ARGV_LMPATH_ORIGINAL)
+        cmd = new.build_run_command(args)
+        driver = cmd.split(" && ")[-1]
+        self.assertIn("--seed 101", driver)
+        self.assertIn("--max-rows 32", driver)
+        self.assertIn("--expect-unk 2", driver)
+        self.assertIn("--expect-rows 2311", driver)
+        self.assertIn("--expect-vocab-sha " + "v" * 64, driver)
+
+    def test_lead_exact_probe_argv_parses_and_renders(self):
+        """The lead's exact pad-probe argv (LINE2-COLAB-ARGV.md) is accepted
+        by the ported parser and renders the exact expected driver command;
+        probe row-map support: --expect-rows 107 pins the 107-row probe pack,
+        and the two arms differ only in pack T (data/ staging) and output
+        path (--emit-out-local), never in driver flags."""
+        new = load_module("lgec_lead_probe", REPO / "colab_run.py")
+        runner_flags = ["--gpu", "T4", "--time-budget", "900",
+                        "--session", "lgec-probe", "--exec-timeout", "720"]
+        for arm, out_local in (("T1683", "probe-T1683-emission.bin"),
+                               ("T4096", "probe-T4096-emission.bin")):
+            with self.subTest(arm=arm):
+                extra = list(LEAD_PROBE_EXTRA_T1683)
+                extra[extra.index("--emit-out-local") + 1] = out_local
+                argv = runner_flags + extra
+                args = new.build_parser().parse_args(argv)
+                self.assertTrue(args.lm_gold_eval)
+                self.assertEqual(args.expect_rows, LINE2_PROBE_ROWS)
+                self.assertEqual(args.expect_unk, LINE2_UNK_TOKEN)
+                self.assertEqual(args.seed, LINE2_SEED)
+                self.assertEqual(args.max_rows, 0)
+                cmd = new.build_run_command(args)
+                self.assertEqual(cmd.split(" && ")[-1],
+                                 LEAD_PROBE_DRIVER_T1683)
+                # no --seq-len and no pack-T token: pack T (1683 vs 4096) is
+                # data-side only (staged pack meta.json max_seq_len)
+                driver_tokens = cmd.split(" && ")[-1].split()
+                self.assertNotIn("--seq-len", driver_tokens)
+                self.assertNotIn("1683", driver_tokens)
+                self.assertNotIn("4096", driver_tokens)
 
 
 class ParserTest(unittest.TestCase):
@@ -620,7 +741,7 @@ class MainFlowTest(unittest.TestCase):
                 "--split", "odreal", "--checkpoint", "checkpoint.bin",
                 "--compute-dtype", "fp32", "--batch-size", "1",
                 "--max-rows", "32", "--max-seconds", "600",
-                "--expect-unk", str(CENSUS_UNK),
+                "--expect-unk", str(LINE2_UNK_TOKEN),
                 "--expect-rows", str(CENSUS_ROWS),
                 "--session", "lgec-test"]
         if out_local is not None:
@@ -630,7 +751,16 @@ class MainFlowTest(unittest.TestCase):
     def _exec_stdout(self, data, sha=None, with_remote=True, with_ok=True,
                      rows=CENSUS_ROWS, positions=CENSUS_POSITIONS):
         sha = sha or hashlib.sha256(data).hexdigest()
-        lines = []
+        lines = [
+            # lead-pinned lm_meta marker (LINE2-COLAB-ARGV.md): vocab 16510,
+            # pack T 1683, UNK token id 1 (never the census count 0)
+            f"lm_meta: vocab_size={LINE2_VOCAB_SIZE} max_seq_len={CENSUS_T} "
+            f"k_max=8 pad=0 unk={LINE2_UNK_TOKEN} sep=3 decide=4 "
+            f"lm_mode_required=1",
+            f"model: d_model=256 n_heads=8 n_layers=4 d_ff=1024 "
+            f"params={LINE2_PARAMS} device=cuda:0 lm_mode=1 compute_dtype=fp32",
+            f"checkpoint_identity: {LINE2_CKPT_IDENTITY}",
+        ]
         if with_ok:
             lines.append(f"EMIT_OK rows={rows} positions={positions} "
                          f"bytes={len(data)} "
@@ -814,6 +944,10 @@ class VMRunnerExecutionTest(unittest.TestCase):
             # is exercised in MainFlowTest. Format-level realism is covered by
             # the C++ tools/lm_gold_eval_cpu_test.cpp suite (real emission files).
             run_cmd = (f"printf 'EMITDATA' > emission.bin && "
+                       f"echo 'lm_meta: vocab_size={LINE2_VOCAB_SIZE} "
+                       f"max_seq_len={CENSUS_T} k_max=8 pad=0 "
+                       f"unk={LINE2_UNK_TOKEN} sep=3 decide=4 "
+                       f"lm_mode_required=1' && "
                        f"echo 'EMIT_OK rows={CENSUS_ROWS} "
                        f"positions={CENSUS_POSITIONS} bytes=8 "
                        f"sha256={sha} out=emission.bin'")
