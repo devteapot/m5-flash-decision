@@ -1546,6 +1546,181 @@ class TestLmDriver(unittest.TestCase):
                          f"comparator rejected real log:\n{r_cmp.stdout}\n{r_cmp.stderr}")
         self.assertIn("PASS", r_cmp.stdout)
 
+    # ------------------------------------------------------------------
+    # Grad-accum capacity mode (--grad-accum-cap 1, lead directive
+    # 2026-12-29, informed by device run b3a49a67)
+    # ------------------------------------------------------------------
+
+    def test_37_grad_accum_cap_microbatch_splitting(self):
+        """Capacity mode: B=4, N=2 -> 2 microbatches of 2 rows each.
+        Total rows per window = B = 4 (same as incumbent), not N*B = 8.
+        RNG: 4 consecutive draws split as micro0=[0,1], micro1=[2,3]."""
+        # Fixture train rows: lengths [2,3,4,5,6,7] -> predicted [1,2,3,4,5,6]
+        train_lens = [2, 3, 4, 5, 6, 7]
+        n_train = len(train_lens)
+        B, N, max_steps, seed = 4, 2, 3, 42
+        micro_B = B // N  # = 2
+
+        rng = _Rng(seed + 1)
+        # Capacity mode: B total draws per window, split into N microbatches
+        # of micro_B draws each. Same draw order as incumbent B-draw step.
+        windows = []
+        for _w in range(max_steps):
+            all_draws = [rng.next_int(n_train) for _ in range(B)]
+            micros = []
+            for m in range(N):
+                micro_draws = all_draws[m * micro_B:(m + 1) * micro_B]
+                micros.append(sum(max(0, train_lens[i] - 1) for i in micro_draws))
+            windows.append(micros)
+
+        out = Path(self.tmp.name) / "ga37.bin"
+        r = _run(self._train_argv_z(self.lm_pack, out, B, max_steps,
+                                     "--lm-mode", "1", "--grad-accum", str(N),
+                                     "--grad-accum-cap", "1",
+                                     "--eval-every", "1", "--seed", str(seed)))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+        # Capacity mode marker present
+        self.assertIn("grad_accum_cap: 1", r.stdout)
+        self.assertIn(f"init_batch={micro_B}", r.stdout)
+
+        # train_lm_batch_accum called N*max_steps times
+        self.assertEqual(r.stdout.count("FAKE_LM_EVENT train_lm_batch_accum"),
+                         N * max_steps)
+
+        # scale_grads called once per window
+        scale_events = re.findall(
+            r"FAKE_EVENT scale_grads factor=([0-9.eE+-]+)", r.stdout)
+        self.assertEqual(len(scale_events), max_steps)
+
+        # Each window's scale == 1/P_total (sum of micro predicted counts)
+        for w, micros in enumerate(windows):
+            p_total = sum(micros)
+            expected_scale = 1.0 / p_total
+            got = float(scale_events[w])
+            self.assertAlmostEqual(got, expected_scale, places=6,
+                                   msg=f"window {w}: scale {got} != {expected_scale}")
+
+        # step() called once per window
+        self.assertEqual(r.stdout.count("FAKE_EVENT step"), max_steps)
+
+        # Verify per-microbatch predicted counts match the expected split
+        accum_events = re.findall(
+            r"FAKE_LM_EVENT train_lm_batch_accum steps=\d+ batch=(\d+)", r.stdout)
+        # Each call should have batch=micro_B (not B)
+        for batch_str in accum_events:
+            self.assertEqual(int(batch_str), micro_B,
+                             f"expected microbatch batch={micro_B}, got {batch_str}")
+
+    def test_38_grad_accum_cap_rng_matches_incumbent(self):
+        """Capacity mode RNG: B total draws per window, same order as
+        incumbent single-batch step. The concatenation of all microbatch
+        draws equals the incumbent's B draws."""
+        train_lens = [2, 3, 4, 5, 6, 7]
+        n_train = len(train_lens)
+        B, N, max_steps, seed = 4, 2, 3, 42
+
+        # Incumbent: B draws per step
+        rng_inc = _Rng(seed + 1)
+        incumbent_draws = []
+        for _s in range(max_steps):
+            incumbent_draws.extend(rng_inc.next_int(n_train) for _ in range(B))
+
+        # Capacity mode: same B draws per window, split across N microbatches
+        rng_cap = _Rng(seed + 1)
+        cap_draws = []
+        for _w in range(max_steps):
+            cap_draws.extend(rng_cap.next_int(n_train) for _ in range(B))
+
+        self.assertEqual(incumbent_draws, cap_draws,
+                         "capacity mode RNG draws must match incumbent order")
+
+        # Now verify the actual driver produces the same total predicted
+        # as the incumbent would for the same draws
+        out = Path(self.tmp.name) / "ga38.bin"
+        r = _run(self._train_argv_z(self.lm_pack, out, B, max_steps,
+                                     "--lm-mode", "1", "--grad-accum", str(N),
+                                     "--grad-accum-cap", "1",
+                                     "--eval-every", "1", "--seed", str(seed)))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+        # Total predicted across all windows should match incumbent
+        # (same draws, same rows, same predicted counts)
+        rng = _Rng(seed + 1)
+        expected_total = 0
+        for _s in range(max_steps):
+            for _b in range(B):
+                idx = rng.next_int(n_train)
+                expected_total += max(0, train_lens[idx] - 1)
+
+        pred_matches = re.findall(r"train_predicted=(\d+)", r.stdout)
+        actual_total = sum(int(p) for p in pred_matches)
+        self.assertEqual(actual_total, expected_total,
+                         f"total predicted {actual_total} != expected {expected_total}")
+
+    def test_39_grad_accum_cap_fail_paths(self):
+        """Fail-closed rejections for invalid --grad-accum-cap combinations."""
+        out = Path(self.tmp.name) / "ga39.bin"
+        base = self._train_argv_z(self.lm_pack, out, 4, 1, "--lm-mode", "1")
+
+        # cap=1 without grad-accum N>1
+        r = _run(base + ["--grad-accum-cap", "1"])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("requires --grad-accum N>1", r.stderr)
+
+        # cap=2 (invalid value)
+        r = _run(base + ["--grad-accum", "2", "--grad-accum-cap", "2"])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("must be exactly 0 or 1", r.stderr)
+
+        # cap=1 with ab-mode
+        r = _run(base + ["--grad-accum", "2", "--grad-accum-cap", "1",
+                         "--ab-mode", "3", "--ab-blocks", "3",
+                         "--ab-warmup", "1", "--ab-measured", "2",
+                         "--lm-allow-zero-predicted", "1", "--max-steps", "0"])
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("incompatible with --ab-mode", r.stderr)
+
+        # cap=1 with B%N != 0 (B=5, N=2)
+        out5 = Path(self.tmp.name) / "ga39b.bin"
+        r = _run(self._train_argv_z(self.lm_pack, out5, 5, 1, "--lm-mode", "1",
+                                     "--grad-accum", "2", "--grad-accum-cap", "1"))
+        self.assertNotEqual(r.returncode, 0)
+        self.assertIn("divisible by", r.stderr)
+
+    def test_40_grad_accum_cap_default_off_unchanged(self):
+        """Default (cap=0): existing grad-accum semantics unchanged.
+        N microbatches x B rows each = N*B total rows per window."""
+        train_lens = [2, 3, 4, 5, 6, 7]
+        n_train = len(train_lens)
+        B, N, max_steps, seed = 2, 3, 2, 42
+
+        rng = _Rng(seed + 1)
+        # Default mode: N microbatches x B draws each = N*B per window
+        windows = []
+        for _w in range(max_steps):
+            micros = []
+            for _m in range(N):
+                draws = [rng.next_int(n_train) for _ in range(B)]
+                micros.append(sum(max(0, train_lens[i] - 1) for i in draws))
+            windows.append(micros)
+
+        out = Path(self.tmp.name) / "ga40.bin"
+        r = _run(self._train_argv_z(self.lm_pack, out, B, max_steps,
+                                     "--lm-mode", "1", "--grad-accum", str(N),
+                                     "--eval-every", "1", "--seed", str(seed)))
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+
+        # No capacity mode marker
+        self.assertNotIn("grad_accum_cap: 1", r.stdout)
+
+        # Each microbatch should have batch=B (not B/N)
+        accum_events = re.findall(
+            r"FAKE_LM_EVENT train_lm_batch_accum steps=\d+ batch=(\d+)", r.stdout)
+        for batch_str in accum_events:
+            self.assertEqual(int(batch_str), B,
+                             f"default mode: expected batch={B}, got {batch_str}")
+
 
 if __name__ == "__main__":
     unittest.main()

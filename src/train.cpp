@@ -163,6 +163,18 @@ struct TrainArgs {
     // writers), then scale_grads(1/P_total) is applied once before step().
     // LM-mode only; rejected with --ab-mode 1/2 and --lm-sanity-probe.
     int grad_accum = 1;
+    // Capacity mode (lead directive 2026-12-29, informed by device run
+    // b3a49a67: +0.80% overhead, VRAM ratio 1.0 at pinned init_batch).
+    // When --grad-accum-cap 1 with --grad-accum N>1 (non-AB):
+    //   - batch_size B is the TOTAL rows per optimizer step (incumbent
+    //     semantics), split into N microbatches of B/N rows each
+    //   - init_batch is set to B/N (microbatch size) so constructor-time
+    //     buffer allocation scales with the microbatch, not the full batch
+    //   - activation memory (scores, saved activations) scales with B/N
+    //   - params+grads+optimizer (16P bytes) are independent of batch size
+    // Default 0 = incumbent grad-accum semantics (N microbatches x B rows
+    // each = N*B total rows per step; no memory reduction).
+    int grad_accum_cap = 0;
 };
 
 void parse_args(int argc, char** argv, TrainArgs& args) {
@@ -223,6 +235,7 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         else if (a == "--ab-measured") args.ab_measured = std::stoi(next());
         else if (a == "--lm-sanity-probe") args.lm_sanity_probe = std::stoi(next());
         else if (a == "--grad-accum") args.grad_accum = std::stoi(next());
+        else if (a == "--grad-accum-cap") args.grad_accum_cap = std::stoi(next());
         else throw std::runtime_error("unknown arg: " + a);
     }
     if (!args.time_budget_set)
@@ -353,6 +366,23 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         throw std::runtime_error(
             "--grad-accum N>1 is incompatible with --lm-sanity-probe "
             "(probe semantics assume one optimizer step per draw)");
+    // Capacity mode validation (lead directive 2026-12-29).
+    if (args.grad_accum_cap != 0 && args.grad_accum_cap != 1)
+        throw std::runtime_error("--grad-accum-cap must be exactly 0 or 1");
+    if (args.grad_accum_cap == 1 && args.grad_accum <= 1)
+        throw std::runtime_error(
+            "--grad-accum-cap 1 requires --grad-accum N>1 (capacity mode "
+            "splits the batch into N microbatches)");
+    if (args.grad_accum_cap == 1 && args.ab_mode != 0)
+        throw std::runtime_error(
+            "--grad-accum-cap 1 is incompatible with --ab-mode (capacity "
+            "mode is a non-AB training path; use --ab-mode 3 for matched "
+            "A/B grad-accum)");
+    if (args.grad_accum_cap == 1 &&
+        args.batch_size % args.grad_accum != 0)
+        throw std::runtime_error(
+            "--grad-accum-cap 1 requires --batch-size divisible by "
+            "--grad-accum (microbatch size = batch_size / grad_accum)");
     if (!std::isfinite(args.lr) || args.lr <= 0.0f)
         throw std::runtime_error("--lr must be finite and > 0");
     if (!std::isfinite(args.muon_lr) || args.muon_lr <= 0.0f)
@@ -1164,6 +1194,23 @@ int run_lm_training(const TrainArgs& args) {
         }
     }
 
+    // Capacity mode (lead directive 2026-12-29, informed by device run
+    // b3a49a67): when --grad-accum-cap 1 with --grad-accum N>1 (non-AB),
+    // set init_batch to the MICROBATCH size (B/N) so constructor-time
+    // buffer allocation scales with the microbatch, not the full batch.
+    // Activation memory (scores buffers 4*B_micro*H*T^2*4B, saved
+    // activations 8*L*bt*d + 2*L*bt*ff where bt=B_micro*T) scales with
+    // B_micro = B/N. Params+grads+optimizer (16*P bytes) are independent
+    // of batch size. This is the memory-capacity path for 60-92M models.
+    if (args.grad_accum_cap == 1 && args.ab_mode == 0) {
+        const int micro_B = args.batch_size / args.grad_accum;
+        cfg.init_batch = micro_B;
+        std::printf("grad_accum_cap: 1 (capacity mode; batch=%d split into "
+                    "%d microbatches of %d rows; init_batch=%d for memory "
+                    "scaling)\n",
+                    args.batch_size, args.grad_accum, micro_B, micro_B);
+    }
+
     Model* model = create_model();
     model->init(cfg, args.seed);
     if (args.ab_mode == 2 && !model->compute_dtype_supported(ComputeDtype::FP16)) {
@@ -1422,29 +1469,38 @@ int run_lm_training(const TrainArgs& args) {
         // the token-weighted full-batch gradient (sum of raw grads)/P_total,
         // NOT the incorrect naive sum_i(grad_i/P_i) that per-microbatch 1/P
         // scaling would produce when P_i differ across microbatches.
+        //
+        // Capacity mode (--grad-accum-cap 1, lead directive 2026-12-29):
+        // microbatch size is B/N instead of B. The B total rows per window
+        // are split across N microbatches of B/N rows each — same total rows
+        // and same RNG draw order as the incumbent (B consecutive draws),
+        // but activation memory scales with the microbatch size B/N.
+        const int micro_B = (args.grad_accum_cap == 1 && args.ab_mode == 0)
+            ? B / args.grad_accum : B;
         model->zero_grad();
         grad_accum::WindowOutcome window;
         long long window_expected_predicted = 0;
         int window_zero_pos_rows = 0;
 
         for (int micro = 0; micro < args.grad_accum; micro++) {
-            // RNG draw order: B consecutive draws per microbatch, same
-            // sequential stream as the incumbent — a window of N microbatches
-            // consumes N*B draws in exactly the order N incumbent steps would.
-            for (int b = 0; b < B; b++) {
+            // RNG draw order: micro_B consecutive draws per microbatch, same
+            // sequential stream as the incumbent. Incumbent mode: N*B draws
+            // per window (= N incumbent steps). Capacity mode: N*(B/N) = B
+            // draws per window (= 1 incumbent step, split across microbatches).
+            for (int b = 0; b < micro_B; b++) {
                 const int idx = rng.next_int(train_data.num_examples);
                 load_lm_example(train_data, idx, T, pad_id, batch_tokens.data(),
                                 batch_lens.data(), b);
             }
             long long micro_expected = 0;
-            for (int b = 0; b < B; b++) {
+            for (int b = 0; b < micro_B; b++) {
                 if (batch_lens[b] < 2) window_zero_pos_rows++;
                 else micro_expected += batch_lens[b] - 1;
             }
             window_expected_predicted += micro_expected;
 
             const LmBatchResult r = model->train_lm_batch_accum(
-                batch_tokens.data(), batch_lens.data(), B, T);
+                batch_tokens.data(), batch_lens.data(), micro_B, T);
             if (args.lm_allow_zero_predicted == 1 &&
                 (long long)r.predicted != micro_expected) {
                 std::fprintf(stderr, "train error: LM predicted-count mismatch "
