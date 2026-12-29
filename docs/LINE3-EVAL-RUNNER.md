@@ -1,0 +1,102 @@
+# Line-3 V16645 Official score.py Eval Runner — CPU-Only Build & Test Status
+
+**Seat:** `pod-eval-line3` · **Branch:** `rig/pod-eval-line3` · **Date:** 2026-12-29
+**Authority:** seat mission (lead spawn 05:15:42Z) + `LINE3-EVAL-HARNESS-PREP.md` (sha `5c00124a…`, pod-scaling-ladder). **CPU-only prep. NO submit / GPU / Modal / promotion authority.**
+
+## 1. What was built (all in this worktree, all CPU-tested)
+
+The complete official eval path, adapted from the proven Line-2 official eval
+(runner `2106308f…`, eval HEAD `b7456f4…`, ruling `a730b5af…`, canonical argv
+`14063416…`) to the Line-3 arm. The mathematical path (A1 row format, emission
+format, aggregation math, adapter mapping, scorer) is **verbatim identical** to
+Line-2 — only identity pins and architecture context change.
+
+| File | Role |
+|---|---|
+| `tools/line3_eval_common.py` | Single source of truth for Line-3 pins (vocab `2bdb3d88…` V=16645, role `87aad0be…`, arm meta `6fa38c6d…`, tokenizer `27f45e0d…`, formatter pins, score.py `478d14ae…`, emission format `M5LPEMIT1`) |
+| `evals/od-adapter/format_nl1.py` | NL1/A1 formatter, byte-exact at pinned SHA `5c6c70fe…` (same file the Line-2 official eval used; was absent from rig/main) |
+| `tools/line3_eval_pack.py` | Eval pack builder: fail-closed row math verbatim from Line-2; exact 4-file pack (`meta.json`, byte-verbatim `vocab.json`, `{split}_tokens.bin` uint16-LE PAD-right, `{split}_len.bin` int32-LE); probe pack + row map outside pack dir; aggregate-only 0600/O_EXCL reports; derived disclosure label |
+| `tools/line3_lm_gold_aggregate.py` | Emission → predictions aggregator: `M5LPEMIT1` parser + float64 fixed-order MEAN/SUM + subtract-max softmax + verbatim adapter mapping (noul `[true,false]`→`["no","yes"]` swap); pack SHAs via argv enforced in every mode; pack-dir purity gate (exactly 4 files); valid-region UNK count enforced 0; 3 prediction files (official MEAN/description + 2 labeled sensitivities) |
+| `tools/line3_synthetic_fixture.py` | Synthetic fixture: OD-format items (choice/noul/score × easy/standard/judge/hard, `syn3-*` ids, **no real OD content**), 0-UNK word-level vocab + arm meta + tokenizer module, and a deterministic synthetic `M5LPEMIT1` emission writer (hash-derived fp32 log-probs, optional gold bonus) that stands in for the CUDA runner on CPU |
+| `tools/line3_score_driver.py` | The **only** invoker of unmodified `score.py` (`478d14ae…` SHA-verified fail-closed before every run); aggregate-only report |
+| `tools/test_line3_*.py` (4 suites) | 68 CPU tests, all PASS (see §4) |
+
+## 2. Line-3 identity (verified on disk by `test_line3_eval_pack.py::Line3PinTest`)
+
+| Artifact | SHA-256 | Status |
+|---|---|---|
+| Line-3 vocab (V=16645) | `2bdb3d883edcf047974ef3081678ca983a14327c6a3a5770ff80c5703698679c` | RECEIVED, pin verifies |
+| Line-3 role image | `87aad0be8a3be488e8333f13ec080a2eaf4350ae6e4a7d21dd7c823c91571b57` | RECEIVED, pin verifies |
+| Line-3 arm meta (train pack, T=1024) | `6fa38c6deb13d0c7114476c4c3f93f85eab9c77705dc59507ec3b04ecde1eb79` | RECEIVED, pin verifies |
+| Tokenizer module | `27f45e0d171a3bc4d7de115dc02edefc885ccd035357b217725a767bc6d7f7d8` | same module as Line-2, pin verifies |
+| format.py / format_nl1.py / adapter.py | `f043c57c…` / `5c6c70fe…` / `d132442d…` | byte-identical to Line-2 eval HEAD |
+| score.py (unmodified) | `478d14ae7a779c72e0dcd6c3225a3462e24faa8d7e8092afb0d6422ff84e4377` | pin verifies; hashed, never modified |
+| Architecture context | d512/H16/L4/ff2048, params 31,540,736 (canary `b67d768b`), eval FP32 B=1 lm_mode 1 | recorded; dims arrive via runner argv (runner `2106308f` is dimension-agnostic) |
+
+**Deliberately NOT hardcoded (fail-closed argv inputs — no invented pins):** eval T
+(OD census on the Line-3 vocab pending, PREP §2), eval item list (census output;
+real mode requires `--items`), full-population expectations (real mode reports
+*derived* aggregates), Line-3 checkpoint (baseline job `927bd63f` running),
+lead ruling/GO. Strict no-truncation is enforced structurally: over-T rows abort
+before any write; argv T, pack meta T, token-array T, and max valid len must agree.
+
+## 3. Draft device-run argv (NOT submitted; for the future lead GO)
+
+Adapted from the Line-2 canonical argv (`14063416…`) per PREP §3; eval T and seed
+remain TBD (census + lead):
+
+```
+--lm-gold-eval --split odreal --checkpoint <line3-checkpoint> \
+  --d-model 512 --n-heads 16 --n-layers 4 --d-ff 2048 \
+  --seed <TBD> --compute-dtype fp32 --batch-size 1 \
+  --max-rows 0 --max-seconds <TBD> \
+  --emit-out emission.bin --emit-out-local <line3-eval-dir>/official-T<TBD>-emission.bin \
+  --expect-vocab-sha 2bdb3d883edcf047974ef3081678ca983a14327c6a3a5770ff80c5703698679c \
+  --expect-role-sha 87aad0be8a3be488e8333f13ec080a2eaf4350ae6e4a7d21dd7c823c91571b57 \
+  --expect-unk 1 --expect-rows <census-TBD>
+```
+
+Then: `line3_lm_gold_aggregate.py` (pack SHAs from the built pack, `--eval-T`,
+`--expect-*` from the census row map) → `line3_score_driver.py` on
+`predictions_official_mean_description.jsonl`.
+
+**Prerequisites before any real run (from PREP §6, unchanged):** Line-3 baseline
+checkpoint complete · OD census on Line-3 vocab → eval T · pad-invariance probe
+(if eval T > 1024; pack-level probe pattern is implemented and tested in
+`test_line3_e2e.py::test_pad_probe_pattern_two_T_values`) · pack + aggregator at
+eval T · row map outside `data/` · consolidated review · lead exact eval-only GO.
+
+## 4. Test evidence (CPU-only, hermetic tempdirs, no real OD)
+
+| Suite | Tests | Result |
+|---|---:|---|
+| `tools/test_line3_eval_pack.py` | 20 | PASS |
+| `tools/test_line3_lm_gold_aggregate.py` | 21 | PASS |
+| `tools/test_line3_synthetic_fixture.py` | 18 | PASS |
+| `tools/test_line3_e2e.py` | 9 | PASS |
+| **Total** | **68** | **PASS** |
+
+Coverage highlights: Line-3 pins verify on disk · strict-T/over-T abort writes
+nothing · exact 4-file pack + meta contract + PAD-right + 0700/0600 · UNK gates
+(ID 1 vs count 0) · emission parser fail-closed (magic/truncation/size/order/
+non-finite/duplicates/gaps) · aggregation math matches an independent mirror
+exactly · noul adapter swap · pack SHA + purity gates · T cross-checks ·
+row↔item mapping cross-check · evidence-class labeling (synthetic can never be
+canonical) · full chain fixture→pack→emission→aggregate→score.py with metrics ·
+pad-probe pattern at two T values with bit-identical valid prefixes · negative
+controls · score.py pin gate · no `jb16-`/real-OD content in any artifact.
+
+End-to-end smoke (synthetic, gold-bonus model): 12 items → pack T=128 (335
+positions) → emission 4037 bytes → aggregate → score.py: Capability 99.16
+(I 99.72 / C 98.60), 12/12 predicted. **Synthetic metrics are path smoke only —
+not Line-3 quality evidence.**
+
+## 5. Hard invariants honored
+
+- score.py unmodified (`478d14ae…` verified before every invocation; eval-only)
+- No real OD rows read/generated/embedded by the fixture or tests; OD source is
+  only ever an eval-only `--items`/`--source` input in real mode (SHA-pinned)
+- No GPU, no Modal ($0.00), no pool submit, no promotion; `official_eval_authorized`
+  is false in every report
+- All outputs 0600 O_EXCL, dirs 0700; evidence root `private/pod-eval-line3-evidence`
+- No GO-JSON/SHA-manifest/frozen-root wrapper frameworks — plain tools + unit tests
