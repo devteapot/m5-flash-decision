@@ -3016,8 +3016,10 @@ public:
         if (d_ks_) { cudaFree(d_ks_); d_ks_ = nullptr; }
         if (d_lm_positions_) { cudaFree(d_lm_positions_); d_lm_positions_ = nullptr; }
         free_buf(d_lm_lse_); free_buf(d_lm_ce_); free_buf(d_lm_rows_);
-        free_buf(d_lm_out_);
+        free_buf(d_lm_out_); free_buf(d_lm_gathered_); free_buf(d_lm_dh_);
         if (d_lm_err_) { cudaFree(d_lm_err_); d_lm_err_ = nullptr; }
+        if (d_csr_offsets_) { cudaFree(d_csr_offsets_); d_csr_offsets_ = nullptr; }
+        if (d_csr_positions_) { cudaFree(d_csr_positions_); d_csr_positions_ = nullptr; }
         if (d_numeric_value_mask_) { cudaFree(d_numeric_value_mask_); d_numeric_value_mask_ = nullptr; }
         if (d_option_keyword_ids_) { cudaFree(d_option_keyword_ids_); d_option_keyword_ids_ = nullptr; }
         if (d_colon_ids_) { cudaFree(d_colon_ids_); d_colon_ids_ = nullptr; }

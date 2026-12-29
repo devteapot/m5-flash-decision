@@ -1,0 +1,44 @@
+# DO-NOT-SUBMIT capacity-canary argv — Phase B (lead ruling RULING-A.md sha 19151670, Phase B GO item 3)
+#
+# Shape: d1024/H8/L6/ff4096 (dh128) — 122,332,160 LM params (ties highest
+# preregistered count; halves score-array inventory vs H16). B8 / init-batch 8,
+# T1024, seed 42. Rationale per ruling: Phase-A code-derived total at B8 is
+# 8,256.5 MiB (FP32 inventory basis) — a measurement-headroom choice, NOT a
+# T4 fit claim.
+#
+# Base: 2ce311ab22d0e489d110652856b393c5fb651312 + minimal four-buffer
+# teardown fix (Ruling 1). Branch: rig/pod-scaling-ladder-phaseB-100m.
+# Data pack: same Line-3 pack used by the 65.8M canary/baseline
+# (private/lead-line3-repartition-v1/pack, pack sha da77b1fc… per lead
+# GO for job 927bd63f) — V16645 / T1024 / k_max8 meta matches the Phase A/B
+# inventory basis. Pack is architecture-independent (token stream).
+#
+# Configuration choices (all explicit, all lead-reviewable):
+#   --compute-dtype fp32   — matches the Phase-A FP32 inventory basis
+#                            (8,256.5 MiB @ B8); fp16 would change the basis
+#   --matmul-rb 0          — default-off incumbent kernels; the RB A/B question
+#                            is owned by queued job 3511982e at 65.8M, NOT here
+#   --batch-size 8 --init-batch 8 — per ruling (B8/init-batch 8)
+#   --max-steps 50         — canary length, same as the 65.8M canary (6ca5e28)
+#   time caps PROPOSED, NOT authoritative — lead sets final caps at any GO
+#
+# UNRESOLVED DEVICE GATES (explicit; all require separate exact GO):
+#   1. Actual device total minus explicit reserve (NOT a fixed MiB constant)
+#   2. Allocation high-water mark on device (code-derived inventory is not a
+#      measurement; canary b67d768b residual 114.6 MiB validated at the
+#      CURRENT shape only)
+#   3. Throughput at this shape (no measurement exists; NS FLOPs/step =
+#      2,126,008,811,520 code-derived, B-independent)
+#   4. Numerics at this shape (FP32 trunk; no device run ever executed)
+#   5. Signed device-address behavior at bt=8192, d=1024, ff=4096 (host
+#      signed-int checks PASS code-derived; device behavior unmeasured)
+#   6. Teardown fix device replay (host source-derived proof only; device
+#      repeated-construct/destruct remains a future gate per Ruling 1)
+#   7. nvcc compile of the teardown-fixed src/model.cu at sm75 (no nvcc on
+#      this host; lead replay environment must compile before any submit)
+#
+# Pool-submit level argv (format matches lead-line3-canary-6ca5e28/argv.txt):
+
+--lm-full-corpus-stage /home/carlid/dev/m5-rig/private/lead-line3-repartition-v1/pack --checkpoint-out /home/carlid/dev/m5-rig/private/pod-scaling-ladder-evidence/phaseB-100m/DONOTSUBMIT-canary-d1024H8L6ff4096-b8-fp32-seed42.bin --batch-size 8 --seq-len 1024 --d-model 1024 --n-heads 8 --n-layers 6 --d-ff 4096 --lr 3e-4 --seed 42 --max-steps 50 --compute-dtype fp32 --time-budget 7200 --exec-timeout 9000 --train-args '--lm-mode 1 --lm-allow-zero-predicted 1 --init-batch 8 --lm-head-tiled 1 --attn-softmax-par 1 --embed-bwd-csr 1 --matmul-rb 0 --muon-lr 0.00125 --eval-every 25 --eval-batches 2'
+
+# DO-NOT-SUBMIT. No GPU/Modal/pool submit performed or authorized by this file.

@@ -539,6 +539,52 @@ int main() {
         run_gram("adv", 48, 64, true, master + 430 + rep, rep);
     }
 
+    // ------------------------------------------------------------------
+    // Phase B extension (lead ruling RULING-A.md sha 19151670, Phase B GO
+    // item 2): bit-identity at the REAL matmul dims of the three
+    // preregistered 100M+ shapes (d1024/H16/L6/ff4096, d1024/H8/L6/ff4096
+    // — identical matmul dims, H does not affect them; d896/H7/L6/ff4096).
+    // Scope statement (what this proves): run_shape(m,k,n) exercises fwd
+    // (reduction over k), bwd_a (over n), bwd_b (over m). Cases run with
+    // real reduction dims full where feasible; output dims at m=128 (2 full
+    // RB M-tiles) or m=100 (partial-M guards). Production m=bt is 16384
+    // (B16) / 8192 (B8) — both multiples of 64, so no partial M-tile occurs
+    // in production and per-row results are M-tile-independent. bwd_b's
+    // production reduction is over m=bt: covered at m=128 (real k,n) plus
+    // one long-m case (2048,1024,1024); the pre-existing suite already
+    // proves m-reductions up to 4096 at other k,n. gram reduces over c with
+    // r x r output: cases run the full real (r,c). Full production-scale
+    // O(m*k*n) mirror is computationally infeasible on CPU (Phase A note);
+    // this section extends the proven dim classes, not full scale.
+    // All cases non-adversarial except one adv control at a real dim.
+    // ------------------------------------------------------------------
+    const uint64_t pB = master + 500;
+    // d1024 class (shapes 1+2): q/k/v/out (d x d), gate/up (d x ff),
+    // down (ff x d), SSM z (d x R=32, partial RB n-tile), SSM coeff
+    // (R x d, partial RB k-tile)
+    run_shape("pB-d1024", 128, 1024, 1024, false, pB + 1, 0);
+    run_shape("pB-d1024", 128, 1024, 4096, false, pB + 2, 1);
+    run_shape("pB-d1024", 128, 4096, 1024, false, pB + 3, 0);
+    run_shape("pB-d1024", 128, 1024, 32,   false, pB + 4, 1);
+    run_shape("pB-d1024", 128, 32,   1024, false, pB + 5, 0);
+    run_shape("pB-d1024", 100, 1024, 1024, false, pB + 6, 1);  // partial-M
+    run_shape("pB-d1024", 2048, 1024, 1024, false, pB + 7, 0); // long-m bwd_b
+    run_shape("pB-d1024", 128, 1024, 1024, true,  pB + 8, 1);  // adv control
+    // d896 class (shape 3): 896 = 14x64 (full RB tiles), 896 = 56x16
+    run_shape("pB-d896", 128, 896, 896,   false, pB + 11, 0);
+    run_shape("pB-d896", 128, 896, 4096,  false, pB + 12, 1);
+    run_shape("pB-d896", 128, 4096, 896,  false, pB + 13, 0);
+    run_shape("pB-d896", 128, 896, 32,    false, pB + 14, 1);
+    run_shape("pB-d896", 128, 32,   896,  false, pB + 15, 0);
+    run_shape("pB-d896", 100, 896, 896,   false, pB + 16, 1);  // partial-M
+    // NS gram at the full real (r,c) of every muon matrix class:
+    // q/k/v/out d x d -> (1024,1024) / (896,896); gate/up d x ff and
+    // down ff x d (transposed) -> r=d, c=ff -> (1024,4096) / (896,4096)
+    run_gram("pB", 1024, 1024, false, pB + 21, 0);
+    run_gram("pB", 896,  896,  false, pB + 22, 1);
+    run_gram("pB", 1024, 4096, false, pB + 23, 0);
+    run_gram("pB", 896,  4096, false, pB + 24, 1);
+
     std::printf("SUMMARY checks=%lld failures=%d nan_both=%lld signed_zero_diffs=%lld\n",
                 g_checks, g_failures, g_nan_both, g_signed_zero_diffs);
     std::printf("VERDICT %s\n", g_failures == 0 ? "PASS" : "FAIL");
