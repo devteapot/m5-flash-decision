@@ -300,6 +300,15 @@ struct ModelConfig {
                             // Default preserves the incumbent Muon constant.
     ComputeDtype compute_dtype = ComputeDtype::FP32;  // runtime GEMM precision;
                             // NOT checkpoint-bound; default preserves FP32 path
+    // Fix4 (pod-scaling-ladder, ruling 03): opt-in register-blocked fp32 matmul
+    // kernels (BM=BN=64, RM=RN=4, TK=16) for the four matmul-pattern kernels
+    // (matmul_kernel, matmul_backward_a_kernel, matmul_backward_b_accum_kernel,
+    // ns_gram_kernel). 0 = incumbent TILE=16 kernels (default; bit-identical).
+    // 1 = register-blocked kernels preserving the exact per-element product
+    // order, guards, unbounded partial tiles, and bwd_b sum-from-0.0f += accumulation.
+    // Runtime-only: NOT checkpoint-bound (same pattern as compute_dtype).
+    // Applies only to the FP32 path; BF16/FP16 WMMA paths are untouched.
+    int matmul_rb = 0;
     int a1_pool = 0;        // O-arm runtime readout mode: 1 = A1 post-SEP option-line
                             // pooling (position-indexed, all span tokens); 0 = incumbent
                             // canonical pre-SEP header scan. Runtime flag only: NOT
