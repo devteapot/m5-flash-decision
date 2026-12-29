@@ -1025,6 +1025,13 @@ struct AbLoopDriver {
         std::printf("AB_BLOCK %d %d rng_seed=%llu warmup=%d measured=%d\n", blk,
                     arm, (unsigned long long)cfg.rng_seed, cfg.warmup,
                     cfg.measured);
+        // ab_mode 4: emit per-arm matmul_rb identity marker so the compare
+        // plan can verify each arm used the correct kernel selector.
+        // arm 0 → matmul_rb=0 (incumbent), arm 1 → matmul_rb=1 (RB).
+        if (args.ab_mode == 4) {
+            std::printf("AB4_MATMUL_RB blk=%d arm=%d matmul_rb=%d\n",
+                        blk, arm, model->config.matmul_rb);
+        }
         // Lead review 5a5de09c: emit per-arm LR marker (AB mode 3 only)
         // so the comparator can enforce G3 (exact LR accounting).
         // VRAM is emitted at block END (log_block_end), not here at block
