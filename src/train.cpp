@@ -1599,10 +1599,17 @@ int run_lm_training(const TrainArgs& args) {
     const int N = val_data.num_examples;
     int num_batches = (N + eval_B - 1) / eval_B;
     if (args.eval_batches > 0) num_batches = std::min(num_batches, args.eval_batches);
-    std::printf("evaluating (LM) on %d val examples (eval_batch=%d)%s...\n",
-                std::min(N, num_batches * eval_B), eval_B,
-                (args.grad_accum_cap == 1 && args.ab_mode == 0)
-                    ? " [capacity-capped]" : "");
+    if (args.grad_accum_cap == 1 && args.ab_mode == 0) {
+        // Capacity mode: emit the eval_batch marker (lead review 06894917
+        // blocker 2: default-cap0 stdout must remain byte-identical).
+        std::printf("evaluating (LM) on %d val examples (eval_batch=%d) "
+                    "[capacity-capped]...\n",
+                    std::min(N, num_batches * eval_B), eval_B);
+    } else {
+        // Default mode: preserve the exact incumbent print (byte-identical).
+        std::printf("evaluating (LM) on %d val examples...\n",
+                    std::min(N, num_batches * eval_B));
+    }
     double eval_loss_sum = 0.0;
     long long eval_predicted = 0;
     // Opt-in zero-predicted accounting (unprinted when the opt-in is off).
