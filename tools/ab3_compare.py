@@ -170,9 +170,14 @@ def parse_log(text):
             prev_step_idx = None
             continue
 
-        # Lines after AB_DONE are rejected.
+        # Lines after AB_DONE: only AB_ protocol lines are rejected.
+        # Non-AB_ lines (VRAM_AFTER, REMOTE EXIT, session cleanup, etc.)
+        # are legitimate infrastructure/cleanup output and are ignored.
+        # (Lead device run b3a49a67: post-done infrastructure lines are
+        # expected and must not fail the comparator.)
         if seen_done:
-            issues.append(f"L{lineno}: line after AB_DONE: {line!r}")
+            if line.startswith("AB_"):
+                issues.append(f"L{lineno}: AB_ line after AB_DONE: {line!r}")
             prev_line_was_step = None
             prev_step_idx = None
             continue
@@ -1195,6 +1200,16 @@ def _self_test():
     lines.insert(2, ident_line)
     expect_issues("B16_identity_wrong_position", "\n".join(lines) + "\n",
                   "AB3_IDENTITY")
+
+    # B19: non-AB_ infrastructure lines after AB_DONE must be IGNORED
+    # (lead device run b3a49a67: VRAM_AFTER, REMOTE EXIT, session cleanup
+    # are legitimate post-done output, not protocol violations)
+    bad = good + "VRAM_AFTER 0, 15360\n=== REMOTE EXIT: 0 ===\n\nstopping session 'test'...\n"
+    expect_pass("B19_post_done_infra_lines", bad)
+
+    # B20: AB_ protocol lines after AB_DONE must be REJECTED
+    bad = good + "AB_STEP 0 0 0 1 loss_sum=2.5 predicted=10 ms=5.000\n"
+    expect_issues("B20_post_done_ab_line", bad, "after AB_DONE")
 
     # B17: custom expected values — correct values PASS
     custom_expected = dict(DEFAULT_EXPECTED)
