@@ -72,6 +72,7 @@ FILE_PATHS = [
     "src/infer.cpp",
     "tools/ssm_scan_parallel_test.cu",
     "tools/causal_attn_device_probe.cu",
+    "tools/external_vram.py",
 ]
 
 

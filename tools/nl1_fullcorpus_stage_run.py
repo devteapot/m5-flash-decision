@@ -948,6 +948,7 @@ print("extracted repo to", WORKDIR, flush=True)
 
 sys.path.insert(0, os.path.join(WORKDIR, "tools"))
 import nl1_fullcorpus_stage_run as stage
+import external_vram
 
 MANIFEST_PATH = os.path.join(WORKDIR, MANIFEST_REL)
 
@@ -997,12 +998,7 @@ else:
     print("nvidia-smi not found; no GPU visible", flush=True)
 
 print("running:", RUN_CMD, flush=True)
-proc = subprocess.Popen(["bash", "-c", RUN_CMD],
-                        stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                        text=True, errors="replace")
-for line in proc.stdout:
-    print(line, end="", flush=True)
-rc = proc.wait()
+rc = external_vram.run_command(RUN_CMD, interval_sec=1.0, reserve_mib=2048.0)
 print("=== REMOTE EXIT: " + str(rc) + " ===", flush=True)
 
 # Optional checkpoint retention: report remote size+sha256 so the local
