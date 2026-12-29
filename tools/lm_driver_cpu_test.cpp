@@ -116,6 +116,36 @@ public:
         g_last_scale = factor;
     }
 
+    // AB matched-control state methods (required by the ab_loop.h driver
+    // contract). The host FakeModel's entire trainer state is host_params_
+    // (step() does not mutate it), so snapshot/restore is a simple copy.
+    // ab_state_sha256 returns a deterministic hash of host_params_ so the
+    // Python driver can verify matched-control restore produces identical
+    // state hashes across arm blocks.
+    void ab_snapshot_state() override {
+        snapshot_params_ = host_params_;
+        std::printf("FAKE_EVENT ab_snapshot steps=%d params_sha=%s\n",
+                    g_step_calls, params_sha_hex().c_str());
+    }
+    void ab_restore_state() override {
+        host_params_ = snapshot_params_;
+        std::printf("FAKE_EVENT ab_restore steps=%d params_sha=%s\n",
+                    g_step_calls, params_sha_hex().c_str());
+    }
+    std::string ab_state_sha256(const char* what) override {
+        if (std::strcmp(what, "params") == 0) return params_sha_hex();
+        if (std::strcmp(what, "grads") == 0) {
+            // Host FakeModel has no separate gradient buffer; return a
+            // deterministic placeholder derived from the call count so
+            // dump_grads produces stable output for the Python driver.
+            char buf[64];
+            std::snprintf(buf, sizeof(buf), "fake_grads_step_%d", g_step_calls);
+            return option_roles_detail::sha256_hex(
+                reinterpret_cast<const uint8_t*>(buf), std::strlen(buf));
+        }
+        throw std::runtime_error("ab_state_sha256: what must be params or grads");
+    }
+
     LmBatchResult eval_lm_nll(const uint16_t* tokens, const int32_t* lens,
                               int batch, int seq_len) override {
         LmBatchResult r = lm_forward_host(tokens, lens, batch, seq_len);
@@ -220,6 +250,13 @@ private:
 
     param_init::Layout layout_;
     std::vector<float> host_params_;
+    std::vector<float> snapshot_params_;
+
+    std::string params_sha_hex() const {
+        return option_roles_detail::sha256_hex(
+            reinterpret_cast<const uint8_t*>(host_params_.data()),
+            host_params_.size() * sizeof(float));
+    }
 };
 
 }  // namespace

@@ -249,11 +249,11 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         throw std::runtime_error("--lm-head-tiled 1 requires --lm-mode 1");
     if (args.embed_bwd_csr && args.lm_mode != 1)
         throw std::runtime_error("--embed-bwd-csr 1 requires --lm-mode 1");
-    if (args.ab_mode != 0 && args.ab_mode != 1 && args.ab_mode != 2)
-        throw std::runtime_error("--ab-mode must be exactly 0, 1, or 2");
-    if (args.ab_mode == 1 || args.ab_mode == 2) {
+    if (args.ab_mode != 0 && args.ab_mode != 1 && args.ab_mode != 2 && args.ab_mode != 3)
+        throw std::runtime_error("--ab-mode must be exactly 0, 1, 2, or 3");
+    if (args.ab_mode == 1 || args.ab_mode == 2 || args.ab_mode == 3) {
         if (args.lm_mode != 1)
-            throw std::runtime_error("--ab-mode 1/2 requires --lm-mode 1");
+            throw std::runtime_error("--ab-mode 1/2/3 requires --lm-mode 1");
         if (args.ab_blocks < 3)
             throw std::runtime_error("--ab-blocks must be >= 3 (reviewer §8 prereg; M2)");
         if (args.ab_warmup < 0)
@@ -261,14 +261,34 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         if (args.ab_measured < 1)
             throw std::runtime_error("--ab-measured must be >= 1");
         if (args.lm_sanity_probe)
-            throw std::runtime_error("--ab-mode 1/2 is incompatible with --lm-sanity-probe");
+            throw std::runtime_error("--ab-mode 1/2/3 is incompatible with --lm-sanity-probe");
         if (args.max_steps > 0)
-            throw std::runtime_error("--ab-mode 1/2 is incompatible with --max-steps "
+            throw std::runtime_error("--ab-mode 1/2/3 is incompatible with --max-steps "
                                      "(the ABAB block plan defines the step count)");
         if (args.lr_warmup > 0 || args.lr_final >= 0.0f || args.muon_lr_final >= 0.0f)
-            throw std::runtime_error("--ab-mode 1/2 requires a constant LR (no "
+            throw std::runtime_error("--ab-mode 1/2/3 requires a constant LR (no "
                                      "--lr-warmup/--lr-final/--muon-lr-final; block-local "
                                      "step indexing would make schedule semantics ambiguous)");
+    }
+    if (args.ab_mode == 3) {
+        // Grad-accum matched A/B (lead assignment
+        // private/lead-gradaccum-ab3-assignment-975affa.md): ONE process,
+        // ONE argv. --batch-size B is the TOTAL rows per optimizer window;
+        // --grad-accum N is the challenger microbatch count. Arm 0 runs
+        // B/N1 through train_lm_batch; arm 1 runs N microbatches of B/N
+        // through train_lm_batch_accum + scale_grads. Both arms consume the
+        // same B consecutive RNG draws per optimizer step. Require exact
+        // divisibility so every microbatch has the same row count.
+        if (args.grad_accum < 1)
+            throw std::runtime_error("--ab-mode 3 requires --grad-accum >= 1");
+        if (args.batch_size % args.grad_accum != 0)
+            throw std::runtime_error(
+                "--ab-mode 3 requires --batch-size evenly divisible by "
+                "--grad-accum (total rows per window / microbatch count)");
+        if (args.grad_accum == 1)
+            throw std::runtime_error(
+                "--ab-mode 3 requires --grad-accum >= 2 (N=1 is the "
+                "incumbent; use --ab-mode 0 for standard training)");
     }
     if (args.ab_mode == 2) {
         // Dtype ABAB (pod-t4-fp16): arm A = fp32, arm B = fp16, with the three
@@ -297,7 +317,8 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         throw std::runtime_error(
             "--grad-accum N>1 is incompatible with --ab-mode 1/2 (the ABAB "
             "block loop has its own step structure; accumulation windows "
-            "would make matched-control pair semantics ambiguous)");
+            "would make matched-control pair semantics ambiguous; use "
+            "--ab-mode 3 for the grad-accum matched A/B)");
     if (args.grad_accum > 1 && args.lm_sanity_probe)
         throw std::runtime_error(
             "--grad-accum N>1 is incompatible with --lm-sanity-probe "
@@ -711,8 +732,23 @@ struct AbLoopDriver {
     std::vector<uint16_t>& batch_tokens;
     std::vector<int32_t>& batch_lens;
     uint64_t rng_seed_value;
+    // AB mode 3 (grad-accum matched A/B): track the active arm and the
+    // window-level predicted total for arm 1's scale_grads call.
+    int current_arm = 0;
+    long long window_predicted_total = 0;
 
     void set_arm(int arm) {
+        current_arm = arm;
+        if (args.ab_mode == 3) {
+            // Grad-accum matched A/B: both arms use IDENTICAL compute dtype
+            // and speed flags (the assignment forbids toggling the
+            // FP16-head/dtype factor). The ONLY difference is the train
+            // entry point: arm 0 = train_lm_batch (B rows, inv_m=1/P at
+            // formation); arm 1 = train_lm_batch_accum (N microbatches of
+            // B/N rows, inv_m=1.0 raw) + scale_grads(1/P_total).
+            // Speed flags and dtype stay at their argv values for both arms.
+            return;
+        }
         if (args.ab_mode == 2) {
             // Dtype ABAB (pod-t4-fp16): the verified v1 speed flags stay
             // pinned ON in both arms; the arm variable is the runtime GEMM
@@ -733,6 +769,9 @@ struct AbLoopDriver {
     void restore_state() { model->ab_restore_state(); }
     void reset_rng() { rng = Rng(rng_seed_value); }
     void load_batch() {
+        // Draw B total rows (same for both arms in AB mode 3). Arm 1 slices
+        // these B rows into N microbatches inside train_batch(); the RNG
+        // stream and row order are identical to arm 0's single batch.
         for (int b = 0; b < B; b++) {
             const int idx = rng.next_int(train_data.num_examples);
             load_lm_example(train_data, idx, T, pad_id, batch_tokens.data(),
@@ -750,6 +789,52 @@ struct AbLoopDriver {
         model->zero_grad();
     }
     ab_loop::StepOutcome train_batch() {
+        if (args.ab_mode == 3 && current_arm == 1) {
+            // Arm 1 (challenger): slice the preloaded B rows into N
+            // microbatches of B/N rows each. Each microbatch runs
+            // train_lm_batch_accum (inv_m=1.0, raw gradients accumulate into
+            // d_grads_ via the existing += writers). The window-level
+            // P_total is stored for optimizer_step()'s scale_grads call.
+            // zero_grad() was already called once by the AB loop before this
+            // method, so both microbatches accumulate into the same d_grads_.
+            const int N = args.grad_accum;
+            const int micro_B = B / N;  // exact divisibility validated in parse_args
+            ab_loop::StepOutcome total{0.0, 0};
+            window_predicted_total = 0;
+            for (int micro = 0; micro < N; micro++) {
+                const LmBatchResult r = model->train_lm_batch_accum(
+                    batch_tokens.data() + (size_t)micro * micro_B * T,
+                    batch_lens.data() + micro * micro_B,
+                    micro_B, T);
+                total.loss_sum += r.loss_sum;
+                total.predicted += (long long)r.predicted;
+                window_predicted_total += (long long)r.predicted;
+                // Per-microbatch predicted-count check (fail-closed)
+                if (args.lm_allow_zero_predicted == 1) {
+                    long long micro_expected = 0;
+                    for (int b = 0; b < micro_B; b++) {
+                        const int32_t len = batch_lens[micro * micro_B + b];
+                        if (len >= 2) micro_expected += len - 1;
+                    }
+                    if ((long long)r.predicted != micro_expected) {
+                        std::fprintf(stderr,
+                                     "ab3 error: microbatch %d predicted-count "
+                                     "mismatch (model=%lld driver=%lld) (fail closed)\n",
+                                     micro, (long long)r.predicted, micro_expected);
+                        std::exit(1);
+                    }
+                }
+                if (r.predicted == 0 && args.lm_allow_zero_predicted != 1) {
+                    std::fprintf(stderr,
+                                 "ab3 error: microbatch %d returned zero predicted "
+                                 "without --lm-allow-zero-predicted (fail closed)\n",
+                                 micro);
+                    std::exit(1);
+                }
+            }
+            return total;
+        }
+        // Arm 0 (incumbent) or non-AB3: standard single-batch path.
         const LmBatchResult r =
             model->train_lm_batch(batch_tokens.data(), batch_lens.data(), B, T);
         return ab_loop::StepOutcome{r.loss_sum, (long long)r.predicted};
@@ -757,7 +842,31 @@ struct AbLoopDriver {
     bool allow_zero_predicted() const {
         return args.lm_allow_zero_predicted == 1;
     }
-    void optimizer_step() { model->step(args.lr); }
+    void optimizer_step() {
+        if (args.ab_mode == 3 && current_arm == 1) {
+            // Arm 1: apply the token-weighted window scale exactly once
+            // before the optimizer step. scale = 1/P_total where P_total is
+            // the sum of per-microbatch predicted counts (stored by
+            // train_batch()). This yields (sum of raw gradients)/P_total —
+            // mathematically equivalent to arm 0's fold-inv_m-at-formation,
+            // differing only in FP32 rounding order (predeclared tolerance).
+            // Called only when the AB loop sees r.predicted > 0, so
+            // window_predicted_total > 0 here (all-zero windows skip this).
+            if (window_predicted_total <= 0) {
+                std::fprintf(stderr,
+                             "ab3 error: optimizer_step called with "
+                             "window_predicted_total=%lld (fail closed)\n",
+                             window_predicted_total);
+                std::exit(1);
+            }
+            const float scale = grad_accum::window_scale(window_predicted_total);
+            model->scale_grads(scale);
+            std::printf("AB3_SCALE arm=1 P_total=%lld scale=%.9g\n",
+                        window_predicted_total, (double)scale);
+            std::fflush(stdout);
+        }
+        model->step(args.lr);
+    }
     double now_ms() const {
         return std::chrono::duration<double, std::milli>(
                    std::chrono::steady_clock::now().time_since_epoch())
@@ -920,18 +1029,33 @@ int run_lm_training(const TrainArgs& args) {
     // --ab-mode 2 (pod-t4-fp16 dtype ABAB) uses the same init pinning; the
     // per-arm toggle switches config.compute_dtype (arm A fp32 / arm B fp16)
     // while the v1 speed flags stay pinned ON in both arms.
-    if (args.ab_mode == 1 || args.ab_mode == 2) {
-        cfg.lm_head_tiled = 1;
-        cfg.attn_softmax_par = 1;
-        cfg.embed_bwd_csr = 1;
+    if (args.ab_mode == 1 || args.ab_mode == 2 || args.ab_mode == 3) {
+        if (args.ab_mode != 3) {
+            // Modes 1/2 toggle speed flags per arm; pin them ON at init so
+            // scratch is allocated for the maximum configuration.
+            cfg.lm_head_tiled = 1;
+            cfg.attn_softmax_par = 1;
+            cfg.embed_bwd_csr = 1;
+        }
+        // All AB modes: allocate for the maximum batch size before entering
+        // either arm (ab_mode 3 arm 1 slices B rows into microbatches, but
+        // the buffer holds all B rows; arm 0 uses all B in one call).
         cfg.init_batch = std::max(cfg.init_batch, args.batch_size);
         if (args.ab_mode == 1) {
             std::printf("ab_mode: 1 (reviewer-§8 same-binary ABAB; init allocates "
                         "both arms' scratch; effective flags set per arm-block)\n");
-        } else {
+        } else if (args.ab_mode == 2) {
             std::printf("ab_mode: 2 (pod-t4-fp16 dtype ABAB; arm A=fp32 arm B=fp16; "
                         "v1 speed flags pinned ON in both arms; init allocates "
                         "both arms' scratch)\n");
+        } else {
+            std::printf("ab_mode: 3 (grad-accum matched A/B; arm 0=B%d/N1 "
+                        "train_lm_batch, arm 1=%dxB%d/N%d train_lm_batch_accum+"
+                        "scale_grads; identical dtype+speed flags both arms; "
+                        "init allocates B=%d)\n",
+                        args.batch_size,
+                        args.grad_accum, args.batch_size / args.grad_accum,
+                        args.grad_accum, args.batch_size);
         }
     }
 
