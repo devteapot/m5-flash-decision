@@ -15,7 +15,8 @@ Real mode is fail-closed on the canonical 2,311 items, OD source, V16645
 vocab, role 87aad0be…, tokenizer, formatters, parse/collect modules and
 score.py pins. T is DERIVED as the strict longest valid row (no truncation);
 an explicit --eval-T must equal that derived value. Real mode also requires:
-  * the production C++ host loader probe (eval-only Dataset::load + layout)
+  * fresh-from-source compilation of the production C++ host loader probe
+    (eval-only Dataset::load + layout); ignored/supplied binaries are rejected
   * a byte cross-check against the prior LM pack's tokens/len/vocab (the LM
     meta is explicitly rejected; the LM pack is never staged for infer)
   * the ACTUAL infer.cpp compiled with a deterministic host stub, then an
@@ -25,7 +26,9 @@ an explicit --eval-T must equal that derived value. Real mode also requires:
     (the rendered command is never executed)
 and files a DO-NOT-SUBMIT argv plan. No GPU/Modal/pool submit/retry/promotion.
 
-Synthetic mode uses hermetic fixtures and omits the real-only gates:
+Synthetic mode uses hermetic fixtures and omits the real-only gates. Tests may
+optionally supply a paired --infer-host-bin/--infer-host-src built from the
+hermetic fixture; real mode instead compiles both probes from pinned sources.
   python3 tools/line3_decision_eval_pack.py --synthetic --items items.jsonl \
     --vocab vocab.json --arm-meta arm_meta.json --word-level \
     --out-dir pack --report report.json
@@ -34,9 +37,7 @@ Real mode (all real-only verification args required):
   python3 tools/line3_decision_eval_pack.py --eval-T 1752 \
     --items real_items.jsonl --items-sha256 f2882f26… --source opendecisions.jsonl \
     --out-dir pack --report report.json --argv-plan argv.json \
-    --loader-probe-bin build/line3_decision_eval_loader \
     --loader-probe-src tools/line3_decision_eval_loader.cpp \
-    --infer-host-bin build/line3_decision_infer_host \
     --infer-host-src tools/line3_decision_infer_host.cpp \
     --lm-reference-pack line3-eval-prep/pack-T1752 \
     --lm-reference-report line3-eval-prep/pack_report_T1752.json
@@ -75,12 +76,21 @@ SCHEMA_ARGV = "pod-eval-line3-stage2-decision-eval-argv-v1"
 PARSE_INFER_SHA256 = "9eef6fafef808c3ca282ae52d77ebad4332273a829b482f764738ae143ffe3c0"
 COLLECT_EVAL_ONLY_SHA256 = "ec263d7bebbf5d7bb3d9bc8579293ac811f4ef9117fd364bcbcf4b3c5013b6d4"
 LM_REFERENCE_REPORT_SHA256 = "31cb18b40261a236cf9bf23d6e29067edd38ebd7ffdc9061e9c5c4c9e6cc4818"
+SOURCE_PIN_SHAS = {
+    "colab_run.py": "e335391cee416fc3394513a1e7f3f08c8d33aaab0d044ee26df79327a4abbbdd",
+    "src/infer.cpp": "2e5d2e369ab8f6437f2fc69757d52f620499391e051e0e90f412477db4c3d76a",
+    "src/common.h": "c67d104bd478d7e52fcc4b714db3c64110dd315601ba322740bda252b133a2b9",
+    "src/lm_data.h": "7c45fdd2735f4c6b129dd9e881c15608184fe8dc48ec9f791497a3c355b4cf77",
+    "src/model.h": "62374916a80b24cf477da6cdf12e923bec9fa01e26d837ccea49be0ed7cdb5b7",
+    "src/param_init.h": "229cbef929eac3777e05f6b9dcff5868010b4daeebd24a04a1c5e24ed870aeb8",
+}
 DECISION_NUM_PARAMS = 23018496
 LM_NUM_PARAMS = 31540736
 ARCH_ARGS = "--d-model 512 --n-heads 16 --n-layers 4 --d-ff 2048"
 LEAD_SEED = "<LEAD-GO:seed>"
 LEAD_CAP = "<LEAD-GO:pool-cap-s>"
-LEAD_CKPT = "<LEAD-GO:local-stage2-decision-checkpoint>"
+# colab_run.make_tarball and collect_eval_only both hardcode this literal name.
+LEAD_CKPT = "checkpoint.bin"
 
 
 class DecisionPackError(C.Line3EvalError):
@@ -376,6 +386,9 @@ def cross_check_lm_reference(reference_dir: Path, reference_report: Path,
 
 def run_native_loader(binary: Path, source: Path, pack_dir: Path, split: str,
                       eval_t: int, rows: int, k_max: int) -> dict:
+    binary = binary.resolve()
+    source = source.resolve()
+    pack_dir = pack_dir.resolve()
     if not binary.is_file() or not source.is_file():
         raise DecisionPackError("native_loader_missing")
     argv = [str(binary), str(pack_dir), split, C.LINE3_ROLE_IMAGE_SHA256,
@@ -383,9 +396,19 @@ def run_native_loader(binary: Path, source: Path, pack_dir: Path, split: str,
             str(DECISION_NUM_PARAMS)]
     result = subprocess.run(argv, capture_output=True, text=True, timeout=60)
     marker = result.stdout.strip()
-    if result.returncode != 0 or not marker.startswith("DECISION_EVAL_LOADER_PASS "):
+    if result.returncode != 0:
         raise DecisionPackError("native_loader_rejected",
                                 detail=f"rc={result.returncode}")
+    match = re.fullmatch(
+        r"DECISION_EVAL_LOADER_PASS rows=(\d+) T=(\d+) k_max=(\d+) "
+        r"len_min=(\d+) len_max=(\d+) k_min=(\d+) k_max_seen=(\d+) "
+        r"valid_tokens=(\d+) option_values=(\d+) max_token=(\d+) "
+        r"overlong=(\d+) missing_decide=(\d+) bad_padding=(\d+) bad_cls=(\d+) "
+        r"decision_params=(\d+) lm_params=(\d+) lm_mode_required=(\d+) "
+        r"a1_pool_required=(\d+) role=([0-9a-f]{64}) vocab=([0-9a-f]{64})",
+        marker)
+    if not match:
+        raise DecisionPackError("native_loader_marker_mismatch")
     required = [f"rows={rows}", f"T={eval_t}", f"k_max={k_max}",
                 f"decision_params={DECISION_NUM_PARAMS}",
                 f"lm_params={LM_NUM_PARAMS}", "lm_mode_required=0",
@@ -394,7 +417,8 @@ def run_native_loader(binary: Path, source: Path, pack_dir: Path, split: str,
     if any(value not in marker for value in required):
         raise DecisionPackError("native_loader_marker_mismatch")
     return {"argv": argv, "returncode": result.returncode, "marker": marker,
-            "stderr": result.stderr,
+            "stderr_sha256": hashlib.sha256(result.stderr.encode()).hexdigest(),
+            "stderr_bytes": len(result.stderr.encode()),
             "binary_sha256": C.sha256_file(binary),
             "source_path": str(source), "source_sha256": C.sha256_file(source)}
 
@@ -403,6 +427,9 @@ def run_host_infer(binary: Path, source: Path, pack_dir: Path, split: str,
                    eval_t: int, rows: int,
                    expected_decision_params: int | None = None) -> tuple[dict, str]:
     """Execute actual infer.cpp with its deterministic host stub (no GPU/ckpt)."""
+    binary = binary.resolve()
+    source = source.resolve()
+    pack_dir = pack_dir.resolve()
     if not binary.is_file() or not source.is_file():
         raise DecisionPackError("host_infer_missing")
     meta = json.loads((pack_dir / "meta.json").read_text(encoding="utf-8"))
@@ -464,7 +491,51 @@ def run_host_infer(binary: Path, source: Path, pack_dir: Path, split: str,
             "source_path": str(source), "source_sha256": C.sha256_file(source),
             "real_checkpoint_read": False, "device_model_executed": False,
             "model_quality_claimed": False, "raw_log_written": False,
-            "stderr": result.stderr}
+            "stderr_sha256": hashlib.sha256(result.stderr.encode()).hexdigest(),
+            "stderr_bytes": len(result.stderr.encode())}
+    return info, log_text
+
+
+def _compile_probe(source: Path, binary: Path) -> dict:
+    """Compile one host probe from source; never trust an ignored binary."""
+    source = source.resolve()
+    binary = binary.resolve()
+    argv = ["g++", "-std=c++17", "-O1", "-Wall", "-Wextra", "-Werror",
+            f"-I{WORKTREE.resolve()}", str(source), "-o", str(binary)]
+    result = subprocess.run(argv, capture_output=True, text=True, timeout=120)
+    if result.returncode != 0:
+        raise DecisionPackError("host_probe_compile_failed",
+                                detail=f"rc={result.returncode} probe={binary.name}")
+    return {"argv": argv, "returncode": result.returncode,
+            "stderr_sha256": hashlib.sha256(result.stderr.encode()).hexdigest(),
+            "stderr_bytes": len(result.stderr.encode()),
+            "binary_sha256": C.sha256_file(binary),
+            "source_path": str(source), "source_sha256": C.sha256_file(source)}
+
+
+def run_compiled_native_loader(source: Path, pack_dir: Path, split: str,
+                               eval_t: int, rows: int, k_max: int) -> dict:
+    with tempfile.TemporaryDirectory(prefix="l3-compiled-loader-") as tmp:
+        binary = Path(tmp) / "line3_decision_eval_loader"
+        compiled = _compile_probe(source, binary)
+        info = run_native_loader(binary, source, pack_dir, split,
+                                 eval_t, rows, k_max)
+    info["fresh_compile"] = compiled
+    info["binary_is_fresh_from_source"] = True
+    return info
+
+
+def run_compiled_host_infer(source: Path, pack_dir: Path, split: str,
+                            eval_t: int, rows: int,
+                            expected_decision_params: int | None = None) -> tuple[dict, str]:
+    with tempfile.TemporaryDirectory(prefix="l3-compiled-infer-") as tmp:
+        binary = Path(tmp) / "line3_decision_infer_host"
+        compiled = _compile_probe(source, binary)
+        info, log_text = run_host_infer(
+            binary, source, pack_dir, split, eval_t, rows,
+            expected_decision_params=expected_decision_params)
+    info["fresh_compile"] = compiled
+    info["binary_is_fresh_from_source"] = True
     return info, log_text
 
 
@@ -527,7 +598,7 @@ def replay_parse_adapter(worktree: Path, items: list[dict], lens: list[int],
         "_line3_decision_collect_eval_only", adapter_dir / "collect_eval_only.py",
         COLLECT_EVAL_ONLY_SHA256)
     if log_text is None:
-        log_text = make_synthetic_infer_log(lens, ks)
+        log_text = make_synthetic_infer_log(lens, ks, items=items)
     try:
         strict = collect_mod.strict_eval_examples(log_text, items, eval_t)
     except (ValueError, KeyError, TypeError) as exc:
@@ -577,6 +648,7 @@ def argv_templates(eval_t: int, split: str, *, seed: str = LEAD_SEED,
 def render_colab_preflight(worktree: Path, eval_t: int, split: str) -> dict:
     """Parse/render only with dummy values; never execute the rendered command."""
     colab_path = worktree / "colab_run.py"
+    C.require_sha(colab_path, SOURCE_PIN_SHAS["colab_run.py"], "colab_run.py")
     colab_sha = C.sha256_file(colab_path)
     spec = importlib.util.spec_from_file_location("_line3_decision_colab_run", colab_path)
     if spec is None or spec.loader is None:
@@ -701,6 +773,10 @@ def build_argv_plan(worktree: Path, git_state: dict, pack_dir: Path,
                      "--score", str(C.SCORE_PY_PATH)]},
         "expected_checkpoint_at_future_go": {
             "status": "placeholder only; no Stage-2 checkpoint exists or was read",
+            "staging_path_literal": "checkpoint.bin",
+            "staging_rule": ("stage the verified Stage-2 decision bytes as "
+                             "<clean-eval-worktree>/checkpoint.bin; colab tarball, "
+                             "remote argv and strict collector all hardcode this literal name"),
             "file_sha256": "<LEAD-GO:stage2-decision-checkpoint-sha256>",
             "identity_sha256_derived_from_role_vocab": identity,
             "num_params_derived_by_native_layout": decision_params,
@@ -714,6 +790,8 @@ def build_argv_plan(worktree: Path, git_state: dict, pack_dir: Path,
             "running": f"running eval_probs on {census['rows']} examples",
             "infer_examples": f"infer_examples:  {census['rows']}",
             "infer_metrics": "infer_metrics: predictions_only (no target/outcome files)",
+            "loaded_checkpoint": "loaded checkpoint: checkpoint.bin",
+            "remote_exit_any_of": ["REMOTE_EXIT_CODE=0", "REMOTE EXIT: 0"],
             "role": f"role_image_sha256: {C.LINE3_ROLE_IMAGE_SHA256}",
             "vocab": f"vocab_sha256: {C.LINE3_VOCAB_SHA256}",
             "model_params": f"params={decision_params}",
@@ -775,14 +853,22 @@ def run(args) -> int:
     if isinstance(args.eval_t, bool) or not 0 <= args.eval_t <= 65535:
         raise DecisionPackError("eval_T_out_of_range")
     if real:
-        required = ("argv_plan", "loader_probe_bin", "loader_probe_src",
-                    "infer_host_bin", "infer_host_src",
+        required = ("argv_plan", "loader_probe_src", "infer_host_src",
                     "lm_reference_pack", "lm_reference_report")
         if any(getattr(args, name) is None for name in required):
             raise DecisionPackError("real_mode_requires_full_verification_args")
+        if args.loader_probe_bin or args.infer_host_bin:
+            raise DecisionPackError("real_mode_compiles_probes_from_source")
+        loader_src = Path(args.loader_probe_src).resolve()
+        host_src = Path(args.infer_host_src).resolve()
+        if loader_src != (WORKTREE / "tools/line3_decision_eval_loader.cpp").resolve() \
+                or host_src != (WORKTREE / "tools/line3_decision_infer_host.cpp").resolve():
+            raise DecisionPackError("real_mode_probe_source_outside_pinned_head")
         git_state = _git_state(WORKTREE)
         if git_state["dirty"]:
             raise DecisionPackError("real_mode_worktree_dirty")
+        for relative, expected_sha in sorted(SOURCE_PIN_SHAS.items()):
+            C.require_sha(WORKTREE / relative, expected_sha, f"pinned source {relative}")
     else:
         git_state = {"head": None, "tree": None, "dirty": "synthetic"}
         if args.argv_plan or args.loader_probe_bin or args.loader_probe_src \
@@ -897,18 +983,22 @@ def run(args) -> int:
     host_infer = None
     host_log = None
     if real:
-        loader = run_native_loader(Path(args.loader_probe_bin),
-                                   Path(args.loader_probe_src), out_dir,
-                                   args.split, eval_t, len(items), k_max)
+        loader = run_compiled_native_loader(
+            Path(args.loader_probe_src), out_dir, args.split,
+            eval_t, len(items), k_max)
+        loader["binary_is_fresh_from_pinned_source"] = True
+        host_infer, host_log = run_compiled_host_infer(
+            Path(args.infer_host_src), out_dir, args.split, eval_t, len(items),
+            expected_decision_params=DECISION_NUM_PARAMS)
+        host_infer["binary_is_fresh_from_pinned_source"] = True
         reference = cross_check_lm_reference(
             Path(args.lm_reference_pack), Path(args.lm_reference_report),
             out_dir, args.split)
         render = render_colab_preflight(WORKTREE, eval_t, args.split)
-    if args.infer_host_bin:
+    elif args.infer_host_bin:
         host_infer, host_log = run_host_infer(
             Path(args.infer_host_bin), Path(args.infer_host_src), out_dir,
-            args.split, eval_t, len(items),
-            expected_decision_params=DECISION_NUM_PARAMS if real else None)
+            args.split, eval_t, len(items), expected_decision_params=None)
     replay = replay_parse_adapter(
         WORKTREE, items, verified["lens"], verified["ks"], eval_t, adapter_mod,
         log_text=host_log,
@@ -946,6 +1036,7 @@ def run(args) -> int:
                      "tokenizer_path": str(tokenizer_path) if tokenizer_path else "word-level",
                      "tokenizer_sha256": C.sha256_file(tokenizer_path) if tokenizer_path else None,
                      "formatter_sha256": dict(sorted(C.FORMATTER_PIN_SHAS.items())),
+                     "source_pin_sha256": dict(sorted(SOURCE_PIN_SHAS.items())) if real else {},
                      "score_py_sha256": C.SCORE_PY_SHA256,
                      "score_py_invoked": False},
         "pack_dir": str(out_dir), "pack_files": file_info,

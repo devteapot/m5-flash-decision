@@ -8,6 +8,7 @@ role / tokenizer, never real OD content. NO GPU/Modal/submit.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -120,6 +121,10 @@ class DecisionPackTest(unittest.TestCase):
         self.assertEqual(replay["strict_examples"], 12)
         self.assertEqual(replay["parse_infer_examples"], 12)
         self.assertEqual(replay["adapter_examples"], 12)
+        gold_log = D.make_synthetic_infer_log(
+            list(lens), list(ks), items=read_jsonl(self.items_path))
+        self.assertEqual(replay["infer_log_sha256"],
+                         hashlib.sha256(gold_log.encode()).hexdigest())
         self.assertFalse(replay["model_forward_executed"])
         self.assertFalse(replay["score_py_invoked"])
         self.assertFalse(report["authority"]["submit_authorized"])
@@ -253,6 +258,14 @@ class DecisionPackTest(unittest.TestCase):
         self.assertNotIn("--lm-gold-eval", extra)
         self.assertIn(f"--seq-len {report['eval_T']}", extra)
         self.assertIn("<LEAD-GO:seed>", extra)
+        self.assertIn("--checkpoint checkpoint.bin", extra)
+        self.assertNotIn("<LEAD-GO:local-stage2-decision-checkpoint>", extra)
+        self.assertEqual(plan["expected_checkpoint_at_future_go"]["staging_path_literal"],
+                         "checkpoint.bin")
+        self.assertEqual(plan["expected_markers"]["loaded_checkpoint"],
+                         "loaded checkpoint: checkpoint.bin")
+        self.assertEqual(plan["expected_markers"]["remote_exit_any_of"],
+                         ["REMOTE_EXIT_CODE=0", "REMOTE EXIT: 0"])
         self.assertEqual(plan["expected_checkpoint_at_future_go"]["num_params_derived_by_native_layout"],
                          D.DECISION_NUM_PARAMS)
         self.assertEqual(plan["expected_checkpoint_at_future_go"]["file_bytes_derived"],
@@ -262,6 +275,21 @@ class DecisionPackTest(unittest.TestCase):
         C.write_json_600_oxcl(out, plan)
         self.assertEqual(mode(out), 0o600)
         self.assertIn("DO NOT SUBMIT", out.read_text())
+
+    def test_07_real_mode_rejects_supplied_probe_binaries(self) -> None:
+        result = run_python(PACK, [
+            "--eval-T", "1752", "--out-dir", str(self.tmp / "real-pack"),
+            "--report", str(self.tmp / "real-report.json"),
+            "--argv-plan", str(self.tmp / "real-argv.json"),
+            "--loader-probe-src", "tools/line3_decision_eval_loader.cpp",
+            "--loader-probe-bin", "/bin/false",
+            "--infer-host-src", "tools/line3_decision_infer_host.cpp",
+            "--lm-reference-pack", "unused", "--lm-reference-report", "unused"])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("real_mode_compiles_probes_from_source", result.stderr)
+        self.assertFalse((self.tmp / "real-pack").exists())
+        self.assertFalse((self.tmp / "real-report.json").exists())
+        self.assertFalse((self.tmp / "real-argv.json").exists())
 
 
 class NativeLoaderTest(unittest.TestCase):
@@ -330,8 +358,10 @@ class NativeLoaderTest(unittest.TestCase):
         os.chmod(path, 0o600)
 
     def test_01_positive_production_loader_and_layout(self) -> None:
-        result = D.run_native_loader(self.binary, LOADER_SRC, self.pack,
-                                     "odreal", self.eval_t, self.rows, 8)
+        result = D.run_compiled_native_loader(
+            LOADER_SRC, self.pack, "odreal", self.eval_t, self.rows, 8)
+        self.assertTrue(result["binary_is_fresh_from_source"])
+        self.assertEqual(result["fresh_compile"]["returncode"], 0)
         marker = result["marker"]
         self.assertIn(f"rows={self.rows}", marker)
         self.assertIn(f"T={self.eval_t}", marker)
@@ -398,9 +428,11 @@ class NativeLoaderTest(unittest.TestCase):
         self.assertIn("DECIDE", result.stderr)
 
     def test_03_actual_infer_cpp_host_stub_full_path(self) -> None:
-        info, log_text = D.run_host_infer(
-            self.host_binary, INFER_HOST_SRC, self.pack, "odreal",
-            self.eval_t, self.rows, expected_decision_params=D.DECISION_NUM_PARAMS)
+        info, log_text = D.run_compiled_host_infer(
+            INFER_HOST_SRC, self.pack, "odreal", self.eval_t, self.rows,
+            expected_decision_params=D.DECISION_NUM_PARAMS)
+        self.assertTrue(info["binary_is_fresh_from_source"])
+        self.assertEqual(info["fresh_compile"]["returncode"], 0)
         self.assertEqual(info["example_lines"], self.rows)
         self.assertEqual(info["decision_params"], D.DECISION_NUM_PARAMS)
         self.assertFalse(info["real_checkpoint_read"])
@@ -453,7 +485,27 @@ class NativeLoaderTest(unittest.TestCase):
                              expected_decision_params=D.DECISION_NUM_PARAMS)
         self.assertIn("host_infer_rejected", str(caught.exception))
 
-    def test_04_marker_mismatch_fails_closed(self) -> None:
+    def test_04_relative_binary_source_and_pack_paths(self) -> None:
+        for source in (LOADER_SRC, INFER_HOST_SRC):
+            shutil.copyfile(source, self.tmp / source.name)
+            os.chmod(self.tmp / source.name, 0o600)
+        previous = Path.cwd()
+        os.chdir(self.tmp)
+        try:
+            loader = D.run_native_loader(
+                Path(self.binary.name), Path(LOADER_SRC.name), Path(self.pack.name),
+                "odreal", self.eval_t, self.rows, 8)
+            info, log_text = D.run_host_infer(
+                Path(self.host_binary.name), Path(INFER_HOST_SRC.name),
+                Path(self.pack.name), "odreal", self.eval_t, self.rows,
+                expected_decision_params=D.DECISION_NUM_PARAMS)
+        finally:
+            os.chdir(previous)
+        self.assertIn(f"rows={self.rows}", loader["marker"])
+        self.assertEqual(info["example_lines"], self.rows)
+        self.assertTrue(log_text.startswith("meta: vocab_size=16645"))
+
+    def test_05_marker_mismatch_fails_closed(self) -> None:
         fake = self.tmp / "fake-loader"
         fake.write_text("#!/bin/sh\necho 'DECISION_EVAL_LOADER_PASS rows=0'\n")
         os.chmod(fake, 0o700)
