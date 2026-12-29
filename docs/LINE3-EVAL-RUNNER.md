@@ -211,3 +211,35 @@ for the packet assembler, not edited here, and per the addendum must not trigger
 another review round by itself). Full-model device logprob known-answers are not
 host-computable (no CPU fallback by design) — lead pins the known-answer
 fixture/values at the exact GO.
+
+## 9. Additive appendix — design ruling 96c7cd79 conformance (2026-12-29)
+
+Lead design ruling `96c7cd79…` (`private/lead-line3-eval-review-v2/ADDENDUM-PROBE-AND-DEVICE-SMOKE.md`,
+supplements `b757592c…` + `febf4ec6…`; design only, no GPU/GO). Conformance filed in
+`line3-eval-prep/DESIGN-RULING-96c7cd79-CONFORMANCE.json` (sha `1de97b37…`, all input pins
+verified fail-closed):
+
+- **Probe design as ruled**: filed 116-row set exactly; **T_low=1752** (minimum feasible strict
+  length; literal 1024 infeasible per proof `04ee2f89…`); **T_high=2048 primary** — pack built
+  CPU-only (`probe-pack-T2048/`, report sha `767cd8ef…`, row map `097ec590…`, membership
+  re-verified identical to the T1752 arm; `odreal_len.bin` SHA identical across arms, only PAD
+  width differs); **4096 optional stress only, not authorized, not built**. Comparator: record-wise
+  shared valid-position `gold_lp` bit-identity after original-row-index remap; expected emission
+  **1,278,269 B = 17+12×106,521 at both arms** (T-independent record count; byte-identical
+  emissions expected). `LINE3_T1752_EXTRAPOLATION_DISCLOSED` retained, with the ruling caveat
+  that 1752→2048 proves right-padding/RoPE invariance at/above eval T, not 1024→1752 quality.
+  Ruled-arm run/aggregation argv (direct-binary + Colab wrapper, all pins) filed in the
+  conformance artifact.
+- **Device-smoke framework as ruled** — GO order: 927bd63f checkpoint identity → nvcc sm_75
+  compile of R6 `model.cu` + `lm_gold_eval` → minimal device smoke → pad probe → separate
+  official-eval GO. **F1** (real-ckpt format + determinism: M5LPEMIT1 validation, EMIT_OK,
+  emission SHA-256, bit-identical re-run; tiny pinned pack GO-pinned). **F2** (synthetic pinned
+  checkpoint, host-reference/analytic known-answer, lp=-CE, tolerance GO-pinned, candidate
+  rtol=1e-5/atol=1e-6 vs `-O3 --use_fast_math`): format refs `a29d7bf9…`/`17bb2354…` recorded as
+  NOT satisfying F2. F2 design analysis filed: emission path is device-only
+  (`forward_lm_head_chunks` → fp32 CE → host `ce_to_gold_lp` negation); host reference path is
+  `lm_head::reference(H,…)` on given final hidden states (fixed-order float, proven vs the
+  double-precision reference) + `ce_to_gold_lp`; proposed fixture = zeroed-trunk synthetic
+  checkpoint with known embeddings/ln_final so H is host-computable — marked DESIGN PROPOSAL,
+  not host-proven (residual wiring verified only at nvcc compile/smoke); open GO items listed
+  (fixture SHA, synthetic checkpoint identity binding, tolerance, F1 pack choice, exact argv).
