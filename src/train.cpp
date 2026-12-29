@@ -1587,23 +1587,33 @@ int run_lm_training(const TrainArgs& args) {
 
     // --- Final LM evaluation: deterministic fixed order over the val split;
     // corpus token-weighted val_lm_nll = total loss sum / total predicted
-    // count (never a mean of per-batch means); perplexity derived on host. ---
+    // count (never a mean of per-batch means); perplexity derived on host.
+    //
+    // Capacity mode (lead review 63bcb011 blocker 1): bound the eval batch
+    // to the microbatch capacity (B/N) so ensure_capacity never regrows
+    // buffers from B/N back to full B. Without this cap, the final eval
+    // would call eval_lm_nll with bsz=B, growing max_B_ and reallocating
+    // all buffers — erasing the capacity-mode VRAM savings.
+    const int eval_B = (args.grad_accum_cap == 1 && args.ab_mode == 0)
+        ? B / args.grad_accum : B;
     const int N = val_data.num_examples;
-    int num_batches = (N + B - 1) / B;
+    int num_batches = (N + eval_B - 1) / eval_B;
     if (args.eval_batches > 0) num_batches = std::min(num_batches, args.eval_batches);
-    std::printf("evaluating (LM) on %d val examples...\n",
-                std::min(N, num_batches * B));
+    std::printf("evaluating (LM) on %d val examples (eval_batch=%d)%s...\n",
+                std::min(N, num_batches * eval_B), eval_B,
+                (args.grad_accum_cap == 1 && args.ab_mode == 0)
+                    ? " [capacity-capped]" : "");
     double eval_loss_sum = 0.0;
     long long eval_predicted = 0;
     // Opt-in zero-predicted accounting (unprinted when the opt-in is off).
     long long eval_zero_predicted_rows = 0;
     long long eval_rows_visited = 0;
     for (int bi = 0; bi < num_batches; bi++) {
-        const int bsz = std::min(B, N - bi * B);
+        const int bsz = std::min(eval_B, N - bi * eval_B);
         int zero_pos_rows = 0;
         long long expected_predicted = 0;
         for (int b = 0; b < bsz; b++) {
-            load_lm_example(val_data, bi * B + b, T, pad_id,
+            load_lm_example(val_data, bi * eval_B + b, T, pad_id,
                             batch_tokens.data(), batch_lens.data(), b);
             if (batch_lens[b] < 2) zero_pos_rows++;
             else expected_predicted += batch_lens[b] - 1;

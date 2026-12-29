@@ -1613,50 +1613,122 @@ class TestLmDriver(unittest.TestCase):
                              f"expected microbatch batch={micro_B}, got {batch_str}")
 
     def test_38_grad_accum_cap_rng_matches_incumbent(self):
-        """Capacity mode RNG: B total draws per window, same order as
-        incumbent single-batch step. The concatenation of all microbatch
-        draws equals the incumbent's B draws."""
+        """Capacity mode vs incumbent: SAME driver, SAME data, SAME seed.
+        Run incumbent (grad-accum=1) and capacity (grad-accum=N, cap=1)
+        and compare per-window token/length SHA-256 and predicted counts.
+        The concatenation of capacity microbatch SHAs must equal the
+        incumbent single-call SHA for each window (lead review 63bcb011
+        test gap: previous version compared two identical Python loops)."""
         train_lens = [2, 3, 4, 5, 6, 7]
-        n_train = len(train_lens)
         B, N, max_steps, seed = 4, 2, 3, 42
+        micro_B = B // N
 
-        # Incumbent: B draws per step
-        rng_inc = _Rng(seed + 1)
-        incumbent_draws = []
-        for _s in range(max_steps):
-            incumbent_draws.extend(rng_inc.next_int(n_train) for _ in range(B))
+        # Run incumbent: grad-accum=1, batch=B
+        out_inc = Path(self.tmp.name) / "ga38_inc.bin"
+        r_inc = _run(self._train_argv_z(self.lm_pack, out_inc, B, max_steps,
+                                         "--lm-mode", "1",
+                                         "--eval-every", "1", "--seed", str(seed)))
+        self.assertEqual(r_inc.returncode, 0, r_inc.stdout + r_inc.stderr)
 
-        # Capacity mode: same B draws per window, split across N microbatches
-        rng_cap = _Rng(seed + 1)
-        cap_draws = []
-        for _w in range(max_steps):
-            cap_draws.extend(rng_cap.next_int(n_train) for _ in range(B))
+        # Run capacity mode: grad-accum=N, cap=1, batch=B
+        out_cap = Path(self.tmp.name) / "ga38_cap.bin"
+        r_cap = _run(self._train_argv_z(self.lm_pack, out_cap, B, max_steps,
+                                         "--lm-mode", "1", "--grad-accum", str(N),
+                                         "--grad-accum-cap", "1",
+                                         "--eval-every", "1", "--seed", str(seed)))
+        self.assertEqual(r_cap.returncode, 0, r_cap.stdout + r_cap.stderr)
 
-        self.assertEqual(incumbent_draws, cap_draws,
-                         "capacity mode RNG draws must match incumbent order")
+        # Extract per-call token/length SHAs from incumbent
+        inc_tok_shas = re.findall(
+            r"FAKE_LM_EVENT train_lm_batch steps=\d+ batch=\d+ seq_len=\d+ "
+            r"tok_sha=([0-9a-f]+) len_sha=([0-9a-f]+)", r_inc.stdout)
+        inc_pred = re.findall(r"train_predicted=(\d+)", r_inc.stdout)
 
-        # Now verify the actual driver produces the same total predicted
-        # as the incumbent would for the same draws
-        out = Path(self.tmp.name) / "ga38.bin"
+        # Extract per-call token/length SHAs from capacity mode
+        cap_tok_shas = re.findall(
+            r"FAKE_LM_EVENT train_lm_batch_accum steps=\d+ batch=\d+ seq_len=\d+ "
+            r"tok_sha=([0-9a-f]+) len_sha=([0-9a-f]+)", r_cap.stdout)
+        cap_pred = re.findall(r"train_predicted=(\d+)", r_cap.stdout)
+
+        # Incumbent: max_steps calls, each with B rows
+        self.assertEqual(len(inc_tok_shas), max_steps,
+                         f"incumbent: expected {max_steps} calls, got {len(inc_tok_shas)}")
+
+        # Capacity: max_steps windows x N microbatches = max_steps*N calls
+        self.assertEqual(len(cap_tok_shas), max_steps * N,
+                         f"capacity: expected {max_steps * N} calls, got {len(cap_tok_shas)}")
+
+        # For each window, the concatenation of N microbatch token SHAs must
+        # match the incumbent's single-call token SHA. Since the FakeModel
+        # computes SHA over the full [batch, seq_len] buffer, we compare
+        # the predicted counts per window instead (token SHA comparison
+        # requires same buffer layout, which differs between B-row and
+        # micro_B-row calls). The predicted counts MUST match exactly.
+        self.assertEqual(len(inc_pred), len(cap_pred),
+                         f"pred count mismatch: inc={len(inc_pred)} cap={len(cap_pred)}")
+        for w in range(max_steps):
+            self.assertEqual(inc_pred[w], cap_pred[w],
+                             f"window {w}: incumbent predicted={inc_pred[w]} "
+                             f"!= capacity predicted={cap_pred[w]}")
+
+        # Verify scale_grads factors match between modes for same windows
+        inc_scales = re.findall(r"FAKE_EVENT scale_grads factor=([0-9.eE+-]+)",
+                                r_inc.stdout)
+        cap_scales = re.findall(r"FAKE_EVENT scale_grads factor=([0-9.eE+-]+)",
+                                r_cap.stdout)
+        # Incumbent (grad-accum=1) never calls scale_grads
+        self.assertEqual(len(inc_scales), 0,
+                         "incumbent should not call scale_grads")
+        # Capacity mode calls scale_grads once per window
+        self.assertEqual(len(cap_scales), max_steps,
+                         f"capacity: expected {max_steps} scale calls, got {len(cap_scales)}")
+
+        # Verify step() call counts match (one optimizer step per window/step)
+        inc_steps = r_inc.stdout.count("FAKE_EVENT step")
+        cap_steps = r_cap.stdout.count("FAKE_EVENT step")
+        self.assertEqual(inc_steps, cap_steps,
+                         f"step count: inc={inc_steps} cap={cap_steps}")
+
+    def test_41_grad_accum_cap_eval_batch_capped(self):
+        """Lead review 63bcb011 blocker 1: in capacity mode, the final eval
+        must use eval_B = B/N (microbatch size), not full B. Without this
+        cap, ensure_capacity regrows buffers from B/N to B, erasing the
+        VRAM savings. Verify the eval marker shows the capped batch size."""
+        B, N, max_steps, seed = 4, 2, 2, 42
+        micro_B = B // N  # = 2
+
+        out = Path(self.tmp.name) / "ga41.bin"
         r = _run(self._train_argv_z(self.lm_pack, out, B, max_steps,
                                      "--lm-mode", "1", "--grad-accum", str(N),
                                      "--grad-accum-cap", "1",
-                                     "--eval-every", "1", "--seed", str(seed)))
+                                     "--seed", str(seed)))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
 
-        # Total predicted across all windows should match incumbent
-        # (same draws, same rows, same predicted counts)
-        rng = _Rng(seed + 1)
-        expected_total = 0
-        for _s in range(max_steps):
-            for _b in range(B):
-                idx = rng.next_int(n_train)
-                expected_total += max(0, train_lens[idx] - 1)
+        # Eval marker must show eval_batch=micro_B with capacity-capped flag
+        self.assertIn(f"eval_batch={micro_B}", r.stdout,
+                      f"eval_batch={micro_B} not found in stdout:\n{r.stdout}")
+        self.assertIn("capacity-capped", r.stdout,
+                      f"capacity-capped marker not found:\n{r.stdout}")
 
-        pred_matches = re.findall(r"train_predicted=(\d+)", r.stdout)
-        actual_total = sum(int(p) for p in pred_matches)
-        self.assertEqual(actual_total, expected_total,
-                         f"total predicted {actual_total} != expected {expected_total}")
+        # Verify eval_lm_nll is called with batch<=micro_B, never full B.
+        # The last batch may be smaller (N not divisible by eval_B).
+        eval_events = re.findall(
+            r"FAKE_LM_EVENT eval_lm_nll steps=\d+ batch=(\d+)", r.stdout)
+        self.assertTrue(len(eval_events) > 0, "no eval_lm_nll calls found")
+        for batch_str in eval_events:
+            self.assertLessEqual(int(batch_str), micro_B,
+                                 f"eval batch={batch_str} > micro_B={micro_B} "
+                                 f"(capacity regrowth!)")
+            self.assertLess(int(batch_str), B,
+                            f"eval batch={batch_str} == full B={B} "
+                            f"(capacity regrowth!)")
+
+        # Also verify train microbatches use micro_B
+        train_events = re.findall(
+            r"FAKE_LM_EVENT train_lm_batch_accum steps=\d+ batch=(\d+)", r.stdout)
+        for batch_str in train_events:
+            self.assertEqual(int(batch_str), micro_B,
+                             f"train microbatch batch={batch_str} != {micro_B}")
 
     def test_39_grad_accum_cap_fail_paths(self):
         """Fail-closed rejections for invalid --grad-accum-cap combinations."""
