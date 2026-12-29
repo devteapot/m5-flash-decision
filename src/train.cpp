@@ -767,6 +767,7 @@ struct AbLoopDriver {
     int current_arm = 0;
     long long window_predicted_total = 0;
     float window_scale_value = 0.0f;
+    bool late_error_ = false;
     // Lead review cee66e2 finding 2: per-microbatch expected predicted
     // counts are precomputed in load_batch() for BOTH arms (symmetric
     // host-side work inside the timed region), so arm 1's train_batch()
@@ -900,22 +901,26 @@ struct AbLoopDriver {
             // Lead review cee66e2 finding 2: the AB3_SCALE diagnostic is
             // emitted from log_step() (post-t1), NOT here inside the timed
             // region. Only scale_grads + step remain as arm-1-only work.
+            // Lead review efe1c3b finding 1: invariant violations route
+            // through the AB_ABORT protocol via has_late_error() instead of
+            // a direct std::exit that truncates logs.
             if (window_predicted_total <= 0) {
-                // Cannot happen: the AB loop only calls optimizer_step()
-                // when r.predicted > 0, and r.predicted ==
-                // window_predicted_total for arm 1. Fail closed via stderr
-                // (this is a driver invariant violation, not a data error).
                 std::fprintf(stderr,
                              "ab3 error: optimizer_step called with "
                              "window_predicted_total=%lld (fail closed)\n",
                              window_predicted_total);
-                std::exit(1);
+                late_error_ = true;
+                return;
             }
             window_scale_value = grad_accum::window_scale(window_predicted_total);
             model->scale_grads(window_scale_value);
         }
         model->step(args.lr);
     }
+    // Lead review efe1c3b finding 1: late driver-invariant errors (set by
+    // optimizer_step) are checked by the shared AB loop after the call and
+    // routed through AB_ABORT + return 1.
+    bool has_late_error() const { return late_error_; }
     double now_ms() const {
         return std::chrono::duration<double, std::milli>(
                    std::chrono::steady_clock::now().time_since_epoch())

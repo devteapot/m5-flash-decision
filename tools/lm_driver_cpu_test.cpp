@@ -110,7 +110,16 @@ public:
                     tokens_sha_hex(tokens, batch, seq_len).c_str(),
                     lens_sha_hex(lens, batch).c_str());
         g_accum_calls++;
-        return lm_forward_host(tokens, lens, batch, seq_len);
+        LmBatchResult r = lm_forward_host(tokens, lens, batch, seq_len);
+        // Lead review efe1c3b finding 1: negative injection hook for the
+        // AB_ABORT regression test. When FAKE_INJECT_PRED_MISMATCH is set,
+        // report predicted+1 to simulate a model/driver count mismatch and
+        // verify the driver routes it through AB_ABORT + return 1 (not
+        // std::exit, which would truncate logs).
+        if (std::getenv("FAKE_INJECT_PRED_MISMATCH") != nullptr) {
+            r.predicted += 1;
+        }
+        return r;
     }
 
     // scale_grads: record the factor the driver derived for the window.

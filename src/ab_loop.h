@@ -36,6 +36,9 @@
 //   ab_loop::StepOutcome train_batch();    // forward+backward on the loaded batch
 //   bool allow_zero_predicted() const;
 //   void optimizer_step();                 // step(lr); called only when predicted > 0
+//   bool has_late_error() const;           // true if optimizer_step detected an
+//                                          // invariant violation (checked after the
+//                                          // call; routes through AB_ABORT protocol)
 //   double now_ms() const;                 // monotonic clock, milliseconds
 //   double elapsed_sec() const;            // run timer, seconds (time-budget cap)
 //   void dump_grads(int blk, int arm);     // AB_DUMP ... grads line
@@ -98,16 +101,28 @@ int run(Driver& d, const ab_plan::Config& cfg, double time_budget_sec) {
             if (r.driver_error) {
                 // Driver-detected fail-closed condition (e.g. AB mode 3
                 // per-microbatch predicted-count mismatch). Abort through
-                // the shared return-code path so AB_ABORT logging, cleanup,
-                // and comparator collection semantics are preserved.
+                // the shared return-code path with AB_ABORT logging so
+                // cleanup and comparator collection semantics are preserved
+                // (lead review efe1c3b finding 1).
                 d.log_pred_mismatch(r.predicted, expected);
+                d.log_abort(blk, "driver_error");
                 return 1;
             }
             if (d.allow_zero_predicted() && r.predicted != expected) {
                 d.log_pred_mismatch(r.predicted, expected);
                 return 1;
             }
-            if (r.predicted > 0) d.optimizer_step();
+            if (r.predicted > 0) {
+                d.optimizer_step();
+                // Lead review efe1c3b finding 1: route late driver-invariant
+                // failures (e.g. optimizer_step called with zero window
+                // predicted total) through the same AB_ABORT protocol instead
+                // of a direct std::exit that truncates logs.
+                if (d.has_late_error()) {
+                    d.log_abort(blk, "optimizer_invariant");
+                    return 1;
+                }
+            }
             const double t1 = d.now_ms();
             const double ms = t1 - t0;
             // d_grads_ after ONE backward (first measured step), dumped after

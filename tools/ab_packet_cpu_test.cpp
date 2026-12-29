@@ -680,6 +680,8 @@ struct MockAbDriver {
             params[i] -= lr * m[i] / (1e-8f + std::sqrt(v[i]));
         }
     }
+    // Lead review efe1c3b finding 1: mock never triggers late errors.
+    bool has_late_error() const { return false; }
     double now_ms() const { return fake_now_ms; }
     double elapsed_sec() const { return fake_now_ms / 1000.0; }
     void dump_grads(int blk, int a) {

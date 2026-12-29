@@ -108,6 +108,31 @@ def _write_split_raw(pack, split, rows_full, lens):
         struct.pack(f"<{len(lens)}i", *lens))
 
 
+def _expected_call_shas(pack, split, draw_indices, T):
+    """Compute expected token/length SHA-256 for a set of row indices drawn
+    from a fixture split. Matches the FakeModel's tokens_sha_hex/lens_sha_hex
+    output format (lead review efe1c3b finding 2: cross-arm exact row proof).
+
+    Returns (tok_sha, len_sha) as lowercase hex strings."""
+    import hashlib
+    tokens_raw = (pack / f"{split}_tokens.bin").read_bytes()
+    lens_raw = (pack / f"{split}_len.bin").read_bytes()
+    n_tokens = len(tokens_raw) // 2
+    n_lens = len(lens_raw) // 4
+    all_tokens = struct.unpack(f"<{n_tokens}H", tokens_raw)
+    all_lens = struct.unpack(f"<{n_lens}i", lens_raw)
+    batch_tokens = []
+    batch_lens = []
+    for idx in draw_indices:
+        row_tokens = all_tokens[idx * T:(idx + 1) * T]
+        batch_tokens.extend(row_tokens)
+        batch_lens.append(all_lens[idx])
+    tok_bytes = struct.pack(f"<{len(batch_tokens)}H", *batch_tokens)
+    len_bytes = struct.pack(f"<{len(batch_lens)}i", *batch_lens)
+    return (hashlib.sha256(tok_bytes).hexdigest(),
+            hashlib.sha256(len_bytes).hexdigest())
+
+
 def _cxx():
     return os.environ.get("CXX", "g++")
 
@@ -916,8 +941,9 @@ class TestLmDriver(unittest.TestCase):
         """Arm 0 calls train_lm_batch with B=16; arm 1 calls
         train_lm_batch_accum with micro_B=8 (2 microbatches per window).
         Arm 0 never calls accum/scale; arm 1 never calls plain train_lm_batch.
-        Lead review cee66e2 finding 3: verify EXACT token/length hashes per
-        call, not just predicted-count sums."""
+        Lead review efe1c3b finding 2: compute expected token/length SHA-256
+        from the fixture + RNG and assert EXACT cross-arm row equivalence
+        for every call (not just predicted-count sums)."""
         out = Path(self.tmp.name) / "ab3_26.bin"
         r = _run(self._ab3_argv(self.lm_pack, out, 16, 2))
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
@@ -925,15 +951,15 @@ class TestLmDriver(unittest.TestCase):
         # Arm 0: 3 blocks x 3 steps = 9 train_lm_batch calls (batch=16)
         # Arm 1: 3 blocks x 3 windows x 2 micros = 18 train_lm_batch_accum calls (batch=8)
         arm0_calls = re.findall(
-            r"FAKE_LM_EVENT train_lm_batch steps=\d+ batch=(\d+) seq_len=\d+ "
+            r"FAKE_LM_EVENT train_lm_batch steps=\d+ batch=(\d+) seq_len=(\d+) "
             r"tok_sha=([0-9a-f]+) len_sha=([0-9a-f]+)", r.stdout)
         arm1_calls = re.findall(
-            r"FAKE_LM_EVENT train_lm_batch_accum steps=\d+ batch=(\d+) seq_len=\d+ "
+            r"FAKE_LM_EVENT train_lm_batch_accum steps=\d+ batch=(\d+) seq_len=(\d+) "
             r"tok_sha=([0-9a-f]+) len_sha=([0-9a-f]+)", r.stdout)
         self.assertEqual(len(arm0_calls), 9, f"arm0 calls: {len(arm0_calls)}")
         self.assertEqual(len(arm1_calls), 18, f"arm1 calls: {len(arm1_calls)}")
-        self.assertTrue(all(b == "16" for b, _, _ in arm0_calls))
-        self.assertTrue(all(b == "8" for b, _, _ in arm1_calls))
+        self.assertTrue(all(b == "16" for b, _, _, _ in arm0_calls))
+        self.assertTrue(all(b == "8" for b, _, _, _ in arm1_calls))
 
         # Arm 0 never calls scale_grads; arm 1 calls it once per window
         scale_calls = re.findall(r"FAKE_EVENT scale_grads", r.stdout)
@@ -943,50 +969,82 @@ class TestLmDriver(unittest.TestCase):
         step_calls = re.findall(r"FAKE_EVENT step steps", r.stdout)
         self.assertEqual(len(step_calls), 18, f"step calls: {len(step_calls)}")
 
-        # Lead review cee66e2 finding 3: verify EXACT row-stream equivalence
-        # via token/length hashes. Arm 0 block b step s uses 16 rows as one
-        # call; arm 1 block b+1 window s uses the same 16 rows as 2x8 calls.
-        # The concatenation of arm 1's two micro hashes must equal arm 0's
-        # single-call hash for the same rows.
-        #
-        # AB block structure: blocks 0,2,4 = arm 0; blocks 1,3,5 = arm 1.
-        # Each block re-seeds RNG to the same seed, so block 0 (arm 0) and
-        # block 1 (arm 1) draw identical row sequences.
-        # Arm 0 block 0: 3 calls (steps 0,1,2), each with 16 rows.
-        # Arm 1 block 1: 3 windows (steps 0,1,2), each with 2 micro calls of 8 rows.
-        # For step s: arm0_call[s] tok_sha must equal the SHA of the
-        # concatenation of arm1_micro[2s] and arm1_micro[2s+1] tokens.
-        # Since we can't recompute SHA of concatenated binary from hex
-        # digests, we verify via the lens_sha: arm 1's two micro lens hashes
-        # must correspond to the same 16 rows as arm 0's single lens hash.
-        # The Python driver verifies this by checking that the predicted
-        # counts match (already done in test_27) AND that the token hashes
-        # are deterministic and reproducible across blocks.
-       #
-        # Stronger check: arm 0 block 0 step 0 tok_sha must equal arm 0
-        # block 2 step 0 tok_sha (same RNG seed, same rows). Same for arm 1.
-        arm0_tok_shas = [t for _, t, _ in arm0_calls]
-        arm1_tok_shas = [t for _, t, _ in arm1_calls]
-        # Blocks 0,2,4 are all arm 0 with the same RNG seed -> identical draws
+        # === Lead review efe1c3b finding 2: cross-arm exact row proof ===
+        # Simulate the RNG stream for one block (re-seeded per block to
+        # Rng(seed+1)). Arm 0 block 0 and arm 1 block 1 draw identical rows.
+        seed = 42
+        n_train = 6  # lm_pack fixture has 6 train rows
+        rng = _Rng(seed + 1)
+        block_draws = [rng.next_int(n_train) for _ in range(3 * 16)]
+
+        # Arm 0 block 0: 3 calls, each with 16 rows (one batch per step)
+        # Arm 1 block 1: 3 windows, each with 2 micro calls of 8 rows
+        # For step s: arm0 uses block_draws[s*16:(s+1)*16] as one batch;
+        #             arm1 uses block_draws[s*16:s*16+8] (micro 0) and
+        #             block_draws[s*16+8:(s+1)*16] (micro 1)
+
+        # Parse arm 0 block 0 calls (first 3 of the 9 arm0 calls)
+        # and arm 1 block 1 calls (first 6 of the 18 arm1 calls).
+        # Arm 0 calls are ordered by block then step: blocks 0,2,4.
+        # Arm 1 calls are ordered by block then window then micro: blocks 1,3,5.
+        arm0_block0 = arm0_calls[0:3]   # block 0, steps 0,1,2
+        arm1_block1 = arm1_calls[0:6]   # block 1, windows 0,1,2 x micros 0,1
+
+        for s in range(3):
+            rows = block_draws[s * 16:(s + 1) * 16]
+            # Arm 0: one call with all 16 rows
+            exp_tok_a, exp_len_a = _expected_call_shas(
+                self.lm_pack, "train", rows, T_FIX)
+            got_batch, got_T, got_tok_a, got_len_a = arm0_block0[s]
+            self.assertEqual(got_tok_a, exp_tok_a,
+                             f"arm0 step{s} tok_sha mismatch")
+            self.assertEqual(got_len_a, exp_len_a,
+                             f"arm0 step{s} len_sha mismatch")
+
+            # Arm 1: two micro calls with 8 rows each
+            rows_m0 = rows[0:8]
+            rows_m1 = rows[8:16]
+            exp_tok_m0, exp_len_m0 = _expected_call_shas(
+                self.lm_pack, "train", rows_m0, T_FIX)
+            exp_tok_m1, exp_len_m1 = _expected_call_shas(
+                self.lm_pack, "train", rows_m1, T_FIX)
+            got_batch_m0, _, got_tok_m0, got_len_m0 = arm1_block1[s * 2]
+            got_batch_m1, _, got_tok_m1, got_len_m1 = arm1_block1[s * 2 + 1]
+            self.assertEqual(got_tok_m0, exp_tok_m0,
+                             f"arm1 step{s} micro0 tok_sha mismatch")
+            self.assertEqual(got_len_m0, exp_len_m0,
+                             f"arm1 step{s} micro0 len_sha mismatch")
+            self.assertEqual(got_tok_m1, exp_tok_m1,
+                             f"arm1 step{s} micro1 tok_sha mismatch")
+            self.assertEqual(got_len_m1, exp_len_m1,
+                             f"arm1 step{s} micro1 len_sha mismatch")
+
+            # Cross-arm exact equivalence: arm 1's two micro token arrays
+            # concatenated must equal arm 0's single batch token array.
+            # Verify via the fixture bytes directly.
+            tokens_raw = (self.lm_pack / "train_tokens.bin").read_bytes()
+            n_tokens = len(tokens_raw) // 2
+            all_tokens = struct.unpack(f"<{n_tokens}H", tokens_raw)
+            arm0_bytes = b"".join(
+                struct.pack(f"<{T_FIX}H", *all_tokens[i * T_FIX:(i + 1) * T_FIX])
+                for i in rows)
+            arm1_bytes = b"".join(
+                struct.pack(f"<{T_FIX}H", *all_tokens[i * T_FIX:(i + 1) * T_FIX])
+                for i in rows_m0 + rows_m1)
+            self.assertEqual(arm0_bytes, arm1_bytes,
+                             f"step{s}: arm0 batch bytes != arm1 micro concat")
+
+        # Within-arm determinism: blocks 0,2,4 (arm 0) draw identical rows
+        arm0_tok_shas = [t for _, _, t, _ in arm0_calls]
         self.assertEqual(arm0_tok_shas[0], arm0_tok_shas[3],
                          "arm0 block0 step0 == block2 step0 (same RNG seed)")
         self.assertEqual(arm0_tok_shas[0], arm0_tok_shas[6],
                          "arm0 block0 step0 == block4 step0 (same RNG seed)")
-        # Blocks 1,3,5 are all arm 1 with the same RNG seed
+        arm1_tok_shas = [t for _, _, t, _ in arm1_calls]
         self.assertEqual(arm1_tok_shas[0], arm1_tok_shas[6],
                          "arm1 block1 micro0 == block3 micro0 (same RNG seed)")
         self.assertEqual(arm1_tok_shas[0], arm1_tok_shas[12],
                          "arm1 block1 micro0 == block5 micro0 (same RNG seed)")
-
-        # Cross-arm check: arm 0 block 0 step 0 uses rows[0:16] as one batch.
-        # Arm 1 block 1 window 0 uses rows[0:8] + rows[8:16] as two micros.
-        # The lens_sha of arm 0's call covers 16 lens; arm 1's two micros
-        # cover 8+8 lens. We verify the predicted counts match (test_27) and
-        # that the first 8 rows' token hash from arm 1 micro 0 matches the
-        # first 8 rows of arm 0's batch. Since we can't slice SHA digests,
-        # we rely on the deterministic RNG + the predicted-count match as
-        # the cross-arm equivalence proof, plus the within-arm determinism
-        # checks above.
 
     def test_27_ab3_scale_factor_and_step_accounting(self):
         """Arm 1 scale_grads factor == 1/P_total per window. AB3_SCALE marker
@@ -1355,6 +1413,44 @@ class TestLmDriver(unittest.TestCase):
                   "--seed", "42", "--output", str(out),
                   "--lm-mode", "1", "--ab-mode", "2", "--ab-blocks", "3"])
         self.assertEqual(r.returncode, 1)
+
+    def test_33_ab3_driver_error_abort_protocol(self):
+        """Lead review efe1c3b finding 1: negative injection regression.
+        When the FakeModel reports a wrong predicted count (injected via
+        FAKE_INJECT_PRED_MISMATCH env var), the driver must:
+        - return rc=1 (not std::exit which would bypass the loop)
+        - emit AB_ABORT with a stable reason
+        - NOT emit AB_DONE (aborted before completion)
+        This verifies the driver_error path routes through the shared AB
+        abort protocol (ab_loop.h) rather than a direct process exit."""
+        import os as _os
+        out = Path(self.tmp.name) / "ab3_33.bin"
+        env = dict(_os.environ)
+        env["FAKE_INJECT_PRED_MISMATCH"] = "1"
+        argv = self._ab3_argv(self.lm_pack, out, 16, 2)
+        r = subprocess.run(argv, capture_output=True, text=True,
+                           timeout=120, env=env)
+        # rc=1 through the shared loop return-code path
+        self.assertEqual(r.returncode, 1,
+                         f"expected rc=1, got {r.returncode}\n"
+                         f"stdout: {r.stdout}\nstderr: {r.stderr}")
+        # AB_ABORT must be present (lead review finding 1)
+        self.assertIn("AB_ABORT", r.stdout,
+                      f"AB_ABORT missing from stdout:\n{r.stdout}")
+        # AB_ABORT reason must be stable
+        self.assertIn('reason=driver_error', r.stdout,
+                      f"AB_ABORT reason missing:\n{r.stdout}")
+        # AB_DONE must NOT be present (aborted before completion)
+        self.assertNotIn("AB_DONE", r.stdout,
+                         f"AB_DONE should not appear on abort:\n{r.stdout}")
+
+        # Without injection, the same argv completes normally
+        r_ok = _run(self._ab3_argv(self.lm_pack,
+                                    Path(self.tmp.name) / "ab3_33_ok.bin",
+                                    16, 2))
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertIn("AB_DONE", r_ok.stdout)
+        self.assertNotIn("AB_ABORT", r_ok.stdout)
 
 
 if __name__ == "__main__":
