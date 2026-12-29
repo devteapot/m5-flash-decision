@@ -96,6 +96,16 @@ def _base_render(base, args, run_cmd):
                        repr(bool(args.checkpoint_out)))
 
 
+def _stage_pack(root, split="odreal"):
+    """Stage exactly the four LM pack files in <root>/data/ (canonical
+    LINE2-COLAB-ARGV.md data/ purity: nothing else may be staged)."""
+    data = Path(root) / "data"
+    data.mkdir(parents=True, exist_ok=True)
+    for name in ("meta.json", "vocab.json",
+                 f"{split}_tokens.bin", f"{split}_len.bin"):
+        (data / name).write_bytes(b"dummy-" + name.encode())
+
+
 # Line-2 canonical pins. Sources: lead message 2026-12-29T00:48:51Z ("Use
 # T1683/820400 in fixtures"), T RULING a730b5af
 # (private/lead-line2-baseline-v1/EVAL-T-RULING.md), and the lead-pinned
@@ -607,8 +617,9 @@ class ValidationTest(unittest.TestCase):
     def test_lm_gold_eval_rejections(self):
         with tempfile.TemporaryDirectory(prefix="lgec-val-") as tmp:
             (Path(tmp) / "checkpoint.bin").write_bytes(b"dummy-ckpt")
+            _stage_pack(tmp, "odreal")
             ok = ["--gpu", "T4", "--time-budget", "900", "--lm-gold-eval",
-                  "--checkpoint", "checkpoint.bin"]
+                  "--split", "odreal", "--checkpoint", "checkpoint.bin"]
             self.assertEqual(self._verdict(ok, tmp), (True, 0))
             bad_cases = [
                 # mutually exclusive modes
@@ -634,14 +645,107 @@ class ValidationTest(unittest.TestCase):
     def test_emit_out_local_requires_lm_gold_eval(self):
         with tempfile.TemporaryDirectory(prefix="lgec-val2-") as tmp:
             (Path(tmp) / "checkpoint.bin").write_bytes(b"dummy-ckpt")
+            _stage_pack(tmp, "odreal")
             argv = ["--gpu", "T4", "--time-budget", "600",
                     "--emit-out-local", "/tmp/e.bin"]
             verdict = self._verdict(argv, tmp)
             self.assertFalse(verdict[0])
             argv = ["--gpu", "T4", "--time-budget", "900", "--lm-gold-eval",
-                    "--checkpoint", "checkpoint.bin",
+                    "--split", "odreal", "--checkpoint", "checkpoint.bin",
                     "--emit-out-local", "/tmp/e.bin"]
             self.assertEqual(self._verdict(argv, tmp), (True, 0))
+
+
+class DataPurityGuardTest(unittest.TestCase):
+    """Fail-closed data/ purity for --lm-gold-eval (lead canonical
+    LINE2-COLAB-ARGV.md, current file SHA 14063416…): staged data/ must
+    contain EXACTLY the four LM pack files; the aggregate-only row map stays
+    in the private evidence root outside data/; no decision-file suffix may
+    ship with the pack (OD containment). Opt-in: default modes unaffected."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.new = load_module("lgec_colab_purity", REPO / "colab_run.py")
+
+    def _verdict(self, argv, repo_root):
+        parser = self.new.build_parser()
+        args = parser.parse_args(argv)
+        with mock.patch.object(self.new, "REPO_ROOT", str(repo_root)):
+            try:
+                with contextlib.redirect_stderr(io.StringIO()):
+                    self.new.validate_args(parser, args)
+                return (True, 0)
+            except SystemExit as e:
+                return (False, e.code)
+
+    def _argv(self, split="odreal"):
+        return ["--gpu", "T4", "--time-budget", "900", "--lm-gold-eval",
+                "--split", split, "--checkpoint", "checkpoint.bin"]
+
+    def _root(self, tmp, split="odreal", extra=(), missing=()):
+        root = Path(tmp)
+        (root / "checkpoint.bin").write_bytes(b"dummy-ckpt")
+        _stage_pack(root, split)
+        data = root / "data"
+        for name in extra:
+            (data / name).write_bytes(b"extra")
+        for name in missing:
+            (data / name).unlink()
+        return root
+
+    def test_exactly_four_pack_files_accepted(self):
+        with tempfile.TemporaryDirectory(prefix="lgec-purity-ok-") as tmp:
+            root = self._root(tmp)
+            self.assertEqual(self._verdict(self._argv(), root), (True, 0))
+
+    def test_row_map_in_data_rejected(self):
+        with tempfile.TemporaryDirectory(prefix="lgec-purity-map-") as tmp:
+            root = self._root(tmp, extra=("row_map.json",))
+            verdict = self._verdict(self._argv(), root)
+            self.assertFalse(verdict[0])
+
+    def test_decision_file_suffix_rejected(self):
+        with tempfile.TemporaryDirectory(prefix="lgec-purity-dec-") as tmp:
+            root = self._root(tmp, extra=("odreal_decisions.json",))
+            verdict = self._verdict(self._argv(), root)
+            self.assertFalse(verdict[0])
+
+    def test_missing_pack_file_rejected(self):
+        with tempfile.TemporaryDirectory(prefix="lgec-purity-miss-") as tmp:
+            root = self._root(tmp, missing=("odreal_len.bin",))
+            verdict = self._verdict(self._argv(), root)
+            self.assertFalse(verdict[0])
+
+    def test_missing_data_dir_rejected(self):
+        with tempfile.TemporaryDirectory(prefix="lgec-purity-nodir-") as tmp:
+            root = Path(tmp)
+            (root / "checkpoint.bin").write_bytes(b"dummy-ckpt")
+            verdict = self._verdict(self._argv(), root)
+            self.assertFalse(verdict[0])
+
+    def test_subdirectory_in_data_rejected(self):
+        with tempfile.TemporaryDirectory(prefix="lgec-purity-sub-") as tmp:
+            root = self._root(tmp)
+            (Path(tmp) / "data" / "nested").mkdir()
+            verdict = self._verdict(self._argv(), root)
+            self.assertFalse(verdict[0])
+
+    def test_split_generic(self):
+        # --split val requires val_tokens.bin / val_len.bin (not odreal_*)
+        with tempfile.TemporaryDirectory(prefix="lgec-purity-val-") as tmp:
+            root = self._root(tmp, split="val")
+            self.assertEqual(self._verdict(self._argv("val"), root), (True, 0))
+        with tempfile.TemporaryDirectory(prefix="lgec-purity-val2-") as tmp:
+            root = self._root(tmp, split="odreal")  # wrong split's files
+            verdict = self._verdict(self._argv("val"), root)
+            self.assertFalse(verdict[0])
+
+    def test_default_modes_unaffected_by_data_contents(self):
+        # train mode never reaches the purity check, even with extra files
+        with tempfile.TemporaryDirectory(prefix="lgec-purity-train-") as tmp:
+            root = self._root(tmp, extra=("row_map.json", "odreal_decisions.json"))
+            argv = ["--gpu", "T4", "--time-budget", "600"]
+            self.assertEqual(self._verdict(argv, root), (True, 0))
 
 
 class EmissionParseTest(unittest.TestCase):
@@ -734,6 +838,7 @@ class MainFlowTest(unittest.TestCase):
         root = Path(tmp) / "repo"
         root.mkdir()
         (root / "checkpoint.bin").write_bytes(b"dummy-ckpt")
+        _stage_pack(root, "odreal")  # _lge_argv uses --split odreal
         return root
 
     def _lge_argv(self, out_local):
