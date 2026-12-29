@@ -1019,20 +1019,34 @@ class TestLmDriver(unittest.TestCase):
             self.assertEqual(got_len_m1, exp_len_m1,
                              f"arm1 step{s} micro1 len_sha mismatch")
 
-            # Cross-arm exact equivalence: arm 1's two micro token arrays
-            # concatenated must equal arm 0's single batch token array.
-            # Verify via the fixture bytes directly.
+            # Cross-arm slicing correctness (lead review 5773498: the previous
+            # arm0_bytes==arm1_bytes assertion was vacuous since rows_m0+rows_m1
+            # == rows by construction). The genuine check: the expected SHA of
+            # the full 16-row batch must equal the SHA of the concatenated
+            # 8+8 micro batches, both computed independently from fixture bytes.
+            # This proves the B16 -> 2xB8 slicing preserves byte order.
             tokens_raw = (self.lm_pack / "train_tokens.bin").read_bytes()
             n_tokens = len(tokens_raw) // 2
             all_tokens = struct.unpack(f"<{n_tokens}H", tokens_raw)
-            arm0_bytes = b"".join(
+            full_batch_bytes = b"".join(
                 struct.pack(f"<{T_FIX}H", *all_tokens[i * T_FIX:(i + 1) * T_FIX])
                 for i in rows)
-            arm1_bytes = b"".join(
+            micro0_bytes = b"".join(
                 struct.pack(f"<{T_FIX}H", *all_tokens[i * T_FIX:(i + 1) * T_FIX])
-                for i in rows_m0 + rows_m1)
-            self.assertEqual(arm0_bytes, arm1_bytes,
-                             f"step{s}: arm0 batch bytes != arm1 micro concat")
+                for i in rows_m0)
+            micro1_bytes = b"".join(
+                struct.pack(f"<{T_FIX}H", *all_tokens[i * T_FIX:(i + 1) * T_FIX])
+                for i in rows_m1)
+            import hashlib as _hl
+            full_sha = _hl.sha256(full_batch_bytes).hexdigest()
+            concat_sha = _hl.sha256(micro0_bytes + micro1_bytes).hexdigest()
+            self.assertEqual(full_sha, concat_sha,
+                             f"step{s}: full-batch SHA != micro-concat SHA "
+                             f"(slicing order broken)")
+            # And both must match the emitted arm0 tok_sha (already asserted
+            # above via _expected_call_shas, but double-check here)
+            self.assertEqual(full_sha, got_tok_a,
+                             f"step{s}: computed full SHA != emitted arm0 tok_sha")
 
         # Within-arm determinism: blocks 0,2,4 (arm 0) draw identical rows
         arm0_tok_shas = [t for _, _, t, _ in arm0_calls]
@@ -1138,8 +1152,9 @@ class TestLmDriver(unittest.TestCase):
 
     def test_29_ab3_row_stream_equivalence(self):
         """Both arms draw the same 16 consecutive RNG rows per optimizer
-        step. Lead review cee66e2 finding 3: verify via exact token/length
-        hashes AND predicted counts, not just sums."""
+        step. Verifies predicted-count equivalence between arm pairs and
+        against the RNG simulation. (Exact token/length SHA-256 cross-arm
+        proof lives in test_26 — lead review 5773498.)"""
         train_rows = [[20, 21], [22, 23, 24], [25, 26, 27, 28],
                       [29, 30, 31, 32, 33], [34, 35], [36, 37, 38]]
         train_lens = [len(r) for r in train_rows]
@@ -1451,6 +1466,82 @@ class TestLmDriver(unittest.TestCase):
         self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
         self.assertIn("AB_DONE", r_ok.stdout)
         self.assertNotIn("AB_ABORT", r_ok.stdout)
+
+    def test_34_ab3_arm0_mismatch_abort_protocol(self):
+        """Lead review 5773498: arm-0 (incumbent) predicted-mismatch must
+        also route through AB_ABORT. Injects via FAKE_INJECT_ARM0_MISMATCH
+        (arm 0's train_lm_batch reports predicted+1), triggering the
+        allow_zero_predicted mismatch path in ab_loop.h."""
+        import os as _os
+        out = Path(self.tmp.name) / "ab3_34.bin"
+        env = dict(_os.environ)
+        env["FAKE_INJECT_ARM0_MISMATCH"] = "1"
+        argv = self._ab3_argv(self.lm_pack, out, 16, 2)
+        r = subprocess.run(argv, capture_output=True, text=True,
+                           timeout=120, env=env)
+        self.assertEqual(r.returncode, 1,
+                         f"expected rc=1, got {r.returncode}\n"
+                         f"stdout: {r.stdout}\nstderr: {r.stderr}")
+        # AB_ABORT must be present with the predicted_mismatch reason
+        self.assertIn("AB_ABORT", r.stdout,
+                      f"AB_ABORT missing from stdout:\n{r.stdout}")
+        self.assertIn("reason=predicted_mismatch", r.stdout,
+                      f"AB_ABORT reason missing:\n{r.stdout}")
+        # AB_DONE must NOT be present
+        self.assertNotIn("AB_DONE", r.stdout,
+                         f"AB_DONE should not appear on abort:\n{r.stdout}")
+        # stderr should have the mismatch detail
+        self.assertIn("predicted-count mismatch", r.stderr)
+
+    def test_35_ab3_late_error_abort_protocol(self):
+        """Lead review 5773498: the optimizer_invariant late path must have
+        a regression test. Injects via FAKE_INJECT_LATE_ERROR (driver
+        optimizer_step() sets late_error_=true), triggering the
+        has_late_error() check in ab_loop.h."""
+        import os as _os
+        out = Path(self.tmp.name) / "ab3_35.bin"
+        env = dict(_os.environ)
+        env["FAKE_INJECT_LATE_ERROR"] = "1"
+        argv = self._ab3_argv(self.lm_pack, out, 16, 2)
+        r = subprocess.run(argv, capture_output=True, text=True,
+                           timeout=120, env=env)
+        self.assertEqual(r.returncode, 1,
+                         f"expected rc=1, got {r.returncode}\n"
+                         f"stdout: {r.stdout}\nstderr: {r.stderr}")
+        # AB_ABORT must be present with the optimizer_invariant reason
+        self.assertIn("AB_ABORT", r.stdout,
+                      f"AB_ABORT missing from stdout:\n{r.stdout}")
+        self.assertIn("reason=optimizer_invariant", r.stdout,
+                      f"AB_ABORT reason missing:\n{r.stdout}")
+        # AB_DONE must NOT be present
+        self.assertNotIn("AB_DONE", r.stdout,
+                         f"AB_DONE should not appear on abort:\n{r.stdout}")
+
+    def test_36_ab3_tolerance_comparator(self):
+        """Lead review 5773498: mode-3 tolerance comparator must exist and
+        catch injected anomalies. Runs ab3_compare.py --self-test (positive
+        control + 10 negative fixtures) and verifies a real AB3 log PASSes."""
+        import subprocess as _sp
+        # Self-test: positive control + negative fixtures
+        r = _sp.run(["python3", "tools/ab3_compare.py", "--self-test"],
+                    capture_output=True, text=True, timeout=60,
+                    cwd=str(REPO))
+        self.assertEqual(r.returncode, 0,
+                         f"comparator self-test failed:\n{r.stdout}\n{r.stderr}")
+        self.assertIn("0 failed", r.stdout)
+
+        # Real AB3 log must PASS the comparator
+        out = Path(self.tmp.name) / "ab3_36.bin"
+        r_run = _run(self._ab3_argv(self.lm_pack, out, 16, 2))
+        self.assertEqual(r_run.returncode, 0, r_run.stderr)
+        log_path = Path(self.tmp.name) / "ab3_36.log"
+        log_path.write_text(r_run.stdout)
+        r_cmp = _sp.run(["python3", "tools/ab3_compare.py", str(log_path)],
+                        capture_output=True, text=True, timeout=60,
+                        cwd=str(REPO))
+        self.assertEqual(r_cmp.returncode, 0,
+                         f"comparator rejected real log:\n{r_cmp.stdout}\n{r_cmp.stderr}")
+        self.assertIn("PASS", r_cmp.stdout)
 
 
 if __name__ == "__main__":

@@ -109,7 +109,11 @@ int run(Driver& d, const ab_plan::Config& cfg, double time_budget_sec) {
                 return 1;
             }
             if (d.allow_zero_predicted() && r.predicted != expected) {
+                // Lead review 5773498: route through AB_ABORT protocol (same
+                // class as driver_error — a stdout consumer watching for
+                // terminal markers must see AB_ABORT, not just a stderr line).
                 d.log_pred_mismatch(r.predicted, expected);
+                d.log_abort(blk, "predicted_mismatch");
                 return 1;
             }
             if (r.predicted > 0) {

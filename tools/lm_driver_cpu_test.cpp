@@ -92,7 +92,15 @@ public:
                     g_step_calls, batch, seq_len,
                     tokens_sha_hex(tokens, batch, seq_len).c_str(),
                     lens_sha_hex(lens, batch).c_str());
-        return lm_forward_host(tokens, lens, batch, seq_len);
+        LmBatchResult r = lm_forward_host(tokens, lens, batch, seq_len);
+        // Lead review 5773498: arm-0 negative injection hook. When
+        // FAKE_INJECT_ARM0_MISMATCH is set, report predicted+1 to simulate
+        // a model/driver count mismatch on the incumbent (arm 0) path and
+        // verify the allow_zero_predicted mismatch routes through AB_ABORT.
+        if (std::getenv("FAKE_INJECT_ARM0_MISMATCH") != nullptr) {
+            r.predicted += 1;
+        }
+        return r;
     }
 
     // Gradient-accumulation entry point (opt-in --grad-accum N>1). Same host

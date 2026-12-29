@@ -890,6 +890,19 @@ struct AbLoopDriver {
     }
     void optimizer_step() {
         if (args.ab_mode == 3 && current_arm == 1) {
+            // Test hook (lead review 5773498): FAKE_INJECT_LATE_ERROR forces
+            // the optimizer_invariant AB_ABORT path for regression testing.
+            // The natural invariant (window_predicted_total <= 0 when
+            // optimizer_step is called) is unreachable because the AB loop
+            // only calls optimizer_step() when r.predicted > 0 and
+            // r.predicted == window_predicted_total for arm 1.
+            if (std::getenv("FAKE_INJECT_LATE_ERROR") != nullptr) {
+                std::fprintf(stderr,
+                             "ab3 test hook: FAKE_INJECT_LATE_ERROR active "
+                             "(optimizer_invariant path exercise)\n");
+                late_error_ = true;
+                return;
+            }
             // Arm 1: apply the token-weighted window scale exactly once
             // before the optimizer step. scale = 1/P_total where P_total is
             // the sum of per-microbatch predicted counts (stored by
