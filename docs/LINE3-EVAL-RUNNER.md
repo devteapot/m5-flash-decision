@@ -129,3 +129,55 @@ agg_report.json enforced expectations rows=24 / positions=685 / emission_bytes=8
 Line-3 quality evidence; `evidence_class` remains `synthetic` /
 `non_official_synthetic`. Machine-readable copy:
 `private/pod-eval-line3-evidence/line3-eval-prep/CORRECTION-spec-summary-smoke.json`.
+
+## 7. Additive appendix — lead review b757592c85fa deviations (2026-12-29)
+
+Review `b757592c85fa` (`private/lead-line3-eval-review-v2/REVIEW-RESULT.md`):
+CPU prep PASS_WITH_DEVIATIONS; runner/census/V16645/layout/default-off identity
+replay PASS; census-derived probe superset ACCEPTED. This appendix files the
+four deviation closures additively (all originals untouched, SHAs preserved):
+
+1. **Exact probe row IDs + count filed** —
+   `line3-eval-prep/probe_row_map_T1752.json` (sha `b668b662…`): **116**
+   canonical row indices = 84 over-T1024 rows + first 32 pinned rows; unique
+   longest row 825 already inside the over-T set
+   (`longest_row_added_by_selection=false` — count DERIVED, not hardcoded).
+   Derived totals: 106,521 predicted positions, 1,278,269 expected emission
+   bytes, 16,138 beyond-T positions. Probe pack built at T=1752
+   (`probe-pack-T1752/`, report sha `3f2464a3…`). Row IDs are canonical
+   `original_row_index` values; raw OD item IDs excluded per the row-map
+   contract (id-list sha `8476c2a6…` pins index→item identity). Cross-checked
+   by independent recomputation in `tools/line3_eval_argv_plan.py`.
+2. **Standalone argv plan filed (DO NOT SUBMIT)** —
+   `line3-eval-prep/eval_argv_plan.json` (sha `31a24db9…`): full-2311 + probe
+   argv with all pins (direct-binary and colab-wrapper forms), aggregation +
+   scoring argv, expected markers, placeholders legend for lead-GO pins.
+3. **Stale nested TBD notes corrected additively** — corrections filed in
+   `eval_argv_plan.json` §`stale_note_corrections` for the five SHA-cited
+   reports; report templates (`line3_eval_common.py` `LINE3_RUN_CONTEXT`,
+   `line3_eval_pack.py` `eval_T_note`/help, `line3_lm_gold_aggregate.py` help)
+   now emit corrected notes (census candidate eval T=1752; seed remains
+   lead-GO-pinned, verified still valid). §3's `<census-TBD>` placeholders are
+   resolved: eval T=1752, `--expect-rows 2311`; `--seed` / `--max-seconds`
+   remain lead-GO pins.
+4. **Invocation-dependent test counts named exactly** —
+   `eval_argv_plan.json` §`test_invocation_disclosure`: `lm_line3_v16645`
+   default run = **36** checks, `--emit-sample` = **50** (the PREP-SUMMARY flat
+   `50` was this invocation), `--write-checkpoint` = **38**; preserved suites
+   128 / 33 / 21,589,898 / 36 per their codified invocations in
+   `tools/test_lm_line3_host_proofs.py`.
+
+**Structural finding (lead ruling required):** the draft probe plan "T_low=1024
+with the over-T rows in the pack" is **infeasible** under the no-truncation
+invariant — empirical abort `PACK_BUILD_ABORT category=over_T_strict
+row_index=122` (rc=2, nothing written; proof
+`line3-eval-prep/probe-T1024-infeasibility-proof.json` sha `04ee2f89…`, log sha
+`7aecccbf…`): `emit_row_at_t` raises `over_T_strict` for valid_len > eval_T and
+the runner has no `--seq-len` flag (truncation impossible by construction,
+pre-registration R3). Line-2 as executed probed **T1683 vs T4096** (both ≥ max
+valid len of the 107 probe rows; BIT_IDENTICAL 93,368/93,368). Feasible
+realization of the accepted 116-row superset: probe at **T=1752 vs a
+lead-pinned larger T_high** (proposals: 2048 conservative / 4096 Line-2-matched;
+capacity ceiling T≤11,585 verified; device memory not host-verified). See
+`eval_argv_plan.json` §`feasible_probe_options`. GPU_EVAL_PENDING unchanged: no
+checkpoint/GPU/Modal/submit before 927bd63f identity + separate exact GO.

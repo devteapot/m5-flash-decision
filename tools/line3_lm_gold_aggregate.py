@@ -208,7 +208,8 @@ def main() -> int:
     ap.add_argument("--split", default=C.DEFAULT_SPLIT)
     ap.add_argument("--eval-T", type=int, required=True,
                     help="required; cross-checked vs pack meta/token-array/"
-                         "max-valid-len (census-TBD; no ruled T hardcoded)")
+                         "max-valid-len (Line-3 census candidate 1752; lead "
+                         "confirms at GO)")
     ap.add_argument("--expect-rows", type=int, default=None)
     ap.add_argument("--expect-positions", type=int, default=None)
     ap.add_argument("--expect-emission-bytes", type=int, default=None)

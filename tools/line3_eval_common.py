@@ -82,7 +82,8 @@ LINE3_RUN_CONTEXT = {
     "lm_mode": 1,
     "trained_max_T": LINE3_TRAINED_MAX_T,
     "seed": "TBD (lead pins at eval GO; Line-2 used 42)",
-    "eval_T": "TBD (OD census on the Line-3 vocab; LINE3-EVAL-HARNESS-PREP §2)",
+    "eval_T": ("1752 (census candidate, strict longest-row canonical row 825; "
+               "lead confirms the exact eval T at the eval GO)"),
 }
 
 # ---------------------------------------------------------------------------
@@ -120,8 +121,9 @@ def disclosure_label(eval_t: int, trained_max_t: int) -> str:
     """Mandatory extrapolation disclosure label, derived (never invented).
 
     Line-2 used the fixed label LINE2_T1683_EXTRAPOLATION_DISCLOSED because
-    its ruled eval T (1683) exceeded the trained max T (1024). Line-3's eval
-    T is census-TBD, so the label is derived from the actual argv T vs the
+    its ruled eval T (1683) exceeded the trained max T (1024). Line-3's census
+    candidate eval T is 1752 (lead confirms at GO), so the label is derived
+    from the actual argv T vs the
     trained max T: rows beyond trained T exercise RoPE/SSM ranges outside
     the training distribution and must be disclosed.
     """

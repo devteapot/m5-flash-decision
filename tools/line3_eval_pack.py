@@ -585,8 +585,9 @@ def verify_real_pins(args) -> dict:
 def build_arg_parser() -> argparse.ArgumentParser:
     ap = argparse.ArgumentParser(description=__doc__)
     ap.add_argument("--eval-T", dest="eval_t", type=int, required=True,
-                    help="strict eval T (census-TBD for Line-3; structural "
-                         "strictness enforced: over-T rows abort)")
+                    help="strict eval T (Line-3 census candidate 1752; lead "
+                         "confirms at GO; structural strictness enforced: "
+                         "over-T rows abort)")
     ap.add_argument("--formatter-worktree", default=None,
                     help="worktree containing evals/od-adapter (default: this "
                          "script's worktree)")
@@ -841,8 +842,9 @@ def run(args) -> int:
         "line": "line3",
         "synthetic": synthetic,
         "eval_T": eval_t,
-        "eval_T_note": ("census-TBD for Line-3; no ruled T hardcoded; "
-                        "structural strictness enforced (over-T aborts, "
+        "eval_T_note": ("Line-3 census candidate eval T=1752 (lead confirms "
+                        "the exact eval T at the eval GO); structural "
+                        "strictness enforced (over-T aborts, "
                         "meta/token-array/max-valid-len T agree)"),
         "trained_max_T": trained_max_t,
         "split": args.split,
