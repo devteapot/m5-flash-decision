@@ -621,6 +621,13 @@ public:
             "ab_restore_state: not implemented by this model "
             "(decision-only implementation)");
     }
+
+    // Test-only fault-injection hook (lead review 5a5de09c finding 2:
+    // FAKE_INJECT_LATE_ERROR must not live in the production binary/env
+    // path). The production default returns false; only the host FakeModel
+    // harness overrides this to exercise the optimizer_invariant AB_ABORT
+    // path. The env-var check lives entirely in test code.
+    virtual bool test_inject_late_error() const { return false; }
 };
 
 Model* create_model();

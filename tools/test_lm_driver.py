@@ -1494,10 +1494,12 @@ class TestLmDriver(unittest.TestCase):
         self.assertIn("predicted-count mismatch", r.stderr)
 
     def test_35_ab3_late_error_abort_protocol(self):
-        """Lead review 5773498: the optimizer_invariant late path must have
-        a regression test. Injects via FAKE_INJECT_LATE_ERROR (driver
-        optimizer_step() sets late_error_=true), triggering the
-        has_late_error() check in ab_loop.h."""
+        """Lead review 5a5de09c finding 2: the optimizer_invariant late path
+        must have a regression test, and the fault-injection hook must live
+        in TEST code only (FakeModel.test_inject_late_error() override),
+        not in production src/train.cpp. Sets FAKE_INJECT_LATE_ERROR, which
+        the FakeModel override reads, triggering the has_late_error() check
+        in ab_loop.h."""
         import os as _os
         out = Path(self.tmp.name) / "ab3_35.bin"
         env = dict(_os.environ)
@@ -1518,9 +1520,10 @@ class TestLmDriver(unittest.TestCase):
                          f"AB_DONE should not appear on abort:\n{r.stdout}")
 
     def test_36_ab3_tolerance_comparator(self):
-        """Lead review 5773498: mode-3 tolerance comparator must exist and
-        catch injected anomalies. Runs ab3_compare.py --self-test (positive
-        control + 10 negative fixtures) and verifies a real AB3 log PASSes."""
+        """Lead review 5a5de09c: mode-3 comparator must enforce strict
+        G1-G5 gates. Runs ab3_compare.py --self-test (positive control +
+        11 lead adversarial fixtures + 5 boundary cases + 11 additional
+        negatives = 29 cases) and verifies a real AB3 log PASSes."""
         import subprocess as _sp
         # Self-test: positive control + negative fixtures
         r = _sp.run(["python3", "tools/ab3_compare.py", "--self-test"],

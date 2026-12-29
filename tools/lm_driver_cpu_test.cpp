@@ -224,6 +224,15 @@ public:
     std::string device_name() const override { return "host-fake"; }
     float peak_memory_mb() const override { return 0.0f; }
 
+    // Test-only fault-injection hook (lead review 5a5de09c finding 2).
+    // The env-var check lives HERE in test code, not in production
+    // src/train.cpp. When FAKE_INJECT_LATE_ERROR is set, the driver's
+    // optimizer_step() sees test_inject_late_error()==true and routes
+    // through the optimizer_invariant AB_ABORT path.
+    bool test_inject_late_error() const override {
+        return std::getenv("FAKE_INJECT_LATE_ERROR") != nullptr;
+    }
+
 private:
     // Real host LM forward: predicted positions via the production
     // fail-closed helper; loss via lm_head::reference on embedding-row

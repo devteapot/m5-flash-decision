@@ -890,16 +890,12 @@ struct AbLoopDriver {
     }
     void optimizer_step() {
         if (args.ab_mode == 3 && current_arm == 1) {
-            // Test hook (lead review 5773498): FAKE_INJECT_LATE_ERROR forces
-            // the optimizer_invariant AB_ABORT path for regression testing.
-            // The natural invariant (window_predicted_total <= 0 when
-            // optimizer_step is called) is unreachable because the AB loop
-            // only calls optimizer_step() when r.predicted > 0 and
-            // r.predicted == window_predicted_total for arm 1.
-            if (std::getenv("FAKE_INJECT_LATE_ERROR") != nullptr) {
-                std::fprintf(stderr,
-                             "ab3 test hook: FAKE_INJECT_LATE_ERROR active "
-                             "(optimizer_invariant path exercise)\n");
+            // Test-only fault injection (lead review 5a5de09c finding 2):
+            // the hook lives in the Model virtual (default false), NOT in
+            // production env-var checks. Only the host FakeModel harness
+            // overrides test_inject_late_error() to exercise the
+            // optimizer_invariant AB_ABORT path.
+            if (model->test_inject_late_error()) {
                 late_error_ = true;
                 return;
             }
@@ -953,6 +949,27 @@ struct AbLoopDriver {
         std::printf("AB_BLOCK %d %d rng_seed=%llu warmup=%d measured=%d\n", blk,
                     arm, (unsigned long long)cfg.rng_seed, cfg.warmup,
                     cfg.measured);
+        // Lead review 5a5de09c: emit per-arm LR + VRAM markers (AB mode 3
+        // only) so the comparator can enforce G3 (exact LR accounting) and
+        // G5 (trusted peak-VRAM ratio) instead of silently ignoring them.
+        if (args.ab_mode == 3) {
+            std::printf("AB3_LR arm=%d value=%.9g\n", arm, (double)args.lr);
+            std::printf("AB3_VRAM arm=%d peak_mb=%.3f\n", arm,
+                        (double)model->peak_memory_mb());
+        }
+        std::fflush(stdout);
+    }
+    // Lead review 5a5de09c: emit the run identity once before the AB loop
+    // so the comparator can enforce G1 (pinned HEAD/params/data/seed/argv
+    // identity) against CLI-expected values. Called from run_lm_training
+    // before ab_loop::run(), not from inside the shared header.
+    void log_identity() {
+        std::printf("AB3_IDENTITY params=%d seed=%llu batch=%d grad_accum=%d "
+                    "blocks=%d warmup=%d measured=%d lr=%.9g device=%s\n",
+                    model->num_params, (unsigned long long)args.seed,
+                    args.batch_size, args.grad_accum, args.ab_blocks,
+                    args.ab_warmup, args.ab_measured, (double)args.lr,
+                    model->device_name().c_str());
         std::fflush(stdout);
     }
     void log_step(int blk, int arm, int s, bool measured,
@@ -1287,6 +1304,9 @@ int run_lm_training(const TrainArgs& args) {
                     ab_plan::total_blocks(abcfg) * ab_plan::steps_per_block(abcfg));
         AbLoopDriver driver{model, args, train_data, rng, train_timer, B, T, pad_id,
                             batch_tokens, batch_lens, (uint64_t)(args.seed + 1)};
+        // Lead review 5a5de09c: emit run identity before the AB loop so the
+        // comparator can enforce G1 pinned identity against CLI-expected values.
+        if (args.ab_mode == 3) driver.log_identity();
         const int rc = ab_loop::run(driver, abcfg, args.time_budget_sec);
         delete model;
         return rc;
