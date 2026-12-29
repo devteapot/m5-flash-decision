@@ -585,6 +585,15 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def lm_gold_eval_pack_files(split):
+    """The exact four LM pack files that may be staged in data/ for
+    --lm-gold-eval (lead canonical LINE2-COLAB-ARGV.md: staged data/ must
+    contain exactly these; the aggregate-only row map stays in the private
+    evidence root, outside data/, and no decision-file suffix may ship)."""
+    return {"meta.json", "vocab.json",
+            f"{split}_tokens.bin", f"{split}_len.bin"}
+
+
 def validate_args(parser, args) -> None:
     """Reject CPU sessions and accidental bare training submissions."""
     compute_dtype = getattr(args, "compute_dtype", None)
@@ -640,6 +649,26 @@ def validate_args(parser, args) -> None:
                 or args.emit_out in (".", "..")):
             parser.error("--emit-out must be a bare filename (no path "
                          "separators)")
+        # Fail-closed data/ purity (lead canonical LINE2-COLAB-ARGV.md):
+        # staged data/ must contain EXACTLY the four LM pack files. The
+        # aggregate-only row map stays in the private evidence root, outside
+        # data/; no decision-file suffix may ship with the pack (OD
+        # containment). Opt-in: default modes never reach this check.
+        data_dir = os.path.join(REPO_ROOT, "data")
+        expected = lm_gold_eval_pack_files(args.split)
+        if not os.path.isdir(data_dir):
+            parser.error("--lm-gold-eval requires the LM pack staged in data/ "
+                         f"(exactly: {sorted(expected)}); data/ not found")
+        present = set(os.listdir(data_dir))
+        unexpected = sorted(present - expected)
+        missing = sorted(expected - present)
+        if unexpected or missing:
+            parser.error("--lm-gold-eval data/ purity: expected exactly "
+                         f"{sorted(expected)}; unexpected={unexpected} "
+                         f"missing={missing}. Keep the row map in the private "
+                         "evidence root, outside data/; do not ship the map "
+                         "or any decision-file suffix with the pack "
+                         "(LINE2-COLAB-ARGV.md)")
     if getattr(args, "emit_out_local", None) and not lm_gold_eval:
         parser.error("--emit-out-local requires --lm-gold-eval")
 
