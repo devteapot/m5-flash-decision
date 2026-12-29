@@ -334,6 +334,9 @@ struct MetaInfo {
     int decide_id = -1;    // required: readout position token
     int pad_id = -1;       // required: padding token
     int unk_id = -1;       // optional
+    int a1_pool_required = 0;  // optional; 1 = data declares the A1
+                               // position-indexed readout mandatory
+                               // (lead ruling 2026-12-27); absent/0 = legacy
     OptionRoles option_roles;  // validated against meta.json + vocab.json
     std::string vocab_sha256;
 };
@@ -395,6 +398,8 @@ inline MetaInfo load_meta(const std::string& dir) {
                                          "pad_token", true, -1);
     m.unk_id      = meta_detail::get_int(root, {"unk_token", "unk_id", "unk"},
                                          "unk_token", false, -1);
+    m.a1_pool_required = meta_detail::get_int(root, {"a1_pool_required"},
+                                              "a1_pool_required", false, 0);
 
     if (m.vocab_size < 1 || m.vocab_size > 65536)
         throw std::runtime_error("meta.json: vocab_size out of range [1, 65536]: " +
@@ -417,6 +422,8 @@ inline MetaInfo load_meta(const std::string& dir) {
     if (m.cls_id >= m.vocab_size || m.unk_id >= m.vocab_size ||
         m.cls_id < -1 || m.unk_id < -1)
         throw std::runtime_error("meta.json: optional cls/unk token id out of range");
+    if (m.a1_pool_required != 0 && m.a1_pool_required != 1)
+        throw std::runtime_error("meta.json: a1_pool_required must be 0 or 1");
 
     auto vocab_bytes = read_bytes(dir + "/vocab.json");
     std::string vocab_text(vocab_bytes.begin(), vocab_bytes.end());

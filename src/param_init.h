@@ -15,6 +15,12 @@
 //   Gem 4 SSM, appended after ALL incumbent parameters:
 //     W_down [d, SSM_R] and U_D/U_B/U_C [SSM_R, d] (shared across scan
 //     layers), then per scan layer l: A_l [d], D_l [d]
+//   Option A auxiliary LM head (pod-nl1-lm-design, lm_mode=1 only), appended
+//     after ALL of the above at the very END:
+//     off_lm_head [d, V] — drawn LAST in fill_host_params so every incumbent
+//     parameter keeps its bit-identical offset and init draw. off_lm_head is
+//     the -1 sentinel when lm_mode=0 (default; byte-identical incumbent
+//     layout/init/checkpoints).
 //
 // Gem 4 frontier (rig/gem4-port): scan layers (layer_window(l) != -1) drop
 // the q/k/v projections (offsets are -1 sentinels) and replace the whole
@@ -56,6 +62,9 @@ struct Layout {
     // Gem 4 SSM offsets; off_ssm_A/off_ssm_D are -1 on full-attention layers.
     int off_ssm_wdown = 0, off_ssm_Ud = 0, off_ssm_Ub = 0, off_ssm_Uc = 0;
     std::vector<int> off_ssm_A, off_ssm_D;
+    // Option A: auxiliary LM head [d, V] at the very END; -1 sentinel when
+    // cfg.lm_mode == 0 (incumbent layout unchanged).
+    int off_lm_head = -1;
     int num_params = 0;
 };
 
@@ -65,6 +74,8 @@ struct Layout {
 }
 
 inline Layout compute_layout(const ModelConfig& cfg) {
+    if (cfg.lm_mode != 0 && cfg.lm_mode != 1)
+        fail("lm_mode must be exactly 0 or 1");
     const int d = cfg.d_model, ff = cfg.d_ff, V = cfg.vocab_size;
     const int L = cfg.n_layers, k_max = cfg.k_max;
     auto checked_int_mul = [](int a, int b) {
@@ -119,6 +130,13 @@ inline Layout compute_layout(const ModelConfig& cfg) {
         lay.off_ssm_A[l] = off; add_off(d);
         lay.off_ssm_D[l] = off; add_off(d);
     }
+    // Option A (pod-nl1-lm-design): auxiliary LM head APPENDED at the very END
+    // so every incumbent parameter keeps its bit-identical offset. With
+    // lm_mode=0 (default) off_lm_head stays the -1 sentinel and num_params is
+    // byte-identical to the incumbent layout.
+    if (cfg.lm_mode == 1) {
+        lay.off_lm_head = off; add_off(checked_int_mul(d, V));
+    }
     lay.num_params = off;
     return lay;
 }
@@ -127,6 +145,12 @@ inline Layout compute_layout(const ModelConfig& cfg) {
 // host_params with exactly num_params floats.
 inline void fill_host_params(const ModelConfig& cfg, const Layout& lay,
                              uint64_t seed, std::vector<float>& host_params) {
+    if (cfg.lm_mode != 0 && cfg.lm_mode != 1)
+        fail("lm_mode must be exactly 0 or 1");
+    // Fail closed on a layout/config lm_mode mismatch: with lm_mode=1 the
+    // off_lm_head -1 sentinel would otherwise index out of bounds.
+    if ((cfg.lm_mode == 1) != (lay.off_lm_head >= 0))
+        fail("layout off_lm_head sentinel disagrees with cfg.lm_mode");
     const int d = cfg.d_model, ff = cfg.d_ff, V = cfg.vocab_size;
     const int L = cfg.n_layers, k_max = cfg.k_max;
     host_params.assign((size_t)lay.num_params, 0.0f);
@@ -194,6 +218,15 @@ inline void fill_host_params(const ModelConfig& cfg, const Layout& lay,
                 host_params[lay.off_ssm_D[l] + i] = 1.0f;
             }
         }
+    }
+    // Option A (pod-nl1-lm-design): LM head drawn LAST, after every incumbent
+    // draw including the SSM A/D draws, so lm_mode=1 keeps all incumbent init
+    // values bit-identical to lm_mode=0 at the same seed (draw-last init).
+    // Scale matches the incumbent readout head (proj_std = 1/sqrt(d)): with
+    // unit-RMS post-ln_final hidden states, logits = h @ W_lm stay unit-scale.
+    if (cfg.lm_mode == 1) {
+        for (int i = 0; i < d * V; i++)
+            host_params[lay.off_lm_head + i] = rng.next_normal() * proj_std;
     }
 }
 

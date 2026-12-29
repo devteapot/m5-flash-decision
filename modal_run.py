@@ -58,14 +58,22 @@ SEND_FILES = [
     "CMakeLists.txt",
     "prepare.py",
     "src/common.h",
+    "src/causal_mask.h",
     "src/option_roles.h",
     "src/model.h",
+    "src/lm_head.h",
+    "src/lm_data.h",
+    "src/lm_emit.h",
     "src/param_init.h",
+    "src/ab_plan.h",
+    "src/ab_loop.h",
     "src/temperature.h",
     "src/model.cu",
     "src/train.cpp",
     "src/infer.cpp",
+    "src/lm_gold_eval.cpp",
     "tools/ssm_scan_parallel_test.cu",
+    "tools/causal_attn_device_probe.cu",
 ]
 
 DEFAULT_VOLUME = "m5-checkpoints"
@@ -95,7 +103,7 @@ RUN_TAG = __RUN_TAG__
 VOLUME_MOUNT = __VOLUME_MOUNT__
 
 
-@app.function(image=cuda_image, gpu=__GPU__, timeout=9000, cpu=8.0, memory=32768,
+@app.function(image=cuda_image, gpu=__GPU__, timeout=__REMOTE_TIMEOUT__, cpu=8.0, memory=32768,
               volumes={VOLUME_MOUNT: volume})
 def run_experiment(command: str, files_blob: bytes, want_checkpoint: bool,
                    save_to_volume: bool, run_tag: str) -> int:
@@ -151,6 +159,42 @@ def run_experiment(command: str, files_blob: bytes, want_checkpoint: bool,
             print(f"CHECKPOINT_VOLUME_SHA256={sha}", flush=True)
         else:
             print("CHECKPOINT_VOLUME_ERROR=checkpoint.bin not found in workdir",
+                  flush=True)
+
+    if save_to_volume and __LM_GOLD_EVAL__:
+        # Opt-in lm-gold-eval mode: also collect the emission file (the
+        # driver's per-position gold-logprob output) under run_tag/ with its
+        # own size/sha256 meta + markers, so the host aggregation can replay
+        # it locally after download.
+        emit = os.path.join(workdir, __EMIT_OUT_NAME__)
+        if os.path.exists(emit):
+            import hashlib
+            import json
+            import shutil
+            import time
+
+            with open(emit, "rb") as f:
+                data = f.read()
+            size = len(data)
+            sha = hashlib.sha256(data).hexdigest()
+            meta = {
+                "run_tag": run_tag,
+                "size": size,
+                "sha256": sha,
+                "command": command,
+                "finished_utc": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+            }
+            dest_dir = os.path.join(VOLUME_MOUNT, run_tag)
+            os.makedirs(dest_dir, exist_ok=True)
+            shutil.copyfile(emit, os.path.join(dest_dir, __EMIT_OUT_NAME__))
+            with open(os.path.join(dest_dir, "emit_meta.json"), "w") as f:
+                json.dump(meta, f, indent=2)
+            volume.commit()
+            print(f"EMIT_VOLUME_PATH={run_tag}/{__EMIT_OUT_NAME__}", flush=True)
+            print(f"EMIT_VOLUME_SIZE={size}", flush=True)
+            print(f"EMIT_VOLUME_SHA256={sha}", flush=True)
+        else:
+            print("EMIT_VOLUME_ERROR=emission file not found in workdir",
                   flush=True)
 
     return result.returncode
@@ -240,7 +284,36 @@ def build_command(args) -> str:
                 + (f" --temperature {args.temperature}"
                    if getattr(args, "temperature", None) is not None else "")
                 + (" --probs-full" if getattr(args, "probs_full", False) else ""))
-    train = (f"./build/train --data data --time-budget {args.time_budget} "
+    train_tb = (args.train_time_budget
+                if getattr(args, "train_time_budget", None) is not None
+                else args.time_budget)
+    if getattr(args, "lm_gold_eval", False):
+        # Dedicated opt-in LM gold-logprob eval driver (integration GO
+        # 8c083bf9…). Eval-only; strict T (no --seq-len: the batch width is
+        # always the pack max_seq_len). Pins are opt-in and fail closed.
+        ckpt_arg, _ship = infer_checkpoint(args)
+        cmd = (build + " && "
+               f"./build/lm_gold_eval --data data --split {args.split} "
+               f"--checkpoint {ckpt_arg} --out {args.emit_out} "
+               f"--d-model {args.d_model} --n-heads {args.n_heads} "
+               f"--n-layers {args.n_layers} --d-ff {args.d_ff} "
+               f"--seed {args.seed} --batch-size {args.batch_size}")
+        if dtype_arg:
+            cmd += f" {dtype_arg}"
+        if args.max_rows > 0:
+            cmd += f" --max-rows {args.max_rows}"
+        if args.max_seconds > 0:
+            cmd += f" --max-seconds {args.max_seconds}"
+        if args.expect_vocab_sha:
+            cmd += f" --expect-vocab-sha {args.expect_vocab_sha}"
+        if args.expect_role_sha:
+            cmd += f" --expect-role-sha {args.expect_role_sha}"
+        if args.expect_unk != -2:
+            cmd += f" --expect-unk {args.expect_unk}"
+        if args.expect_rows != -1:
+            cmd += f" --expect-rows {args.expect_rows}"
+        return cmd
+    train = (f"./build/train --data data --time-budget {train_tb} "
              f"--batch-size {args.batch_size} --seq-len {args.seq_len} "
              f"--d-model {args.d_model} --n-heads {args.n_heads} "
              f"--n-layers {args.n_layers} --d-ff {args.d_ff} "
@@ -363,12 +436,13 @@ def fetch_from_volume(volume_name: str, remote_path: str, local_path: str,
 def checkpoint_to_ship(args):
     """Local checkpoint file to ship to the remote, or None.
 
-    Only --infer loads a checkpoint, so only infer renders may ship one.
-    Build-only, training, and fetch-checkpoint renders must pass None so the
-    multi-MB checkpoint is never transferred unnecessarily (mode isolation);
-    the template ships the file only when this value is truthy.
+    Only --infer and --lm-gold-eval load a checkpoint, so only those renders
+    may ship one. Build-only, training, and fetch-checkpoint renders must
+    pass None so the multi-MB checkpoint is never transferred unnecessarily
+    (mode isolation); the template ships the file only when this value is
+    truthy.
     """
-    if not args.infer:
+    if not (args.infer or getattr(args, "lm_gold_eval", False)):
         return None
     return infer_checkpoint(args)[1]
 
@@ -380,6 +454,9 @@ def render_app_source(args, command, run_tag, save_to_volume) -> str:
             .replace("__REPO_ROOT__", repr(REPO_ROOT))
             .replace("__COMMAND__", repr(command))
             .replace("__GPU__", repr(args.gpu))
+            .replace("__REMOTE_TIMEOUT__", repr(int(args.remote_timeout)))
+            .replace("__LM_GOLD_EVAL__", repr(bool(getattr(args, "lm_gold_eval", False))))
+            .replace("__EMIT_OUT_NAME__", repr(getattr(args, "emit_out", "emission.bin")))
             .replace("__WANT_CHECKPOINT__", repr(bool(args.keep)))
             .replace("__SAVE_TO_VOLUME__", repr(bool(save_to_volume)))
             .replace("__RUN_TAG__", repr(run_tag))
@@ -440,9 +517,45 @@ def build_parser() -> argparse.ArgumentParser:
                              "rejected with --eval-only (official eval output format "
                              "must stay unchanged)")
     parser.add_argument("--train-args", default="")
-    parser.add_argument("--compute-dtype", choices=("fp32", "bf16"), default=None,
+    parser.add_argument("--lm-gold-eval", action="store_true",
+                        help="Run the dedicated opt-in LM gold-logprob eval driver "
+                             "(./build/lm_gold_eval) instead of train/infer; eval-only, "
+                             "strict pack T (no truncation); requires the LM pack "
+                             "staged in data/ and a checkpoint (lead integration GO "
+                             "8c083bf9…; device runs need a separate exact-argv GO)")
+    parser.add_argument("--emit-out", default="emission.bin",
+                        help="--lm-gold-eval only: remote emission output filename "
+                             "(collected to the Modal Volume under run_tag/)")
+    parser.add_argument("--max-rows", type=int, default=0,
+                        help="--lm-gold-eval only: deterministic first-N row prefix "
+                             "(0 = all rows; used for the device probe)")
+    parser.add_argument("--max-seconds", type=float, default=0.0,
+                        help="--lm-gold-eval only: driver self-abort cap in seconds "
+                             "(0 = none; prints EMIT_ABORT and exits rc=3)")
+    parser.add_argument("--expect-vocab-sha", default="",
+                        help="--lm-gold-eval only: fail closed unless the pack "
+                             "vocab_sha256 matches")
+    parser.add_argument("--expect-role-sha", default="",
+                        help="--lm-gold-eval only: fail closed unless the pack "
+                             "role_image_sha256 matches")
+    parser.add_argument("--expect-unk", type=int, default=-2,
+                        help="--lm-gold-eval only: fail closed unless the pack "
+                             "unk_token matches (-2 = not provided)")
+    parser.add_argument("--expect-rows", type=int, default=-1,
+                        help="--lm-gold-eval only: fail closed unless the pack row "
+                             "count matches (-1 = not provided)")
+    parser.add_argument("--compute-dtype", choices=("fp32", "bf16", "fp16"), default=None,
                         help="Compute dtype for train or infer; default preserves the FP32 path")
     parser.add_argument("--eval-every", type=int, default=50, help="Print train metrics every N steps")
+    parser.add_argument("--remote-timeout", type=int, default=9000,
+                        help="Hard Modal function timeout in seconds (default 9000, incumbent). "
+                             "Caps the maximum billed duration: max cost = remote-timeout x "
+                             "all-in per-second rate. Cost-capped runs (e.g. pod-throughput AB "
+                             "under addendum 4708b0dd) pass a small value.")
+    parser.add_argument("--train-time-budget", type=float, default=None,
+                        help="Budget forwarded to ./build/train --time-budget (train self-abort); "
+                             "default falls back to --time-budget. Lets the train cap be smaller "
+                             "than the pool/remote caps.")
     parser.add_argument("--keep", action="store_true",
                         help="Download checkpoint.bin locally after the run (via Modal Volume)")
     parser.add_argument("--volume", default=DEFAULT_VOLUME,
@@ -476,6 +589,11 @@ def validate_args(parser, args) -> None:
         parser.error("--ssm-scan-test is mutually exclusive with other run modes")
     if ssm_scan_test and args.keep:
         parser.error("--ssm-scan-test does not produce a checkpoint; --keep is invalid")
+    if getattr(args, "remote_timeout", 9000) <= 0:
+        parser.error("--remote-timeout must be > 0")
+    if (getattr(args, "train_time_budget", None) is not None
+            and args.train_time_budget <= 0):
+        parser.error("--train-time-budget must be > 0")
     compute_dtype = getattr(args, "compute_dtype", None)
     legacy_dtype = any(token == "--compute-dtype" or
                        token.startswith("--compute-dtype=")
@@ -539,7 +657,8 @@ def main():
     run_tag = (time.strftime("%Y%m%d-%H%M%S", time.gmtime())
                + "-" + uuid.uuid4().hex[:6])
     save_to_volume = ((not args.build_only) and (not args.ssm_scan_test)
-                      and (not args.infer) and (not args.no_volume_save))
+                      and ((not args.infer) or getattr(args, "lm_gold_eval", False))
+                      and (not args.no_volume_save))
 
     app_source = render_app_source(args, command, run_tag, save_to_volume)
 

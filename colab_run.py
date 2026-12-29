@@ -11,6 +11,16 @@ Usage:
     python3 colab_run.py --gpu T4 --time-budget 600 --infer --split odreal \
         --num-examples 0 --seq-len 1024 --checkpoint checkpoint.bin
         # batch-1 eval_probs inference over a whole split (ships checkpoint.bin)
+    python3 colab_run.py --gpu T4 --time-budget 900 --lm-gold-eval \
+        --split odreal --checkpoint checkpoint.bin --compute-dtype fp32 \
+        --batch-size 1 --max-rows 32 --max-seconds 600 \
+        --emit-out emission.bin --emit-out-local ./emission.bin \
+        --expect-vocab-sha <sha> --expect-role-sha <sha> \
+        --expect-unk <id> --expect-rows 2311
+        # opt-in LM gold-logprob eval driver (mirrors modal_run.py
+        # --lm-gold-eval at 9700b8d): ships the LM pack in data/ + the local
+        # checkpoint, runs ./build/lm_gold_eval, and downloads the emission
+        # with size+sha256 verification before the session stops
 
 Auth:
     Every colab CLI invocation passes --auth=adc (Application Default Credentials)
@@ -55,14 +65,22 @@ FILE_PATHS = [
     "CMakeLists.txt",
     "prepare.py",
     "src/common.h",
+    "src/causal_mask.h",
     "src/option_roles.h",
     "src/model.h",
+    "src/lm_head.h",
+    "src/lm_data.h",
+    "src/lm_emit.h",
     "src/param_init.h",
+    "src/ab_plan.h",
+    "src/ab_loop.h",
     "src/temperature.h",
     "src/model.cu",
     "src/train.cpp",
     "src/infer.cpp",
+    "src/lm_gold_eval.cpp",
     "tools/ssm_scan_parallel_test.cu",
+    "tools/causal_attn_device_probe.cu",
 ]
 
 
@@ -214,7 +232,7 @@ def verify_checkpoint(local_path, expect_size, expect_sha256):
 # Runner executed on the VM via `colab exec`. Small and self-contained: it
 # extracts the uploaded tarball, checks the toolchain, and runs the build/train.
 RUNNER_TEMPLATE = '''
-import hashlib, os, shutil, subprocess, sys, tarfile
+import hashlib, os, shutil, subprocess, sys, tarfile, threading, time
 
 WORKDIR = {workdir!r}
 TARBALL = {tarball!r}
@@ -249,15 +267,41 @@ if shutil.which("nvidia-smi"):
 else:
     print("nvidia-smi not found; no GPU visible", flush=True)
 
+# 3b. pod-t4-fp16: nvidia-smi-measured VRAM markers. VRAM_BEFORE brackets the
+#     build+run, a background sampler emits VRAM_SAMPLE lines every 5s during
+#     it, and VRAM_AFTER closes the window. Used to gate any higher-batch
+#     probe on measured (not estimated) VRAM. String concatenation only: this
+#     template is str.format()-ed, so no single braces may appear here.
+def vram_sample(tag):
+    if shutil.which("nvidia-smi"):
+        r = subprocess.run(["nvidia-smi", "--query-gpu=memory.used,memory.total",
+                            "--format=csv,noheader,nounits"],
+                           capture_output=True, text=True, errors="replace")
+        print("VRAM_" + tag + " " + r.stdout.strip().replace(chr(10), " "),
+              flush=True)
+
+vram_sample("BEFORE")
+_stop_sampler = threading.Event()
+
+def _vram_sampler():
+    while not _stop_sampler.is_set():
+        vram_sample("SAMPLE")
+        _stop_sampler.wait(5.0)
+
 # 4. Build (+ train). Stream through Python prints: raw subprocess fd writes
 #    are NOT forwarded by the IPython kernel over the exec websocket.
 print("running:", RUN_CMD, flush=True)
+_sampler_thread = threading.Thread(target=_vram_sampler, daemon=True)
+_sampler_thread.start()
 proc = subprocess.Popen(["bash", "-c", RUN_CMD],
                         stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
                         text=True, errors="replace")
 for line in proc.stdout:
     print(line, end="", flush=True)
 rc = proc.wait()
+_stop_sampler.set()
+_sampler_thread.join(timeout=10)
+vram_sample("AFTER")
 print(f"=== REMOTE EXIT: {{rc}} ===", flush=True)
 # Optional checkpoint retention (local --checkpoint-out): report the remote
 # checkpoint's size+sha256 so the local side can verify the download BEFORE
@@ -276,6 +320,139 @@ if WANT_CHECKPOINT and rc == 0:
               flush=True)
 sys.exit(rc)
 '''
+
+# Opt-in lm-gold-eval emission markers, injected into the rendered VM runner
+# ONLY in --lm-gold-eval mode (string-inserted before the final sys.exit(rc)
+# after str.format(); the default runner render never contains this block, so
+# default-off renders stay byte-identical to the incumbent template). Colab
+# has no persistent volume (unlike Modal's EMIT_VOLUME_* collection), so the
+# runner reports the emission file's size+sha256 as EMIT_REMOTE_* markers and
+# the local side downloads + verifies the file BEFORE the session stops.
+# String concatenation only, mirroring the checkpoint block above.
+EMIT_MARKERS_BLOCK = '''
+# Opt-in lm-gold-eval emission markers (injected only in --lm-gold-eval mode).
+if rc == 0:
+    emit_path = os.path.join(WORKDIR, __EMIT_OUT_NAME__)
+    if os.path.isfile(emit_path):
+        with open(emit_path, "rb") as f:
+            emit_data = f.read()
+        print("EMIT_REMOTE_SIZE=" + str(len(emit_data)), flush=True)
+        print("EMIT_REMOTE_SHA256=" + hashlib.sha256(emit_data).hexdigest(),
+              flush=True)
+    else:
+        print("EMIT_REMOTE_ERROR=emission file missing after run", flush=True)
+'''
+
+
+def parse_remote_emission(text):
+    """Extract (size, sha256) from the runner's EMIT_REMOTE_* markers.
+
+    Returns (None, None) when the markers are absent (e.g. the run failed
+    before the emission was written, or --emit-out-local was not requested
+    so no download is attempted).
+    """
+    size = sha = None
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("EMIT_REMOTE_SIZE="):
+            try:
+                size = int(line.split("=", 1)[1])
+            except ValueError:
+                size = None
+        elif line.startswith("EMIT_REMOTE_SHA256="):
+            sha = line.split("=", 1)[1]
+    return size, sha
+
+
+def parse_emit_ok(text):
+    """Extract (bytes, sha256) from the driver's EMIT_OK line.
+
+    The driver prints `EMIT_OK rows=<N> positions=<P> bytes=<B> sha256=<hex>
+    out=<path>` on success; the local side cross-checks these against the
+    runner's EMIT_REMOTE_* markers (fail-closed on mismatch), mirroring the
+    Modal plan's EMIT_VOLUME_SHA256 == EMIT_OK sha256 requirement.
+    Returns (None, None) when the line is absent.
+    """
+    for line in text.splitlines():
+        line = line.strip()
+        if line.startswith("EMIT_OK "):
+            fields = dict(
+                token.split("=", 1) for token in line.split()[1:]
+                if "=" in token)
+            try:
+                return int(fields["bytes"]), fields["sha256"]
+            except (KeyError, ValueError):
+                return None, None
+    return None, None
+
+
+def download_emission(auth, session, emit_out_name, local_path):
+    """Download the remote emission file to local_path; retry once."""
+    remote_path = REMOTE_WORKDIR + "/" + emit_out_name
+    for attempt in (1, 2):
+        dl = run_colab(
+            auth,
+            ["download", "-s", session, remote_path, local_path],
+            timeout=600,
+        )
+        if dl.returncode == 0:
+            os.chmod(os.path.dirname(os.path.abspath(local_path)), 0o700)
+            os.chmod(local_path, 0o600)
+            print(dl.stdout.strip())
+            return
+        print(f"download attempt {attempt} failed: {dl.stderr.strip()}",
+              file=sys.stderr)
+    sys.exit("error: failed to download the emission file from the Colab "
+             "session")
+
+
+def verify_emission(local_path, expect_size, expect_sha256):
+    """Verify the downloaded emission's bytes against the remote report."""
+    try:
+        with open(local_path, "rb") as f:
+            data = f.read()
+    except OSError as e:
+        print(f"EMISSION VERIFY FAILED: cannot read {local_path}: {e}",
+              file=sys.stderr)
+        return False
+    size = len(data)
+    sha = hashlib.sha256(data).hexdigest()
+    mode = os.stat(local_path).st_mode & 0o777
+    print(f"local  size={size} sha256={sha} mode={mode:04o}")
+    print(f"remote size={expect_size} sha256={expect_sha256}")
+    if mode != 0o600:
+        print(f"EMISSION VERIFY FAILED: mode {mode:04o} != 0600",
+              file=sys.stderr)
+        return False
+    if size == expect_size and sha == expect_sha256:
+        print("VERIFY OK: emission bytes match the remote report")
+        return True
+    print("EMISSION VERIFY FAILED: size/sha256 mismatch", file=sys.stderr)
+    return False
+
+
+def render_runner_source(args, run_cmd) -> str:
+    """Render the VM runner source for this run.
+
+    Default modes: byte-identical to the incumbent inline render
+    (RUNNER_TEMPLATE.format + __WANT_CHECKPOINT__ replace). Opt-in
+    --lm-gold-eval additionally injects the EMIT_REMOTE_* marker block
+    before the runner's final sys.exit(rc); default renders never contain
+    that block.
+    """
+    runner_src = RUNNER_TEMPLATE.format(
+        workdir=REMOTE_WORKDIR, tarball=REMOTE_TARBALL, run_cmd=run_cmd)
+    runner_src = runner_src.replace(
+        "__WANT_CHECKPOINT__", repr(bool(args.checkpoint_out)))
+    if getattr(args, "lm_gold_eval", False):
+        block = EMIT_MARKERS_BLOCK.replace(
+            "__EMIT_OUT_NAME__", repr(args.emit_out))
+        anchor = "sys.exit(rc)\n"
+        if runner_src.count(anchor) != 1:
+            sys.exit("error: runner template anchor changed; refusing to "
+                     "inject the lm-gold-eval emission markers")
+        runner_src = runner_src.replace(anchor, block + anchor)
+    return runner_src
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -331,7 +508,7 @@ def build_parser() -> argparse.ArgumentParser:
                              "(O-arm runtime flag; not checkpoint-bound; must "
                              "match train/eval)")
     parser.add_argument("--train-args", default="")
-    parser.add_argument("--compute-dtype", choices=("fp32", "bf16"), default=None,
+    parser.add_argument("--compute-dtype", choices=("fp32", "bf16", "fp16"), default=None,
                         help="Compute dtype for train or infer; default preserves the FP32 path")
     parser.add_argument("--session", default="m5-train", help="Colab session name")
     parser.add_argument("--keep-session", action="store_true",
@@ -347,7 +524,102 @@ def build_parser() -> argparse.ArgumentParser:
                         help="colab CLI auth provider (default: adc)")
     parser.add_argument("--exec-timeout", type=float, default=3600.0,
                         help="Local timeout (s) for the remote exec call")
+    parser.add_argument("--lm-device-probe", action="store_true",
+                        help="Opt-in test-only LM device probe mode (delegate: "
+                             "tools/lm_device_probe_run.py). Compiles and runs "
+                             "the LM device probe package on the Colab VM and "
+                             "downloads the result artifact to --probe-out. "
+                             "Default runs are unchanged and never ship or "
+                             "download probe artifacts")
+    parser.add_argument("--probe-out", default=None, metavar="LOCAL_DIR",
+                        help="Probe mode only: local directory (0700) for the "
+                             "downloaded probe result artifact (0600), "
+                             "verified against the remote size/sha256 markers "
+                             "before the session stops")
+    parser.add_argument("--lm-full-corpus-stage", default=None,
+                        metavar="PACK_BUILD_DIR",
+                        help="Opt-in deterministic full-shard staging mode "
+                             "(delegate: tools/nl1_fullcorpus_stage_run.py). "
+                             "Verifies an approved sharded LM pack build dir "
+                             "fail-closed, uploads EACH shard as its own "
+                             "deterministic tarball within the 768MiB "
+                             "per-upload cap, remotely assembles the complete "
+                             "train/val data in exact deterministic order "
+                             "(train shard-000 then shard-001..., row order "
+                             "within each shard unchanged; val is shard-000) "
+                             "by byte-exact concatenation, and runs the "
+                             "canonical build+train against the assembled "
+                             "data/. Default runs are unchanged and never "
+                             "stage shards")
+    parser.add_argument("--stage-manifest-only", default=None,
+                        metavar="OUT_JSON",
+                        help="With --lm-full-corpus-stage: only verify the "
+                             "pack and write the deterministic staging "
+                             "manifest (0600) to OUT_JSON, printing its "
+                             "SHA256 and all staging SHAs; no session, no "
+                             "upload, no GPU")
+    parser.add_argument("--causal-attn-probe", action="store_true",
+                        help="Opt-in causal-attention device probe. Standalone "
+                             "mode is synthetic and ships no data/checkpoint. "
+                             "With --lm-full-corpus-stage it builds and runs "
+                             "the reviewed causal_attn_device_probe target "
+                             "before real-data training; that combined mode "
+                             "requires --lm-sanity-probe 1 in --train-args and "
+                             "fails closed on device/NLL/identity/counter/"
+                             "envelope marker failures. Default runs unchanged")
+    parser.add_argument("--lm-gold-eval", action="store_true",
+                        help="Run the dedicated opt-in LM gold-logprob eval "
+                             "driver (./build/lm_gold_eval) instead of "
+                             "train/infer; eval-only, strict pack T (no "
+                             "truncation); requires the LM pack staged in "
+                             "data/ and the local --checkpoint file shipped "
+                             "as checkpoint.bin (mirrors modal_run.py "
+                             "--lm-gold-eval at 9700b8d, lead integration GO "
+                             "8c083bf9…; device runs need a separate "
+                             "exact-argv GO)")
+    parser.add_argument("--emit-out", default="emission.bin",
+                        help="--lm-gold-eval only: remote emission output "
+                             "filename (bare name, no path separators); "
+                             "reported via EMIT_REMOTE_* markers and "
+                             "downloadable via --emit-out-local")
+    parser.add_argument("--emit-out-local", default=None, metavar="LOCAL_PATH",
+                        help="--lm-gold-eval only: download the remote "
+                             "emission file to LOCAL_PATH (0600) and verify "
+                             "its size+sha256 against the remote-reported "
+                             "EMIT_REMOTE_* markers (cross-checked against "
+                             "the driver's EMIT_OK line) BEFORE the session "
+                             "is stopped. Default: no download — the emission "
+                             "stays remote and is lost when the session stops "
+                             "(Colab has no persistent volume)")
+    parser.add_argument("--max-rows", type=int, default=0,
+                        help="--lm-gold-eval only: deterministic first-N row "
+                             "prefix (0 = all rows; used for the device probe)")
+    parser.add_argument("--max-seconds", type=float, default=0.0,
+                        help="--lm-gold-eval only: driver self-abort cap in "
+                             "seconds (0 = none; prints EMIT_ABORT and exits "
+                             "rc=3)")
+    parser.add_argument("--expect-vocab-sha", default="",
+                        help="--lm-gold-eval only: fail closed unless the "
+                             "pack vocab_sha256 matches")
+    parser.add_argument("--expect-role-sha", default="",
+                        help="--lm-gold-eval only: fail closed unless the "
+                             "pack role_image_sha256 matches")
+    parser.add_argument("--expect-unk", type=int, default=-2,
+                        help="--lm-gold-eval only: fail closed unless the "
+                             "pack unk_token matches (-2 = not provided)")
+    parser.add_argument("--expect-rows", type=int, default=-1,
+                        help="--lm-gold-eval only: fail closed unless the "
+                             "pack row count matches (-1 = not provided)")
     return parser
+
+
+def lm_gold_eval_pack_files(split):
+    """The exact four LM pack files that may be staged in data/ for
+    --lm-gold-eval (lead canonical LINE2-COLAB-ARGV.md: staged data/ must
+    contain exactly these; the aggregate-only row map stays in the private
+    evidence root, outside data/, and no decision-file suffix may ship)."""
+    return {"meta.json", "vocab.json",
+            f"{split}_tokens.bin", f"{split}_len.bin"}
 
 
 def validate_args(parser, args) -> None:
@@ -386,6 +658,47 @@ def validate_args(parser, args) -> None:
     if args.role_row_fallback and not args.infer:
         parser.error("--role-row-fallback is infer-only (od-review-2 ruling); "
                      "training runs hard-reject it")
+    lm_gold_eval = getattr(args, "lm_gold_eval", False)
+    if lm_gold_eval:
+        if args.build_only:
+            parser.error("--lm-gold-eval and --build-only are mutually "
+                         "exclusive")
+        if args.infer:
+            parser.error("--lm-gold-eval and --infer are mutually exclusive")
+        if args.checkpoint_out:
+            parser.error("--checkpoint-out is for training runs; --lm-gold-eval "
+                         "produces an emission file, not a checkpoint (use "
+                         "--emit-out-local)")
+        if not os.path.isfile(os.path.join(REPO_ROOT, args.checkpoint)):
+            parser.error(f"--lm-gold-eval requires the local checkpoint file "
+                         f"{args.checkpoint!r} (no volume fallback on Colab)")
+        if (not args.emit_out
+                or os.path.basename(args.emit_out) != args.emit_out
+                or args.emit_out in (".", "..")):
+            parser.error("--emit-out must be a bare filename (no path "
+                         "separators)")
+        # Fail-closed data/ purity (lead canonical LINE2-COLAB-ARGV.md):
+        # staged data/ must contain EXACTLY the four LM pack files. The
+        # aggregate-only row map stays in the private evidence root, outside
+        # data/; no decision-file suffix may ship with the pack (OD
+        # containment). Opt-in: default modes never reach this check.
+        data_dir = os.path.join(REPO_ROOT, "data")
+        expected = lm_gold_eval_pack_files(args.split)
+        if not os.path.isdir(data_dir):
+            parser.error("--lm-gold-eval requires the LM pack staged in data/ "
+                         f"(exactly: {sorted(expected)}); data/ not found")
+        present = set(os.listdir(data_dir))
+        unexpected = sorted(present - expected)
+        missing = sorted(expected - present)
+        if unexpected or missing:
+            parser.error("--lm-gold-eval data/ purity: expected exactly "
+                         f"{sorted(expected)}; unexpected={unexpected} "
+                         f"missing={missing}. Keep the row map in the private "
+                         "evidence root, outside data/; do not ship the map "
+                         "or any decision-file suffix with the pack "
+                         "(LINE2-COLAB-ARGV.md)")
+    if getattr(args, "emit_out_local", None) and not lm_gold_eval:
+        parser.error("--emit-out-local requires --lm-gold-eval")
 
 
 def build_run_command(args) -> str:
@@ -396,6 +709,11 @@ def build_run_command(args) -> str:
     dtype_arg = f"--compute-dtype {compute_dtype}" if compute_dtype else ""
     build_cmd = (f"cmake -B build -S . -DCMAKE_BUILD_TYPE=Release{arch_arg} && "
                  "cmake --build build -j$(nproc)")
+    integrated_causal_probe = (getattr(args, "causal_attn_probe", False) and
+                               getattr(args, "lm_full_corpus_stage", None))
+    if integrated_causal_probe:
+        build_cmd += (" && cmake --build build --target causal_attn_device_probe "
+                      "-j$(nproc) && ./build/causal_attn_device_probe")
     if args.build_only:
         return build_cmd
     if args.infer:
@@ -415,6 +733,34 @@ def build_run_command(args) -> str:
             f"--seed {args.seed}"
             + (f" {dtype_arg}" if dtype_arg else "")
         )
+    if getattr(args, "lm_gold_eval", False):
+        # Dedicated opt-in LM gold-logprob eval driver (mirrors modal_run.py
+        # --lm-gold-eval at 9700b8d; lead integration GO 8c083bf9…). Eval-only;
+        # strict T (no --seq-len: the batch width is always the pack
+        # max_seq_len, so truncation is impossible). Pins are opt-in and fail
+        # closed. The local checkpoint is shipped as checkpoint.bin at the
+        # workdir root (see make_tarball); Colab has no volume fallback.
+        cmd = (build_cmd + " && "
+               f"./build/lm_gold_eval --data data --split {args.split} "
+               f"--checkpoint checkpoint.bin --out {args.emit_out} "
+               f"--d-model {args.d_model} --n-heads {args.n_heads} "
+               f"--n-layers {args.n_layers} --d-ff {args.d_ff} "
+               f"--seed {args.seed} --batch-size {args.batch_size}")
+        if dtype_arg:
+            cmd += f" {dtype_arg}"
+        if args.max_rows > 0:
+            cmd += f" --max-rows {args.max_rows}"
+        if args.max_seconds > 0:
+            cmd += f" --max-seconds {args.max_seconds}"
+        if args.expect_vocab_sha:
+            cmd += f" --expect-vocab-sha {args.expect_vocab_sha}"
+        if args.expect_role_sha:
+            cmd += f" --expect-role-sha {args.expect_role_sha}"
+        if args.expect_unk != -2:
+            cmd += f" --expect-unk {args.expect_unk}"
+        if args.expect_rows != -1:
+            cmd += f" --expect-rows {args.expect_rows}"
+        return cmd
     return (
         build_cmd + " && "
         f"./build/train --data data --time-budget {args.time_budget} "
@@ -433,6 +779,37 @@ def build_run_command(args) -> str:
 def main():
     parser = build_parser()
     args = parser.parse_args()
+    if getattr(args, "lm_gold_eval", False) and (
+            getattr(args, "lm_full_corpus_stage", None)
+            or getattr(args, "causal_attn_probe", False)
+            or getattr(args, "stage_manifest_only", None)
+            or getattr(args, "lm_device_probe", False)):
+        parser.error("--lm-gold-eval is mutually exclusive with the delegate "
+                     "probe/staging modes")
+    if getattr(args, "lm_full_corpus_stage", None):
+        # Opt-in deterministic full-shard staging (tools/nl1_fullcorpus_stage_run.py
+        # delegate). When --causal-attn-probe is also present, this delegate
+        # owns the combined real-data NLL + device-invariance path; standalone
+        # synthetic probe mode still dispatches below and rejects combinations.
+        sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+        import nl1_fullcorpus_stage_run
+        sys.exit(nl1_fullcorpus_stage_run.main(args))
+    if getattr(args, "causal_attn_probe", False):
+        # Standalone opt-in test-only synthetic causal-attention device probe
+        # (tools/causal_attn_probe_run.py delegate). The delegate rejects
+        # combinations with other mode flags; default paths are unchanged.
+        sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+        import causal_attn_probe_run
+        sys.exit(causal_attn_probe_run.main(args))
+    if getattr(args, "stage_manifest_only", None):
+        parser.error("--stage-manifest-only requires --lm-full-corpus-stage")
+    if getattr(args, "lm_device_probe", False):
+        # Opt-in test-only LM device probe (tools/lm_device_probe_run.py
+        # delegate). Default runs never reach this branch; every default code
+        # path below is unchanged.
+        sys.path.insert(0, os.path.join(REPO_ROOT, "tools"))
+        import lm_device_probe_run
+        sys.exit(lm_device_probe_run.main(args))
     validate_args(parser, args)
 
     auth = args.auth
@@ -445,7 +822,10 @@ def main():
     runner_path = os.path.join(tmpdir, "runner.py")
     try:
         # 1. Pack the repo
-        n = make_tarball(tarball_path, include_checkpoint=args.infer)
+        n = make_tarball(
+            tarball_path,
+            include_checkpoint=(args.infer
+                                or getattr(args, "lm_gold_eval", False)))
         size_kb = os.path.getsize(tarball_path) / 1024
         print(f"packed {n} files into tarball ({size_kb:.0f} KB)")
 
@@ -457,10 +837,7 @@ def main():
         upload_tarball(auth, session, tarball_path)
 
         # 4. Runner script
-        runner_src = RUNNER_TEMPLATE.format(
-            workdir=REMOTE_WORKDIR, tarball=REMOTE_TARBALL, run_cmd=run_cmd)
-        runner_src = runner_src.replace(
-            "__WANT_CHECKPOINT__", repr(bool(args.checkpoint_out)))
+        runner_src = render_runner_source(args, run_cmd)
         with open(runner_path, "w") as f:
             f.write(runner_src)
 
@@ -495,6 +872,44 @@ def main():
                 download_checkpoint(auth, session, args.checkpoint_out)
                 if verify_checkpoint(args.checkpoint_out, size, sha):
                     print(f"checkpoint retained at {args.checkpoint_out} "
+                          f"(size={size} sha256={sha})")
+                else:
+                    rc = 1
+
+        # 5c. Optional emission retention (--lm-gold-eval --emit-out-local):
+        #     download + verify BEFORE the session is stopped in the finally
+        #     block below (Colab has no persistent volume, so the emission
+        #     is lost at stop otherwise). Fail-closed: the runner's
+        #     EMIT_REMOTE_* markers must exist AND match the driver's EMIT_OK
+        #     bytes/sha256 line before any download is attempted.
+        if (rc == 0 and getattr(args, "lm_gold_eval", False)
+                and args.emit_out_local):
+            size, sha = parse_remote_emission(result.stdout)
+            ok_bytes, ok_sha = parse_emit_ok(result.stdout)
+            if size is None or sha is None:
+                print("error: --emit-out-local requested but the remote run "
+                      "reported no EMIT_REMOTE_* markers (the emission save "
+                      "may have failed)", file=sys.stderr)
+                rc = 1
+            elif ok_bytes is None or ok_sha is None:
+                print("error: --emit-out-local requested but the driver "
+                      "printed no EMIT_OK line; refusing to download an "
+                      "unverified emission", file=sys.stderr)
+                rc = 1
+            elif ok_bytes != size or ok_sha != sha:
+                print("error: EMIT_OK bytes/sha256 do not match the "
+                      "EMIT_REMOTE_* markers; refusing to download a "
+                      "mismatched emission", file=sys.stderr)
+                rc = 1
+            else:
+                out_dir = os.path.dirname(os.path.abspath(args.emit_out_local))
+                os.makedirs(out_dir, exist_ok=True)
+                print(f"downloading emission to {args.emit_out_local} "
+                      "before stopping the session...")
+                download_emission(auth, session, args.emit_out,
+                                  args.emit_out_local)
+                if verify_emission(args.emit_out_local, size, sha):
+                    print(f"emission retained at {args.emit_out_local} "
                           f"(size={size} sha256={sha})")
                 else:
                     rc = 1

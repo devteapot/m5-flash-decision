@@ -596,6 +596,9 @@ def build_arg_parser() -> argparse.ArgumentParser:
     ap.add_argument("--items", default=None,
                     help="eval item list JSONL (REQUIRED in real mode: the "
                          "census output; no pinned subset exists yet)")
+    ap.add_argument("--items-sha256", default=None,
+                    help="REQUIRED in real mode: SHA-256 pin of --items "
+                         "(lead-pinned canonical set; fail-closed)")
     ap.add_argument("--source", default=None,
                     help="OD source JSONL for eval-only id cross-check "
                          "(SHA-pinned when supplied)")
@@ -656,6 +659,8 @@ def run(args) -> int:
         if not args.items:
             raise PackBuildError("real_mode_requires_items",
                                  detail="census output; no pinned subset exists yet")
+        if not args.items_sha256:
+            raise PackBuildError("real_mode_requires_items_sha256")
         items_path = Path(args.items)
         vocab_path = Path(args.vocab) if args.vocab else (
             C.LINE3_ARM_DIR / "vocab.json")
@@ -740,6 +745,8 @@ def run(args) -> int:
                           if synthetic else f"module sha {C.LINE3_TOKENIZER_SHA256}")
 
     # --- items ---
+    if not synthetic:
+        C.require_sha(items_path, args.items_sha256, "eval items file")
     items = C.load_jsonl(items_path)
     if not items:
         raise PackBuildError("items_empty")
@@ -808,6 +815,7 @@ def run(args) -> int:
     identity = dict(identity)
     identity.update({
         "vocab_sha256": vocab_sha,
+        "items_sha256": (None if synthetic else args.items_sha256),
         "role_image_sha256": arm_role_sha,
         "arm_meta_sha256": (identity.get("arm_meta_sha256")
                             or C.sha256_file(arm_meta_path)),

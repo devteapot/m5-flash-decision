@@ -5,7 +5,13 @@
 //   - token embedding [vocab, d] (uint16 token ids); NO learned position embedding
 //   - RoPE (base 10000) applied to q/k per head, standard pair formulation
 //   - pre-RMSNorm + SwiGLU MLP, no biases anywhere
-//   - BIDIRECTIONAL attention: no causal mask; padding masked via lens[]
+//   - attention mask: padding masked via lens[]; BIDIRECTIONAL by default
+//     (decision mode — byte-identical incumbent behavior with LM off); LM-only
+//     causal when lm_path=true (lm_mode=1 entries): full attention t2<=t1,
+//     sliding attention t2<=t1 && t1-t2<=window. ONE shared host/device mask
+//     definition in src/causal_mask.h (Workstream A causal fix,
+//     pod-nl1-causal-fix), used by attn_scores_kernel in forward AND backward
+//     and by the hermetic host/device proofs.
 //   - alternating attention: layer l uses FULL attention iff l % 3 == 2 (the
 //     3rd, 6th, 9th, ... layer, 1-indexed); all other layers use sliding-window
 //     attention with |t1 - t2| <= SLIDING_WINDOW (128)
@@ -50,6 +56,10 @@
 
 #include "model.h"
 #include "param_init.h"
+#include "lm_head.h"   // Option A LM head host-proven primitives (device path)
+#include "lm_data.h"   // Option A LM fail-closed host helpers (build_lm_positions)
+#include "lm_emit.h"   // R6 gold-logprob emission host helpers (pod-lmpath-kernel)
+#include "causal_mask.h"  // Workstream A: one shared host/device attention mask
 
 #ifndef MODEL_INTERFACE_JEV_V2
 #error "src/model.cu implements the Jev v2 model interface (MODEL_INTERFACE_JEV_V2). Apply the v2 src/model.h specified in docs/interface-changes.md (IC-1) before building."
@@ -58,10 +68,13 @@
 #include <cuda_runtime.h>
 #if defined(__NVCC__)
 #include <cuda_bf16.h>
+#include <cuda_fp16.h>
 #include <mma.h>
 #define M5_BF16_WMMA_AVAILABLE 1
+#define M5_FP16_WMMA_AVAILABLE 1
 #else
 #define M5_BF16_WMMA_AVAILABLE 0
+#define M5_FP16_WMMA_AVAILABLE 0
 #endif
 #if defined(__clang__) && !defined(__align__)
 #define __align__(value) __attribute__((aligned(value)))
@@ -229,8 +242,14 @@ __global__ void rope_kernel(float* q, float* k, int B, int T, int H, int dh,
 }
 
 // Attention scores: scores[bh,t1,t2] = scale * sum_i q[b,t1,h,i] * k[b,t2,h,i],
-// with -INFINITY at masked pairs. BIDIRECTIONAL: valid = t1 < len && t2 < len
-// && (window < 0 || |t1-t2| <= window). window = -1 for full-attention layers.
+// with -INFINITY at masked pairs. The mask is the ONE shared host/device
+// definition m5_causal::attn_pair_visible (src/causal_mask.h), used by this
+// kernel in BOTH the forward pass and the backward score recomputation and by
+// the hermetic host/device proofs (no divergent duplicated mask logic):
+// causal=0 keeps the incumbent bidirectional decision behavior byte-identical
+// (valid = t1 < len && t2 < len && (window < 0 || |t1-t2| <= window));
+// causal=1 (LM-only, lm_path=true) applies full t2<=t1 and sliding
+// t2<=t1 && t1-t2<=window. window = -1 for full-attention layers.
 //
 // P8: tiled shared-memory version, same treatment as P7 attn_dprobs. The
 // original thread-per-(t1,t2) layout varies t2 fastest across lanes, so the
@@ -245,7 +264,7 @@ __global__ void rope_kernel(float* q, float* k, int B, int T, int H, int dh,
 // Dynamic shared memory: 2 * 16 * (dh+1) floats.
 __global__ void attn_scores_kernel(const float* q, const float* k, float* scores,
                                    const int32_t* lens, int B, int T, int H, int dh,
-                                   int window) {
+                                   int window, int causal) {
     extern __shared__ float smem[];
     const int stride = dh + 1;
     float* q_s = smem;               // [16][stride] q tile, rows are t1
@@ -276,7 +295,7 @@ __global__ void attn_scores_kernel(const float* q, const float* k, float* scores
     if (t1 >= T || t2 >= T) return;
     float* s = &scores[bh * T * T];
     int len = lens[b];
-    if (t1 >= len || t2 >= len || (window >= 0 && abs(t1 - t2) > window)) {
+    if (!m5_causal::attn_pair_visible(t1, t2, len, window, causal)) {
         s[t1 * T + t2] = -INFINITY;
         return;
     }
@@ -1464,12 +1483,112 @@ __global__ void matmul_bf16_kernel(const float* A, const float* B, float* C,
 }
 #endif  // M5_BF16_WMMA_AVAILABLE
 
+// ---------------------------------------------------------------------------
+// Optional FP16 tensor-core GEMMs (pod-t4-fp16): the native sm_75 (Colab T4)
+// tensor-core route. Mirrors the BF16 kernels above exactly — same tiling,
+// same host-testable logical-GEMM loader mapping (fp16_gemm_load_bits), same
+// FP32 accumulators and FP32 outputs; only the input conversion differs
+// (float32 -> float16 RNE). FP16 WMMA with an FP32 accumulator requires
+// sm_75+; CudaModel::init rejects the request on older devices and the
+// kernel traps defensively below sm_75. Default remains the byte-identical
+// FP32 kernels; Newton-Schulz calls bypass these wrappers and stay FP32.
+// ---------------------------------------------------------------------------
+#if M5_FP16_WMMA_AVAILABLE
+static constexpr int FP16_WARPS_PER_BLOCK = 8;
+static constexpr int FP16_ROWS_PER_BLOCK = FP16_WARPS_PER_BLOCK * TILE;
+static_assert(sizeof(__half) == sizeof(uint16_t),
+              "FP16 bit cast requires 16-bit storage");
+
+__device__ __forceinline__ __half fp16_from_bits(uint16_t bits) {
+    const __half_raw raw{bits};
+    return __half(raw);  // documented raw-bit constructor; no aliasing
+}
+
+template <Bf16GemmKind Kind>
+__global__ void matmul_fp16_kernel(const float* A, const float* B, float* C,
+                                   int m, int k, int n) {
+#if defined(__CUDA_ARCH__) && __CUDA_ARCH__ < 750
+    // FP16 WMMA with an FP32 accumulator is sm_75+. CudaModel::init rejects
+    // this request before launch; trap defensively if a bypassed caller ever
+    // launches the stub.
+    __trap();
+#else
+    __shared__ __align__(16) __half As[FP16_WARPS_PER_BLOCK][TILE][TILE];
+    __shared__ __align__(16) __half Bs[FP16_WARPS_PER_BLOCK][TILE][TILE];
+    __shared__ __align__(16) float Cs[FP16_WARPS_PER_BLOCK][TILE][TILE];
+
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int row0 = (blockIdx.y * FP16_WARPS_PER_BLOCK + warp) * TILE;
+    const int col0 = blockIdx.x * TILE;
+    const int output_rows = Kind == Bf16GemmKind::BACKWARD_B ? k : m;
+    const int output_cols = Kind == Bf16GemmKind::BACKWARD_A ? k : n;
+    const int reduction_count = Kind == Bf16GemmKind::FORWARD ? k
+                               : Kind == Bf16GemmKind::BACKWARD_A ? n : m;
+    if (row0 >= output_rows) return;
+
+    nvcuda::wmma::fragment<nvcuda::wmma::matrix_a, TILE, TILE, TILE,
+                           __half, nvcuda::wmma::row_major> a_frag;
+    nvcuda::wmma::fragment<nvcuda::wmma::matrix_b, TILE, TILE, TILE,
+                           __half, nvcuda::wmma::row_major> b_frag;
+    nvcuda::wmma::fragment<nvcuda::wmma::accumulator, TILE, TILE, TILE,
+                           float> c_frag;
+    nvcuda::wmma::fill_fragment(c_frag, 0.0f);
+
+    for (int red0 = 0; red0 < reduction_count; red0 += TILE) {
+        // Logical A is [output_row, reduction] for all three operations;
+        // BACKWARD_B's helper applies the required A transpose.
+        for (int i = lane; i < TILE * TILE; i += 32) {
+            const int r = i / TILE, c = i % TILE;
+            const uint16_t bits = fp16_gemm_load_bits(
+                Kind, A, B, m, k, n, row0 + r, col0, red0 + c, true);
+            As[warp][r][c] = fp16_from_bits(bits);
+        }
+        // Logical B is [reduction, output_col]; BACKWARD_A's helper applies
+        // the required B transpose.
+        for (int i = lane; i < TILE * TILE; i += 32) {
+            const int r = i / TILE, c = i % TILE;
+            const uint16_t bits = fp16_gemm_load_bits(
+                Kind, A, B, m, k, n, row0, col0 + c, red0 + r, false);
+            Bs[warp][r][c] = fp16_from_bits(bits);
+        }
+        __syncwarp();
+        nvcuda::wmma::load_matrix_sync(a_frag, &As[warp][0][0], TILE);
+        nvcuda::wmma::load_matrix_sync(b_frag, &Bs[warp][0][0], TILE);
+        nvcuda::wmma::mma_sync(c_frag, a_frag, b_frag, c_frag);
+        __syncwarp();  // all lanes finish reading tiles before the next load
+    }
+
+    nvcuda::wmma::store_matrix_sync(&Cs[warp][0][0], c_frag, TILE,
+                                    nvcuda::wmma::mem_row_major);
+    __syncwarp();
+    for (int i = lane; i < TILE * TILE; i += 32) {
+        const int r = i / TILE, c = i % TILE;
+        const int row = row0 + r, col = col0 + c;
+        if (row < output_rows && col < output_cols) {
+            if (Kind == Bf16GemmKind::BACKWARD_B) {
+                // One warp owns each output element: deterministic FP32 +=.
+                C[static_cast<int64_t>(row) * output_cols + col] +=
+                    Cs[warp][r][c];
+            } else {
+                C[static_cast<int64_t>(row) * output_cols + col] =
+                    Cs[warp][r][c];
+            }
+        }
+    }
+#endif  // __CUDA_ARCH__ >= 750 or host pass
+}
+#endif  // M5_FP16_WMMA_AVAILABLE
+
 // Selection wrappers preserve the exact original FP32 kernel/grid/block when
-// use_bf16=false. Newton-Schulz calls bypass these wrappers and stay FP32.
+// gemm_dtype == FP32 (the default). Newton-Schulz calls bypass these wrappers
+// and stay FP32. The dtype is read from the live config at each call site, so
+// runtime A/B arms can toggle it without re-init (same pattern as the v1
+// speed flags).
 inline void launch_matmul_forward(const float* A, const float* B, float* C,
                                   int m, int k, int n, dim3 grid, dim3 block,
-                                  bool use_bf16) {
-    if (use_bf16) {
+                                  ComputeDtype gemm_dtype) {
+    if (gemm_dtype == ComputeDtype::BF16) {
 #if M5_BF16_WMMA_AVAILABLE
         dim3 bf16_grid((n + TILE - 1) / TILE,
                        (m + BF16_ROWS_PER_BLOCK - 1) / BF16_ROWS_PER_BLOCK);
@@ -1480,15 +1599,29 @@ inline void launch_matmul_forward(const float* A, const float* B, float* C,
         std::fprintf(stderr, "BF16 WMMA is unavailable in this build\n");
         std::exit(1);
 #endif
-    } else {
+    } else if (gemm_dtype == ComputeDtype::FP16) {
+#if M5_FP16_WMMA_AVAILABLE
+        dim3 fp16_grid((n + TILE - 1) / TILE,
+                       (m + FP16_ROWS_PER_BLOCK - 1) / FP16_ROWS_PER_BLOCK);
+        dim3 fp16_block(FP16_WARPS_PER_BLOCK * 32);
+        matmul_fp16_kernel<Bf16GemmKind::FORWARD><<<fp16_grid, fp16_block>>>(
+            A, B, C, m, k, n);
+#else
+        std::fprintf(stderr, "FP16 WMMA is unavailable in this build\n");
+        std::exit(1);
+#endif
+    } else if (gemm_dtype == ComputeDtype::FP32) {
         matmul_kernel<<<grid, block>>>(A, B, C, m, k, n);
+    } else {
+        std::fprintf(stderr, "invalid compute dtype in launch_matmul_forward\n");
+        std::exit(1);
     }
 }
 
 inline void launch_matmul_backward_a(const float* dC, const float* B, float* dA,
                                      int m, int k, int n, dim3 grid, dim3 block,
-                                     bool use_bf16) {
-    if (use_bf16) {
+                                     ComputeDtype gemm_dtype) {
+    if (gemm_dtype == ComputeDtype::BF16) {
 #if M5_BF16_WMMA_AVAILABLE
         dim3 bf16_grid((k + TILE - 1) / TILE,
                        (m + BF16_ROWS_PER_BLOCK - 1) / BF16_ROWS_PER_BLOCK);
@@ -1499,15 +1632,29 @@ inline void launch_matmul_backward_a(const float* dC, const float* B, float* dA,
         std::fprintf(stderr, "BF16 WMMA is unavailable in this build\n");
         std::exit(1);
 #endif
-    } else {
+    } else if (gemm_dtype == ComputeDtype::FP16) {
+#if M5_FP16_WMMA_AVAILABLE
+        dim3 fp16_grid((k + TILE - 1) / TILE,
+                       (m + FP16_ROWS_PER_BLOCK - 1) / FP16_ROWS_PER_BLOCK);
+        dim3 fp16_block(FP16_WARPS_PER_BLOCK * 32);
+        matmul_fp16_kernel<Bf16GemmKind::BACKWARD_A><<<fp16_grid, fp16_block>>>(
+            dC, B, dA, m, k, n);
+#else
+        std::fprintf(stderr, "FP16 WMMA is unavailable in this build\n");
+        std::exit(1);
+#endif
+    } else if (gemm_dtype == ComputeDtype::FP32) {
         matmul_backward_a_kernel<<<grid, block>>>(dC, B, dA, m, k, n);
+    } else {
+        std::fprintf(stderr, "invalid compute dtype in launch_matmul_backward_a\n");
+        std::exit(1);
     }
 }
 
 inline void launch_matmul_backward_b(const float* A, const float* dC, float* dB,
                                      int m, int k, int n, dim3 grid, dim3 block,
-                                     bool use_bf16) {
-    if (use_bf16) {
+                                     ComputeDtype gemm_dtype) {
+    if (gemm_dtype == ComputeDtype::BF16) {
 #if M5_BF16_WMMA_AVAILABLE
         dim3 bf16_grid((n + TILE - 1) / TILE,
                        (k + BF16_ROWS_PER_BLOCK - 1) / BF16_ROWS_PER_BLOCK);
@@ -1518,8 +1665,22 @@ inline void launch_matmul_backward_b(const float* A, const float* dC, float* dB,
         std::fprintf(stderr, "BF16 WMMA is unavailable in this build\n");
         std::exit(1);
 #endif
-    } else {
+    } else if (gemm_dtype == ComputeDtype::FP16) {
+#if M5_FP16_WMMA_AVAILABLE
+        dim3 fp16_grid((n + TILE - 1) / TILE,
+                       (k + FP16_ROWS_PER_BLOCK - 1) / FP16_ROWS_PER_BLOCK);
+        dim3 fp16_block(FP16_WARPS_PER_BLOCK * 32);
+        matmul_fp16_kernel<Bf16GemmKind::BACKWARD_B><<<fp16_grid, fp16_block>>>(
+            A, dC, dB, m, k, n);
+#else
+        std::fprintf(stderr, "FP16 WMMA is unavailable in this build\n");
+        std::exit(1);
+#endif
+    } else if (gemm_dtype == ComputeDtype::FP32) {
         matmul_backward_b_accum_kernel<<<grid, block>>>(A, dC, dB, m, k, n);
+    } else {
+        std::fprintf(stderr, "invalid compute dtype in launch_matmul_backward_b\n");
+        std::exit(1);
     }
 }
 
@@ -1806,6 +1967,535 @@ __global__ void muon_apply_kernel(float* P, const float* W, int R, int C,
 }
 
 // ---------------------------------------------------------------------------
+// Option A auxiliary LM head device path (pod-nl1-lm-device; lead Stage-1
+// ruling 2026-12-27; lm_mode=1 only). All per-row arithmetic calls the
+// host-proven src/lm_head.h primitives (logit_one / log_sum_exp /
+// cross_entropy / label_valid) so the device reproduces the exact math
+// proven in tools/lm_entry_cpu_test.cpp against the double-precision
+// reference and finite differences. All reductions are deterministic
+// fixed-order (NO atomicAdd anywhere in this path).
+//
+// Logits memory strategy (lead assignment: chosen now, not deferred to a
+// probe): BOUNDED CHUNK SCRATCH. Predicted positions are processed in
+// chunks of kLmChunkPos by SEQUENTIAL stream-ordered kernel launches in
+// ascending position order; each chunk materializes its full-V logit rows
+// only in the fixed [kLmChunkPos, V] scratch buffer d_lm_rows_, whose
+// capacity is checked at allocation (validate_capacity fails closed on
+// overflow). No [P, V] batch-wide materialization exists, so memory is
+// independent of the batch size.
+//
+// Reduction orders (predeclared for the later device probe; host
+// simulations live in lm_head::host_sim and are pinned in
+// tools/lm_device_cpu_test.cpp):
+//   - per-logit dot product: i ascending in float (lm_head::logit_one)
+//   - per-position lse/CE: serial over v ascending (lm_head::log_sum_exp)
+//   - batch loss sum: 256-thread block, thread-strided ascending partials
+//     + pairwise tree (lm_loss_reduce_kernel; host_sim::tree_reduce_sum_256)
+//   - dW_lm element: positions ascending (chunk-sequential launches
+//     preserve global ascending order; host_sim::dw_element_accum_sim)
+//   - dH element: v ascending (host_sim::dh_element_accum_sim)
+//   - gradient scaling: g_v is scaled by float inv_m = 1/M at formation
+//     (the host reference scales the accumulated double sum once; the
+//     difference is inside the predeclared probe tolerance)
+// ---------------------------------------------------------------------------
+
+// Predicted positions per chunk launch and threads per LM block.
+static constexpr int kLmChunkPos = 32;
+static constexpr int kLmBlock = 256;
+// pod-throughput v1 Fix 1 (opt-in config.lm_head_tiled=1): tiled LM head chunk.
+// Multiple of TILE=16 so full chunks have no partial reduction tiles; scratch
+// [kLmTiledChunkPos, V] stays under kLmMaxScratchBytes (checked in
+// validate_capacity). 256 positions/chunk vs the incumbent 32 also cuts the
+// sequential launch count ~8x at P~4095.
+static constexpr int kLmTiledChunkPos = 256;
+// Fail-closed byte cap for the bounded LM chunk scratch [kLmChunkPos, V].
+static constexpr size_t kLmMaxScratchBytes = (size_t)256 * 1024 * 1024;
+
+// Forward chunk: one block per predicted position in the chunk. Phase 1
+// computes the full-V logits row into the chunk scratch slot (block-parallel
+// over v; each element via lm_head::logit_one, i ascending — the exact
+// logits_row arithmetic). Phase 2 (thread 0) computes lse and CE with the
+// serial host-proven primitives and writes the per-position values. The
+// label is re-validated on device (defense in depth; the host pre-validates
+// in lm_data::build_lm_positions); a violation sets *err and the host fails
+// closed after synchronize.
+__global__ void lm_forward_chunk_kernel(const float* lnfinal,
+                                        const uint16_t* tokens,
+                                        const int32_t* positions, int P,
+                                        int gi_base, const float* W,
+                                        int d, int V, int pad_id, int unk_id,
+                                        float* rows, float* lse_out,
+                                        float* ce_out, int32_t* err) {
+    const int gi = gi_base + blockIdx.x;
+    if (gi >= P) return;
+    const int pos = positions[gi];
+    const int label = (int)tokens[pos + 1];
+    if (!lm_head::label_valid(label, V, pad_id, unk_id)) {
+        if (threadIdx.x == 0) *err = 1;
+        return;
+    }
+    const float* h = lnfinal + (size_t)pos * d;
+    float* row = rows + (size_t)blockIdx.x * V;
+    for (int v = threadIdx.x; v < V; v += blockDim.x)
+        row[v] = lm_head::logit_one(h, W, d, V, v);
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        const float lse = lm_head::log_sum_exp(row, V);
+        lse_out[gi] = lse;
+        // Bit-identical to lm_head::cross_entropy(row, V, label):
+        // cross_entropy is log_sum_exp(row, V) - row[label] and
+        // log_sum_exp is deterministic for a fixed row.
+        ce_out[gi] = lse - row[label];
+    }
+}
+
+// Batch loss reduce: single 256-thread block over the P per-position CE
+// values; thread-strided ascending partial sums + pairwise tree (the
+// incumbent rmsnorm reduce pattern). Writes the batch loss SUM to out[0];
+// the host divides by the predicted count M (token-weighted; never a mean
+// of per-batch means). No atomicAdd.
+__global__ void lm_loss_reduce_kernel(const float* ce, int P, float* out) {
+    __shared__ float s[kLmBlock];
+    float acc = 0.0f;
+    for (int i = threadIdx.x; i < P; i += blockDim.x) acc += ce[i];
+    s[threadIdx.x] = acc;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride) s[threadIdx.x] += s[threadIdx.x + stride];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) out[0] = s[0];
+}
+
+// Backward chunk (gradients wrt logits + hidden): one block per predicted
+// position in the chunk. Recomputes the logits row with the same primitives
+// and order as the forward (same values), forms the scaled softmax gradient
+//   g_v = (expf(logits_v - lse) - (v == label)) * inv_m
+// in place in the chunk scratch slot (each element read-then-written by the
+// same thread), then computes the hidden gradient
+//   dH[i] = sum_v g_v * W[i*V + v]   (v ascending per i)
+// and ASSIGNS it into d_g_lnfinal_ at the position. Positions are unique
+// flat indices, so every element has exactly one writer; the caller zeroes
+// d_g_lnfinal_ first, and the LM hidden gradient is in place BEFORE the
+// final RMSNorm backward consumes it (backward_trunk). The decision-head
+// backward does not run in LM mode, so there is no assign/accumulate
+// conflict at any position.
+__global__ void lm_backward_chunk_kernel(const float* lnfinal,
+                                         const uint16_t* tokens,
+                                         const int32_t* positions, int P,
+                                         int gi_base, const float* W,
+                                         const float* lse_in,
+                                         int d, int V, int pad_id, int unk_id,
+                                         float inv_m, float* rows,
+                                         float* d_g_lnfinal, int32_t* err) {
+    const int gi = gi_base + blockIdx.x;
+    if (gi >= P) return;
+    const int pos = positions[gi];
+    const int label = (int)tokens[pos + 1];
+    if (!lm_head::label_valid(label, V, pad_id, unk_id)) {
+        if (threadIdx.x == 0) *err = 1;
+        return;
+    }
+    const float* h = lnfinal + (size_t)pos * d;
+    float* row = rows + (size_t)blockIdx.x * V;
+    for (int v = threadIdx.x; v < V; v += blockDim.x)
+        row[v] = lm_head::logit_one(h, W, d, V, v);
+    __syncthreads();
+    const float lse = lse_in[gi];
+    for (int v = threadIdx.x; v < V; v += blockDim.x)
+        row[v] = (expf(row[v] - lse) - (v == label ? 1.0f : 0.0f)) * inv_m;
+    __syncthreads();
+    float* dh = d_g_lnfinal + (size_t)pos * d;
+    for (int i = threadIdx.x; i < d; i += blockDim.x) {
+        float acc = 0.0f;
+        for (int v = 0; v < V; v++) acc += row[v] * W[(size_t)i * V + v];
+        dh[i] = acc;
+    }
+}
+
+// dW_lm chunk: one thread per (i, v) element of the [d, V] tail (single
+// writer per element per launch — the head_backward_dw_kernel pattern).
+// Accumulates the chunk's positions in ascending order into the running
+// element value; chunks are separate stream-ordered launches in ascending
+// order, so the cross-chunk read-modify-write accumulation is deterministic
+// fixed-order (no atomicAdd). g rows are read from the chunk scratch written
+// by lm_backward_chunk_kernel for the SAME chunk (stream order guarantees
+// visibility and that the next chunk's backward cannot overwrite the scratch
+// before this kernel reads it). Hidden rows are read from lnfinal, which the
+// LM backward never writes (lifetime: lnfinal is produced by the forward
+// final RMSNorm and consumed here before backward_trunk runs; backward_trunk
+// never writes lnfinal).
+__global__ void lm_dw_chunk_kernel(const float* lnfinal,
+                                   const int32_t* positions, int P,
+                                   int gi_base, int chunk_len,
+                                   const float* rows, float* dW,
+                                   int d, int V) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;  // over d * V
+    if (idx >= d * V) return;
+    const int i = idx / V;
+    const int v = idx % V;
+    float acc = dW[idx];  // prior chunks / zero_grad state (stream-ordered)
+    for (int c = 0; c < chunk_len; c++) {
+        const int gi = gi_base + c;
+        if (gi >= P) break;
+        const int pos = positions[gi];
+        acc += rows[(size_t)c * V + v] * lnfinal[(size_t)pos * d + i];
+    }
+    dW[idx] = acc;
+}
+
+// ---------------------------------------------------------------------------
+// pod-throughput v1 Fix 1 (opt-in config.lm_head_tiled=1, lm_mode=1 only):
+// tiled LM head. Replaces the per-position chunk kernels (which re-read the
+// entire [d, V] head W per predicted position) with gather + tiled matmuls that
+// reuse W across a whole chunk of positions.
+//
+// Bit-identity contract vs the incumbent kernels, proven by host simulation
+// (tools/pod_throughput_cpu_test.cpp; evidence private/pod-throughput-evidence/):
+//  - logits: matmul_kernel keeps the per-element i-ascending accumulation of
+//    lm_head::logit_one (reduction tiles ascend, within-tile index ascends;
+//    k=d_model is a multiple of TILE so no partial reduction tile exists) with
+//    the same operands h[i] * W[i*V+v] => same order => bit-identical (modulo
+//    the build's FMA-contraction flags, the same caveat lm_head.h predeclares
+//    for the incumbent kernels themselves).
+//  - lse/CE (lm_row_stats_kernel): max via fmaxf tree — order-independent and
+//    NaN-skipping exactly like the incumbent serial chain, with the
+//    incumbent's mx=logits[0] start semantics replicated explicitly (a NaN at
+//    v=0 propagates); per-element expf (deterministic); the sum kept SERIAL in
+//    ascending v over shared-memory tiles (same values, same order) =>
+//    bit-identical. The expf values overwrite the logits row in place; nothing
+//    reads d_lm_rows_ between the forward chunks and the backward recompute
+//    (audited: loss reduce reads d_lm_ce_, epilogue reads d_lm_out_/d_lm_err_).
+//  - g (lm_g_form_kernel): the identical expression as the incumbent, parallel
+//    over v exactly as the incumbent.
+//  - dH (lm_dh_matmul_kernel): bounded-inner-loop copy of
+//    matmul_backward_a_kernel; v-ascending with operands row[v] * W[i*V+v] in
+//    the same order; the bound skips out-of-range tile slots so the iteration
+//    count is identical to the incumbent serial loop under every rounding mode
+//    (defense in depth: an unbounded tile adds +0.0f per out-of-range slot,
+//    which cannot flip a running sum that started at +0.0 in round-to-nearest
+//    but is kept exact regardless).
+//  - dW (lm_dw_matmul_kernel): bounded-inner-loop copy of
+//    matmul_backward_b_accum_kernel whose accumulation STARTS from the running
+//    dW element and assigns back (NOT a per-chunk subtotal — fp addition is
+//    not associative); c-ascending within the chunk and chunks remain separate
+//    stream-ordered launches in ascending base => global position-ascending,
+//    exactly the incumbent lm_dw_chunk_kernel order; operands gathered * rows
+//    (h * g) vs the incumbent's rows * lnfinal (g * h) — IEEE multiply and
+//    fma are commutative in the multiplicands => bit-identical.
+//  - dH scatter (lm_scatter_dh_kernel): ASSIGN into the zeroed d_g_lnfinal_
+//    at unique predicted positions, same as the incumbent.
+// ---------------------------------------------------------------------------
+
+// Gather one chunk of predicted-position hidden rows into a contiguous
+// [chunk_len, d] buffer (pure copy; values bit-identical).
+__global__ void lm_gather_rows_kernel(const float* lnfinal,
+                                      const int32_t* positions, int P,
+                                      int gi_base, int chunk_len,
+                                      float* gathered, int d) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= chunk_len * d) return;
+    const int c = idx / d;
+    const int i = idx - c * d;
+    const int gi = gi_base + c;
+    if (gi >= P) return;
+    const int pos = positions[gi];
+    gathered[idx] = lnfinal[(size_t)pos * d + i];
+}
+
+// Per-position lse/CE over a chunk row of the logits scratch. One 256-thread
+// block per position; replicates lm_head::log_sum_exp + cross_entropy
+// bit-identically (see contract above) and re-validates the label on device
+// (defense in depth; sets *err and skips writes — the host epilogue fails
+// closed on the flag), exactly like the incumbent lm_forward_chunk_kernel.
+__global__ void lm_row_stats_kernel(float* rows, const uint16_t* tokens,
+                                    const int32_t* positions, int P, int gi_base,
+                                    int chunk_len, int V, int pad_id, int unk_id,
+                                    float* lse_out, float* ce_out, int32_t* err) {
+    const int c = blockIdx.x;
+    if (c >= chunk_len) return;
+    const int gi = gi_base + c;
+    if (gi >= P) return;
+    const int pos = positions[gi];
+    const int label = (int)tokens[pos + 1];
+    if (!lm_head::label_valid(label, V, pad_id, unk_id)) {
+        if (threadIdx.x == 0) *err = 1;
+        return;
+    }
+    float* row = rows + (size_t)c * V;
+    __shared__ float s_tile[1024];
+    __shared__ float s_reduce[256];
+    __shared__ float s_mx;
+    __shared__ float s_label_logit;
+    // Pass 1: max. Incumbent log_sum_exp starts mx = logits[0] and applies
+    // `if (logits[v] > mx) mx = logits[v]`; for non-NaN inputs this equals an
+    // fmaxf reduction (order-independent), NaN entries at v>0 are skipped by
+    // both, and a NaN at v=0 keeps mx NaN in the incumbent — replicated here.
+    float m = -INFINITY;
+    for (int t0 = 0; t0 < V; t0 += 1024) {
+        const int tl = min(1024, V - t0);
+        for (int v = threadIdx.x; v < tl; v += blockDim.x) s_tile[v] = row[t0 + v];
+        __syncthreads();
+        for (int v = threadIdx.x; v < tl; v += blockDim.x) m = fmaxf(m, s_tile[v]);
+        __syncthreads();
+    }
+    s_reduce[threadIdx.x] = m;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride)
+            s_reduce[threadIdx.x] = fmaxf(s_reduce[threadIdx.x],
+                                          s_reduce[threadIdx.x + stride]);
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        float mx = s_reduce[0];
+        if (isnan(row[0])) mx = row[0];  // incumbent: mx starts at logits[0]
+        s_mx = mx;
+        s_label_logit = row[label];      // capture before the in-place overwrite
+    }
+    __syncthreads();
+    const float mx = s_mx;
+    // Pass 2: per-element expf in place (deterministic per element; same
+    // expression as the incumbent's expf(logits[v] - mx)).
+    for (int v = threadIdx.x; v < V; v += blockDim.x) row[v] = expf(row[v] - mx);
+    __syncthreads();
+    // Pass 3: SERIAL ascending sum over shared-memory tiles (same values, same
+    // order as the incumbent's serial sum => bit-identical).
+    float sum = 0.0f;
+    for (int t0 = 0; t0 < V; t0 += 1024) {
+        const int tl = min(1024, V - t0);
+        for (int v = threadIdx.x; v < tl; v += blockDim.x) s_tile[v] = row[t0 + v];
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            for (int v = 0; v < tl; v++) sum += s_tile[v];
+        }
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) {
+        const float lse = mx + logf(sum);
+        lse_out[gi] = lse;
+        ce_out[gi] = lse - s_label_logit;
+    }
+}
+
+// Scaled softmax gradient g in place in the chunk scratch. The expression is
+// identical to the incumbent lm_backward_chunk_kernel (parallel over v, same
+// per-element arithmetic); label re-validated on device with the same
+// fail-closed err flag.
+__global__ void lm_g_form_kernel(float* rows, const uint16_t* tokens,
+                                 const int32_t* positions, int P, int gi_base,
+                                 int chunk_len, const float* lse_in, int V,
+                                 int pad_id, int unk_id, float inv_m,
+                                 int32_t* err) {
+    const int c = blockIdx.x;
+    if (c >= chunk_len) return;
+    const int gi = gi_base + c;
+    if (gi >= P) return;
+    const int pos = positions[gi];
+    const int label = (int)tokens[pos + 1];
+    if (!lm_head::label_valid(label, V, pad_id, unk_id)) {
+        if (threadIdx.x == 0) *err = 1;
+        return;
+    }
+    float* row = rows + (size_t)c * V;
+    const float lse = lse_in[gi];
+    for (int v = threadIdx.x; v < V; v += blockDim.x)
+        row[v] = (expf(row[v] - lse) - (v == label ? 1.0f : 0.0f)) * inv_m;
+}
+
+// dH chunk: dA[c, i] = sum_{v ascending} rows[c, v] * W[i, v]. Bounded
+// inner-loop copy of matmul_backward_a_kernel (see contract above).
+// dC = rows [m=chunk_len, n=V]; B = W [k=d, n=V]; dA = dh chunk [m, k=d].
+__global__ void lm_dh_matmul_kernel(const float* dC, const float* B, float* dA,
+                                    int m, int k, int n) {
+    __shared__ float dCs[TILE][TILE];
+    __shared__ float Bs[TILE][TILE];
+    int row = blockIdx.y * TILE + threadIdx.y;  // over m
+    int col = blockIdx.x * TILE + threadIdx.x;  // over k
+    float sum = 0.0f;
+    for (int t = 0; t < (n + TILE - 1) / TILE; t++) {
+        int dc_col = t * TILE + threadIdx.x;
+        dCs[threadIdx.y][threadIdx.x] = (row < m && dc_col < n) ? dC[row * n + dc_col] : 0.0f;
+        int b_row = blockIdx.x * TILE + threadIdx.y;  // k index
+        int b_col = t * TILE + threadIdx.x;           // n index
+        Bs[threadIdx.y][threadIdx.x] = (b_row < k && b_col < n) ? B[b_row * n + b_col] : 0.0f;
+        __syncthreads();
+        const int tile_elems = min(TILE, n - t * TILE);  // bound: no +0.0f adds
+        for (int i = 0; i < tile_elems; i++) {
+            sum += dCs[threadIdx.y][i] * Bs[threadIdx.x][i];
+        }
+        __syncthreads();
+    }
+    if (row < m && col < k) dA[row * k + col] = sum;
+}
+
+// Scatter-assign the dH chunk into the zeroed d_g_lnfinal_ at the unique
+// predicted positions (same ASSIGN semantics as the incumbent).
+__global__ void lm_scatter_dh_kernel(const int32_t* positions, int P,
+                                     int gi_base, int chunk_len,
+                                     const float* dh_chunk,
+                                     float* d_g_lnfinal, int d) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= chunk_len * d) return;
+    const int c = idx / d;
+    const int i = idx - c * d;
+    const int gi = gi_base + c;
+    if (gi >= P) return;
+    const int pos = positions[gi];
+    d_g_lnfinal[(size_t)pos * d + i] = dh_chunk[idx];
+}
+
+// dW chunk: dB[i, v] = dB[i, v] + sum_{c ascending} gathered[c, i] * rows[c, v],
+// where the running dB value is read as the accumulation START (not 0.0f) and
+// the result is assigned back. This preserves the incumbent
+// lm_dw_chunk_kernel's exact per-element order — acc = dW[idx]; then one
+// += per position in global ascending gi order (chunks are separate
+// stream-ordered launches in ascending base) — instead of forming a per-chunk
+// subtotal (fp addition is not associative, so a subtotal + one += would NOT
+// be bit-identical). Bounded inner-loop copy of matmul_backward_b_accum_kernel
+// otherwise (see contract above). A = gathered [m=chunk_len, k=d];
+// dC = rows [m, n=V]; dB = dW [k=d, n=V].
+__global__ void lm_dw_matmul_kernel(const float* A, const float* dC,
+                                    float* dB, int m, int k, int n) {
+    __shared__ float As[TILE][TILE];
+    __shared__ float dCs[TILE][TILE];
+    int row = blockIdx.y * TILE + threadIdx.y;  // over k
+    int col = blockIdx.x * TILE + threadIdx.x;  // over n
+    // Running value as the accumulation start (incumbent order preservation);
+    // out-of-range elements never read/write OOB.
+    float sum = (row < k && col < n) ? dB[(size_t)row * n + col] : 0.0f;
+    for (int t = 0; t < (m + TILE - 1) / TILE; t++) {
+        int a_row = t * TILE + threadIdx.y;
+        int dc_row = t * TILE + threadIdx.y;
+        int a_col = blockIdx.y * TILE + threadIdx.x;  // k index
+        As[threadIdx.y][threadIdx.x] = (a_row < m && a_col < k) ? A[a_row * k + a_col] : 0.0f;
+        dCs[threadIdx.y][threadIdx.x] = (dc_row < m && col < n) ? dC[dc_row * n + col] : 0.0f;
+        __syncthreads();
+        const int tile_elems = min(TILE, m - t * TILE);  // bound: no +0.0f adds
+        for (int i = 0; i < tile_elems; i++) {
+            sum += As[i][threadIdx.y] * dCs[i][threadIdx.x];
+        }
+        __syncthreads();
+    }
+    if (row < k && col < n) dB[(size_t)row * n + col] = sum;  // assign back
+}
+
+// ---------------------------------------------------------------------------
+// pod-throughput v1 Fix 2 (opt-in config.attn_softmax_par=1): 256-thread
+// bit-identical row softmax forward/backward, replacing the incumbent
+// one-thread-per-block launches (grid (T, B*H) = 32768 single-thread blocks).
+// Orders preserved exactly: max via fmaxf (order-independent; the incumbent
+// chain starts at -INFINITY and uses fmaxf, so NaN-skipping semantics match),
+// per-element expf (deterministic), the sum kept SERIAL in ascending t2
+// (thread 0 reads global with the identical expression, so FMA-contraction
+// behavior is identical under any build flags), per-element scale/output.
+// ---------------------------------------------------------------------------
+
+__global__ void softmax_forward_par_kernel(const float* scores, float* probs,
+                                           const int32_t* lens, int B, int T,
+                                           int H) {
+    int t1 = blockIdx.x;
+    int bh = blockIdx.y;
+    if (t1 >= T || bh >= B * H) return;
+    int b = bh / H;
+    int len = lens[b];
+    const float* s = &scores[bh * T * T + t1 * T];
+    float* p = &probs[bh * T * T + t1 * T];
+    if (t1 >= len) {
+        for (int t2 = threadIdx.x; t2 < T; t2 += blockDim.x) p[t2] = 0.0f;
+        return;
+    }
+    __shared__ float s_tile[1024];
+    __shared__ float s_reduce[256];
+    __shared__ float s_mx;
+    __shared__ float s_inv;
+    float m = -INFINITY;
+    for (int t0 = 0; t0 < T; t0 += 1024) {
+        const int tl = min(1024, T - t0);
+        for (int v = threadIdx.x; v < tl; v += blockDim.x) s_tile[v] = s[t0 + v];
+        __syncthreads();
+        for (int v = threadIdx.x; v < tl; v += blockDim.x) m = fmaxf(m, s_tile[v]);
+        __syncthreads();
+    }
+    s_reduce[threadIdx.x] = m;
+    __syncthreads();
+    for (int stride = blockDim.x / 2; stride > 0; stride >>= 1) {
+        if (threadIdx.x < stride)
+            s_reduce[threadIdx.x] = fmaxf(s_reduce[threadIdx.x],
+                                          s_reduce[threadIdx.x + stride]);
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) s_mx = s_reduce[0];
+    __syncthreads();
+    const float maxv = s_mx;
+    // Per-element expf, identical expression to the incumbent.
+    for (int t2 = threadIdx.x; t2 < T; t2 += blockDim.x) p[t2] = expf(s[t2] - maxv);
+    __syncthreads();
+    // SERIAL ascending sum, thread 0 reading global with the incumbent's
+    // exact expression (plain adds of the same float values in the same order).
+    float sum = 0.0f;
+    if (threadIdx.x == 0) {
+        for (int t2 = 0; t2 < T; t2++) sum += p[t2];
+        s_inv = 1.0f / sum;
+    }
+    __syncthreads();
+    const float inv = s_inv;
+    for (int t2 = threadIdx.x; t2 < T; t2 += blockDim.x) p[t2] *= inv;
+}
+
+__global__ void softmax_backward_par_kernel(const float* probs,
+                                            const float* d_probs,
+                                            float* d_scores, int B, int T,
+                                            int H) {
+    int t1 = blockIdx.x;
+    int bh = blockIdx.y;
+    if (t1 >= T || bh >= B * H) return;
+    const float* p = &probs[bh * T * T + t1 * T];
+    const float* dp = &d_probs[bh * T * T + t1 * T];
+    float* ds = &d_scores[bh * T * T + t1 * T];
+    __shared__ float s_dot;
+    // SERIAL ascending dot, thread 0 reading global with the incumbent's exact
+    // expression (identical FMA-contraction behavior under any build flags).
+    if (threadIdx.x == 0) {
+        float dot = 0.0f;
+        for (int t2 = 0; t2 < T; t2++) dot += dp[t2] * p[t2];
+        s_dot = dot;
+    }
+    __syncthreads();
+    const float dot = s_dot;
+    for (int t2 = threadIdx.x; t2 < T; t2 += blockDim.x)
+        ds[t2] = p[t2] * (dp[t2] - dot);
+}
+
+// ---------------------------------------------------------------------------
+// pod-throughput v1 Fix 3 (opt-in config.embed_bwd_csr=1, LM path only):
+// CSR embed backward. The host builds, per step, a counting-sort CSR over the
+// valid positions (token -> ascending flat-position list) and uploads it; the
+// kernel then touches only matching positions instead of scanning all B*T
+// positions per vocab token (incumbent cost O(V * B*T * d)). Per-element
+// accumulation order is unchanged (pos ascending over exactly the same value
+// sequence; empty lists still do += 0.0f like the incumbent) => bit-identical.
+// ---------------------------------------------------------------------------
+
+__global__ void embed_backward_csr_kernel(const int32_t* csr_offsets,
+                                          const int32_t* csr_positions,
+                                          const float* dx, float* d_tok_emb,
+                                          int V, int d) {
+    int tok = blockIdx.x;
+    if (tok >= V) return;
+    const int beg = csr_offsets[tok];
+    const int end = csr_offsets[tok + 1];
+    for (int i = threadIdx.x; i < d; i += blockDim.x) {
+        float acc = 0.0f;
+        for (int j = beg; j < end; j++) {
+            const int pos = csr_positions[j];
+            acc += dx[(size_t)pos * d + i];
+        }
+        d_tok_emb[(size_t)tok * d + i] += acc;  // += 0.0f when empty, as incumbent
+    }
+}
+
+// ---------------------------------------------------------------------------
 // CUDA Model implementation (v2 interface)
 // ---------------------------------------------------------------------------
 
@@ -1837,6 +2527,15 @@ public:
     // off_ssm_D_ are -1 sentinels on full-attention layers)
     int off_ssm_wdown_ = 0, off_ssm_Ud_ = 0, off_ssm_Ub_ = 0, off_ssm_Uc_ = 0;
     std::vector<int> off_ssm_A_, off_ssm_D_;
+    // Option A auxiliary LM head (pod-nl1-lm-design, lead Stage-1 ruling
+    // 2026-12-27; implementation seat pod-nl1-lm-cuda). off_lm_head_ is the
+    // -1 sentinel when lm_mode==0 (incumbent layout unchanged); when
+    // lm_mode==1 it is the [d_model, vocab_size] tail appended at the very END
+    // (off_lm_head_ == base num_params). The tail already flows through
+    // num_params for buffer sizing/upload, zero_grad, the final AdamW segment
+    // [off_ln_final_, num_params) in step(), and checkpoint save/load binding.
+    int off_lm_head_ = -1;
+    int lm_mode_ = 0;
 
     // Capacity (buffers are sized for max_B_ x max_T_; grown on demand)
     int max_B_ = 0, max_T_ = 0, max_bt_ = 0;
@@ -1885,6 +2584,29 @@ public:
     int32_t *d_lens_ = nullptr, *d_ks_ = nullptr;
     float* d_targets_ = nullptr;
 
+    // Option A LM path buffers (lm_mode=1 only; allocated in
+    // allocate_buffers under the lm_mode_ gate so the default-off decision
+    // path is byte-identical). Bounded chunk scratch strategy: d_lm_rows_
+    // is the fixed [kLmChunkPos, V] logit/gradient row buffer reused by
+    // sequential chunk launches; capacity-checked in validate_capacity.
+    int32_t* d_lm_positions_ = nullptr;  // [max_bt] flat predicted positions
+    float* d_lm_lse_ = nullptr;          // [max_bt] per-position log-sum-exp
+    float* d_lm_ce_ = nullptr;           // [max_bt] per-position cross-entropy
+    float* d_lm_rows_ = nullptr;         // [chunk * V] chunk row scratch
+    float* d_lm_out_ = nullptr;          // [1] batch loss sum (reduce output)
+    int32_t* d_lm_err_ = nullptr;        // [1] device-side label-validity flag
+    // pod-throughput v1 Fix 1/3 buffers (opt-in; allocated under the same
+    // lm_mode_ gate in allocate_buffers):
+    float* d_lm_gathered_ = nullptr;     // [kLmTiledChunkPos * d] gathered rows
+    float* d_lm_dh_ = nullptr;           // [kLmTiledChunkPos * d] dH chunk
+    int32_t* d_csr_offsets_ = nullptr;   // [V+1] embed-backward CSR offsets
+    int32_t* d_csr_positions_ = nullptr;// [max_bt] embed-backward CSR positions
+    std::vector<int32_t> h_csr_offsets_; // host CSR staging (Fix 3)
+    std::vector<int32_t> h_csr_positions_;
+    std::vector<int32_t> h_csr_cursor_;
+    int h_csr_valid_ = 0;
+    bool lm_span_bypassed_warned_ = false;
+
     // Immutable span-scoped role image, built once at init. Host and device
     // views have identical counts/bounds but point to their own separate tables.
     std::unique_ptr<OptionRoleImage> role_image_;
@@ -1892,7 +2614,10 @@ public:
     // O-arm runtime readout mode (ModelConfig::a1_pool). Not checkpoint-bound;
     // 0 preserves the incumbent canonical scan bit-identically.
     int a1_pool_ = 0;
-    bool use_bf16_ = false;  // runtime GEMM selector; never checkpoint-bound
+    // Cached device properties (queried once in init) backing the
+    // compute_dtype_supported() capability query for runtime dtype arms.
+    int device_major_ = 0;
+    int device_minor_ = 0;
     uint64_t* d_numeric_value_mask_ = nullptr;
     int32_t* d_option_keyword_ids_ = nullptr;
     int32_t* d_colon_ids_ = nullptr;
@@ -1904,6 +2629,12 @@ public:
     bool eval_pool_reported_ = false;
 
     std::string device_name() const override { return "cuda:0"; }
+
+    // Capability query for runtime dtype arms (train.cpp --ab-mode 2
+    // pre-validation); rule is the shared compute_dtype_sm_supported.
+    bool compute_dtype_supported(ComputeDtype dtype) const override {
+        return compute_dtype_sm_supported(dtype, device_major_, device_minor_);
+    }
 
     float peak_memory_mb() const override {
         size_t free_bytes = 0, total_bytes = 0;
@@ -1953,6 +2684,10 @@ public:
         if (d_tokens_) { cudaFree(d_tokens_); d_tokens_ = nullptr; }
         if (d_lens_) { cudaFree(d_lens_); d_lens_ = nullptr; }
         if (d_ks_) { cudaFree(d_ks_); d_ks_ = nullptr; }
+        if (d_lm_positions_) { cudaFree(d_lm_positions_); d_lm_positions_ = nullptr; }
+        free_buf(d_lm_lse_); free_buf(d_lm_ce_); free_buf(d_lm_rows_);
+        free_buf(d_lm_out_);
+        if (d_lm_err_) { cudaFree(d_lm_err_); d_lm_err_ = nullptr; }
         if (d_numeric_value_mask_) { cudaFree(d_numeric_value_mask_); d_numeric_value_mask_ = nullptr; }
         if (d_option_keyword_ids_) { cudaFree(d_option_keyword_ids_); d_option_keyword_ids_ = nullptr; }
         if (d_colon_ids_) { cudaFree(d_colon_ids_); d_colon_ids_ = nullptr; }
@@ -2038,20 +2773,36 @@ public:
         if (cfg.a1_pool != 0 && cfg.a1_pool != 1)
             fail("a1_pool must be 0 or 1");
         if (cfg.compute_dtype != ComputeDtype::FP32 &&
-            cfg.compute_dtype != ComputeDtype::BF16)
-            fail("compute_dtype must be FP32 or BF16");
+            cfg.compute_dtype != ComputeDtype::BF16 &&
+            cfg.compute_dtype != ComputeDtype::FP16)
+            fail("compute_dtype must be FP32, BF16, or FP16");
         a1_pool_ = cfg.a1_pool;
-        use_bf16_ = cfg.compute_dtype == ComputeDtype::BF16;
-        if (use_bf16_) {
-#if M5_BF16_WMMA_AVAILABLE
+        // Query the device once at init; the capability rule is the shared
+        // compute_dtype_sm_supported (src/model.h). The properties are cached
+        // so runtime dtype arms (train.cpp --ab-mode 2) can be pre-validated
+        // through compute_dtype_supported() without re-querying.
+        {
             cudaDeviceProp prop{};
             CUDA_CHECK(cudaGetDeviceProperties(&prop, 0));
-            if (prop.major < 8)
+            device_major_ = prop.major;
+            device_minor_ = prop.minor;
+        }
+        if (!compute_dtype_sm_supported(cfg.compute_dtype, device_major_,
+                                        device_minor_)) {
+            if (cfg.compute_dtype == ComputeDtype::BF16)
                 fail("compute-dtype bf16 requires sm_80 or newer");
-#else
+            if (cfg.compute_dtype == ComputeDtype::FP16)
+                fail("compute-dtype fp16 requires sm_75 or newer");
+            fail("compute_dtype is not supported on this device");
+        }
+#if !M5_BF16_WMMA_AVAILABLE
+        if (cfg.compute_dtype == ComputeDtype::BF16)
             fail("compute-dtype bf16 requires an NVCC build with WMMA headers");
 #endif
-        }
+#if !M5_FP16_WMMA_AVAILABLE
+        if (cfg.compute_dtype == ComputeDtype::FP16)
+            fail("compute-dtype fp16 requires an NVCC build with WMMA headers");
+#endif
         init_role_image(cfg);  // recomputes/validates the fingerprint before any run
 
         // Parameter layout + host init: single source of truth in
@@ -2071,7 +2822,54 @@ public:
         off_ssm_wdown_ = lay.off_ssm_wdown; off_ssm_Ud_ = lay.off_ssm_Ud;
         off_ssm_Ub_ = lay.off_ssm_Ub; off_ssm_Uc_ = lay.off_ssm_Uc;
         off_ssm_A_ = lay.off_ssm_A; off_ssm_D_ = lay.off_ssm_D;
+        off_lm_head_ = lay.off_lm_head;  // Option A: -1 sentinel when lm_mode==0
+        lm_mode_ = cfg.lm_mode;
         num_params = lay.num_params;
+
+        // Option A atomic-wiring gate (lead ruling R1, 2026-12-27): SATISFIED
+        // by this commit (pod-nl1-lm-device). The flag (train.cpp --lm-mode
+        // 1), the meta gate (lm_mode_required=1 via lm_data::load_lm_meta),
+        // the data path (LmDataset), the device forward/backward/loss kernels
+        // (lm_*_chunk_kernel / lm_loss_reduce_kernel above), the optimizer
+        // (the tail lies in the final AdamW segment; Muon ranges unchanged),
+        // and the checkpoint binding (layout-derived num_params) land
+        // TOGETHER, so lm_mode=1 no longer fails closed here. What remains
+        // fail-closed: any layout/config inconsistency (verified below), any
+        // lm_mode outside {0,1} (param_init::compute_layout), and any
+        // cross-mode entry point call (decision_entry_allowed /
+        // lm_entry_allowed in model.h, enforced in every entry point).
+        // Device execution has NOT run on this seat (compile-only proofs);
+        // the predeclared probe tolerance and reduction orders are recorded
+        // in the seat evidence. Default lm_mode==0 is byte-identical.
+        if (cfg.lm_mode != 0 && cfg.lm_mode != 1)
+            fail("lm_mode must be exactly 0 or 1");
+        if (cfg.lm_mode == 1) {
+            const int64_t head = (int64_t)d * (int64_t)V;
+            if (off_lm_head_ < 0 ||
+                (int64_t)off_lm_head_ + head != (int64_t)num_params)
+                fail("lm_mode=1 requires the off_lm_head [d_model, vocab_size] "
+                     "tail at the very END of the parameter layout");
+            if (cfg.pad_id < 0 || cfg.pad_id >= V)
+                fail("lm_mode=1 requires pad_id in [0, vocab_size)");
+            if (cfg.unk_id < -1 || cfg.unk_id >= V)
+                fail("lm_mode=1 requires unk_id in [-1, vocab_size)");
+        }
+        // pod-throughput v1 opt-in speed flags: fail closed on bad values and
+        // on mode mismatches (Fix 1 and Fix 3 are lm_mode=1-only in v1).
+        if (cfg.lm_head_tiled != 0 && cfg.lm_head_tiled != 1)
+            fail("lm_head_tiled must be exactly 0 or 1");
+        if (cfg.attn_softmax_par != 0 && cfg.attn_softmax_par != 1)
+            fail("attn_softmax_par must be exactly 0 or 1");
+        if (cfg.embed_bwd_csr != 0 && cfg.embed_bwd_csr != 1)
+            fail("embed_bwd_csr must be exactly 0 or 1");
+        if (cfg.lm_head_tiled && cfg.lm_mode != 1)
+            fail("lm_head_tiled=1 requires lm_mode=1");
+        if (cfg.lm_head_tiled && (cfg.d_model % TILE) != 0)
+            fail("lm_head_tiled=1 requires d_model %% TILE == 0 (the tiled "
+                 "logits launch reuses matmul_kernel, whose unbounded inner "
+                 "tile loop would add +0.0f on a partial k tile)");
+        if (cfg.embed_bwd_csr && cfg.lm_mode != 1)
+            fail("embed_bwd_csr=1 requires lm_mode=1 (LM path only in v1)");
 
         // Host-side initialization, fixed RNG draw order (deterministic).
         std::vector<float> host_params;
@@ -2127,6 +2925,32 @@ public:
             scores > index_limit || pool > index_limit || ssm_z > index_limit ||
             ssm_ad > index_limit)
             fail("capacity exceeds signed-int kernel indexing or checked allocation bounds");
+        // Option A LM path (lm_mode=1 only): the bounded chunk scratch
+        // [kLmChunkPos, V] and the per-position buffers [max_bt] must fit the
+        // same indexing bounds and the explicit byte cap. Fail closed on
+        // overflow (the logits memory strategy is chosen now: bounded chunk
+        // scratch, never a batch-wide [P, V] materialization).
+        if (lm_mode_ == 1) {
+            const int lm_chunk = config.lm_head_tiled ? kLmTiledChunkPos : kLmChunkPos;
+            const size_t lm_rows = option_roles_detail::checked_mul_size(
+                (size_t)lm_chunk, (size_t)config.vocab_size,
+                "LM chunk row scratch");
+            const size_t lm_bytes = option_roles_detail::checked_mul_size(
+                lm_rows, sizeof(float), "LM chunk row scratch bytes");
+            if (lm_rows > index_limit || bt > index_limit)
+                fail("LM capacity exceeds signed-int kernel indexing bounds");
+            if (lm_bytes > kLmMaxScratchBytes)
+                fail("LM chunk scratch exceeds the bounded capacity cap "
+                     "(kLmMaxScratchBytes); reduce vocab_size or the chunk "
+                     "constant — fail closed, no silent fallback");
+            if (config.lm_head_tiled) {
+                const size_t gathered = option_roles_detail::checked_mul_size(
+                    (size_t)kLmTiledChunkPos, (size_t)config.d_model,
+                    "LM gathered chunk rows");
+                if (gathered > index_limit)
+                    fail("LM gathered chunk exceeds signed-int indexing bounds");
+            }
+        }
     }
 
     // (Re)allocate all activation/scratch buffers for the current capacity.
@@ -2253,6 +3077,31 @@ public:
         allocate_buffer(d_ns_a2_, max_r * max_r);
         allocate_buffer(d_ns_b_, max_r * max_r);
         allocate_buffer(d_ns_norm_, 1);
+
+        // Option A LM path buffers (lm_mode=1 only; the default-off decision
+        // path allocates nothing new). Bounded chunk scratch [kLmChunkPos, V]
+        // plus per-position buffers [max_bt]; capacity-checked in
+        // validate_capacity before any launch.
+        if (lm_mode_ == 1) {
+            const int V = config.vocab_size;
+            allocate_typed(d_lm_positions_, (size_t)bt, "LM predicted positions");
+            allocate_buffer(d_lm_lse_, (size_t)bt);
+            allocate_buffer(d_lm_ce_, (size_t)bt);
+            const int lm_chunk = config.lm_head_tiled ? kLmTiledChunkPos : kLmChunkPos;
+            allocate_buffer(d_lm_rows_, (size_t)lm_chunk * (size_t)V);
+            allocate_buffer(d_lm_out_, 1);
+            allocate_typed(d_lm_err_, 1, "LM device error flag");
+            if (config.lm_head_tiled) {
+                // pod-throughput v1 Fix 1 scratch (bounded chunk strategy).
+                allocate_buffer(d_lm_gathered_, (size_t)kLmTiledChunkPos * (size_t)d);
+                allocate_buffer(d_lm_dh_, (size_t)kLmTiledChunkPos * (size_t)d);
+            }
+            if (config.embed_bwd_csr) {
+                // pod-throughput v1 Fix 3 CSR (LM path).
+                allocate_typed(d_csr_offsets_, (size_t)V + 1, "embed CSR offsets");
+                allocate_typed(d_csr_positions_, (size_t)bt, "embed CSR positions");
+            }
+        }
     }
 
     void ensure_capacity(int B, int T) {
@@ -2274,6 +3123,69 @@ public:
 
     void zero_grad() override {
         CUDA_CHECK(cudaMemset(d_grads_, 0, num_params * sizeof(float)));
+    }
+
+    // pod-throughput A/B packet (reviewer-§8 bit-counter gate): SHA-256 of the
+    // raw device params/grads buffer (num_params little-endian float32 bytes),
+    // via the repo's own option_roles_detail::sha256_hex. Synchronous
+    // cudaMemcpy orders after all prior stream work. Called only by
+    // train.cpp --ab-mode 1; default-off runs never call it.
+    std::string ab_state_sha256(const char* what) override {
+        const float* src = nullptr;
+        if (std::strcmp(what, "params") == 0) src = d_params_;
+        else if (std::strcmp(what, "grads") == 0) src = d_grads_;
+        else
+            throw std::runtime_error(
+                "ab_state_sha256: what must be \"params\" or \"grads\"");
+        std::vector<float> host((size_t)num_params);
+        CUDA_CHECK(cudaMemcpy(host.data(), src, (size_t)num_params * sizeof(float),
+                              cudaMemcpyDeviceToHost));
+        return option_roles_detail::sha256_hex(
+            reinterpret_cast<const uint8_t*>(host.data()),
+            (size_t)num_params * sizeof(float));
+    }
+
+    // --- A/B matched-control trainer-state snapshot (reviewer-§8 pair gate) ---
+    // Snapshot/restore the FULL state that influences train/step outputs:
+    // d_params_, d_m_ (Muon momentum / AdamW first moment), d_v_ (AdamW second
+    // moment), adam_step_ (bias-correction counter, incremented by step()).
+    // d_grads_ needs no snapshot (zero_grad() runs before every backward);
+    // forward/backward scratch and saved activations are overwritten within
+    // each step. Without matching this state across paired blocks the §8 bit
+    // gate compares blocks that start from different trainer states and can
+    // never PASS (host-proven in tools/ab_packet_cpu_test.cpp).
+    std::vector<float> ab_snap_params_, ab_snap_m_, ab_snap_v_;
+    int ab_snap_adam_step_ = -1;
+    bool ab_snap_valid_ = false;
+
+    void ab_snapshot_state() override {
+        const size_t n = (size_t)num_params;
+        const size_t bytes = n * sizeof(float);
+        ab_snap_params_.resize(n);
+        ab_snap_m_.resize(n);
+        ab_snap_v_.resize(n);
+        CUDA_CHECK(cudaMemcpy(ab_snap_params_.data(), d_params_, bytes,
+                              cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(ab_snap_m_.data(), d_m_, bytes,
+                              cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(ab_snap_v_.data(), d_v_, bytes,
+                              cudaMemcpyDeviceToHost));
+        ab_snap_adam_step_ = adam_step_;
+        ab_snap_valid_ = true;
+    }
+
+    void ab_restore_state() override {
+        if (!ab_snap_valid_ || ab_snap_params_.size() != (size_t)num_params)
+            throw std::runtime_error(
+                "ab_restore_state: no matching snapshot (fail closed)");
+        const size_t bytes = (size_t)num_params * sizeof(float);
+        CUDA_CHECK(cudaMemcpy(d_params_, ab_snap_params_.data(), bytes,
+                              cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_m_, ab_snap_m_.data(), bytes,
+                              cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_v_, ab_snap_v_.data(), bytes,
+                              cudaMemcpyHostToDevice));
+        adam_step_ = ab_snap_adam_step_;
     }
 
     // Host-side input validation (cheap: O(B*T) for the token scan).
@@ -2383,9 +3295,14 @@ public:
     // -------------------------------------------------------------------------
     // Forward pass (device). Mirrors the validated reference launch sequence.
     // train_mode=1 also saves per-layer activations and computes loss grads.
+    // lm_path=true (Option A, lm_mode=1 only) skips the decision-only input
+    // copies (ks/targets) and the decision readout tail; the LM head runs
+    // separately in forward_lm_head_chunks. Default false is the unchanged
+    // incumbent decision path.
     // -------------------------------------------------------------------------
     void forward(const uint16_t* tokens, const int32_t* lens, const int32_t* ks,
-                 const float* targets, int B, int T, bool train_mode) {
+                 const float* targets, int B, int T, bool train_mode,
+                 bool lm_path = false) {
         int d = config.d_model, H = config.n_heads, dh = config.d_head();
         int L = config.n_layers, ff = config.d_ff, k_max = config.k_max;
         int bt = B * T;
@@ -2396,12 +3313,14 @@ public:
                                    cudaMemcpyHostToDevice));
         CUDA_CHECK(cudaMemcpyAsync(d_lens_, lens, B * sizeof(int32_t),
                                    cudaMemcpyHostToDevice));
-        CUDA_CHECK(cudaMemcpyAsync(d_ks_, ks, B * sizeof(int32_t),
-                                   cudaMemcpyHostToDevice));
-        if (train_mode) {
-            CUDA_CHECK(cudaMemcpyAsync(d_targets_, targets,
-                                       (size_t)B * k_max * sizeof(float),
+        if (!lm_path) {
+            CUDA_CHECK(cudaMemcpyAsync(d_ks_, ks, B * sizeof(int32_t),
                                        cudaMemcpyHostToDevice));
+            if (train_mode) {
+                CUDA_CHECK(cudaMemcpyAsync(d_targets_, targets,
+                                           (size_t)B * k_max * sizeof(float),
+                                           cudaMemcpyHostToDevice));
+            }
         }
 
         dim3 block256(256);
@@ -2434,11 +3353,11 @@ public:
             int window = layer_window(l);
             if (window == -1) {
             launch_matmul_forward(d_ln1_, d_params_ + off_q_[l],
-                                                          d_q_, bt, d, d, grid_matmul, block_matmul, use_bf16_);
+                                                          d_q_, bt, d, d, grid_matmul, block_matmul, config.compute_dtype);
             launch_matmul_forward(d_ln1_, d_params_ + off_k_[l],
-                                                          d_k_, bt, d, d, grid_matmul, block_matmul, use_bf16_);
+                                                          d_k_, bt, d, d, grid_matmul, block_matmul, config.compute_dtype);
             launch_matmul_forward(d_ln1_, d_params_ + off_v_[l],
-                                                          d_v_act_, bt, d, d, grid_matmul, block_matmul, use_bf16_);
+                                                          d_v_act_, bt, d, d, grid_matmul, block_matmul, config.compute_dtype);
             // RoPE on q/k (in place)
             int rope_total = bt * d / 2;
             rope_kernel<<<(rope_total + 255) / 256, block256>>>(d_q_, d_k_, B, T, H,
@@ -2454,16 +3373,26 @@ public:
                                            (size_t)bt * d * sizeof(float),
                                            cudaMemcpyDeviceToDevice));
             }
-            // Attention scores (bidirectional + per-layer window), softmax, out
+            // Attention scores (shared mask src/causal_mask.h: bidirectional
+            // decision default, byte-identical with LM off; LM-only causal
+            // when lm_path=true), softmax, out
             dim3 block_scores(16, 16);
             dim3 grid_scores((T + 15) / 16, (T + 15) / 16, B * H);
             attn_scores_kernel<<<grid_scores, block_scores,
                                  (size_t)2 * 16 * (dh + 1) * sizeof(float)>>>(d_q_, d_k_, d_scores_,
                                                               d_lens_, B, T, H, dh,
-                                                              window);
+                                                              window,
+                                                              lm_path ? 1 : 0);
             dim3 grid_softmax(T, B * H);
-            softmax_forward_kernel<<<grid_softmax, 1>>>(d_scores_, d_probs_, d_lens_,
-                                                        B, T, H);
+            if (config.attn_softmax_par) {
+                // pod-throughput v1 Fix 2 (opt-in): 256-thread bit-identical
+                // row softmax (see kernel contract above).
+                softmax_forward_par_kernel<<<grid_softmax, 256>>>(
+                    d_scores_, d_probs_, d_lens_, B, T, H);
+            } else {
+                softmax_forward_kernel<<<grid_softmax, 1>>>(d_scores_, d_probs_, d_lens_,
+                                                            B, T, H);
+            }
             dim3 grid_attnout((dh + 63) / 64, T, B * H);
             attn_out_kernel<<<grid_attnout, 64>>>(d_probs_, d_v_act_, d_attn_out_,
                                                   B, T, H, dh);
@@ -2477,14 +3406,14 @@ public:
                 //   Dpre = z @ U_D, b = z @ U_B, c = z @ U_C   [bt, d] (U_* [r, d])
                 dim3 grid_z((SSM_R + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
                 launch_matmul_forward(d_ln1_, d_params_ + off_ssm_wdown_,
-                                                        d_ssm_z_, bt, d, SSM_R, grid_z, block_matmul, use_bf16_);
+                                                        d_ssm_z_, bt, d, SSM_R, grid_z, block_matmul, config.compute_dtype);
                 dim3 grid_coeff((d + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
                 launch_matmul_forward(d_ssm_z_, d_params_ + off_ssm_Ud_,
-                                                            d_ssm_dpre_, bt, SSM_R, d, grid_coeff, block_matmul, use_bf16_);
+                                                            d_ssm_dpre_, bt, SSM_R, d, grid_coeff, block_matmul, config.compute_dtype);
                 launch_matmul_forward(d_ssm_z_, d_params_ + off_ssm_Ub_,
-                                                            d_ssm_b_, bt, SSM_R, d, grid_coeff, block_matmul, use_bf16_);
+                                                            d_ssm_b_, bt, SSM_R, d, grid_coeff, block_matmul, config.compute_dtype);
                 launch_matmul_forward(d_ssm_z_, d_params_ + off_ssm_Uc_,
-                                                            d_ssm_c_, bt, SSM_R, d, grid_coeff, block_matmul, use_bf16_);
+                                                            d_ssm_c_, bt, SSM_R, d, grid_coeff, block_matmul, config.compute_dtype);
                 ssm_scan_kernel<<<ssm_scan_launch_grid(B, d),
                                   kSsmScanBlockThreads>>>(
                                             d_ln1_, d_ssm_dpre_, d_ssm_b_, d_ssm_c_,
@@ -2502,7 +3431,7 @@ public:
             // Output projection + residual
             launch_matmul_forward(d_attn_out_,
                                                           d_params_ + off_out_[l],
-                                                          d_proj_, bt, d, d, grid_matmul, block_matmul, use_bf16_);
+                                                          d_proj_, bt, d, d, grid_matmul, block_matmul, config.compute_dtype);
             int n_elements = bt * d;
             add_kernel<<<(n_elements + 255) / 256, 256>>>(d_x_, d_proj_, d_xmid_,
                                                           n_elements);
@@ -2523,10 +3452,10 @@ public:
             dim3 grid_matmul_ff((ff + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
             launch_matmul_forward(d_ln2_,
                                                              d_params_ + off_gate_[l],
-                                                             d_gate_pre_, bt, d, ff, grid_matmul_ff, block_matmul, use_bf16_);
+                                                             d_gate_pre_, bt, d, ff, grid_matmul_ff, block_matmul, config.compute_dtype);
             launch_matmul_forward(d_ln2_,
                                                              d_params_ + off_up_[l],
-                                                             d_up_out_, bt, d, ff, grid_matmul_ff, block_matmul, use_bf16_);
+                                                             d_up_out_, bt, d, ff, grid_matmul_ff, block_matmul, config.compute_dtype);
             if (train_mode) {
                 CUDA_CHECK(cudaMemcpyAsync(d_saved_gate_pre_[l], d_gate_pre_,
                                            (size_t)bt * ff * sizeof(float),
@@ -2542,7 +3471,7 @@ public:
                                                     n_ff);
             launch_matmul_forward(d_mlp_h_,
                                                           d_params_ + off_down_[l],
-                                                          d_mlp_out_, bt, ff, d, grid_matmul, block_matmul, use_bf16_);
+                                                          d_mlp_out_, bt, ff, d, grid_matmul, block_matmul, config.compute_dtype);
             add_kernel<<<(n_elements + 255) / 256, 256>>>(d_xmid_, d_mlp_out_, d_x_,
                                                           n_elements);
         }
@@ -2555,6 +3484,11 @@ public:
                                        (size_t)bt * d * sizeof(float),
                                        cudaMemcpyDeviceToDevice));
         }
+
+        if (lm_path) return;  // Option A: the LM head runs in
+                              // forward_lm_head_chunks (called by the LM entry
+                              // points); the decision readout tail below does
+                              // not run in LM mode.
 
         // Experiment A: detect option lines and mean-pool value-token states
         option_pool_kernel<<<B, 128>>>(d_tokens_, d_lens_, d_ks_, d_lnfinal_,
@@ -2578,9 +3512,425 @@ public:
     }
 
     // -------------------------------------------------------------------------
-    // Backward pass (device). All reductions deterministic (no atomicAdd).
+    // Option A LM head chunks (lm_mode=1 only). Chunk-sequential, stream-
+    // ordered launches in ascending position order over the bounded
+    // [kLmChunkPos, V] scratch; deterministic fixed-order reductions (no
+    // atomicAdd). Requires the trunk forward to have run (d_lnfinal_ valid)
+    // and the predicted-position list uploaded to d_lm_positions_.
     // -------------------------------------------------------------------------
-    void backward(int B, int T) {
+    void forward_lm_head_chunks(int P) {
+        if (config.lm_head_tiled) {
+            forward_lm_head_chunks_tiled(P);
+            return;
+        }
+        const int d = config.d_model, V = config.vocab_size;
+        const float* W = d_params_ + off_lm_head_;
+        for (int base = 0; base < P; base += kLmChunkPos) {
+            const int chunk_len = std::min(kLmChunkPos, P - base);
+            lm_forward_chunk_kernel<<<chunk_len, kLmBlock>>>(
+                d_lnfinal_, d_tokens_, d_lm_positions_, P, base, W, d, V,
+                config.pad_id, config.unk_id, d_lm_rows_, d_lm_lse_,
+                d_lm_ce_, d_lm_err_);
+        }
+        lm_loss_reduce_kernel<<<1, kLmBlock>>>(d_lm_ce_, P, d_lm_out_);
+    }
+
+    // pod-throughput v1 Fix 1 (opt-in): tiled LM head forward chunks. See the
+    // kernel block above for the bit-identity contract. Chunk-sequential,
+    // stream-ordered launches in ascending position order over the bounded
+    // [kLmTiledChunkPos, V] scratch (same bounded-scratch strategy as the
+    // incumbent; never a batch-wide [P, V] materialization).
+    void forward_lm_head_chunks_tiled(int P) {
+        const int d = config.d_model, V = config.vocab_size;
+        const float* W = d_params_ + off_lm_head_;
+        const dim3 block_matmul(TILE, TILE);
+        for (int base = 0; base < P; base += kLmTiledChunkPos) {
+            const int chunk_len = std::min(kLmTiledChunkPos, P - base);
+            lm_gather_rows_kernel<<<(chunk_len * d + 255) / 256, 256>>>(
+                d_lnfinal_, d_lm_positions_, P, base, chunk_len,
+                d_lm_gathered_, d);
+            const dim3 grid_logits((V + TILE - 1) / TILE,
+                                   (chunk_len + TILE - 1) / TILE);
+            // FP32 path forced (use_bf16 must stay off here: bf16 WMMA would
+            // change the numerics; compute_dtype fp32 runs take this path).
+            matmul_kernel<<<grid_logits, block_matmul>>>(
+                d_lm_gathered_, W, d_lm_rows_, chunk_len, d, V);
+            lm_row_stats_kernel<<<chunk_len, 256>>>(
+                d_lm_rows_, d_tokens_, d_lm_positions_, P, base, chunk_len,
+                V, config.pad_id, config.unk_id, d_lm_lse_, d_lm_ce_,
+                d_lm_err_);
+        }
+        lm_loss_reduce_kernel<<<1, kLmBlock>>>(d_lm_ce_, P, d_lm_out_);
+    }
+
+    // LM head backward: scaled softmax gradient g, hidden gradient dH into
+    // d_g_lnfinal_ (consumed by the final RMSNorm backward in backward() —
+    // the LM hidden gradient is accumulated BEFORE it runs), and dW_lm into
+    // d_grads_ + off_lm_head_. The decision-head backward does NOT run in LM
+    // mode. d_lnfinal_ is read here and is never written by the LM backward
+    // or by backward()'s trunk section (lifetime documented on the kernels).
+    void lm_head_backward_chunks(int P, float inv_m) {
+        if (config.lm_head_tiled) {
+            lm_head_backward_chunks_tiled(P, inv_m);
+            return;
+        }
+        const int d = config.d_model, V = config.vocab_size;
+        const float* W = d_params_ + off_lm_head_;
+        float* dW = d_grads_ + off_lm_head_;
+        for (int base = 0; base < P; base += kLmChunkPos) {
+            const int chunk_len = std::min(kLmChunkPos, P - base);
+            lm_backward_chunk_kernel<<<chunk_len, kLmBlock>>>(
+                d_lnfinal_, d_tokens_, d_lm_positions_, P, base, W,
+                d_lm_lse_, d, V, config.pad_id, config.unk_id, inv_m,
+                d_lm_rows_, d_g_lnfinal_, d_lm_err_);
+            const int dw_elems = d * V;
+            lm_dw_chunk_kernel<<<(dw_elems + 255) / 256, 256>>>(
+                d_lnfinal_, d_lm_positions_, P, base, chunk_len,
+                d_lm_rows_, dW, d, V);
+        }
+    }
+
+    // pod-throughput v1 Fix 1 (opt-in): tiled LM head backward chunks. Same
+    // bit-identity contract as the forward; dW chunks remain separate
+    // stream-ordered launches in ascending base (global position-ascending
+    // accumulation, no atomicAdd), dH is scatter-assigned into the zeroed
+    // d_g_lnfinal_ at unique positions before the final RMSNorm backward
+    // consumes it (same lifetime as the incumbent).
+    void lm_head_backward_chunks_tiled(int P, float inv_m) {
+        const int d = config.d_model, V = config.vocab_size;
+        const float* W = d_params_ + off_lm_head_;
+        float* dW = d_grads_ + off_lm_head_;
+        const dim3 block_matmul(TILE, TILE);
+        for (int base = 0; base < P; base += kLmTiledChunkPos) {
+            const int chunk_len = std::min(kLmTiledChunkPos, P - base);
+            lm_gather_rows_kernel<<<(chunk_len * d + 255) / 256, 256>>>(
+                d_lnfinal_, d_lm_positions_, P, base, chunk_len,
+                d_lm_gathered_, d);
+            const dim3 grid_logits((V + TILE - 1) / TILE,
+                                   (chunk_len + TILE - 1) / TILE);
+            // Recompute the logits row with the same kernel/order as the
+            // forward (bit-identical recompute, as the incumbent does).
+            matmul_kernel<<<grid_logits, block_matmul>>>(
+                d_lm_gathered_, W, d_lm_rows_, chunk_len, d, V);
+            lm_g_form_kernel<<<chunk_len, 256>>>(
+                d_lm_rows_, d_tokens_, d_lm_positions_, P, base, chunk_len,
+                d_lm_lse_, V, config.pad_id, config.unk_id, inv_m,
+                d_lm_err_);
+            const dim3 grid_dh((d + TILE - 1) / TILE,
+                               (chunk_len + TILE - 1) / TILE);
+            lm_dh_matmul_kernel<<<grid_dh, block_matmul>>>(
+                d_lm_rows_, W, d_lm_dh_, chunk_len, d, V);
+            lm_scatter_dh_kernel<<<(chunk_len * d + 255) / 256, 256>>>(
+                d_lm_positions_, P, base, chunk_len, d_lm_dh_,
+                d_g_lnfinal_, d);
+            const dim3 grid_dw((V + TILE - 1) / TILE,
+                               (d + TILE - 1) / TILE);
+            lm_dw_matmul_kernel<<<grid_dw, block_matmul>>>(
+                d_lm_gathered_, d_lm_rows_, dW, chunk_len, d, V);
+        }
+    }
+
+    // -------------------------------------------------------------------------
+    // Option A LM entry points (lm_mode=1 only; R2 separate fail-closed path,
+    // distinct from the decision entry points). Host-side validation is
+    // fail-closed (exit on any violation); the device re-validates labels
+    // (defense in depth) and the host fails closed on the device error flag.
+    // -------------------------------------------------------------------------
+
+    // Host-side LM input validation + predicted-position list build.
+    // Fail-closed on: lens range, token range (full batch incl. padding),
+    // PAD-right structure, PAD/UNK/out-of-range labels at predicted
+    // positions, zero-predicted batches (lm_data::build_lm_positions) —
+    // unless config.lm_allow_zero_predicted=1 (explicit opt-in), where a
+    // valid all-len<2 batch returns an EMPTY position list after every row
+    // was still visited and validated here. Then
+    // the narrow grammar gate (lm_data::lm_span_guard_row_allowed with
+    // lm_mode_active=true) bypasses ONLY the decision-span grammar check —
+    // validate_sequence_spans ignores its k argument (passed 0; no ks are
+    // fabricated or read) — while every token/length/PAD-right/label check
+    // above remains active. Does NOT read targets, outcomes, or [DECIDE].
+    void validate_lm_inputs(const uint16_t* tokens, const int32_t* lens,
+                            int B, int T, std::vector<int32_t>& positions) {
+        if (!role_image_) {
+            std::fprintf(stderr, "model error: missing initialized option role image\n");
+            std::exit(1);
+        }
+        try {
+            lm_data::build_lm_positions(tokens, lens, B, T, config.vocab_size,
+                                        config.pad_id, config.unk_id, positions,
+                                        /*allow_zero_predicted=*/
+                                        config.lm_allow_zero_predicted != 0);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "model error: %s\n", e.what());
+            std::exit(1);
+        }
+        for (int b = 0; b < B; b++) {
+            std::string error;
+            bool bypassed = false;
+            if (!lm_data::lm_span_guard_row_allowed(
+                    role_image_->view, tokens + (size_t)b * T, lens[b],
+                    /*k=*/0, /*lm_mode_active=*/true, &error, &bypassed)) {
+                std::fprintf(stderr,
+                             "model error: example %d rejected by the LM span gate: %s\n",
+                             b, error.c_str());
+                std::exit(1);
+            }
+            if (bypassed && !lm_span_bypassed_warned_) {
+                lm_span_bypassed_warned_ = true;
+                std::fprintf(stderr,
+                             "model diagnostic: LM mode bypasses ONLY the decision-span "
+                             "grammar check for example %d (%s); token/length/PAD-right/"
+                             "label checks remain active\n",
+                             b, error.c_str());
+            }
+        }
+    }
+
+    // pod-throughput v1 Fix 3: host counting-sort CSR over the valid
+    // positions (token -> ascending flat-position list). Lists are filled in
+    // pos-ascending order, so the device accumulation order per (tok, i)
+    // element is identical to the incumbent full-scan embed_backward_kernel
+    // (which skips non-matching/padding positions without adding). Called only
+    // after validate_lm_inputs, so every token is in [0, V).
+    void build_embed_csr(const uint16_t* tokens, const int32_t* lens, int B,
+                         int T) {
+        const int V = config.vocab_size;
+        const int bt = B * T;
+        h_csr_offsets_.assign((size_t)V + 1, 0);
+        h_csr_positions_.assign((size_t)bt, 0);
+        int n_valid = 0;
+        for (int b = 0; b < B; b++) {
+            const int len = lens[b];
+            for (int t = 0; t < len; t++) {
+                const int tok = (int)tokens[(size_t)b * T + t];
+                h_csr_offsets_[(size_t)tok + 1]++;
+                n_valid++;
+            }
+        }
+        for (int tok = 0; tok < V; tok++)
+            h_csr_offsets_[(size_t)tok + 1] += h_csr_offsets_[(size_t)tok];
+        h_csr_cursor_.assign(h_csr_offsets_.begin(), h_csr_offsets_.end() - 1);
+        for (int b = 0; b < B; b++) {
+            const int len = lens[b];
+            for (int t = 0; t < len; t++) {
+                const int pos = b * T + t;
+                const int tok = (int)tokens[(size_t)pos];
+                h_csr_positions_[h_csr_cursor_[(size_t)tok]++] = pos;
+            }
+        }
+        h_csr_valid_ = n_valid;
+    }
+
+    // Common LM entry prologue: mode gate, host validation, capacity, input
+    // + position uploads, error-flag reset, trunk forward. Returns P.
+    // Opt-in zero-predicted batch (config.lm_allow_zero_predicted=1 only):
+    // every row was visited and validated by validate_lm_inputs above, the
+    // position list is legitimately empty, and the entry SKIPS capacity,
+    // uploads, and the trunk forward entirely, returning P=0 so the caller
+    // reports a zero contribution (loss 0 / predicted 0) without any
+    // forward/backward work. Default-off: build_lm_positions already failed
+    // closed on an empty list, so P==0 is unreachable without the opt-in
+    // (defense-in-depth gate below fails closed if it ever happened).
+    // out_positions (optional, R6 emission only): when non-null, receives the
+    // validated ascending (b,t) flat position list verbatim from
+    // lm_data::build_lm_positions (empty for an opt-in zero-predicted batch).
+    // Default nullptr leaves every existing caller unchanged.
+    int lm_entry_prologue(const uint16_t* tokens, const int32_t* lens,
+                          int B, int T, bool train_mode,
+                          std::vector<int32_t>* out_positions = nullptr) {
+        std::string gate_err;
+        if (!lm_entry_allowed(lm_mode_, &gate_err)) {
+            std::fprintf(stderr, "model error: %s\n", gate_err.c_str());
+            std::exit(1);
+        }
+        if (config.role_row_fallback != 0) {
+            std::fprintf(stderr,
+                         "model error: %s is infer-only; the LM train entry "
+                         "hard-rejects it\n",
+                         kRoleRowFallbackFlag);
+            std::exit(1);
+        }
+        std::vector<int32_t> positions;
+        validate_lm_inputs(tokens, lens, B, T, positions);
+        if (out_positions) *out_positions = positions;
+        const int P = (int)positions.size();
+        if (P == 0) {
+            if (config.lm_allow_zero_predicted == 0) {
+                std::fprintf(stderr,
+                             "model error: zero predicted positions reached the "
+                             "LM entry prologue without the "
+                             "lm_allow_zero_predicted opt-in (fail closed)\n");
+                std::exit(1);
+            }
+            return 0;
+        }
+        ensure_capacity(B, T);
+        CUDA_CHECK(cudaMemcpyAsync(d_lm_positions_, positions.data(),
+                                   (size_t)P * sizeof(int32_t),
+                                   cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemsetAsync(d_lm_err_, 0, sizeof(int32_t)));
+        if (config.embed_bwd_csr) {
+            // pod-throughput v1 Fix 3 (opt-in): build + upload the embed
+            // backward CSR for this batch (consumed by backward()'s embed
+            // scatter when lm_path=true).
+            build_embed_csr(tokens, lens, B, T);
+            CUDA_CHECK(cudaMemcpyAsync(d_csr_offsets_, h_csr_offsets_.data(),
+                                       ((size_t)config.vocab_size + 1) *
+                                           sizeof(int32_t),
+                                       cudaMemcpyHostToDevice));
+            CUDA_CHECK(cudaMemcpyAsync(d_csr_positions_, h_csr_positions_.data(),
+                                       (size_t)h_csr_valid_ * sizeof(int32_t),
+                                       cudaMemcpyHostToDevice));
+        }
+        forward(tokens, lens, nullptr, nullptr, B, T, train_mode,
+                /*lm_path=*/true);
+        return P;
+    }
+
+    // Common LM entry epilogue: loss reduce output + device error flag back
+    // to host, synchronize, fail closed on the device flag. Callers run
+    // forward_lm_head_chunks(P) before this (and backward() between the
+    // chunks and this epilogue in the train entry).
+    LmBatchResult lm_entry_epilogue(int P) {
+        float h_sum = 0.0f;
+        int32_t h_err = 0;
+        CUDA_CHECK(cudaMemcpyAsync(&h_sum, d_lm_out_, sizeof(float),
+                                   cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpyAsync(&h_err, d_lm_err_, sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        if (h_err != 0) {
+            std::fprintf(stderr,
+                         "model error: device-side LM label validity check failed "
+                         "(host pre-validation passed; fail closed)\n");
+            std::exit(1);
+        }
+        LmBatchResult r;
+        r.loss_sum = (double)h_sum;
+        r.predicted = (int64_t)P;
+        return r;
+    }
+
+    LmBatchResult train_lm_batch(const uint16_t* tokens, const int32_t* lens,
+                                 int batch, int seq_len) override {
+        const int B = batch, T = seq_len;
+        const int P = lm_entry_prologue(tokens, lens, B, T, /*train_mode=*/true);
+        if (P == 0) {
+            // Opt-in zero-position draw: validated above, no forward/backward
+            // ran; report the zero contribution (the driver counts the
+            // scheduled step and skips the optimizer for this draw).
+            return LmBatchResult{};
+        }
+        forward_lm_head_chunks(P);  // per-position lse/CE + batch loss reduce
+        // Token-weighted gradient scale: inv_m = 1/M folded into g at
+        // formation (predeclared device order; the host reference scales the
+        // accumulated double sum once — difference inside the predeclared
+        // probe tolerance). The LM head backward writes dH into d_g_lnfinal_
+        // BEFORE the final RMSNorm backward inside backward().
+        backward(B, T, /*lm_path=*/true, P, 1.0f / (float)P);
+        return lm_entry_epilogue(P);
+    }
+
+    LmBatchResult eval_lm_nll(const uint16_t* tokens, const int32_t* lens,
+                              int batch, int seq_len) override {
+        const int B = batch, T = seq_len;
+        const int P = lm_entry_prologue(tokens, lens, B, T, /*train_mode=*/false);
+        if (P == 0) {
+            // Opt-in zero-predicted batch: every row validated, zero
+            // contribution to both the loss numerator and the denominator.
+            return LmBatchResult{};
+        }
+        forward_lm_head_chunks(P);
+        return lm_entry_epilogue(P);
+    }
+
+    // R6 minimal per-position gold-logprob emission (pod-lmpath-kernel, lead
+    // GO private/lead-lmpath-eval-v1/KERNEL-SEAT-GO-20261228.md SHA e592029c…;
+    // PREREGISTRATION R6; reviewer PACKET-REVIEW-VERDICT.md O2). DEFAULT-OFF:
+    // hard-exits unless config.lm_emit_gold_logprobs=1. Reuses the UNCHANGED
+    // existing device path end-to-end — lm_entry_prologue (mode gate + host
+    // validation + per-arm label gates via build_lm_positions/config.unk_id +
+    // trunk forward) and forward_lm_head_chunks (lm_forward_chunk_kernel
+    // already writes d_lm_ce_[0..P) in ascending predicted-position order,
+    // chunk-sequential stream-ordered launches, no atomics) — then copies the
+    // per-position fp32 CE values to the host and negates them (lp = -CE,
+    // exact fp32 sign flip; no new math, no new kernels, no checkpoint- or
+    // data-format change). Fail-closed on: the opt-in gate, the O2 explicit
+    // no-UNK-gold assertion (lm_emit::assert_no_unk_gold_in_valid_region,
+    // per-arm unk_id; inert for the incumbent arm's unk_token=-1), the
+    // ascending-position contract, the device error flag, and non-finite
+    // emitted values.
+    LmGoldLogprobResult eval_lm_gold_logprobs(
+            const uint16_t* tokens, const int32_t* lens,
+            int batch, int seq_len) override {
+        if (config.lm_emit_gold_logprobs == 0) {
+            std::fprintf(stderr,
+                         "model error: eval_lm_gold_logprobs requires the "
+                         "lm_emit_gold_logprobs opt-in (default-off; fail closed)\n");
+            std::exit(1);
+        }
+        const int B = batch, T = seq_len;
+        // O2 explicit no-UNK-gold assertion BEFORE any device work
+        // (self-validating; inert for unk_id<0 incumbent arm).
+        try {
+            lm_emit::assert_no_unk_gold_in_valid_region(tokens, lens, B, T,
+                                                        config.unk_id);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "model error: %s\n", e.what());
+            std::exit(1);
+        }
+        LmGoldLogprobResult r;
+        const int P = lm_entry_prologue(tokens, lens, B, T, /*train_mode=*/false,
+                                        &r.positions);
+        if (P == 0) {
+            // Opt-in zero-predicted batch (lm_allow_zero_predicted=1): every
+            // row validated, the position list is legitimately empty, and the
+            // emission is empty. Default-off unreachable (prologue fails
+            // closed on an empty list without the opt-in).
+            return r;
+        }
+        try {
+            lm_emit::validate_ascending_positions(r.positions.data(),
+                                                  r.positions.size());
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "model error: %s\n", e.what());
+            std::exit(1);
+        }
+        forward_lm_head_chunks(P);
+        std::vector<float> ce((size_t)P);
+        int32_t h_err = 0;
+        CUDA_CHECK(cudaMemcpyAsync(ce.data(), d_lm_ce_,
+                                   (size_t)P * sizeof(float),
+                                   cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpyAsync(&h_err, d_lm_err_, sizeof(int32_t),
+                                   cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaDeviceSynchronize());
+        if (h_err != 0) {
+            std::fprintf(stderr,
+                         "model error: device-side LM label validity check failed "
+                         "during gold-logprob emission (host pre-validation passed; "
+                         "fail closed)\n");
+            std::exit(1);
+        }
+        try {
+            lm_emit::ce_to_gold_lp(ce.data(), (size_t)P, r.gold_lp);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "model error: %s\n", e.what());
+            std::exit(1);
+        }
+        return r;
+    }
+
+    // -------------------------------------------------------------------------
+    // Backward pass (device). All reductions deterministic (no atomicAdd).
+    // lm_path=true (Option A, lm_mode=1 only) replaces the decision-head
+    // backward with the LM head backward (g + dH into d_g_lnfinal_ before the
+    // final RMSNorm backward, dW_lm into d_grads_ + off_lm_head_); the trunk
+    // backward below is shared and unchanged. Default false is the unchanged
+    // incumbent decision path.
+    // -------------------------------------------------------------------------
+    void backward(int B, int T, bool lm_path = false, int P = 0,
+                  float inv_m = 0.0f) {
         int d = config.d_model, H = config.n_heads, dh = config.d_head();
         int L = config.n_layers, ff = config.d_ff, k_max = config.k_max;
         int V = config.vocab_size;
@@ -2598,28 +3948,39 @@ public:
 
         // --- Head backward ---
         CUDA_CHECK(cudaMemsetAsync(d_g_lnfinal_, 0, (size_t)bt * d * sizeof(float)));
-        head_backward_dh_kernel<<<(B * d + 255) / 256, block256>>>(
-            d_params_ + off_head_, d_decide_pos_, d_pool_ok_, d_dlogits_,
-            d_g_lnfinal_, B, T, d, k_max);
-        head_backward_dw_kernel<<<(d * k_max + 255) / 256, block256>>>(
-            d_lnfinal_, d_decide_pos_, d_pool_ok_, d_dlogits_,
-            d_grads_ + off_head_, B, T, d, k_max);
-        // Loop14 combo: pooled probit backward (stage 1: dmu/draw from
-        // dlogits; stage 2: value-token scatter; stage 3: shared-map grads)
-        size_t smem_probit_bwd = (6 * (size_t)k_max
-                                  + 2 * (size_t)k_max * (PROBIT_G + 1)
-                                  + (size_t)(PROBIT_G + 1)) * sizeof(float);
-        probit_pool_backward_kernel<<<B, 128, smem_probit_bwd>>>(
-            d_option_pool_, d_pool_ok_, d_ks_,
-            d_params_ + off_mu_, d_params_ + off_tau_, d_dlogits_,
-            d_dmu_, d_draw_, B, d, k_max);
-        option_pool_backward_dh_kernel<<<(B * k_max * d + 255) / 256, block256>>>(
-            d_tokens_, d_pool_ok_, d_ks_, d_pool_info_, d_dmu_, d_draw_,
-            d_params_ + off_mu_, d_params_ + off_tau_, d_g_lnfinal_,
-            device_roles_, a1_pool_, B, T, d, k_max);
-        option_pool_backward_dw_kernel<<<(d + 255) / 256, block256>>>(
-            d_option_pool_, d_pool_ok_, d_ks_, d_dmu_, d_draw_,
-            d_grads_ + off_mu_, d_grads_ + off_tau_, B, d, k_max);
+        if (lm_path) {
+            // Option A LM head backward (the decision-head backward does NOT
+            // run in LM mode): scaled softmax gradient g, hidden gradient dH
+            // ASSIGNED into the zeroed d_g_lnfinal_ at the unique predicted
+            // positions (accumulated BEFORE the final RMSNorm backward below
+            // consumes it), and dW_lm accumulated into d_grads_ +
+            // off_lm_head_ with deterministic chunk-sequential fixed-order
+            // reductions (no atomicAdd).
+            lm_head_backward_chunks(P, inv_m);
+        } else {
+            head_backward_dh_kernel<<<(B * d + 255) / 256, block256>>>(
+                d_params_ + off_head_, d_decide_pos_, d_pool_ok_, d_dlogits_,
+                d_g_lnfinal_, B, T, d, k_max);
+            head_backward_dw_kernel<<<(d * k_max + 255) / 256, block256>>>(
+                d_lnfinal_, d_decide_pos_, d_pool_ok_, d_dlogits_,
+                d_grads_ + off_head_, B, T, d, k_max);
+            // Loop14 combo: pooled probit backward (stage 1: dmu/draw from
+            // dlogits; stage 2: value-token scatter; stage 3: shared-map grads)
+            size_t smem_probit_bwd = (6 * (size_t)k_max
+                                      + 2 * (size_t)k_max * (PROBIT_G + 1)
+                                      + (size_t)(PROBIT_G + 1)) * sizeof(float);
+            probit_pool_backward_kernel<<<B, 128, smem_probit_bwd>>>(
+                d_option_pool_, d_pool_ok_, d_ks_,
+                d_params_ + off_mu_, d_params_ + off_tau_, d_dlogits_,
+                d_dmu_, d_draw_, B, d, k_max);
+            option_pool_backward_dh_kernel<<<(B * k_max * d + 255) / 256, block256>>>(
+                d_tokens_, d_pool_ok_, d_ks_, d_pool_info_, d_dmu_, d_draw_,
+                d_params_ + off_mu_, d_params_ + off_tau_, d_g_lnfinal_,
+                device_roles_, a1_pool_, B, T, d, k_max);
+            option_pool_backward_dw_kernel<<<(d + 255) / 256, block256>>>(
+                d_option_pool_, d_pool_ok_, d_ks_, d_dmu_, d_draw_,
+                d_grads_ + off_mu_, d_grads_ + off_tau_, B, d, k_max);
+        }
 
         // --- Final RMSNorm backward ---
         rmsnorm_backward_dx_kernel<<<grid_rmsnorm, block256, smem_rmsnorm_bwd>>>(
@@ -2638,10 +3999,10 @@ public:
                                                     d_mlp_h_, n_ff);
             // d_mlp_h = d_g_x_ @ Wdown^T   (mba: m=bt, k=ff, n=d)
             dim3 grid_mba_ff((ff + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
-            launch_matmul_backward_a(d_g_x_, d_params_ + off_down_[l], d_g_mlp_h_, bt, ff, d, grid_mba_ff, block_matmul, use_bf16_);
+            launch_matmul_backward_a(d_g_x_, d_params_ + off_down_[l], d_g_mlp_h_, bt, ff, d, grid_mba_ff, block_matmul, config.compute_dtype);
             // d_Wdown += mlp_h^T @ d_g_x_   (mbb: m=bt, k=ff, n=d)
             dim3 grid_mbb_down((d + TILE - 1) / TILE, (ff + TILE - 1) / TILE);
-            launch_matmul_backward_b(d_mlp_h_, d_g_x_, d_grads_ + off_down_[l], bt, ff, d, grid_mbb_down, block_matmul, use_bf16_);
+            launch_matmul_backward_b(d_mlp_h_, d_g_x_, d_grads_ + off_down_[l], bt, ff, d, grid_mbb_down, block_matmul, config.compute_dtype);
             // d_gate_act = d_mlp_h * up_out ; d_up_out = d_mlp_h * gate_act
             mul_kernel<<<(n_ff + 255) / 256, 256>>>(d_g_mlp_h_, d_saved_up_out_[l],
                                                     d_g_gate_act_, n_ff);
@@ -2653,14 +4014,14 @@ public:
                                                                d_g_gate_pre_, n_ff);
             // d_ln2 = d_gate_pre @ Wgate^T + d_up_out @ Wup^T  (mba: m=bt,k=d,n=ff)
             dim3 grid_mba_d((d + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
-            launch_matmul_backward_a(d_g_gate_pre_, d_params_ + off_gate_[l], d_g_ln2_, bt, d, ff, grid_mba_d, block_matmul, use_bf16_);
-            launch_matmul_backward_a(d_g_up_out_, d_params_ + off_up_[l], d_g_ln2_b_, bt, d, ff, grid_mba_d, block_matmul, use_bf16_);
+            launch_matmul_backward_a(d_g_gate_pre_, d_params_ + off_gate_[l], d_g_ln2_, bt, d, ff, grid_mba_d, block_matmul, config.compute_dtype);
+            launch_matmul_backward_a(d_g_up_out_, d_params_ + off_up_[l], d_g_ln2_b_, bt, d, ff, grid_mba_d, block_matmul, config.compute_dtype);
             add_kernel<<<(n_elements + 255) / 256, 256>>>(d_g_ln2_, d_g_ln2_b_,
                                                           d_g_ln2_, n_elements);
             // d_Wgate/d_Wup += ln2^T @ d_gate_pre / d_up_out  (mbb: m=bt,k=d,n=ff)
             dim3 grid_mbb_ff((ff + TILE - 1) / TILE, (d + TILE - 1) / TILE);
-            launch_matmul_backward_b(d_saved_ln2_[l], d_g_gate_pre_, d_grads_ + off_gate_[l], bt, d, ff, grid_mbb_ff, block_matmul, use_bf16_);
-            launch_matmul_backward_b(d_saved_ln2_[l], d_g_up_out_, d_grads_ + off_up_[l], bt, d, ff, grid_mbb_ff, block_matmul, use_bf16_);
+            launch_matmul_backward_b(d_saved_ln2_[l], d_g_gate_pre_, d_grads_ + off_gate_[l], bt, d, ff, grid_mbb_ff, block_matmul, config.compute_dtype);
+            launch_matmul_backward_b(d_saved_ln2_[l], d_g_up_out_, d_grads_ + off_up_[l], bt, d, ff, grid_mbb_ff, block_matmul, config.compute_dtype);
             // RMSNorm 2 backward
             rmsnorm_backward_dx_kernel<<<grid_rmsnorm, block256, smem_rmsnorm_bwd>>>(
                 d_saved_xmid_[l], d_params_ + off_ln2_[l], d_g_ln2_,
@@ -2675,29 +4036,40 @@ public:
 
             // --- Attention backward ---
             // d_attn_out = d_xmid @ Wout^T ; d_Wout += attn_out^T @ d_xmid
-            launch_matmul_backward_a(d_g_xmid_, d_params_ + off_out_[l], d_g_attn_out_, bt, d, d, grid_mba_d, block_matmul, use_bf16_);
+            launch_matmul_backward_a(d_g_xmid_, d_params_ + off_out_[l], d_g_attn_out_, bt, d, d, grid_mba_d, block_matmul, config.compute_dtype);
             dim3 grid_mbb_dd((d + TILE - 1) / TILE, (d + TILE - 1) / TILE);
-            launch_matmul_backward_b(d_saved_attn_out_[l], d_g_xmid_, d_grads_ + off_out_[l], bt, d, d, grid_mbb_dd, block_matmul, use_bf16_);
-            // Recompute this layer's probs (same kernels/inputs as forward ->
-            // bit-identical), then attention backward
+            launch_matmul_backward_b(d_saved_attn_out_[l], d_g_xmid_, d_grads_ + off_out_[l], bt, d, d, grid_mbb_dd, block_matmul, config.compute_dtype);
+            // Recompute this layer's probs (same kernels/inputs/shared mask as
+            // forward -> bit-identical), then attention backward
             int window = layer_window(l);
             if (window == -1) {
             dim3 block_scores(16, 16);
             dim3 grid_scores((T + 15) / 16, (T + 15) / 16, B * H);
             attn_scores_kernel<<<grid_scores, block_scores,
                                  (size_t)2 * 16 * (dh + 1) * sizeof(float)>>>(
-                d_saved_q_[l], d_saved_k_[l], d_scores_, d_lens_, B, T, H, dh, window);
+                d_saved_q_[l], d_saved_k_[l], d_scores_, d_lens_, B, T, H, dh, window,
+                lm_path ? 1 : 0);
             dim3 grid_softmax(T, B * H);
-            softmax_forward_kernel<<<grid_softmax, 1>>>(d_scores_, d_probs_, d_lens_,
-                                                        B, T, H);
+            if (config.attn_softmax_par) {
+                softmax_forward_par_kernel<<<grid_softmax, 256>>>(
+                    d_scores_, d_probs_, d_lens_, B, T, H);
+            } else {
+                softmax_forward_kernel<<<grid_softmax, 1>>>(d_scores_, d_probs_, d_lens_,
+                                                            B, T, H);
+            }
             // P7: 16x16 tiled launch (see kernel comment); shared memory 2*16*(dh+1) floats.
             dim3 grid_dprobs((T + 15) / 16, (T + 15) / 16, B * H);
             dim3 block_dprobs(16, 16);
             attn_dprobs_kernel<<<grid_dprobs, block_dprobs,
                                  (size_t)2 * 16 * (dh + 1) * sizeof(float)>>>(
                 d_g_attn_out_, d_saved_v_[l], d_g_probs_, B, T, H, dh);
-            softmax_backward_kernel<<<grid_softmax, 1>>>(d_probs_, d_g_probs_,
-                                                         d_g_scores_, B, T, H);
+            if (config.attn_softmax_par) {
+                softmax_backward_par_kernel<<<grid_softmax, 256>>>(
+                    d_probs_, d_g_probs_, d_g_scores_, B, T, H);
+            } else {
+                softmax_backward_kernel<<<grid_softmax, 1>>>(d_probs_, d_g_probs_,
+                                                             d_g_scores_, B, T, H);
+            }
             attn_dv_kernel<<<(n_elements + 255) / 256, block256>>>(
                 d_probs_, d_g_attn_out_, d_g_v_, B, T, H, dh);
             attn_dk_kernel<<<(n_elements + 255) / 256, block256>>>(
@@ -2709,17 +4081,17 @@ public:
             rope_kernel<<<(rope_total + 255) / 256, block256>>>(d_g_q_, d_g_k_, B, T,
                                                                 H, dh, -1.0f);
             // d_ln1 = d_q @ Wq^T + d_k @ Wk^T + d_v @ Wv^T
-            launch_matmul_backward_a(d_g_q_, d_params_ + off_q_[l], d_g_ln1_, bt, d, d, grid_mba_d, block_matmul, use_bf16_);
-            launch_matmul_backward_a(d_g_k_, d_params_ + off_k_[l], d_g_ln1_b_, bt, d, d, grid_mba_d, block_matmul, use_bf16_);
+            launch_matmul_backward_a(d_g_q_, d_params_ + off_q_[l], d_g_ln1_, bt, d, d, grid_mba_d, block_matmul, config.compute_dtype);
+            launch_matmul_backward_a(d_g_k_, d_params_ + off_k_[l], d_g_ln1_b_, bt, d, d, grid_mba_d, block_matmul, config.compute_dtype);
             add_kernel<<<(n_elements + 255) / 256, 256>>>(d_g_ln1_, d_g_ln1_b_,
                                                           d_g_ln1_, n_elements);
-            launch_matmul_backward_a(d_g_v_, d_params_ + off_v_[l], d_g_ln1_b_, bt, d, d, grid_mba_d, block_matmul, use_bf16_);
+            launch_matmul_backward_a(d_g_v_, d_params_ + off_v_[l], d_g_ln1_b_, bt, d, d, grid_mba_d, block_matmul, config.compute_dtype);
             add_kernel<<<(n_elements + 255) / 256, 256>>>(d_g_ln1_, d_g_ln1_b_,
                                                           d_g_ln1_, n_elements);
             // d_Wq/d_Wk/d_Wv += ln1^T @ d_q/d_k/d_v
-            launch_matmul_backward_b(d_saved_ln1_[l], d_g_q_, d_grads_ + off_q_[l], bt, d, d, grid_mbb_dd, block_matmul, use_bf16_);
-            launch_matmul_backward_b(d_saved_ln1_[l], d_g_k_, d_grads_ + off_k_[l], bt, d, d, grid_mbb_dd, block_matmul, use_bf16_);
-            launch_matmul_backward_b(d_saved_ln1_[l], d_g_v_, d_grads_ + off_v_[l], bt, d, d, grid_mbb_dd, block_matmul, use_bf16_);
+            launch_matmul_backward_b(d_saved_ln1_[l], d_g_q_, d_grads_ + off_q_[l], bt, d, d, grid_mbb_dd, block_matmul, config.compute_dtype);
+            launch_matmul_backward_b(d_saved_ln1_[l], d_g_k_, d_grads_ + off_k_[l], bt, d, d, grid_mbb_dd, block_matmul, config.compute_dtype);
+            launch_matmul_backward_b(d_saved_ln1_[l], d_g_v_, d_grads_ + off_v_[l], bt, d, d, grid_mbb_dd, block_matmul, config.compute_dtype);
             } else {
                 // Gem 4 frontier: SSM backward. Recompute coefficients from
                 // saved ln1 (same matmuls as forward -> bit-identical), then
@@ -2729,14 +4101,14 @@ public:
                 dim3 grid_z((SSM_R + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
                 launch_matmul_forward(d_saved_ln1_[l],
                                                         d_params_ + off_ssm_wdown_,
-                                                        d_ssm_z_, bt, d, SSM_R, grid_z, block_matmul, use_bf16_);
+                                                        d_ssm_z_, bt, d, SSM_R, grid_z, block_matmul, config.compute_dtype);
                 dim3 grid_coeff((d + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
                 launch_matmul_forward(d_ssm_z_, d_params_ + off_ssm_Ud_,
-                                                            d_ssm_dpre_, bt, SSM_R, d, grid_coeff, block_matmul, use_bf16_);
+                                                            d_ssm_dpre_, bt, SSM_R, d, grid_coeff, block_matmul, config.compute_dtype);
                 launch_matmul_forward(d_ssm_z_, d_params_ + off_ssm_Ub_,
-                                                            d_ssm_b_, bt, SSM_R, d, grid_coeff, block_matmul, use_bf16_);
+                                                            d_ssm_b_, bt, SSM_R, d, grid_coeff, block_matmul, config.compute_dtype);
                 launch_matmul_forward(d_ssm_z_, d_params_ + off_ssm_Uc_,
-                                                            d_ssm_c_, bt, SSM_R, d, grid_coeff, block_matmul, use_bf16_);
+                                                            d_ssm_c_, bt, SSM_R, d, grid_coeff, block_matmul, config.compute_dtype);
                 ssm_scan_backward_kernel<<<ssm_scan_launch_grid(B, d),
                                            kSsmScanBlockThreads>>>(
                     d_saved_ln1_[l], d_ssm_dpre_, d_ssm_b_, d_ssm_c_,
@@ -2753,26 +4125,26 @@ public:
                                                       d_grads_ + off_ssm_D_[l], B, d);
                 // d_z = d_Dpre @ U_D^T + d_b @ U_B^T + d_c @ U_C^T   [bt, r]
                 dim3 grid_mba_r((SSM_R + TILE - 1) / TILE, (bt + TILE - 1) / TILE);
-                launch_matmul_backward_a(d_ssm_ddpre_, d_params_ + off_ssm_Ud_, d_ssm_dz_, bt, SSM_R, d, grid_mba_r, block_matmul, use_bf16_);
-                launch_matmul_backward_a(d_ssm_db_, d_params_ + off_ssm_Ub_, d_ssm_dzb_, bt, SSM_R, d, grid_mba_r, block_matmul, use_bf16_);
+                launch_matmul_backward_a(d_ssm_ddpre_, d_params_ + off_ssm_Ud_, d_ssm_dz_, bt, SSM_R, d, grid_mba_r, block_matmul, config.compute_dtype);
+                launch_matmul_backward_a(d_ssm_db_, d_params_ + off_ssm_Ub_, d_ssm_dzb_, bt, SSM_R, d, grid_mba_r, block_matmul, config.compute_dtype);
                 add_kernel<<<(bt * SSM_R + 255) / 256, 256>>>(d_ssm_dz_, d_ssm_dzb_,
                                                               d_ssm_dz_, bt * SSM_R);
-                launch_matmul_backward_a(d_ssm_dc_, d_params_ + off_ssm_Uc_, d_ssm_dzb_, bt, SSM_R, d, grid_mba_r, block_matmul, use_bf16_);
+                launch_matmul_backward_a(d_ssm_dc_, d_params_ + off_ssm_Uc_, d_ssm_dzb_, bt, SSM_R, d, grid_mba_r, block_matmul, config.compute_dtype);
                 add_kernel<<<(bt * SSM_R + 255) / 256, 256>>>(d_ssm_dz_, d_ssm_dzb_,
                                                               d_ssm_dz_, bt * SSM_R);
                 // d_U_D/U_B/U_C += z^T @ d_Dpre/d_b/d_c (shared maps: +=
                 // accumulates over the scan layers in fixed descending order)
                 dim3 grid_mbb_rd((d + TILE - 1) / TILE, (SSM_R + TILE - 1) / TILE);
-                launch_matmul_backward_b(d_ssm_z_, d_ssm_ddpre_, d_grads_ + off_ssm_Ud_, bt, SSM_R, d, grid_mbb_rd, block_matmul, use_bf16_);
-                launch_matmul_backward_b(d_ssm_z_, d_ssm_db_, d_grads_ + off_ssm_Ub_, bt, SSM_R, d, grid_mbb_rd, block_matmul, use_bf16_);
-                launch_matmul_backward_b(d_ssm_z_, d_ssm_dc_, d_grads_ + off_ssm_Uc_, bt, SSM_R, d, grid_mbb_rd, block_matmul, use_bf16_);
+                launch_matmul_backward_b(d_ssm_z_, d_ssm_ddpre_, d_grads_ + off_ssm_Ud_, bt, SSM_R, d, grid_mbb_rd, block_matmul, config.compute_dtype);
+                launch_matmul_backward_b(d_ssm_z_, d_ssm_db_, d_grads_ + off_ssm_Ub_, bt, SSM_R, d, grid_mbb_rd, block_matmul, config.compute_dtype);
+                launch_matmul_backward_b(d_ssm_z_, d_ssm_dc_, d_grads_ + off_ssm_Uc_, bt, SSM_R, d, grid_mbb_rd, block_matmul, config.compute_dtype);
                 // d_x += d_z @ W_down^T (added into the scan-assigned d_g_ln1_)
-                launch_matmul_backward_a(d_ssm_dz_, d_params_ + off_ssm_wdown_, d_g_ln1_b_, bt, d, SSM_R, grid_mba_d, block_matmul, use_bf16_);
+                launch_matmul_backward_a(d_ssm_dz_, d_params_ + off_ssm_wdown_, d_g_ln1_b_, bt, d, SSM_R, grid_mba_d, block_matmul, config.compute_dtype);
                 add_kernel<<<(n_elements + 255) / 256, 256>>>(d_g_ln1_, d_g_ln1_b_,
                                                               d_g_ln1_, n_elements);
                 // d_W_down += x^T @ d_z
                 dim3 grid_mbb_dr((SSM_R + TILE - 1) / TILE, (d + TILE - 1) / TILE);
-                launch_matmul_backward_b(d_saved_ln1_[l], d_ssm_dz_, d_grads_ + off_ssm_wdown_, bt, d, SSM_R, grid_mbb_dr, block_matmul, use_bf16_);
+                launch_matmul_backward_b(d_saved_ln1_[l], d_ssm_dz_, d_grads_ + off_ssm_wdown_, bt, d, SSM_R, grid_mbb_dr, block_matmul, config.compute_dtype);
             }
             // RMSNorm 1 backward
             rmsnorm_backward_dx_kernel<<<grid_rmsnorm, block256, smem_rmsnorm_bwd>>>(
@@ -2788,8 +4160,15 @@ public:
         }
 
         // --- Embedding backward (deterministic fixed-order scatter) ---
-        embed_backward_kernel<<<V, block256>>>(d_tokens_, d_lens_, d_g_x_,
-                                               d_grads_ + off_tok_emb_, B, T, d, V);
+        if (config.embed_bwd_csr && lm_path) {
+            // pod-throughput v1 Fix 3 (opt-in, LM path only): host-built CSR
+            // (lm_entry_prologue); identical per-element accumulation order.
+            embed_backward_csr_kernel<<<V, block256>>>(d_csr_offsets_,
+                d_csr_positions_, d_g_x_, d_grads_ + off_tok_emb_, V, d);
+        } else {
+            embed_backward_kernel<<<V, block256>>>(d_tokens_, d_lens_, d_g_x_,
+                                                   d_grads_ + off_tok_emb_, B, T, d, V);
+        }
     }
 
     // -------------------------------------------------------------------------
@@ -2800,6 +4179,13 @@ public:
                             const int32_t* ks, const float* targets,
                             int batch, int seq_len) override {
         int B = batch, T = seq_len;
+        // Option A mode gate (R2): the decision entry point hard-rejects LM
+        // mode (fail closed; the LM path uses train_lm_batch instead).
+        std::string gate_err;
+        if (!decision_entry_allowed(lm_mode_, &gate_err)) {
+            std::fprintf(stderr, "model error: %s\n", gate_err.c_str());
+            std::exit(1);
+        }
         // Ruling condition 1: the opt-in is infer-only. train.cpp hard-rejects
         // the flag at parse time; this exit is defense in depth so the flag
         // can never reach a training launch even if set programmatically.
@@ -2850,6 +4236,13 @@ public:
                     const int32_t* ks, int batch, int seq_len,
                     float* out_probs) override {
         int B = batch, T = seq_len;
+        // Option A mode gate (R2): the decision entry point hard-rejects LM
+        // mode (fail closed; the LM path uses eval_lm_nll instead).
+        std::string gate_err;
+        if (!decision_entry_allowed(lm_mode_, &gate_err)) {
+            std::fprintf(stderr, "model error: %s\n", gate_err.c_str());
+            std::exit(1);
+        }
         validate_inputs(tokens, lens, ks, B, T);
         forward(tokens, lens, ks, nullptr, B, T, false);
         int k_max = config.k_max;
