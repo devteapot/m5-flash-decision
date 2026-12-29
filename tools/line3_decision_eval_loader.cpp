@@ -13,7 +13,7 @@
 //   g++ -std=c++17 -O1 -Wall -Wextra -Werror -I. tools/line3_decision_eval_loader.cpp -o build/line3_decision_eval_loader
 //
 // Usage (single command):
-//   line3_decision_eval_loader DATA_DIR SPLIT EXPECTED_ROLE_SHA EXPECTED_VOCAB_SHA EXPECTED_T EXPECTED_KMAX EXPECTED_ROWS EXPECTED_DECISION_PARAMS
+//   line3_decision_eval_loader DATA_DIR SPLIT EXPECTED_ROLE_SHA EXPECTED_VOCAB_SHA EXPECTED_T EXPECTED_KMAX EXPECTED_ROWS EXPECTED_DECISION_PARAMS EXPECTED_A1_POOL
 //
 // Exit 0 prints one DECISION_EVAL_LOADER_PASS line; any violation exits 2
 // with DECISION_EVAL_LOADER_FAIL. No raw item text or IDs are printed.
@@ -31,11 +31,12 @@
 #include <vector>
 
 int main(int argc, char** argv) {
-    if (argc != 9) {
+    if (argc != 10) {
         std::fprintf(stderr,
                      "usage: line3_decision_eval_loader DATA_DIR SPLIT "
                      "EXPECTED_ROLE_SHA EXPECTED_VOCAB_SHA EXPECTED_T "
-                     "EXPECTED_KMAX EXPECTED_ROWS EXPECTED_DECISION_PARAMS\n");
+                     "EXPECTED_KMAX EXPECTED_ROWS EXPECTED_DECISION_PARAMS "
+                     "EXPECTED_A1_POOL\n");
         return 2;
     }
     try {
@@ -45,6 +46,9 @@ int main(int argc, char** argv) {
         const int expected_kmax = std::stoi(argv[6]);
         const int expected_rows = std::stoi(argv[7]);
         const int expected_decision_params = std::stoi(argv[8]);
+        const int expected_a1_pool = std::stoi(argv[9]);
+        if (expected_a1_pool != 0 && expected_a1_pool != 1)
+            throw std::runtime_error("expected a1_pool must be 0 or 1");
 
         const MetaInfo meta = load_meta(dir);
         if (meta.option_roles.role_image_sha256 != argv[3])
@@ -55,8 +59,8 @@ int main(int argc, char** argv) {
             throw std::runtime_error("meta max_seq_len != expected T");
         if (meta.k_max != expected_kmax)
             throw std::runtime_error("meta k_max mismatch");
-        if (meta.a1_pool_required != 1)
-            throw std::runtime_error("decision eval pack requires a1_pool_required=1");
+        if (meta.a1_pool_required != expected_a1_pool)
+            throw std::runtime_error("decision eval pack a1_pool_required != expected runtime mode");
         const int pack_lm_required = lm_data::lm_mode_required_of(dir);
         if (pack_lm_required != 0)
             throw std::runtime_error("decision infer rejects lm_mode_required!=0");
@@ -112,7 +116,7 @@ int main(int argc, char** argv) {
         cfg.n_layers = 4;
         cfg.d_ff = 2048;
         cfg.lm_mode = 0;
-        cfg.a1_pool = 1;
+        cfg.a1_pool = expected_a1_pool;
         cfg.init_batch = 1;
         std::string entry_error;
         if (!decision_entry_allowed(cfg.lm_mode, &entry_error))

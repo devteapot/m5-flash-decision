@@ -42,6 +42,13 @@ Real mode (all real-only verification args required):
     --lm-reference-pack line3-eval-prep/pack-T1752 \
     --lm-reference-report line3-eval-prep/pack_report_T1752.json
 
+Default --a1-pool 1 preserves the T1009Z producer contract. Explicit real
+--a1-pool 0 additionally requires the exact pinned lead ruling path+SHA, the
+pinned canonical emitter, and T1009Z pack/report/argv references. It enforces a
+meta-only a1_pool_required 1->0 delta, byte-identical tokens/len/K/vocab, an
+independent canonical-emitter replay, infer argv without --a1-pool, and collector
+--expected-a1-pool 0. T1009Z remains unchanged as DO-NOT-USE producer history.
+
 Reports are aggregate-only: no raw OD IDs, prose, prompts, option text or
 token strings. Outputs are dirs 0700/files 0600 O_EXCL. OD is eval-only.
 """
@@ -91,6 +98,12 @@ LEAD_SEED = "<LEAD-GO:seed>"
 LEAD_CAP = "<LEAD-GO:pool-cap-s>"
 # colab_run.make_tarball and collect_eval_only both hardcode this literal name.
 LEAD_CKPT = "checkpoint.bin"
+A1_POOL0_RULING_SHA256 = "154799fa62bc78da98a35d51138177e2f4831553e72d24166ddac82204a83cd7"
+CANONICAL_EMITTER_SHA256 = "591ea12cf47df427b20051874301a7685b42b1f9e8a9bb26d37dfcfec319b9af"
+CANONICAL_MEASURE_SHA256 = "76714407be4ae150877b58160fcd6b0be973856d1000d8adddd2dd129f4de2ff"
+T1009Z_HEAD = "6f1aa3e7b8d1d6f332f4c3460ed62e351ec431b5"
+T1009Z_REPORT_SHA256 = "1d1852c67945e63213ca371f30883cb411aabf709d6d972b3b6690e945c1abe2"
+T1009Z_ARGV_SHA256 = "e2830e88b28fb252bf77b8e2be6bceee559bf5dd468653a196f6da41836172a6"
 
 
 class DecisionPackError(C.Line3EvalError):
@@ -209,7 +222,8 @@ def derive_census(records: list[dict], trained_max_t: int) -> dict:
 
 def build_decision_meta(arm_meta: dict, vocab: dict, roles: dict,
                         records: list[dict], eval_t: int, split: str,
-                        vocab_sha: str, fmt, k_max: int) -> dict:
+                        vocab_sha: str, fmt, k_max: int,
+                        a1_pool: int = 1) -> dict:
     lens = [r["valid_len"] for r in records]
     ks = [r["k"] for r in records]
     split_meta = {
@@ -223,16 +237,18 @@ def build_decision_meta(arm_meta: dict, vocab: dict, roles: dict,
         "k_values": sorted(set(ks)),
     }
     meta = fmt.build_metadata(split_meta, vocab, k_max=k_max, roles=roles)
+    if a1_pool not in (0, 1) or isinstance(a1_pool, bool):
+        raise DecisionPackError("a1_pool_out_of_range")
     meta.update({
         "lm_mode_required": 0,
-        "a1_pool_required": 1,
+        "a1_pool_required": a1_pool,
         "eval_only": True,
         "guard_intersection": "reference_row_mask_and_piece_guard",
         "vocab_sha256": vocab_sha,
         "role_image_sha256": roles["role_image_sha256"],
     })
     fmt.validate_metadata(meta, vocab, k_max)
-    if meta["lm_mode_required"] != 0 or meta["a1_pool_required"] != 1:
+    if meta["lm_mode_required"] != 0 or meta["a1_pool_required"] != a1_pool:
         raise DecisionPackError("decision_meta_gate")
     arm_role = arm_meta.get("option_roles", {}).get("role_image_sha256")
     if arm_role != roles["role_image_sha256"]:
@@ -289,7 +305,7 @@ def write_pack_dir(out_dir: Path, split: str, meta: dict, vocab_bytes: bytes,
 def verify_pack_dir(out_dir: Path, split: str, meta: dict, vocab_bytes: bytes,
                     items: list[dict], records: list[dict], eval_t: int,
                     fmt, fnl, tok, roles: dict, vocab_size: int,
-                    pad_id: int, unk_id: int) -> dict:
+                    pad_id: int, unk_id: int, a1_pool: int = 1) -> dict:
     expected = sorted(["meta.json", "vocab.json", f"{split}_tokens.bin",
                        f"{split}_len.bin", f"{split}_k.bin"])
     if not out_dir.is_dir() or os.path.islink(out_dir) or _mode(out_dir) != 0o700:
@@ -304,7 +320,7 @@ def verify_pack_dir(out_dir: Path, split: str, meta: dict, vocab_bytes: bytes,
             raise DecisionPackError("pack_file_mode_or_symlink", detail=name)
     if json.loads((out_dir / "meta.json").read_text(encoding="utf-8")) != meta:
         raise DecisionPackError("meta_roundtrip_mismatch")
-    if meta.get("lm_mode_required") != 0 or meta.get("a1_pool_required") != 1 \
+    if meta.get("lm_mode_required") != 0 or meta.get("a1_pool_required") != a1_pool \
             or meta.get("eval_only") is not True:
         raise DecisionPackError("decision_meta_mismatch")
     if (out_dir / "vocab.json").read_bytes() != vocab_bytes:
@@ -384,16 +400,183 @@ def cross_check_lm_reference(reference_dir: Path, reference_report: Path,
             "comparisons": comparisons}
 
 
+def verify_a1_pool0_ruling(path: Path, expected_sha: str) -> dict:
+    """Verify the explicit lead ruling input; never infer authority from mode 0."""
+    if not re.fullmatch(r"[0-9a-f]{64}", expected_sha or ""):
+        raise DecisionPackError("a1_pool0_ruling_sha256_invalid")
+    if expected_sha != A1_POOL0_RULING_SHA256:
+        raise DecisionPackError("a1_pool0_ruling_sha256_not_pinned")
+    path = path.resolve()
+    C.require_sha(path, expected_sha, "a1_pool=0 lead ruling")
+    text = path.read_text(encoding="utf-8")
+    required = ("CANONICAL_A1_POOL_0_FOR_TRAIN_AND_EVAL",
+                "a1_pool_required=0", "--expected-a1-pool 0",
+                "DO-NOT-USE for this Stage-2 run", "NO GPU")
+    if any(marker not in text for marker in required):
+        raise DecisionPackError("a1_pool0_ruling_marker_mismatch")
+    return {"path": str(path), "sha256": expected_sha,
+            "verdict": "CANONICAL_A1_POOL_0_FOR_TRAIN_AND_EVAL",
+            "mapping_confirmed": True}
+
+
+def verify_t1009z_reference(reference_dir: Path, reference_report: Path,
+                            reference_argv: Path, split: str) -> dict:
+    """Rehash the superseded pooled-mode producer history without modifying it."""
+    reference_dir = reference_dir.resolve()
+    reference_report = reference_report.resolve()
+    reference_argv = reference_argv.resolve()
+    C.require_sha(reference_report, T1009Z_REPORT_SHA256, "T1009Z pack report")
+    C.require_sha(reference_argv, T1009Z_ARGV_SHA256, "T1009Z argv plan")
+    report = json.loads(reference_report.read_text(encoding="utf-8"))
+    plan = json.loads(reference_argv.read_text(encoding="utf-8"))
+    if report.get("identity", {}).get("head") != T1009Z_HEAD \
+            or plan.get("generated_by", {}).get("head") != T1009Z_HEAD:
+        raise DecisionPackError("t1009z_reference_head_mismatch")
+    if Path(report.get("pack_dir", "")).resolve() != reference_dir \
+            or Path(plan.get("pack", {}).get("path", "")).resolve() != reference_dir:
+        raise DecisionPackError("t1009z_reference_path_mismatch")
+    if plan.get("pack", {}).get("report_sha256") != T1009Z_REPORT_SHA256 \
+            or plan.get("readout_mapping", {}).get("eval_a1_pool") != 1 \
+            or "--a1-pool" not in plan.get("argv", {}).get("pool_extra_argv", ""):
+        raise DecisionPackError("t1009z_reference_not_superseded_pool1_argv")
+    expected_names = sorted(["meta.json", "vocab.json", f"{split}_tokens.bin",
+                             f"{split}_len.bin", f"{split}_k.bin"])
+    if sorted(os.listdir(reference_dir)) != expected_names \
+            or sorted(report.get("pack_files", {})) != expected_names:
+        raise DecisionPackError("t1009z_reference_file_set")
+    file_shas = {}
+    for name in expected_names:
+        expected = report["pack_files"][name]["sha256"]
+        C.require_sha(reference_dir / name, expected, f"T1009Z {name}")
+        file_shas[name] = expected
+    return {"reference_dir": str(reference_dir),
+            "reference_report": str(reference_report),
+            "reference_report_sha256": T1009Z_REPORT_SHA256,
+            "reference_argv": str(reference_argv),
+            "reference_argv_sha256": T1009Z_ARGV_SHA256,
+            "reference_head": T1009Z_HEAD, "file_sha256": file_shas,
+            "reference_argv_status": "DO-NOT-USE for Stage-2; preserved producer history"}
+
+
+def cross_check_t1009z(reference_dir: Path, reference_report: Path,
+                       reference_argv: Path, decision_dir: Path,
+                       split: str) -> dict:
+    """Require only meta a1_pool_required 1->0; all other pack bytes stay exact."""
+    reference = verify_t1009z_reference(
+        reference_dir, reference_report, reference_argv, split)
+    reference_dir = Path(reference["reference_dir"])
+    reference_meta = json.loads((reference_dir / "meta.json").read_text(encoding="utf-8"))
+    decision_meta = json.loads((decision_dir / "meta.json").read_text(encoding="utf-8"))
+    delta = {key: {"t1009z": reference_meta.get(key), "additive": decision_meta.get(key)}
+             for key in sorted(set(reference_meta) | set(decision_meta))
+             if reference_meta.get(key) != decision_meta.get(key)}
+    expected_delta = {"a1_pool_required": {"t1009z": 1, "additive": 0}}
+    if delta != expected_delta:
+        raise DecisionPackError("t1009z_meta_delta_mismatch",
+                                detail=",".join(sorted(delta)))
+    if decision_meta.get("lm_mode_required") != 0 \
+            or decision_meta.get("eval_only") is not True:
+        raise DecisionPackError("a1_pool0_decision_meta_mismatch")
+    comparisons = {}
+    for name in (f"{split}_tokens.bin", f"{split}_len.bin",
+                 f"{split}_k.bin", "vocab.json"):
+        reference_bytes = (reference_dir / name).read_bytes()
+        decision_bytes = (decision_dir / name).read_bytes()
+        if reference_bytes != decision_bytes:
+            raise DecisionPackError("t1009z_byte_mismatch", detail=name)
+        comparisons[name] = {"byte_identical": True,
+                             "sha256": hashlib.sha256(decision_bytes).hexdigest()}
+    comparisons["meta.json"] = {
+        "byte_identical": False,
+        "t1009z_sha256": reference["file_sha256"]["meta.json"],
+        "additive_sha256": C.sha256_file(decision_dir / "meta.json"),
+        "only_delta": "a1_pool_required: 1 -> 0"}
+    return {**reference, "meta_delta": delta, "comparisons": comparisons,
+            "token_len_k_vocab_byte_identical": True,
+            "originals_rehashed_unchanged": True}
+
+
+def replay_canonical_emitter(emitter_path: Path, items: list[dict],
+                             records: list[dict], meta: dict, tok, fmt,
+                             eval_t: int, pad_id: int, k_max: int,
+                             decision_dir: Path, split: str) -> dict:
+    """Independently rebuild tokens/len/K via pinned measure + emitter functions.
+
+    This imports pure layout functions only: no emitter main, training, target or
+    outcome emission, checkpoint, device, or raw-OD report is invoked.
+    """
+    emitter_path = emitter_path.resolve()
+    C.require_sha(emitter_path, CANONICAL_EMITTER_SHA256, "canonical Stage-2 emitter")
+    emitter = _load_source_module("_line3_canonical_stage2_emitter",
+                                  emitter_path, CANONICAL_EMITTER_SHA256)
+    measure_path = Path(emitter.DEF_MEASURE).resolve()
+    if emitter.DEF_MEASURE_SHA != CANONICAL_MEASURE_SHA256:
+        raise DecisionPackError("canonical_emitter_measure_pin_mismatch")
+    C.require_sha(measure_path, CANONICAL_MEASURE_SHA256, "canonical measure")
+    measure = _load_source_module("_line3_canonical_measure",
+                                  measure_path, CANONICAL_MEASURE_SHA256)
+    special_meta = {key: meta[key] for key in ("cls_id", "sep_id", "decide_id")}
+    tokens = bytearray()
+    lens: list[int] = []
+    ks: list[int] = []
+    for index, (item, record) in enumerate(zip(items, records)):
+        try:
+            state, instructions, option_lines, opts = measure.row_parts(item)
+            option_ids = [str(opt["id"]) for opt in opts]
+            expected_ids = [str(opt["id"]) for opt in fmt.options(item["question"])]
+            if option_ids != expected_ids or len(option_lines) != len(opts):
+                raise DecisionPackError("canonical_emitter_option_mismatch",
+                                        row_index=index)
+            ids = emitter.encode_a1(tok, special_meta, state, instructions, option_lines)
+        except DecisionPackError:
+            raise
+        except Exception as exc:
+            raise DecisionPackError("canonical_emitter_row_rejected",
+                                    row_index=index) from exc
+        if ids != record["ids"] or len(option_lines) != record["k"]:
+            raise DecisionPackError("canonical_emitter_layout_mismatch",
+                                    row_index=index)
+        if len(ids) > eval_t:
+            raise DecisionPackError("canonical_emitter_over_T", row_index=index)
+        padded = ids + [pad_id] * (eval_t - len(ids))
+        tokens += struct.pack(f"<{eval_t}H", *padded)
+        lens.append(len(ids))
+        ks.append(len(option_lines))
+    payloads = {f"{split}_tokens.bin": bytes(tokens),
+                f"{split}_len.bin": struct.pack(f"<{len(lens)}i", *lens),
+                f"{split}_k.bin": struct.pack(f"<{len(ks)}i", *ks)}
+    comparisons = {}
+    for name, payload in payloads.items():
+        if payload != (decision_dir / name).read_bytes():
+            raise DecisionPackError("canonical_emitter_byte_mismatch", detail=name)
+        comparisons[name] = {"byte_identical": True,
+                             "sha256": hashlib.sha256(payload).hexdigest()}
+    return {"mode": "pinned_measure_row_parts_plus_emitter_encode_a1_in_memory_only",
+            "emitter_path": str(emitter_path),
+            "emitter_sha256": CANONICAL_EMITTER_SHA256,
+            "measure_path": str(measure_path),
+            "measure_sha256": CANONICAL_MEASURE_SHA256,
+            "rows_compared": len(records), "token_layout_mismatches": 0,
+            "over_T": 0, "max_valid_len": max(lens, default=0),
+            "sum_valid_len": sum(lens), "sum_k": sum(ks),
+            "comparisons": comparisons, "training_invoked": False,
+            "target_or_outcome_emitted": False, "checkpoint_read": False,
+            "device_model_executed": False}
+
+
 def run_native_loader(binary: Path, source: Path, pack_dir: Path, split: str,
-                      eval_t: int, rows: int, k_max: int) -> dict:
+                      eval_t: int, rows: int, k_max: int,
+                      a1_pool: int = 1) -> dict:
     binary = binary.resolve()
     source = source.resolve()
     pack_dir = pack_dir.resolve()
     if not binary.is_file() or not source.is_file():
         raise DecisionPackError("native_loader_missing")
+    if a1_pool not in (0, 1) or isinstance(a1_pool, bool):
+        raise DecisionPackError("a1_pool_out_of_range")
     argv = [str(binary), str(pack_dir), split, C.LINE3_ROLE_IMAGE_SHA256,
             C.LINE3_VOCAB_SHA256, str(eval_t), str(k_max), str(rows),
-            str(DECISION_NUM_PARAMS)]
+            str(DECISION_NUM_PARAMS), str(a1_pool)]
     result = subprocess.run(argv, capture_output=True, text=True, timeout=60)
     marker = result.stdout.strip()
     if result.returncode != 0:
@@ -412,11 +595,12 @@ def run_native_loader(binary: Path, source: Path, pack_dir: Path, split: str,
     required = [f"rows={rows}", f"T={eval_t}", f"k_max={k_max}",
                 f"decision_params={DECISION_NUM_PARAMS}",
                 f"lm_params={LM_NUM_PARAMS}", "lm_mode_required=0",
-                "a1_pool_required=1", f"role={C.LINE3_ROLE_IMAGE_SHA256}",
+                f"a1_pool_required={a1_pool}", f"role={C.LINE3_ROLE_IMAGE_SHA256}",
                 f"vocab={C.LINE3_VOCAB_SHA256}"]
     if any(value not in marker for value in required):
         raise DecisionPackError("native_loader_marker_mismatch")
     return {"argv": argv, "returncode": result.returncode, "marker": marker,
+            "a1_pool": a1_pool,
             "stderr_sha256": hashlib.sha256(result.stderr.encode()).hexdigest(),
             "stderr_bytes": len(result.stderr.encode()),
             "binary_sha256": C.sha256_file(binary),
@@ -425,7 +609,8 @@ def run_native_loader(binary: Path, source: Path, pack_dir: Path, split: str,
 
 def run_host_infer(binary: Path, source: Path, pack_dir: Path, split: str,
                    eval_t: int, rows: int,
-                   expected_decision_params: int | None = None) -> tuple[dict, str]:
+                   expected_decision_params: int | None = None,
+                   a1_pool: int | None = None) -> tuple[dict, str]:
     """Execute actual infer.cpp with its deterministic host stub (no GPU/ckpt)."""
     binary = binary.resolve()
     source = source.resolve()
@@ -433,6 +618,13 @@ def run_host_infer(binary: Path, source: Path, pack_dir: Path, split: str,
     if not binary.is_file() or not source.is_file():
         raise DecisionPackError("host_infer_missing")
     meta = json.loads((pack_dir / "meta.json").read_text(encoding="utf-8"))
+    meta_a1_pool = meta.get("a1_pool_required", 0)
+    if meta_a1_pool not in (0, 1) or isinstance(meta_a1_pool, bool):
+        raise DecisionPackError("host_infer_meta_a1_pool_invalid")
+    if a1_pool is None:
+        a1_pool = meta_a1_pool
+    if a1_pool != meta_a1_pool or isinstance(a1_pool, bool):
+        raise DecisionPackError("host_infer_a1_pool_mapping_mismatch")
     vocab_sha = C.sha256_file(pack_dir / "vocab.json")
     role_sha = meta["option_roles"]["role_image_sha256"]
     with tempfile.TemporaryDirectory(prefix="l3-decision-infer-host-") as tmp:
@@ -445,7 +637,8 @@ def run_host_infer(binary: Path, source: Path, pack_dir: Path, split: str,
         argv = [str(binary), "--data", str(pack_dir), "--checkpoint",
                 "cpu-stub-checkpoint.bin", "--split", split, "--num-examples", "0",
                 "--seq-len", str(eval_t), "--eval-only", "--strict-seq-len",
-                "--a1-pool", *shlex.split(ARCH_ARGS), "--seed", "42",
+                *(["--a1-pool"] if a1_pool else []),
+                *shlex.split(ARCH_ARGS), "--seed", "42",
                 "--compute-dtype", "fp32"]
         result = subprocess.run(argv, cwd=str(root), capture_output=True,
                                 text=True, timeout=120)
@@ -466,7 +659,7 @@ def run_host_infer(binary: Path, source: Path, pack_dir: Path, split: str,
         f"k_max={meta['k_max']}",
         "eval_only_mode: predictions_only",
         f"role_image_sha256: {role_sha}", f"vocab_sha256: {vocab_sha}",
-        "compute_dtype: fp32", f"params={params}", "device=cpu-stub a1_pool=1",
+        "compute_dtype: fp32", f"params={params}", f"device=cpu-stub a1_pool={a1_pool}",
         "loaded checkpoint: cpu-stub-checkpoint.bin",
         f"running eval_probs on {rows} examples",
         f"infer_examples:  {rows}",
@@ -482,7 +675,7 @@ def run_host_infer(binary: Path, source: Path, pack_dir: Path, split: str,
     if example_lines != rows:
         raise DecisionPackError("host_infer_example_count_mismatch")
     info = {"mode": "actual_infer_cpp_with_deterministic_host_stub_not_device_model",
-            "argv": argv, "returncode": result.returncode,
+            "argv": argv, "returncode": result.returncode, "a1_pool": a1_pool,
             "log_sha256": hashlib.sha256(log_text.encode()).hexdigest(),
             "example_lines": example_lines, "decision_params": params,
             "role_image_sha256": role_sha, "vocab_sha256": vocab_sha,
@@ -514,12 +707,13 @@ def _compile_probe(source: Path, binary: Path) -> dict:
 
 
 def run_compiled_native_loader(source: Path, pack_dir: Path, split: str,
-                               eval_t: int, rows: int, k_max: int) -> dict:
+                               eval_t: int, rows: int, k_max: int,
+                               a1_pool: int = 1) -> dict:
     with tempfile.TemporaryDirectory(prefix="l3-compiled-loader-") as tmp:
         binary = Path(tmp) / "line3_decision_eval_loader"
         compiled = _compile_probe(source, binary)
         info = run_native_loader(binary, source, pack_dir, split,
-                                 eval_t, rows, k_max)
+                                 eval_t, rows, k_max, a1_pool=a1_pool)
     info["fresh_compile"] = compiled
     info["binary_is_fresh_from_source"] = True
     return info
@@ -527,13 +721,14 @@ def run_compiled_native_loader(source: Path, pack_dir: Path, split: str,
 
 def run_compiled_host_infer(source: Path, pack_dir: Path, split: str,
                             eval_t: int, rows: int,
-                            expected_decision_params: int | None = None) -> tuple[dict, str]:
+                            expected_decision_params: int | None = None,
+                            a1_pool: int | None = None) -> tuple[dict, str]:
     with tempfile.TemporaryDirectory(prefix="l3-compiled-infer-") as tmp:
         binary = Path(tmp) / "line3_decision_infer_host"
         compiled = _compile_probe(source, binary)
         info, log_text = run_host_infer(
             binary, source, pack_dir, split, eval_t, rows,
-            expected_decision_params=expected_decision_params)
+            expected_decision_params=expected_decision_params, a1_pool=a1_pool)
     info["fresh_compile"] = compiled
     info["binary_is_fresh_from_source"] = True
     return info, log_text
@@ -631,21 +826,26 @@ def replay_parse_adapter(worktree: Path, items: list[dict], lens: list[int],
 
 
 def argv_templates(eval_t: int, split: str, *, seed: str = LEAD_SEED,
-                   cap: str = LEAD_CAP, checkpoint: str = LEAD_CKPT) -> dict:
+                   cap: str = LEAD_CAP, checkpoint: str = LEAD_CKPT,
+                   a1_pool: int = 1) -> dict:
+    if a1_pool not in (0, 1) or isinstance(a1_pool, bool):
+        raise DecisionPackError("a1_pool_out_of_range")
+    pool_flag = "--a1-pool " if a1_pool else ""
     extra = (f"--infer --eval-only --split {split} --num-examples 0 "
-             f"--seq-len {eval_t} --strict-seq-len --a1-pool "
+             f"--seq-len {eval_t} --strict-seq-len {pool_flag}"
              f"--checkpoint {checkpoint} {ARCH_ARGS} --seed {seed} "
              "--compute-dtype fp32")
     direct_wrapper = f"python3 colab_run.py --gpu T4 --time-budget {cap} {extra}"
     remote_infer = (f"./build/infer --data data --checkpoint checkpoint.bin "
                     f"--split {split} --num-examples 0 --seq-len {eval_t} "
-                    f"--eval-only --strict-seq-len --a1-pool {ARCH_ARGS} "
+                    f"--eval-only --strict-seq-len {pool_flag}{ARCH_ARGS} "
                     f"--seed {seed} --compute-dtype fp32")
     return {"pool_extra_argv": extra, "colab_direct_wrapper_argv": direct_wrapper,
             "remote_infer_argv": remote_infer}
 
 
-def render_colab_preflight(worktree: Path, eval_t: int, split: str) -> dict:
+def render_colab_preflight(worktree: Path, eval_t: int, split: str,
+                           a1_pool: int = 1) -> dict:
     """Parse/render only with dummy values; never execute the rendered command."""
     colab_path = worktree / "colab_run.py"
     C.require_sha(colab_path, SOURCE_PIN_SHAS["colab_run.py"], "colab_run.py")
@@ -656,7 +856,7 @@ def render_colab_preflight(worktree: Path, eval_t: int, split: str) -> dict:
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
     templates = argv_templates(eval_t, split, seed="42", cap="900",
-                               checkpoint="checkpoint.bin")
+                               checkpoint="checkpoint.bin", a1_pool=a1_pool)
     with tempfile.TemporaryDirectory(prefix="l3-decision-argv-") as tmp:
         root = Path(tmp)
         dummy = root / "checkpoint.bin"
@@ -671,13 +871,17 @@ def render_colab_preflight(worktree: Path, eval_t: int, split: str) -> dict:
         args = parser.parse_args(wrapper_argv[2:])
         module.validate_args(parser, args)
         command = module.build_run_command(args)
-    required = ["./build/infer ", "--eval-only", "--strict-seq-len", "--a1-pool",
+    required = ["./build/infer ", "--eval-only", "--strict-seq-len",
                 f"--seq-len {eval_t}", "--num-examples 0", ARCH_ARGS,
                 "--seed 42", "--compute-dtype fp32"]
+    if a1_pool:
+        required.append("--a1-pool")
     if any(value not in command for value in required) \
+            or (not a1_pool and "--a1-pool" in command) \
             or "./build/lm_gold_eval" in command or "./build/train " in command:
         raise DecisionPackError("colab_render_marker_mismatch")
     return {"mode": "parser_and_render_only_command_not_executed",
+            "a1_pool": a1_pool,
             "dummy_seed": 42, "dummy_pool_cap_seconds": 900,
             "dummy_checkpoint": "CPU-ARGV-RENDER-ONLY-NOT-A-CHECKPOINT",
             "colab_run_sha256": colab_sha,
@@ -691,8 +895,48 @@ def build_argv_plan(worktree: Path, git_state: dict, pack_dir: Path,
                     report_path: Path, report_sha: str, split: str, eval_t: int,
                     census: dict, file_info: dict, loader: dict,
                     render: dict, items_path: Path, trained_max_t: int,
-                    host_infer: dict | None = None) -> dict:
-    templates = argv_templates(eval_t, split)
+                    host_infer: dict | None = None, a1_pool: int = 1,
+                    a1_pool_ruling: dict | None = None,
+                    mapping_confirmed: bool = False,
+                    emitter_replay: dict | None = None,
+                    t1009z_cross_check: dict | None = None) -> dict:
+    templates = argv_templates(eval_t, split, a1_pool=a1_pool)
+    mapping_confirmed = bool(a1_pool == 0 and mapping_confirmed and a1_pool_ruling
+                             and a1_pool_ruling.get("mapping_confirmed") is True)
+    if a1_pool == 0:
+        readout_mapping = {
+            "eval_a1_pool": 0,
+            "basis": "explicit lead ruling plus pinned canonical Stage-2 emitter replay",
+            "train_eval_must_match": True,
+            "confirmed": mapping_confirmed,
+            "ruling": a1_pool_ruling,
+            "infer_flag": None,
+            "collector_expected_a1_pool": 0,
+            "superseded_t1009z_argv": "DO-NOT-USE for Stage-2; preserved unchanged as producer history",
+            "open_gate": None if mapping_confirmed else "valid explicit a1_pool=0 lead ruling required"}
+        remaining_gates = [
+            "lead pins clean Stage-2 eval HEAD/worktree and exact decision checkpoint SHA/identity/num_params",
+            "target device compile plus decision-mode known-answer/determinism smoke under separate GO",
+            "lead issues exact ONE-job Colab GO with seed/caps; NO retry and NO Modal",
+            "collect log with --expected-a1-pool 0, then parse_infer -> adapter -> unmodified score.py closeout under that GO",
+            "lead owns any promotion or rig/main merge"]
+    else:
+        readout_mapping = {
+            "eval_a1_pool": 1,
+            "basis": "current format_nl1 A1 producer and infer meta gate",
+            "train_eval_must_match": True,
+            "confirmed": False,
+            "open_gate": ("private/lead-line3-stage2-run-20261229/pool-argv.json "
+                          "is DO_NOT_SUBMIT and does not name --a1-pool; lead must "
+                          "pin the same a1_pool=1 in training or issue a different "
+                          "eval-mapping ruling before any eval GO")}
+        remaining_gates = [
+            "lead resolves train/eval a1_pool mapping: current unsubmitted training draft omits --a1-pool; eval pack/argv here require a1_pool=1",
+            "lead pins clean Stage-2 eval HEAD/worktree and exact decision checkpoint SHA/identity/num_params",
+            "target device compile plus decision-mode known-answer/determinism smoke under separate GO",
+            "lead issues exact ONE-job Colab GO with seed/caps; NO retry and NO Modal",
+            "collect log, then parse_infer -> adapter -> unmodified score.py closeout under that GO",
+            "lead owns any promotion or rig/main merge"]
     decision_params = DECISION_NUM_PARAMS
     identity = C.checkpoint_identity(C.LINE3_ROLE_IMAGE_SHA256,
                                      C.LINE3_VOCAB_SHA256)
@@ -711,7 +955,7 @@ def build_argv_plan(worktree: Path, git_state: dict, pack_dir: Path,
                       "official_eval_authorized": False, "promotion": False,
                       "od_eval_only": True, "raw_od_written": False,
                       "stage1_lm_checkpoint_accepted_for_stage2": False,
-                      "train_eval_a1_pool_mapping_confirmed": False},
+                      "train_eval_a1_pool_mapping_confirmed": mapping_confirmed},
         "pack": {"path": str(pack_dir), "report_path": str(report_path),
                  "report_sha256": report_sha, "split": split, "eval_T": eval_t,
                  "rows": census["rows"], "files": file_info,
@@ -729,15 +973,9 @@ def build_argv_plan(worktree: Path, git_state: dict, pack_dir: Path,
                      "score_py_sha256": C.SCORE_PY_SHA256,
                      "trained_max_T": trained_max_t,
                      "disclosure_label": C.disclosure_label(eval_t, trained_max_t)},
-        "readout_mapping": {
-            "eval_a1_pool": 1,
-            "basis": "current format_nl1 A1 producer and infer meta gate",
-            "train_eval_must_match": True,
-            "confirmed": False,
-            "open_gate": ("private/lead-line3-stage2-run-20261229/pool-argv.json "
-                          "is DO_NOT_SUBMIT and does not name --a1-pool; lead must "
-                          "pin the same a1_pool=1 in training or issue a different "
-                          "eval-mapping ruling before any eval GO")},
+        "readout_mapping": readout_mapping,
+        "canonical_emitter_replay": emitter_replay,
+        "t1009z_cross_check": t1009z_cross_check,
         "argv": {**templates,
                  "pool_submit_argv_template": [
                      "python3", "/home/carlid/dev/m5-flash-decision/pool/pool.py",
@@ -767,7 +1005,7 @@ def build_argv_plan(worktree: Path, git_state: dict, pack_dir: Path,
                      "--expected-head", "<LEAD-GO:clean-eval-head>",
                      "--expected-checkpoint", "<LEAD-GO:stage2-decision-checkpoint-sha256>",
                      "--expected-split", split, "--expected-seq-len", str(eval_t),
-                     "--expected-a1-pool", "1",
+                     "--expected-a1-pool", str(a1_pool),
                      "--expected-num-params", str(decision_params),
                      "--source", str(C.OD_SOURCE_PATH),
                      "--score", str(C.SCORE_PY_PATH)]},
@@ -795,7 +1033,7 @@ def build_argv_plan(worktree: Path, git_state: dict, pack_dir: Path,
             "role": f"role_image_sha256: {C.LINE3_ROLE_IMAGE_SHA256}",
             "vocab": f"vocab_sha256: {C.LINE3_VOCAB_SHA256}",
             "model_params": f"params={decision_params}",
-            "a1_pool": "a1_pool=1",
+            "a1_pool": f"a1_pool={a1_pool}",
             "compute_dtype": "compute_dtype: fp32",
             "example_lines": census["rows"],
             "option_probability_values": census["option_probability_values_sum_k"],
@@ -805,13 +1043,7 @@ def build_argv_plan(worktree: Path, git_state: dict, pack_dir: Path,
         "native_loader": loader,
         "host_infer_preflight": host_infer,
         "argv_render_preflight": render,
-        "remaining_gates": [
-            "lead resolves train/eval a1_pool mapping: current unsubmitted training draft omits --a1-pool; eval pack/argv here require a1_pool=1",
-            "lead pins clean Stage-2 eval HEAD/worktree and exact decision checkpoint SHA/identity/num_params",
-            "target device compile plus decision-mode known-answer/determinism smoke under separate GO",
-            "lead issues exact ONE-job Colab GO with seed/caps; NO retry and NO Modal",
-            "collect log, then parse_infer -> adapter -> unmodified score.py closeout under that GO",
-            "lead owns any promotion or rig/main merge"],
+        "remaining_gates": remaining_gates,
     }
 
 
@@ -837,6 +1069,14 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--infer-host-src", default=None)
     parser.add_argument("--lm-reference-pack", default=None)
     parser.add_argument("--lm-reference-report", default=None)
+    parser.add_argument("--a1-pool", type=int, choices=(0, 1), default=None,
+                        help="runtime readout; default 1 preserves producer history")
+    parser.add_argument("--a1-pool-ruling", default=None)
+    parser.add_argument("--a1-pool-ruling-sha256", default=None)
+    parser.add_argument("--canonical-emitter", default=None)
+    parser.add_argument("--t1009z-reference-pack", default=None)
+    parser.add_argument("--t1009z-reference-report", default=None)
+    parser.add_argument("--t1009z-reference-argv", default=None)
     return parser
 
 
@@ -850,6 +1090,17 @@ def _preflight_outputs(args) -> None:
 def run(args) -> int:
     synthetic = bool(args.synthetic)
     real = not synthetic
+    a1_pool = 1 if args.a1_pool is None else args.a1_pool
+    a1_pool_ruling = None
+    t1009z_reference = None
+    emitter_replay = None
+    t1009z_cross_check = None
+    mapping_confirmed = False
+    mode0_args = ("a1_pool_ruling", "a1_pool_ruling_sha256", "canonical_emitter",
+                  "t1009z_reference_pack", "t1009z_reference_report",
+                  "t1009z_reference_argv")
+    if a1_pool != 0 and any(getattr(args, name) for name in mode0_args):
+        raise DecisionPackError("a1_pool0_args_require_mode0")
     if isinstance(args.eval_t, bool) or not 0 <= args.eval_t <= 65535:
         raise DecisionPackError("eval_T_out_of_range")
     if real:
@@ -857,6 +1108,8 @@ def run(args) -> int:
                     "lm_reference_pack", "lm_reference_report")
         if any(getattr(args, name) is None for name in required):
             raise DecisionPackError("real_mode_requires_full_verification_args")
+        if a1_pool == 0 and any(not getattr(args, name) for name in mode0_args):
+            raise DecisionPackError("real_a1_pool0_requires_ruling_emitter_and_t1009z_refs")
         if args.loader_probe_bin or args.infer_host_bin:
             raise DecisionPackError("real_mode_compiles_probes_from_source")
         loader_src = Path(args.loader_probe_src).resolve()
@@ -869,10 +1122,20 @@ def run(args) -> int:
             raise DecisionPackError("real_mode_worktree_dirty")
         for relative, expected_sha in sorted(SOURCE_PIN_SHAS.items()):
             C.require_sha(WORKTREE / relative, expected_sha, f"pinned source {relative}")
+        if a1_pool == 0:
+            a1_pool_ruling = verify_a1_pool0_ruling(
+                Path(args.a1_pool_ruling), args.a1_pool_ruling_sha256)
+            t1009z_reference = verify_t1009z_reference(
+                Path(args.t1009z_reference_pack), Path(args.t1009z_reference_report),
+                Path(args.t1009z_reference_argv), args.split)
+            C.require_sha(Path(args.canonical_emitter), CANONICAL_EMITTER_SHA256,
+                          "canonical Stage-2 emitter (pre-run)")
+            mapping_confirmed = True
     else:
         git_state = {"head": None, "tree": None, "dirty": "synthetic"}
         if args.argv_plan or args.loader_probe_bin or args.loader_probe_src \
-                or args.lm_reference_pack or args.lm_reference_report:
+                or args.lm_reference_pack or args.lm_reference_report \
+                or any(getattr(args, name) for name in mode0_args):
             raise DecisionPackError("real_only_verification_arg_in_synthetic_mode")
         if not (args.items and args.vocab and args.arm_meta):
             raise DecisionPackError("synthetic_requires_items_vocab_arm_meta")
@@ -969,13 +1232,13 @@ def run(args) -> int:
     padded_rows = [lp.emit_row_at_t(record, items[record["index"]], eval_t,
                                     fmt, fnl, tok, pad_id) for record in records]
     meta = build_decision_meta(arm_meta, vocab, roles, records, eval_t,
-                               args.split, vocab_sha, fmt, k_max)
+                               args.split, vocab_sha, fmt, k_max, a1_pool=a1_pool)
     out_dir = Path(args.out_dir)
     file_info = write_pack_dir(out_dir, args.split, meta, vocab_bytes,
                                padded_rows, records, eval_t)
     verified = verify_pack_dir(out_dir, args.split, meta, vocab_bytes, items,
                                records, eval_t, fmt, fnl, tok, roles,
-                               len(vocab), pad_id, unk_id)
+                               len(vocab), pad_id, unk_id, a1_pool=a1_pool)
 
     loader = None
     reference = None
@@ -985,16 +1248,23 @@ def run(args) -> int:
     if real:
         loader = run_compiled_native_loader(
             Path(args.loader_probe_src), out_dir, args.split,
-            eval_t, len(items), k_max)
+            eval_t, len(items), k_max, a1_pool=a1_pool)
         loader["binary_is_fresh_from_pinned_source"] = True
         host_infer, host_log = run_compiled_host_infer(
             Path(args.infer_host_src), out_dir, args.split, eval_t, len(items),
-            expected_decision_params=DECISION_NUM_PARAMS)
+            expected_decision_params=DECISION_NUM_PARAMS, a1_pool=a1_pool)
         host_infer["binary_is_fresh_from_pinned_source"] = True
         reference = cross_check_lm_reference(
             Path(args.lm_reference_pack), Path(args.lm_reference_report),
             out_dir, args.split)
-        render = render_colab_preflight(WORKTREE, eval_t, args.split)
+        render = render_colab_preflight(WORKTREE, eval_t, args.split, a1_pool=a1_pool)
+        if a1_pool == 0:
+            emitter_replay = replay_canonical_emitter(
+                Path(args.canonical_emitter), items, records, meta, tok, fmt,
+                eval_t, pad_id, k_max, out_dir, args.split)
+            t1009z_cross_check = cross_check_t1009z(
+                Path(args.t1009z_reference_pack), Path(args.t1009z_reference_report),
+                Path(args.t1009z_reference_argv), out_dir, args.split)
     elif args.infer_host_bin:
         host_infer, host_log = run_host_infer(
             Path(args.infer_host_bin), Path(args.infer_host_src), out_dir,
@@ -1024,6 +1294,9 @@ def run(args) -> int:
             "max_safe_T_B1_H16": ceiling, "within_capacity": True},
         "census": census,
         "identity": {"worktree": str(WORKTREE), **git_state,
+                     "a1_pool": a1_pool,
+                     "a1_pool_ruling": a1_pool_ruling,
+                     "t1009z_reference": t1009z_reference,
                      "items_path": str(items_path),
                      "items_sha256": C.sha256_file(items_path),
                      "source_path": str(source_path) if source_path else None,
@@ -1045,6 +1318,8 @@ def run(args) -> int:
                          "native_loader": loader,
                          "host_infer": host_infer,
                          "lm_reference_cross_check": reference,
+                         "canonical_emitter_replay": emitter_replay,
+                         "t1009z_cross_check": t1009z_cross_check,
                          "parse_adapter_replay": replay,
                          "colab_render_preflight": render},
         "authority": {"pack_built": True, "cpu_prep_only": True,
@@ -1052,6 +1327,7 @@ def run(args) -> int:
                       "retry_authorized": False, "gpu_used": False,
                       "modal_used": False, "modal_spend": 0.0,
                       "od_eval_only": True, "raw_od_written": False,
+                      "train_eval_a1_pool_mapping_confirmed": mapping_confirmed,
                       "official_scoring_run": False, "promotion": False},
     }
     report_path = Path(args.report)
@@ -1061,10 +1337,14 @@ def run(args) -> int:
         plan = build_argv_plan(WORKTREE, git_state, out_dir, report_path,
                                report_sha, args.split, eval_t, census, file_info,
                                loader, render, items_path, trained_max_t,
-                               host_infer=host_infer)
+                               host_infer=host_infer, a1_pool=a1_pool,
+                               a1_pool_ruling=a1_pool_ruling,
+                               mapping_confirmed=mapping_confirmed,
+                               emitter_replay=emitter_replay,
+                               t1009z_cross_check=t1009z_cross_check)
         argv_plan_sha = C.write_json_600_oxcl(Path(args.argv_plan), plan)
     print(json.dumps({"verdict": report["verdict"], "eval_T": eval_t,
-                      "rows": len(items),
+                      "a1_pool": a1_pool, "rows": len(items),
                       "option_probability_values": census["option_probability_values_sum_k"],
                       "file_sha256": {name: info["sha256"] for name, info in file_info.items()},
                       "report_sha256": report_sha,

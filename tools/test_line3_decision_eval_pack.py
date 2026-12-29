@@ -35,6 +35,8 @@ FIXTURE = TOOLS_DIR / "line3_synthetic_fixture.py"
 LOADER_SRC = TOOLS_DIR / "line3_decision_eval_loader.cpp"
 INFER_HOST_SRC = TOOLS_DIR / "line3_decision_infer_host.cpp"
 SCORE_DRIVER = TOOLS_DIR / "line3_score_driver.py"
+CANONICAL_EMITTER = Path(
+    "/home/carlid/dev/m5-rig/wt/pod-data-scale/tools/line3_stage2_a1_emit.py")
 
 
 def run_python(script: Path, args: list[str]) -> subprocess.CompletedProcess:
@@ -314,6 +316,154 @@ class DecisionPackTest(unittest.TestCase):
         self.assertFalse(report.exists())
         self.assertFalse(argv_plan.exists())
 
+    def test_09_a1_pool0_additive_pack_render_and_plan(self) -> None:
+        pooled = self.build("pool1")
+        legacy = self.build("pool0", extra=["--a1-pool", "0"])
+        self.assertEqual(pooled.returncode, 0, pooled.stderr)
+        self.assertEqual(legacy.returncode, 0, legacy.stderr)
+        self.assertEqual(json.loads(legacy.stdout)["a1_pool"], 0)
+        pooled_pack = self.tmp / "pool1"
+        legacy_pack = self.tmp / "pool0"
+        for name in ("odreal_tokens.bin", "odreal_len.bin", "odreal_k.bin", "vocab.json"):
+            self.assertEqual((pooled_pack / name).read_bytes(),
+                             (legacy_pack / name).read_bytes(), name)
+        pooled_meta = json.loads((pooled_pack / "meta.json").read_text())
+        legacy_meta = json.loads((legacy_pack / "meta.json").read_text())
+        delta = {key: (pooled_meta.get(key), legacy_meta.get(key))
+                 for key in set(pooled_meta) | set(legacy_meta)
+                 if pooled_meta.get(key) != legacy_meta.get(key)}
+        self.assertEqual(delta, {"a1_pool_required": (1, 0)})
+        report_path = self.tmp / "pool0_report.json"
+        report = json.loads(report_path.read_text())
+        self.assertEqual(report["identity"]["a1_pool"], 0)
+        self.assertFalse(report["authority"]["train_eval_a1_pool_mapping_confirmed"])
+        render = D.render_colab_preflight(
+            WORKTREE, report["eval_T"], "odreal", a1_pool=0)
+        self.assertTrue(render["required_markers_present"])
+        for template in render["templates_at_dummy_values"].values():
+            self.assertNotIn("--a1-pool", template)
+        ruling = {"path": "synthetic-test-ruling", "sha256": "0" * 64,
+                  "mapping_confirmed": True}
+        plan = D.build_argv_plan(
+            WORKTREE, {"head": "0" * 40, "tree": "1" * 40, "dirty": "synthetic"},
+            legacy_pack, report_path, "2" * 64, "odreal",
+            report["eval_T"], report["census"], report["pack_files"],
+            {"marker": "synthetic-test-loader"}, render,
+            self.items_path, report["trained_max_T"], a1_pool=0,
+            a1_pool_ruling=ruling, mapping_confirmed=True)
+        self.assertTrue(plan["authority"]["train_eval_a1_pool_mapping_confirmed"])
+        self.assertTrue(plan["readout_mapping"]["confirmed"])
+        self.assertEqual(plan["readout_mapping"]["eval_a1_pool"], 0)
+        self.assertIsNone(plan["readout_mapping"]["infer_flag"])
+        self.assertFalse(plan["authority"]["submit_authorized"])
+        for key in ("pool_extra_argv", "remote_infer_argv", "colab_direct_wrapper_argv"):
+            self.assertNotIn("--a1-pool", plan["argv"][key])
+        collector = plan["argv"]["strict_collect_eval_only_argv_template"]
+        index = collector.index("--expected-a1-pool")
+        self.assertEqual(collector[index + 1], "0")
+        self.assertEqual(plan["expected_markers"]["a1_pool"], "a1_pool=0")
+        self.assertFalse(any("lead resolves train/eval" in gate
+                             for gate in plan["remaining_gates"]))
+
+    def test_10_real_a1_pool0_requires_additive_inputs(self) -> None:
+        out_dir = self.tmp / "real-pool0"
+        report = self.tmp / "real-pool0-report.json"
+        argv_plan = self.tmp / "real-pool0-argv.json"
+        result = run_python(PACK, [
+            "--eval-T", "1752", "--a1-pool", "0",
+            "--out-dir", str(out_dir), "--report", str(report),
+            "--argv-plan", str(argv_plan),
+            "--loader-probe-src", "tools/line3_decision_eval_loader.cpp",
+            "--infer-host-src", "tools/line3_decision_infer_host.cpp",
+            "--lm-reference-pack", "unused", "--lm-reference-report", "unused"])
+        self.assertEqual(result.returncode, 2)
+        self.assertIn("real_a1_pool0_requires_ruling_emitter_and_t1009z_refs",
+                      result.stderr)
+        self.assertFalse(out_dir.exists())
+        self.assertFalse(report.exists())
+        self.assertFalse(argv_plan.exists())
+        synthetic = self.build("pool0-real-arg", extra=[
+            "--a1-pool", "0", "--a1-pool-ruling", "synthetic-not-allowed"])
+        self.assertEqual(synthetic.returncode, 2)
+        self.assertIn("real_only_verification_arg_in_synthetic_mode", synthetic.stderr)
+        self.assertFalse((self.tmp / "pool0-real-arg").exists())
+
+    def test_11_a1_pool0_ruling_validation(self) -> None:
+        ruling = self.tmp / "ruling.md"
+        ruling.write_text(
+            "CANONICAL_A1_POOL_0_FOR_TRAIN_AND_EVAL\n"
+            "a1_pool_required=0\n"
+            "collect_eval_only.py --expected-a1-pool 0\n"
+            "DO-NOT-USE for this Stage-2 run\nNO GPU\n", encoding="utf-8")
+        os.chmod(ruling, 0o600)
+        digest = hashlib.sha256(ruling.read_bytes()).hexdigest()
+        with mock.patch.object(D, "A1_POOL0_RULING_SHA256", digest):
+            verified = D.verify_a1_pool0_ruling(ruling, digest)
+            self.assertTrue(verified["mapping_confirmed"])
+            self.assertEqual(verified["sha256"], digest)
+            ruling.write_text(ruling.read_text() + "tamper\n", encoding="utf-8")
+            os.chmod(ruling, 0o600)
+            with self.assertRaises(C.Line3EvalError):
+                D.verify_a1_pool0_ruling(ruling, digest)
+        ruling.write_text("CANONICAL_A1_POOL_0_FOR_TRAIN_AND_EVAL\n", encoding="utf-8")
+        os.chmod(ruling, 0o600)
+        changed = hashlib.sha256(ruling.read_bytes()).hexdigest()
+        with mock.patch.object(D, "A1_POOL0_RULING_SHA256", changed):
+            with self.assertRaises(D.DecisionPackError) as caught:
+                D.verify_a1_pool0_ruling(ruling, changed)
+        self.assertIn("a1_pool0_ruling_marker_mismatch", str(caught.exception))
+        with self.assertRaises(D.DecisionPackError) as caught:
+            D.verify_a1_pool0_ruling(ruling, digest)
+        self.assertIn("a1_pool0_ruling_sha256_not_pinned", str(caught.exception))
+
+    def test_12_t1009z_cross_check_delta_and_tamper_guards(self) -> None:
+        self.assertEqual(self.build("reference-pool1").returncode, 0)
+        self.assertEqual(self.build("additive-pool0", extra=[
+            "--a1-pool", "0"]).returncode, 0)
+        reference = self.tmp / "reference-pool1"
+        additive = self.tmp / "additive-pool0"
+        head = "0" * 40
+        report_obj = {
+            "identity": {"head": head}, "pack_dir": str(reference),
+            "pack_files": {path.name: {"sha256": hashlib.sha256(path.read_bytes()).hexdigest()}
+                           for path in reference.iterdir()}}
+        report_path = self.tmp / "reference-report.json"
+        report_sha = C.write_json_600_oxcl(report_path, report_obj)
+        plan_obj = {
+            "generated_by": {"head": head},
+            "pack": {"path": str(reference), "report_sha256": report_sha},
+            "readout_mapping": {"eval_a1_pool": 1},
+            "argv": {"pool_extra_argv": "--infer --a1-pool"}}
+        argv_path = self.tmp / "reference-argv.json"
+        argv_sha = C.write_json_600_oxcl(argv_path, plan_obj)
+        with mock.patch.multiple(D, T1009Z_HEAD=head,
+                                 T1009Z_REPORT_SHA256=report_sha,
+                                 T1009Z_ARGV_SHA256=argv_sha):
+            checked = D.cross_check_t1009z(
+                reference, report_path, argv_path, additive, "odreal")
+            self.assertTrue(checked["token_len_k_vocab_byte_identical"])
+            self.assertEqual(checked["meta_delta"], {
+                "a1_pool_required": {"t1009z": 1, "additive": 0}})
+            meta_path = additive / "meta.json"
+            original_meta = meta_path.read_bytes()
+            meta = json.loads(original_meta)
+            meta["unexpected"] = True
+            meta_path.write_text(json.dumps(meta, indent=2, sort_keys=True) + "\n")
+            os.chmod(meta_path, 0o600)
+            with self.assertRaises(D.DecisionPackError) as caught:
+                D.cross_check_t1009z(reference, report_path, argv_path, additive, "odreal")
+            self.assertIn("t1009z_meta_delta_mismatch", str(caught.exception))
+            meta_path.write_bytes(original_meta)
+            os.chmod(meta_path, 0o600)
+            tokens_path = additive / "odreal_tokens.bin"
+            tokens = bytearray(tokens_path.read_bytes())
+            tokens[0] ^= 1
+            tokens_path.write_bytes(tokens)
+            os.chmod(tokens_path, 0o600)
+            with self.assertRaises(D.DecisionPackError) as caught:
+                D.cross_check_t1009z(reference, report_path, argv_path, additive, "odreal")
+            self.assertIn("t1009z_byte_mismatch", str(caught.exception))
+
 
 class NativeLoaderTest(unittest.TestCase):
     @classmethod
@@ -358,11 +508,12 @@ class NativeLoaderTest(unittest.TestCase):
 
     def raw_loader(self, pack: Path, *, role: str = C.LINE3_ROLE_IMAGE_SHA256,
                    eval_t: int | None = None, rows: int | None = None,
-                   params: int = D.DECISION_NUM_PARAMS) -> subprocess.CompletedProcess:
+                   params: int = D.DECISION_NUM_PARAMS,
+                   a1_pool: int = 1) -> subprocess.CompletedProcess:
         return subprocess.run([
             str(self.binary), str(pack), "odreal", role, C.LINE3_VOCAB_SHA256,
             str(eval_t or self.eval_t), "8", str(self.rows if rows is None else rows),
-            str(params)],
+            str(params), str(a1_pool)],
             capture_output=True, text=True)
 
     def copy_pack(self, name: str) -> Path:
@@ -536,6 +687,66 @@ class NativeLoaderTest(unittest.TestCase):
             D.run_native_loader(fake, LOADER_SRC, self.pack,
                                 "odreal", self.eval_t, self.rows, 8)
         self.assertIn("native_loader_marker_mismatch", str(caught.exception))
+
+    def test_06_a1_pool0_native_and_actual_infer_host(self) -> None:
+        legacy = self.copy_pack("pack_legacy_a1_pool0")
+        self.rewrite_meta(legacy, a1_pool_required=0)
+        loaded = D.run_native_loader(
+            self.binary, LOADER_SRC, legacy, "odreal", self.eval_t,
+            self.rows, 8, a1_pool=0)
+        self.assertIn("a1_pool_required=0", loaded["marker"])
+        self.assertEqual(loaded["argv"][-1], "0")
+        self.assertNotEqual(self.raw_loader(legacy, a1_pool=1).returncode, 0)
+        self.assertNotEqual(self.raw_loader(self.pack, a1_pool=0).returncode, 0)
+        info, log_text = D.run_host_infer(
+            self.host_binary, INFER_HOST_SRC, legacy, "odreal", self.eval_t,
+            self.rows, expected_decision_params=D.DECISION_NUM_PARAMS, a1_pool=0)
+        self.assertEqual(info["a1_pool"], 0)
+        self.assertNotIn("--a1-pool", info["argv"])
+        self.assertIn("device=cpu-stub a1_pool=0", log_text)
+        self.assertEqual(info["example_lines"], self.rows)
+        lens = struct.unpack(f"<{self.rows}i", (legacy / "odreal_len.bin").read_bytes())
+        ks = struct.unpack(f"<{self.rows}i", (legacy / "odreal_k.bin").read_bytes())
+        replay = D.replay_parse_adapter(
+            WORKTREE, self.items, list(lens), list(ks), self.eval_t, adapter_mod,
+            log_text=log_text, log_mode=info["mode"])
+        self.assertEqual(replay["strict_examples"], self.rows)
+        self.assertEqual(replay["parse_infer_examples"], self.rows)
+        self.assertEqual(replay["adapter_examples"], self.rows)
+        with self.assertRaises(D.DecisionPackError) as caught:
+            D.run_host_infer(self.host_binary, INFER_HOST_SRC, self.pack,
+                             "odreal", self.eval_t, self.rows, a1_pool=0)
+        self.assertIn("host_infer_a1_pool_mapping_mismatch", str(caught.exception))
+
+    @unittest.skipUnless(CANONICAL_EMITTER.is_file(), "pinned canonical emitter unavailable")
+    def test_07_canonical_emitter_byte_replay_and_tamper(self) -> None:
+        legacy = self.copy_pack("pack_emitter_a1_pool0")
+        self.rewrite_meta(legacy, a1_pool_required=0)
+        vocab = fmt.load_vocab_json(C.LINE3_ARM_DIR / "vocab.json")
+        roles = fmt.build_option_roles(vocab, 8)
+        tok = fnl.load_tokenizer_module(C.LINE3_TOKENIZER_PATH, vocab)
+        records = D.build_records(self.items, fmt, fnl, tok, roles, 1, 0, 8)
+        meta = json.loads((legacy / "meta.json").read_text())
+        replay = D.replay_canonical_emitter(
+            CANONICAL_EMITTER, self.items, records, meta, tok, fmt,
+            self.eval_t, 0, 8, legacy, "odreal")
+        self.assertEqual(replay["rows_compared"], self.rows)
+        self.assertEqual(replay["token_layout_mismatches"], 0)
+        self.assertEqual(replay["over_T"], 0)
+        self.assertFalse(replay["training_invoked"])
+        self.assertFalse(replay["target_or_outcome_emitted"])
+        self.assertTrue(all(item["byte_identical"]
+                            for item in replay["comparisons"].values()))
+        bad_records = list(records)
+        first = dict(bad_records[0])
+        first["ids"] = list(first["ids"])
+        first["ids"][0] = (first["ids"][0] + 1) % len(vocab)
+        bad_records[0] = first
+        with self.assertRaises(D.DecisionPackError) as caught:
+            D.replay_canonical_emitter(
+                CANONICAL_EMITTER, self.items, bad_records, meta, tok, fmt,
+                self.eval_t, 0, 8, legacy, "odreal")
+        self.assertIn("canonical_emitter_layout_mismatch", str(caught.exception))
 
 
 if __name__ == "__main__":
