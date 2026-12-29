@@ -243,3 +243,42 @@ verified fail-closed):
   checkpoint with known embeddings/ln_final so H is host-computable — marked DESIGN PROPOSAL,
   not host-proven (residual wiring verified only at nvcc compile/smoke); open GO items listed
   (fixture SHA, synthetic checkpoint identity binding, tolerance, F1 pack choice, exact argv).
+
+## 10. Additive appendix — F2 fixture + F1 pack + GO packet proposal (2026-12-29)
+
+Per lead directive (checkpoint PASS review `3e692f64…`): materialized CPU-only
+under `line3-eval-prep/go-packet-prep/` (all pins verified fail-closed, O_EXCL
+0600/0700), tools `line3_f2_fixture.py` + `lm_f2_host_reference.cpp` (+ 8 tests):
+
+- **F2 zeroed-trunk fixture materialized**: tiny synthetic pack (4 rows, V=48,
+  T=256, d16/H2/L3/ff32 — exercises both SSM and full-attention branches) +
+  production-`encode_checkpoint` zeroed-trunk checkpoint sha `96541b36…`
+  (identity `54cf6b30…` bound to the synthetic pack's role/vocab SHAs,
+  num_params 10,064) + host-expected M5LPEMIT1 emission sha `4997b506…`
+  (108 positions, 1,313 B = 17+12×108, loss 3.894339). Zeroed-trunk analytic-H
+  claim verified at kernel level (rmsnorm w=0→0, no-bias matmul, SSM scan
+  A=b=c=D=0→0, residuals x+0=x) and the host H computed with the mirrored
+  fixed-order tree reduction; expected logprobs via production `lm_head`
+  primitives (`logits_row`/`log_sum_exp`/`label_valid`) + `EmissionBuffer`.
+- **Double-precision / finite-diff replay** (`f2_replay_report.json` sha
+  `7a285b4e…`): payload patterns + zeroed trunk independently re-verified in
+  Python; float64 recomputation agrees with the host float reference at max
+  rel diff **9.4e-08** (max abs 3.6e-07); production `lm_head::reference` loss
+  cross-check agrees (3.894339); central finite-difference replay of the
+  CE/softmax/head wiring: max |fd−analytic| 5.0e-09 (dCE/dlogit) and 7.2e-11
+  (dCE/dh). Re-running the pipeline reproduces every F2 SHA bit-identically.
+- **Tolerance proposal**: rtol **1e-5** / atol **7.2e-6** = max(ruling candidate
+  1e-5/1e-6, 20× measured host float-vs-double gap), covering device rsqrtf +
+  `-O3 --use_fast_math`; final tolerance GO-pinned.
+- **F1 tiny pack materialized**: first 8 canonical rows at T=256, real-arm bound
+  (vocab `2bdb3d88…`/role `87aad0be…` verified), report sha `5e788d79…`,
+  958 positions / 11,513 B expected; exact direct-binary + Colab-wrapper argv
+  against the real checkpoint (sha `5a2e5840…`, identity `db2c8b7d…`,
+  never run here) with determinism = bit-identical re-run.
+- **GO-PACKET-PROPOSAL.json** sha `e2a7be0e…`: all gates in order (G0 ckpt
+  identity PASS per review `3e692f64…` → G1 nvcc sm_75 compile → G2a F1 →
+  G2b F2 → G3 pad probe 1752 vs 2048 → G4 official eval/scoring), every pin,
+  exact argv, expected markers, replay stats, tolerance proposal, and open GO
+  items (seed proposal 42, caps, final tolerance, fixture confirmation at GO
+  HEAD, device-H equality smoke gate). NO GPU/submit; device-H equality
+  remains a smoke gate.
