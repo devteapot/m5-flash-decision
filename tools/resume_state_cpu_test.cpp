@@ -1236,6 +1236,257 @@ static void test_missing_and_atomic_recovery() {
 }
 
 // ---------------------------------------------------------------------------
+// Test 9: arbitrary-N session chaining (lead: continuation is primary,
+// arbitrary N sessions >= 3 near-term). The per-boundary exactness proof
+// inducts to arbitrary N; these scenarios exercise N=12 irregular splits,
+// N=20 with one step per session, and in-place same-path chaining.
+// ---------------------------------------------------------------------------
+
+static void test_arbitrary_n_sessions() {
+    const int NUM_PARAMS = 512;
+
+    // N=12 sessions, irregular (Fibonacci-like) boundaries.
+    {
+        const MockLmData data = make_mock_data(97, 16, 1000, 0, false);
+        const resume_state::RunConfig cfg =
+            make_test_config(data, 60, 1, 0, true);
+        run_equivalence_scenario("arbitrary-N12", data, cfg, NUM_PARAMS, 60,
+                                 {1, 2, 3, 5, 8, 13, 21, 34, 45, 52, 57},
+                                 false);
+    }
+
+    // N=20 sessions, exactly one optimizer step per session (extreme
+    // chaining: every step boundary is a session boundary).
+    {
+        const MockLmData data = make_mock_data(97, 16, 1000, 0, false);
+        const resume_state::RunConfig cfg =
+            make_test_config(data, 20, 1, 0, true);
+        std::vector<int> splits;
+        for (int i = 1; i < 20; i++) splits.push_back(i);
+        run_equivalence_scenario("arbitrary-N20-1step", data, cfg, NUM_PARAMS,
+                                 20, splits, false);
+    }
+
+    // In-place chaining: every session resumes from AND saves to the SAME
+    // path (atomic tmp+rename makes this safe) — the operational mode a
+    // single persistent Colab notebook/disk would use.
+    {
+        const int TOTAL = 30;
+        const MockLmData data = make_mock_data(97, 16, 1000, 0, false);
+        const resume_state::RunConfig cfg =
+            make_test_config(data, TOTAL, 1, 0, true);
+        const auto ctx = make_ctx(cfg, (uint64_t)NUM_PARAMS);
+        std::filesystem::create_directories(kTmpDir);
+
+        MockLmModel modelA;
+        modelA.init(NUM_PARAMS, cfg.seed);
+        Rng rngA(cfg.seed + 1);
+        int stepA = 0;
+        MockLoopCounters cntA;
+        StepTrace traceA;
+        while (stepA < TOTAL)
+            mock_step_incumbent(modelA, data, rngA, cfg, stepA, cntA, traceA);
+        const FinalState finA = final_state(modelA, rngA, stepA, cntA);
+
+        const std::string path = kTmpDir + "/inplace.m5rsm";
+        MockLmModel model;
+        model.init(NUM_PARAMS, cfg.seed);
+        Rng rng(cfg.seed + 1);
+        int step = 0;
+        MockLoopCounters cnt;
+        StepTrace traceAll;
+        const int bounds[3] = {7, 15, TOTAL};
+        int prev = 0;
+        for (int s = 0; s < 3; s++) {
+            if (s > 0) {
+                // New "process": fresh model + rng, restore from the same path.
+                MockLmModel fresh;
+                fresh.init(NUM_PARAMS, cfg.seed);
+                Rng fresh_rng(cfg.seed + 1);
+                int fresh_step = 0;
+                MockLoopCounters fresh_cnt;
+                restore_session(fresh, fresh_rng, fresh_step, fresh_cnt, path,
+                                cfg, ctx);
+                model = fresh;
+                rng = fresh_rng;
+                step = fresh_step;
+                cnt = fresh_cnt;
+            }
+            StepTrace traceS;
+            while (step < bounds[s])
+                mock_step_incumbent(model, data, rng, cfg, step, cnt, traceS);
+            append_trace(traceAll, traceS);
+            save_state_file(path, cfg, ctx, model, rng, step, cnt);  // same path
+            prev = bounds[s];
+        }
+        (void)prev;
+        const FinalState finB = final_state(model, rng, step, cnt);
+        check_final_eq(finA, finB, "in-place chaining final");
+        CHECK(trace_bit_eq(traceA, traceAll),
+              "in-place chaining: trace identical");
+        std::printf("PASS in-place same-path chaining (3 sessions)\n");
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Test 10: state-component necessity (negative tests for the equivalence
+// proof itself). Patching ANY ONE captured component in an otherwise valid
+// resume file (integrity trailer recomputed, so decode accepts it) and
+// continuing must produce a detectably different result vs the uninterrupted
+// reference — proving each inventoried component is load-bearing and the
+// equivalence harness detects its corruption. Counter-only components
+// (total_predicted, total_loss_sum, zero_draws) do not feed back into the
+// parameter trajectory; for those the patched counter itself must differ.
+// ---------------------------------------------------------------------------
+
+static void test_state_component_necessity() {
+    const int NUM_PARAMS = 512;
+    const int TOTAL = 30;
+    const int SPLIT = 12;
+    const MockLmData data = make_mock_data(97, 16, 1000, 0, false);
+    const resume_state::RunConfig cfg = make_test_config(data, TOTAL, 1, 0, true);
+    const auto ctx = make_ctx(cfg, (uint64_t)NUM_PARAMS);
+    std::filesystem::create_directories(kTmpDir);
+
+    // Reference uninterrupted run.
+    MockLmModel modelA;
+    modelA.init(NUM_PARAMS, cfg.seed);
+    Rng rngA(cfg.seed + 1);
+    int stepA = 0;
+    MockLoopCounters cntA;
+    StepTrace traceA;
+    while (stepA < TOTAL)
+        mock_step_incumbent(modelA, data, rngA, cfg, stepA, cntA, traceA);
+    const FinalState finA = final_state(modelA, rngA, stepA, cntA);
+
+    // Valid resume file at SPLIT from an identical prefix run.
+    MockLmModel modelB;
+    modelB.init(NUM_PARAMS, cfg.seed);
+    Rng rngB(cfg.seed + 1);
+    int stepB = 0;
+    MockLoopCounters cntB;
+    StepTrace traceB;
+    while (stepB < SPLIT)
+        mock_step_incumbent(modelB, data, rngB, cfg, stepB, cntB, traceB);
+    const std::string base_path = kTmpDir + "/necessity_base.m5rsm";
+    save_state_file(base_path, cfg, ctx, modelB, rngB, stepB, cntB);
+    const std::vector<uint8_t> base_bytes = read_bytes(base_path);
+
+    auto rehash = [](std::vector<uint8_t>& b) {
+        const std::string t = option_roles_detail::sha256_hex(
+            b.data(), b.size() - resume_state::kTrailerBytes);
+        std::memcpy(b.data() + b.size() - resume_state::kTrailerBytes,
+                    t.data(), resume_state::kTrailerBytes);
+    };
+    auto put_u64 = [](std::vector<uint8_t>& b, size_t off, uint64_t v) {
+        for (int i = 0; i < 8; i++) b[off + i] = (uint8_t)(v >> (8 * i));
+    };
+    auto get_u64 = [](const std::vector<uint8_t>& b, size_t off) {
+        uint64_t v = 0;
+        for (int i = 0; i < 8; i++) v |= (uint64_t)b[off + i] << (8 * i);
+        return v;
+    };
+
+    // Continue from a (possibly patched) file in a fresh model; return final.
+    auto continue_from = [&](const std::vector<uint8_t>& bytes,
+                             const std::string& tag) -> FinalState {
+        const std::string path = kTmpDir + "/necessity_" + tag + ".m5rsm";
+        write_bytes(path, bytes.data(), bytes.size());
+        MockLmModel model;
+        model.init(NUM_PARAMS, cfg.seed);
+        Rng rng(cfg.seed + 1);
+        int step = 0;
+        MockLoopCounters cnt;
+        restore_session(model, rng, step, cnt, path, cfg, ctx);
+        StepTrace trace;
+        while (step < TOTAL)
+            mock_step_incumbent(model, data, rng, cfg, step, cnt, trace);
+        return final_state(model, rng, step, cnt);
+    };
+
+    // Control: the unpatched file reproduces the reference exactly.
+    check_final_eq(finA, continue_from(base_bytes, "ok"),
+                   "necessity: unpatched control");
+
+    auto trajectory_diverges = [&](const FinalState& s, const std::string& what) {
+        const bool differs = !floats_bit_eq(s.p, finA.p) ||
+            !floats_bit_eq(s.m, finA.m) || !floats_bit_eq(s.v, finA.v) ||
+            s.adam_step != finA.adam_step || s.rng_state != finA.rng_state ||
+            s.counters.total_predicted != finA.counters.total_predicted ||
+            s.counters.total_loss_sum != finA.counters.total_loss_sum;
+        CHECK(differs,
+              ("necessity: " + what +
+               " patch NOT detected (component not load-bearing?)").c_str());
+    };
+    const size_t arr = (size_t)NUM_PARAMS * sizeof(float);
+
+    // 1. rng_state += 1000 (stream position wrong -> different rows).
+    {
+        auto b = base_bytes;
+        put_u64(b, kOffRngState, get_u64(b, kOffRngState) + 1000);
+        rehash(b);
+        trajectory_diverges(continue_from(b, "rng"), "rng_state");
+    }
+    // 2. adam_step += 1 (bias correction wrong -> every update wrong).
+    {
+        auto b = base_bytes;
+        put_u64(b, kOffAdamStep, get_u64(b, kOffAdamStep) + 1);
+        rehash(b);
+        trajectory_diverges(continue_from(b, "adam"), "adam_step");
+    }
+    // 3. step_idx += 1 (schedule position + draw alignment wrong).
+    {
+        auto b = base_bytes;
+        put_u64(b, kOffStepIdx, get_u64(b, kOffStepIdx) + 1);
+        rehash(b);
+        trajectory_diverges(continue_from(b, "step"), "step_idx");
+    }
+    // 4-6. params[0] / m[0] / v[0] += 0.01f (trainer arrays wrong).
+    for (int which = 0; which < 3; which++) {
+        auto b = base_bytes;
+        const size_t off = resume_state::kHeaderBytes + (size_t)which * arr;
+        float val = 0.0f;
+        std::memcpy(&val, b.data() + off, sizeof(float));
+        val += 0.01f;
+        std::memcpy(b.data() + off, &val, sizeof(float));
+        rehash(b);
+        trajectory_diverges(continue_from(b, "arr" + std::to_string(which)),
+                            which == 0 ? "params[0]" : which == 1 ? "m[0]" : "v[0]");
+    }
+    // 7-9. Metrics counters (no feedback into params; the counter itself must
+    // differ): total_predicted, total_loss_sum, zero_position_draws.
+    {
+        auto b = base_bytes;
+        put_u64(b, kOffTotalPredicted, get_u64(b, kOffTotalPredicted) + 1);
+        rehash(b);
+        const FinalState s = continue_from(b, "totpred");
+        CHECK(s.counters.total_predicted != finA.counters.total_predicted,
+              "necessity: total_predicted patch NOT detected");
+    }
+    {
+        auto b = base_bytes;
+        double val = 0.0;
+        std::memcpy(&val, b.data() + kOffLossSum, sizeof(double));
+        val += 0.5;
+        std::memcpy(b.data() + kOffLossSum, &val, sizeof(double));
+        rehash(b);
+        const FinalState s = continue_from(b, "loss");
+        CHECK(s.counters.total_loss_sum != finA.counters.total_loss_sum,
+              "necessity: total_loss_sum patch NOT detected");
+    }
+    {
+        auto b = base_bytes;
+        put_u64(b, kOffZeroDraws, get_u64(b, kOffZeroDraws) + 1);
+        rehash(b);
+        const FinalState s = continue_from(b, "zerodraws");
+        CHECK(s.counters.zero_draws != finA.counters.zero_draws,
+              "necessity: zero_draws patch NOT detected");
+    }
+    std::printf("PASS state-component necessity (9 components, each "
+                "load-bearing or counter-detected)\n");
+}
+
+// ---------------------------------------------------------------------------
 
 int main() {
     test_config_fingerprint();
@@ -1246,6 +1497,8 @@ int main() {
     test_multi_session_equivalence();
     test_periodic_save_points();
     test_missing_and_atomic_recovery();
+    test_arbitrary_n_sessions();
+    test_state_component_necessity();
     if (g_fail == 0) {
         std::printf("ALL RESUME STATE CPU TESTS PASS\n");
         return 0;
