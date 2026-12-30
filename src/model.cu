@@ -3519,6 +3519,49 @@ public:
         adam_step_ = ab_snap_adam_step_;
     }
 
+    // pod-resume exact multi-session continuation (src/resume_state.h):
+    // host-vector export/import of the same full trainer state
+    // (params + m + v + adam_step) for resume-file save/restore.
+    void export_trainer_state(std::vector<float>& params,
+                              std::vector<float>& m,
+                              std::vector<float>& v,
+                              int& adam_step) const override {
+        const size_t n = (size_t)num_params;
+        const size_t bytes = n * sizeof(float);
+        params.resize(n);
+        m.resize(n);
+        v.resize(n);
+        CUDA_CHECK(cudaMemcpy(params.data(), d_params_, bytes,
+                              cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(m.data(), d_m_, bytes,
+                              cudaMemcpyDeviceToHost));
+        CUDA_CHECK(cudaMemcpy(v.data(), d_v_, bytes,
+                              cudaMemcpyDeviceToHost));
+        adam_step = adam_step_;
+    }
+
+    void import_trainer_state(const std::vector<float>& params,
+                              const std::vector<float>& m,
+                              const std::vector<float>& v,
+                              int adam_step) override {
+        const size_t n = (size_t)num_params;
+        if (params.size() != n || m.size() != n || v.size() != n)
+            throw std::runtime_error(
+                "import_trainer_state: trainer-state array size mismatch "
+                "(fail closed)");
+        if (adam_step < 0)
+            throw std::runtime_error(
+                "import_trainer_state: negative adam_step (fail closed)");
+        const size_t bytes = n * sizeof(float);
+        CUDA_CHECK(cudaMemcpy(d_params_, params.data(), bytes,
+                              cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_m_, m.data(), bytes,
+                              cudaMemcpyHostToDevice));
+        CUDA_CHECK(cudaMemcpy(d_v_, v.data(), bytes,
+                              cudaMemcpyHostToDevice));
+        adam_step_ = adam_step;
+    }
+
     // Host-side input validation (cheap: O(B*T) for the token scan).
     void validate_inputs(const uint16_t* tokens, const int32_t* lens,
                          const int32_t* ks, int B, int T) {

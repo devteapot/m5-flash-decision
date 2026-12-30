@@ -66,6 +66,7 @@ SEND_FILES = [
     "src/param_init.h",
     "src/ab_plan.h",
     "src/ab_loop.h",
+    "src/resume_state.h",
     "src/temperature.h",
     "src/model.cu",
     "src/train.cpp",

@@ -66,6 +66,7 @@ FILE_PATHS = [
     "src/ab_loop.h",
     "src/grad_accum.h",
     "src/lr_schedule.h",
+    "src/resume_state.h",
     "src/temperature.h",
     "src/model.cu",
     "src/train.cpp",

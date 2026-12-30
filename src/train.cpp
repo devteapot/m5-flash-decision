@@ -31,6 +31,7 @@
 #include "lm_data.h"  // Option A LM meta/data entry (pod-nl1-lm-device)
 #include "grad_accum.h"  // gradient-accumulation window logic (shared with host test)
 #include "lr_schedule.h"  // production cosine scheduled_lr (shared with host test)
+#include "resume_state.h"  // pod-resume exact multi-session continuation (shared with host test)
 #include "ab_plan.h"  // pod-throughput A/B packet: reviewer-§8 ABAB plan
 #include "ab_loop.h"  // pod-throughput A/B packet: shared reviewer-§8 ABAB block loop
 #include <cstdio>
@@ -109,6 +110,21 @@ struct TrainArgs {
     // arm1_warmstart (src/warm_start.h). Optimizer state (AdamW m/v) stays
     // zeroed from init: a fresh optimizer over warm-started parameters.
     std::string init_from;
+    // pod-resume (2026-12-30, base 8d0440a): opt-in EXACT multi-session LM
+    // continuation. Unlike --init-from (weights-only, fresh optimizer at
+    // step 0), --resume-from restores the FULL trainer state (params + Muon
+    // momentum/AdamW m + AdamW v + adam_step) and the complete loop state
+    // (step index, data-draw RNG position, cumulative counters) from a
+    // fail-closed M5RSM1 resume file (src/resume_state.h), so a continued
+    // session is bit-identical to an uninterrupted run. --resume-state-out
+    // saves that state at optimizer-step boundaries (--resume-every N
+    // periodic cadence plus one unconditional loop-exit save; atomic
+    // tmp+rename writes). All three flags are LM-mode only, default
+    // empty/0 = incumbent byte-identical, and rejected in combination with
+    // --init-from/--ab-mode/--lm-sanity-probe (fail closed).
+    std::string resume_from;
+    std::string resume_state_out;
+    int resume_every = 0;
     // Option A auxiliary LM head (pod-nl1-lm-device, lead Stage-1 ruling
     // 2026-12-27). 0 = incumbent decision path (default; byte-identical).
     // 1 = LM path: requires BOTH this flag and meta lm_mode_required=1
@@ -229,6 +245,9 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
         }
         else if (a == "--a1-pool") args.a1_pool = true;
         else if (a == "--init-from") args.init_from = next();
+        else if (a == "--resume-from") args.resume_from = next();
+        else if (a == "--resume-state-out") args.resume_state_out = next();
+        else if (a == "--resume-every") args.resume_every = std::stoi(next());
         else if (a == "--lm-mode") args.lm_mode = std::stoi(next());
         else if (a == "--lm-allow-zero-predicted")
             args.lm_allow_zero_predicted = std::stoi(next());
@@ -447,6 +466,35 @@ void parse_args(int argc, char** argv, TrainArgs& args) {
     if (!args.best_output_path.empty() && args.max_steps > 0 &&
         args.val_every_steps > args.max_steps)
         throw std::runtime_error("--best-output requires --val-every <= --max-steps");
+    // pod-resume exact multi-session continuation validation (fail closed;
+    // see src/resume_state.h). All --resume-* flags are LM-mode only.
+    if (args.resume_every < 0)
+        throw std::runtime_error("--resume-every must be >= 0");
+    const bool resume_any = !args.resume_from.empty() ||
+                            !args.resume_state_out.empty() ||
+                            args.resume_every != 0;
+    if (resume_any && args.lm_mode != 1)
+        throw std::runtime_error(
+            "--resume-from/--resume-state-out/--resume-every require "
+            "--lm-mode 1 (exact continuation is defined for the LM loop "
+            "only; the decision path is not covered)");
+    if (args.resume_every != 0 && args.resume_state_out.empty())
+        throw std::runtime_error(
+            "--resume-every N requires --resume-state-out PATH");
+    if (!args.resume_from.empty() && !args.init_from.empty())
+        throw std::runtime_error(
+            "--resume-from is incompatible with --init-from (exact "
+            "continuation restores the full trainer state; a weights-only "
+            "warm start is a different operation)");
+    if (resume_any && args.ab_mode != 0)
+        throw std::runtime_error(
+            "--resume-from/--resume-state-out/--resume-every are "
+            "incompatible with --ab-mode (the AB block loop has its own "
+            "state discipline)");
+    if (!args.resume_from.empty() && args.lm_sanity_probe)
+        throw std::runtime_error(
+            "--resume-from is incompatible with --lm-sanity-probe (the "
+            "probe requires fresh random initialization)");
 }
 
 // Cosine decay with optional linear warmup lives in src/lr_schedule.h (shared
@@ -1434,8 +1482,134 @@ int run_lm_training(const TrainArgs& args) {
         return rc;
     }
 
+    // ---- pod-resume: opt-in exact multi-session continuation ----
+    // (src/resume_state.h; mission 2026-12-30, base 8d0440a). --resume-from
+    // restores the FULL trainer state (params + Muon momentum/AdamW m +
+    // AdamW v + adam_step) and the complete loop state (step index,
+    // data-draw RNG position, cumulative counters) from a fail-closed
+    // M5RSM1 file, so the continued session is bit-identical to an
+    // uninterrupted run. --resume-state-out saves that state at optimizer-
+    // step boundaries only (grad-accum windows are atomic): --resume-every
+    // N periodic cadence at the top of the loop (the top-of-iteration state
+    // is exactly the post-step-k state) plus one unconditional loop-exit
+    // save before the final eval. All writes are atomic (tmp + rename).
+    resume_state::RunConfig resume_cfg;
+    if (!args.resume_from.empty() || !args.resume_state_out.empty()) {
+        resume_cfg.d_model = cfg.d_model;
+        resume_cfg.n_heads = cfg.n_heads;
+        resume_cfg.n_layers = cfg.n_layers;
+        resume_cfg.d_ff = cfg.d_ff;
+        resume_cfg.seed = args.seed;
+        resume_cfg.batch_size = args.batch_size;
+        resume_cfg.seq_len_t = T;
+        resume_cfg.grad_accum = args.grad_accum;
+        resume_cfg.grad_accum_cap = args.grad_accum_cap;
+        resume_cfg.max_steps = args.max_steps;
+        resume_cfg.lr = args.lr;
+        resume_cfg.lr_final = args.lr_final;
+        resume_cfg.muon_lr = args.muon_lr;
+        resume_cfg.muon_lr_final = args.muon_lr_final;
+        resume_cfg.lr_warmup = args.lr_warmup;
+        resume_cfg.lm_allow_zero_predicted = args.lm_allow_zero_predicted;
+        resume_cfg.compute_dtype = compute_dtype_name(cfg.compute_dtype);
+        resume_cfg.matmul_rb = args.matmul_rb;
+        resume_cfg.lm_head_tiled = args.lm_head_tiled;
+        resume_cfg.attn_softmax_par = args.attn_softmax_par;
+        resume_cfg.embed_bwd_csr = args.embed_bwd_csr;
+        resume_cfg.train_num_examples = train_data.num_examples;
+        resume_cfg.train_max_seq_len = train_data.max_seq_len;
+        resume_cfg.train_tokens_sha256 =
+            resume_state::sha256_u16_le(train_data.tokens);
+        resume_cfg.train_lens_sha256 =
+            resume_state::sha256_i32_le(train_data.lens);
+        resume_cfg.meta_vocab_size = lm_meta.vocab_size;
+        resume_cfg.meta_max_seq_len = lm_meta.max_seq_len;
+        resume_cfg.meta_k_max = lm_meta.k_max;
+        resume_cfg.meta_pad_id = lm_meta.pad_id;
+        resume_cfg.meta_unk_id = lm_meta.unk_id;
+        resume_cfg.meta_sep_id = lm_meta.sep_id;
+        resume_cfg.meta_decide_id = lm_meta.decide_id;
+        resume_cfg.meta_lm_mode_required = lm_meta.lm_mode_required;
+        resume_cfg.vocab_sha256 = lm_meta.vocab_sha256;
+        resume_cfg.role_image_sha256 = lm_meta.role_image_sha256;
+    }
+    int64_t last_resume_save_step = -1;
+    // Returns false on any save failure (fail closed: the caller aborts).
+    auto save_resume_state = [&](const char* reason) -> bool {
+        if (args.resume_state_out.empty()) return true;
+        if ((int64_t)step_idx == last_resume_save_step) return true;
+        try {
+            std::vector<float> p, m, v;
+            int adam_step = 0;
+            model->export_trainer_state(p, m, v, adam_step);
+            resume_state::LoopState loop;
+            loop.step_idx = step_idx;
+            loop.rng_state = rng.state;
+            loop.adam_step = adam_step;
+            loop.total_predicted = total_predicted;
+            loop.total_loss_sum = total_loss_sum;
+            loop.zero_position_draws = zero_position_draws;
+            loop.zero_position_rows_train = zero_position_rows_train;
+            const std::vector<uint8_t> bytes = resume_state::encode(
+                checkpoint_context_from_config(cfg, model->num_params),
+                resume_cfg, loop, p.data(), m.data(), v.data(),
+                (size_t)model->num_params);
+            resume_state::save_atomic(args.resume_state_out, bytes);
+            last_resume_save_step = step_idx;
+            std::printf("resume_state_saved: path=%s step=%d reason=%s\n",
+                        args.resume_state_out.c_str(), step_idx, reason);
+            std::fflush(stdout);
+            return true;
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "resume save error (fail closed): %s\n",
+                         e.what());
+            return false;
+        }
+    };
+
+    if (!args.resume_from.empty()) {
+        std::vector<uint8_t> bytes;
+        resume_state::ResumeFile rf;
+        try {
+            bytes = read_bytes(args.resume_from);
+            rf = resume_state::decode(
+                bytes, checkpoint_context_from_config(cfg, model->num_params),
+                resume_cfg);
+            model->import_trainer_state(rf.params, rf.m, rf.v,
+                                        (int)rf.loop.adam_step);
+        } catch (const std::exception& e) {
+            std::fprintf(stderr, "resume load error (fail closed): %s\n",
+                         e.what());
+            delete model;
+            return 1;
+        }
+        rng.state = rf.loop.rng_state;
+        step_idx = (int)rf.loop.step_idx;
+        total_predicted = rf.loop.total_predicted;
+        total_loss_sum = rf.loop.total_loss_sum;
+        zero_position_draws = rf.loop.zero_position_draws;
+        zero_position_rows_train = rf.loop.zero_position_rows_train;
+        std::printf("resume_from: %s\n", args.resume_from.c_str());
+        std::printf("resume_step: %d\n", step_idx);
+        std::printf("resume_adam_step: %lld\n", (long long)rf.loop.adam_step);
+        std::printf("resume_config_sha256: %s\n",
+                    resume_state::config_fingerprint_sha256(resume_cfg).c_str());
+        std::fflush(stdout);
+    }
+
     while (train_timer.elapsed() < args.time_budget_sec &&
            (args.max_steps <= 0 || step_idx < args.max_steps)) {
+        // pod-resume: periodic step-boundary save. step_idx counts
+        // COMPLETED optimizer steps; at the top of an iteration the trainer
+        // state (params/m/v/adam_step), the data-draw RNG position, and the
+        // cumulative counters are exactly the post-step-k state (config.
+        // muon_lr is recomputed below from step_idx; d_grads_ is zeroed
+        // before every backward and is not part of the resume state).
+        if (resume_state::save_due(step_idx, args.resume_every) &&
+            !save_resume_state("periodic")) {
+            delete model;
+            return 1;
+        }
         // ---- LR schedule: evaluated once per optimizer step (window). ----
         float step_lr = args.lr;
         float step_muon_lr = args.muon_lr;
@@ -1644,6 +1818,14 @@ int run_lm_training(const TrainArgs& args) {
                         window.zero_pred_microbatches);
             std::fflush(stdout);
         }
+    }
+
+    // pod-resume: unconditional loop-exit save, BEFORE the final eval (so
+    // the resume point survives an eval failure; deduped inside the lambda
+    // against a periodic save that already captured this exact step).
+    if (!save_resume_state("loop-exit")) {
+        delete model;
+        return 1;
     }
 
     const double training_seconds = train_timer.elapsed();

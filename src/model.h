@@ -631,6 +631,33 @@ public:
             "(decision-only implementation)");
     }
 
+    // pod-resume exact multi-session continuation (src/resume_state.h):
+    // export/import the FULL trainer state that influences train/step
+    // outputs (params, Muon momentum / AdamW first moment, AdamW second
+    // moment, AdamW step counter) as host vectors, for resume-file
+    // save/restore. Same state set as ab_snapshot_state/ab_restore_state,
+    // exposed for file I/O. Default throws (fail closed); CudaModel
+    // overrides. Called only by the opt-in --resume-from/--resume-state-out
+    // LM path; default-off runs never call these.
+    virtual void export_trainer_state(std::vector<float>& params,
+                                      std::vector<float>& m,
+                                      std::vector<float>& v,
+                                      int& adam_step) const {
+        (void)params; (void)m; (void)v; (void)adam_step;
+        throw std::runtime_error(
+            "export_trainer_state: not implemented by this model "
+            "(decision-only implementation)");
+    }
+    virtual void import_trainer_state(const std::vector<float>& params,
+                                      const std::vector<float>& m,
+                                      const std::vector<float>& v,
+                                      int adam_step) {
+        (void)params; (void)m; (void)v; (void)adam_step;
+        throw std::runtime_error(
+            "import_trainer_state: not implemented by this model "
+            "(decision-only implementation)");
+    }
+
     // Test-only fault-injection hook (lead review 5a5de09c finding 2:
     // FAKE_INJECT_LATE_ERROR must not live in the production binary/env
     // path). The production default returns false; only the host FakeModel
