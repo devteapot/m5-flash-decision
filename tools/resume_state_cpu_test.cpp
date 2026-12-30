@@ -1183,6 +1183,59 @@ static void test_periodic_save_points() {
 }
 
 // ---------------------------------------------------------------------------
+// Test 8: missing-file handling + atomic-write/recovery behavior.
+// ---------------------------------------------------------------------------
+
+static void test_missing_and_atomic_recovery() {
+    const Fixture f = make_fixture();
+    std::filesystem::create_directories(kTmpDir);
+
+    // Missing resume file: read_bytes throws; the production restore block
+    // (src/train.cpp run_lm_training) catches any exception from
+    // read_bytes/decode/import and exits 1 fail-closed.
+    bool threw = false;
+    try {
+        read_bytes(kTmpDir + "/does-not-exist.m5rsm");
+    } catch (const std::exception&) {
+        threw = true;
+    }
+    CHECK(threw, "missing resume file throws (fail-closed at restore)");
+
+    // Atomic-write recovery: a session killed mid-write leaves only a
+    // partial .tmp; the destination file must remain the last complete
+    // state and still decode.
+    const std::string dest = kTmpDir + "/atomic.m5rsm";
+    resume_state::save_atomic(dest, f.good);
+    {
+        // Simulate a kill between write_bytes(tmp) and rename(): partial tmp.
+        const size_t partial = 100;
+        write_bytes(dest + ".tmp", f.good.data(), partial);
+    }
+    const std::vector<uint8_t> before = read_bytes(dest);
+    CHECK(before == f.good, "atomic: killed write leaves destination intact");
+    CHECK(file_exists(dest + ".tmp"), "atomic: stale tmp present after kill");
+    const resume_state::ResumeFile rf_before =
+        resume_state::decode(before, f.ctx, f.cfg);
+    CHECK(rf_before.loop.step_idx == f.loop.step_idx,
+          "atomic: destination still decodes after killed write");
+
+    // The next save overwrites the stale tmp and atomically replaces the
+    // destination with the new complete state.
+    resume_state::LoopState loop2 = f.loop;
+    loop2.step_idx = 9;
+    loop2.adam_step = 9;
+    const std::vector<uint8_t> good2 = resume_state::encode(
+        f.ctx, f.cfg, loop2, f.p.data(), f.m.data(), f.v.data(), 512);
+    resume_state::save_atomic(dest, good2);
+    CHECK(!file_exists(dest + ".tmp"), "atomic: save clears stale tmp");
+    const std::vector<uint8_t> after = read_bytes(dest);
+    CHECK(after == good2, "atomic: destination replaced with new state");
+    CHECK(resume_state::decode(after, f.ctx, f.cfg).loop.step_idx == 9,
+          "atomic: new destination decodes");
+    std::printf("PASS missing-file handling + atomic-write/recovery\n");
+}
+
+// ---------------------------------------------------------------------------
 
 int main() {
     test_config_fingerprint();
@@ -1192,6 +1245,7 @@ int main() {
     test_import_export_contract();
     test_multi_session_equivalence();
     test_periodic_save_points();
+    test_missing_and_atomic_recovery();
     if (g_fail == 0) {
         std::printf("ALL RESUME STATE CPU TESTS PASS\n");
         return 0;
